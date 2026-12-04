@@ -326,8 +326,8 @@ class ScriptExecutor:
             code_file = tmp_dir / "script.py"
             code_file.write_text(code, encoding="utf-8")
 
-            input_data_path = tmp_dir / "input.pkl"
-            input_df.to_pickle(input_data_path, protocol=pickle.HIGHEST_PROTOCOL)
+            input_data_path = tmp_dir / "input.csv"
+            input_df.to_csv(input_data_path, index=False)
 
             result_json_path = tmp_dir / "result.json"
             sanitized_env = self.build_sanitized_env(tmp_dir)
