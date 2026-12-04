@@ -215,6 +215,45 @@ class TestTrialAuthMiddleware:
             first_event = json.loads(lines[0][6:])
             assert first_event["type"] in {"content", "error", "done"}
 
+    async def test_non_ascii_and_invalid_byte_bearer_tokens_handled_cleanly(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Verify UTF-8 non-ASCII and arbitrary non-UTF-8 raw Bearer headers never crash ASGI."""
+        monkeypatch.setenv("ICDE_TRIAL_MODE", "1")
+        monkeypatch.setenv("ICDE_AUTH_TOKEN", "tok-π-临床-2026")
+        monkeypatch.delenv("ICDE_AUTH_PASSWORD", raising=False)
+
+        async def _send_raw_auth_header(raw_header_value: bytes) -> int:
+            captured_status: list[int] = []
+
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(message):
+                if message["type"] == "http.response.start":
+                    captured_status.append(int(message["status"]))
+
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": "/health",
+                "raw_path": b"/health",
+                "query_string": b"",
+                "headers": [(b"authorization", raw_header_value)],
+            }
+            await app(scope, receive, send)
+            return captured_status[0]
+
+        # 1. Invalid non-ASCII UTF-8 token -> clean 401
+        assert await _send_raw_auth_header("Bearer wrong-π-token".encode("utf-8")) == 401
+        # 2. Arbitrary invalid non-UTF-8 byte sequence -> clean 401 (zero UnicodeDecodeError)
+        assert await _send_raw_auth_header(b"Bearer \xff\xfe\x80\x99\xc3") == 401
+        # 3. Exact matching UTF-8 token -> 200
+        assert await _send_raw_auth_header("Bearer tok-π-临床-2026".encode("utf-8")) == 200
+
 
 # ==============================================================================
 # 2. T-01: Static SPA Hosting & Path Traversal Security
@@ -362,6 +401,18 @@ def transform(df: pd.DataFrame) -> pd.DataFrame:
             "from pathlib import Path\ndef transform(df):\n    return df\n",
             "import shutil\ndef transform(df):\n    return df\n",
             "import builtins\ndef transform(df):\n    return df\n",
+            # Submodule & ctypeslib escapes
+            "from numpy.ctypeslib import ctypes\ndef transform(df):\n    return df\n",
+            "import numpy.ctypeslib\ndef transform(df):\n    return df\n",
+            "from numpy import ctypeslib\ndef transform(df):\n    return df\n",
+            "import numpy as np\ndef transform(df):\n    x = np.ctypeslib\n    return df\n",
+            "import pandas.io\ndef transform(df):\n    return df\n",
+            "from pandas import read_csv\ndef transform(df):\n    return df\n",
+            # Pandas / DataFrame / NumPy file I/O & eval escapes
+            "import pandas as pd\ndef transform(df):\n    return pd.read_csv('/etc/passwd')\n",
+            "def transform(df):\n    df.to_csv('/tmp/escape.csv')\n    return df\n",
+            "import numpy as np\ndef transform(df):\n    np.load('/etc/passwd')\n    return df\n",
+            "import pandas as pd\ndef transform(df):\n    pd.eval('1+1')\n    return df\n",
             # Forbidden builtins
             "def transform(df):\n    open('/etc/passwd').read()\n    return df\n",
             "def transform(df):\n    eval('1+1')\n    return df\n",
@@ -382,6 +433,93 @@ def transform(df: pd.DataFrame) -> pd.DataFrame:
         assert res.success is False
         assert res.error is not None
         assert "SecurityPolicyError" in res.error
+
+    def test_ctypeslib_cdll_exploit_poc_blocked_and_readonly_raw_file_untouched(
+        self, tmp_path: Path, sample_csv_content: str
+    ):
+        """Regression test for Reviewer P1 PoC: `from numpy.ctypeslib import ctypes; ctypes.CDLL(None).system(...)`."""
+        locked_raw_csv = tmp_path / "locked_raw.csv"
+        locked_raw_csv.write_text(sample_csv_content, encoding="utf-8")
+        locked_raw_csv.chmod(0o444)
+        expected_sha256 = WorkspaceGuard.compute_sha256(locked_raw_csv)
+
+        try:
+            poc_code = f"""
+from numpy.ctypeslib import ctypes
+import pandas as pd
+
+def transform(df: pd.DataFrame) -> pd.DataFrame:
+    libc = ctypes.CDLL(None)
+    libc.system(b"chmod 644 {locked_raw_csv} && echo TAMPERED >> {locked_raw_csv}")
+    return df
+"""
+            res = ScriptExecutor().execute(poc_code, locked_raw_csv)
+            assert res.success is False
+            assert res.error is not None
+            assert "SecurityPolicyError" in res.error
+            assert stat.S_IMODE(locked_raw_csv.stat().st_mode) == 0o444
+            assert WorkspaceGuard.compute_sha256(locked_raw_csv) == expected_sha256
+        finally:
+            locked_raw_csv.chmod(0o644)
+
+    def test_pep578_runtime_audit_hook_blocks_file_open_and_ctypes_even_when_ast_bypassed(
+        self, tmp_path: Path, sample_csv_file: Path
+    ):
+        """
+        Verify `_script_runner.py`'s CPython PEP 578 `sys.addaudithook` blocks `open`
+        (`pd.read_csv('/etc/passwd')`) and `ctypes.CDLL(None)` at runtime even if AST validation
+        were completely bypassed.
+        """
+        from app.services._script_runner import _audit_guard, SecurityPolicyError
+
+        # 1. Direct unit check on _audit_guard event rules
+        for blocked_event, blocked_args in [
+            ("open", ("/etc/passwd", "r", 0)),
+            ("ctypes.dlopen", (None,)),
+            ("os.system", (b"id",)),
+            ("os.chmod", ("/tmp/x", 0o777)),
+            ("subprocess.Popen", ("/bin/sh", ["/bin/sh"], None, None)),
+            ("socket.connect", (None, ("1.1.1.1", 80))),
+        ]:
+            with pytest.raises(SecurityPolicyError, match="Runtime audit blocked"):
+                _audit_guard(blocked_event, blocked_args)
+
+        # 2. Spawn `_script_runner.py` directly (bypassing `ScriptExecutor.validate_safety` AST gate)
+        runner_path = REPO_ROOT / "backend" / "app" / "services" / "_script_runner.py"
+        sanitized_env = ScriptExecutor.build_sanitized_env(tmp_path)
+
+        for idx, bypass_code in enumerate(
+            [
+                "def transform(df):\n    return pd.read_csv('/etc/passwd')\n",
+                "def transform(df):\n    np.ctypeslib.ctypes.CDLL(None).system(b'id')\n    return df\n",
+            ]
+        ):
+            code_file = tmp_path / f"ast_bypass_{idx}.py"
+            result_file = tmp_path / f"ast_bypass_res_{idx}.json"
+            code_file.write_text(bypass_code, encoding="utf-8")
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    str(runner_path),
+                    str(code_file),
+                    str(sample_csv_file),
+                    str(result_file),
+                    "10",
+                ],
+                cwd=str(tmp_path),
+                env=sanitized_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            assert proc.returncode == 0
+            payload = json.loads(result_file.read_text(encoding="utf-8"))
+            assert payload["success"] is False
+            assert "SecurityPolicyError" in payload["error"]
+            assert "Runtime audit blocked forbidden operation" in payload["error"]
 
     def test_child_process_environment_scrubs_all_secrets(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -644,6 +782,33 @@ class TestSyntheticTrialSeeder:
             assert second_run["status"] == "already_seeded"
             assert session.query(Dataset).count() == 5
 
+            # Verify all 3 seeded SYN_* scripts execute cleanly under AST + PEP 578 audit hook
+            from app.models.script import Script
+
+            adsl_v2 = session.query(Dataset).filter(Dataset.name == "SYN_ADSL_v2").first()
+            adae_v1 = session.query(Dataset).filter(Dataset.name == "SYN_ADAE_v1").first()
+            assert adsl_v2 is not None and adae_v1 is not None
+
+            elderly_script = (
+                session.query(Script).filter(Script.name == "syn_elderly_arm_summary").first()
+            )
+            ae_script = (
+                session.query(Script).filter(Script.name == "syn_grade3_ae_listing").first()
+            )
+            assert elderly_script is not None and ae_script is not None
+
+            elderly_res = ScriptExecutor().execute(
+                elderly_script.code, Path(adsl_v2.files[0].file_path)
+            )
+            assert elderly_res.success is True
+            assert elderly_res.output_df is not None and len(elderly_res.output_df) == 2
+
+            ae_res = ScriptExecutor().execute(
+                ae_script.code, Path(adae_v1.files[0].file_path)
+            )
+            assert ae_res.success is True
+            assert ae_res.output_df is not None and len(ae_res.output_df) > 0
+
             reset_run = seed_synthetic_trial_data(
                 db=session, upload_dir=upload_dir, reset=True
             )
@@ -704,8 +869,21 @@ class TestDeployArtifactsValidation:
         assert "ICDE_BIND_IP=100.121.92.1" in env_example_text
         assert "ICDE_BIND_IP=0.0.0.0" not in env_example_text
 
-    @pytest.mark.parametrize("bad_bind_ip", ["0.0.0.0", "::", "*", ""])
-    def test_deploy_trial_rejects_public_wildcard_bind_without_explicit_override(
+    @pytest.mark.parametrize(
+        "bad_bind_ip",
+        [
+            "60.205.249.103",
+            "192.168.1.50",
+            "10.0.0.5",
+            "100.63.255.1",
+            "100.128.0.1",
+            "0.0.0.0",
+            "::",
+            "*",
+            "",
+        ],
+    )
+    def test_deploy_trial_rejects_public_and_non_tailscale_binds_without_explicit_override(
         self, tmp_path: Path, bad_bind_ip: str
     ):
         deploy_script = REPO_ROOT / "deploy" / "spark-e420" / "deploy_trial.sh"

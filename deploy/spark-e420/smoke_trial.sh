@@ -236,36 +236,53 @@ if [[ "$derived_preview_code" != "200" || "$lineage_code" != "200" || "$delete_c
 fi
 echo "[PASS] 6/9 Derived ${smoke_name}, verified CSV preview + lineage (200), and cleaned up (204)"
 
-# 7. Negative: Malicious script (`import os` + `os.system('id')`) rejected with 400 SecurityPolicyError
-mal_script_name="syn_smoke_malicious_$(date +%s)"
-mal_create_code="$(auth_curl -o "$TMP_DIR/mal_script.json" -w "%{http_code}" -X POST \
-  -H "Content-Type: application/json" \
-  -d "{\"name\":\"${mal_script_name}\",\"display_name\":\"Smoke Malicious Check\",\"description\":\"Negative security smoke test\",\"code\":\"import os\\ndef transform(df):\\n    os.system('id')\\n    return df\\n\"}" \
-  "${BASE_URL}/api/scripts")"
+# 7. Negative: Malicious scripts (`import os`, `numpy.ctypeslib`, `pd.read_csv`) rejected with 400 SecurityPolicyError
+for idx in 1 2 3; do
+  mal_script_name="syn_smoke_malicious_${idx}_$(date +%s)"
+  if [[ "$idx" == "1" ]]; then
+    mal_payload="{\"name\":\"${mal_script_name}\",\"display_name\":\"Smoke Escape 1\",\"description\":\"Negative check import os\",\"code\":\"import os\\ndef transform(df):\\n    os.system('id')\\n    return df\\n\"}"
+  elif [[ "$idx" == "2" ]]; then
+    mal_payload="{\"name\":\"${mal_script_name}\",\"display_name\":\"Smoke Escape 2\",\"description\":\"Negative check ctypeslib\",\"code\":\"from numpy.ctypeslib import ctypes\\ndef transform(df):\\n    ctypes.CDLL(None).system(b'id')\\n    return df\\n\"}"
+  else
+    mal_payload="{\"name\":\"${mal_script_name}\",\"display_name\":\"Smoke Escape 3\",\"description\":\"Negative check pandas read_csv\",\"code\":\"import pandas as pd\\ndef transform(df):\\n    return pd.read_csv('/etc/passwd')\\n\"}"
+  fi
 
-if [[ "$mal_create_code" != "201" ]]; then
-  echo "[FAIL] Failed to register temporary negative-check script (HTTP ${mal_create_code})" >&2
-  exit 1
-fi
+  mal_create_code="$(auth_curl -o "$TMP_DIR/mal_script.json" -w "%{http_code}" -X POST \
+    -H "Content-Type: application/json" \
+    -d "$mal_payload" \
+    "${BASE_URL}/api/scripts")"
 
-TEMP_SCRIPT_ID="$("$PYTHON_BIN" -c 'import json, sys, pathlib; print(json.loads(pathlib.Path(sys.argv[1]).read_text())["id"])' "$TMP_DIR/mal_script.json")"
+  if [[ "$mal_create_code" != "201" ]]; then
+    echo "[FAIL] Failed to register temporary negative-check script #${idx} (HTTP ${mal_create_code})" >&2
+    exit 1
+  fi
 
-mal_derive_code="$(auth_curl -o "$TMP_DIR/mal_derive.json" -w "%{http_code}" -X POST \
-  -H "Content-Type: application/json" \
-  -d "{\"script_id\":\"${TEMP_SCRIPT_ID}\",\"output_name\":\"SYN_SHOULD_NEVER_EXIST\"}" \
-  "${BASE_URL}/api/datasets/${adsl_v2_id}/derive")"
+  TEMP_SCRIPT_ID="$("$PYTHON_BIN" -c 'import json, sys, pathlib; print(json.loads(pathlib.Path(sys.argv[1]).read_text())["id"])' "$TMP_DIR/mal_script.json")"
 
-if [[ "$mal_derive_code" != "400" ]]; then
-  echo "[FAIL] Expected HTTP 400 blocking malicious import os script, got ${mal_derive_code}" >&2
-  cat "$TMP_DIR/mal_derive.json" >&2 || true
-  exit 1
-fi
+  mal_derive_code="$(auth_curl -o "$TMP_DIR/mal_derive.json" -w "%{http_code}" -X POST \
+    -H "Content-Type: application/json" \
+    -d "{\"script_id\":\"${TEMP_SCRIPT_ID}\",\"output_name\":\"SYN_SHOULD_NEVER_EXIST_${idx}\"}" \
+    "${BASE_URL}/api/datasets/${adsl_v2_id}/derive")"
 
-if ! grep -q "SecurityPolicyError" "$TMP_DIR/mal_derive.json"; then
-  echo "[FAIL] Expected SecurityPolicyError in malicious derive response, got:" >&2
-  cat "$TMP_DIR/mal_derive.json" >&2
-  exit 1
-fi
+  if [[ "$mal_derive_code" != "400" ]]; then
+    echo "[FAIL] Expected HTTP 400 blocking malicious script #${idx}, got ${mal_derive_code}" >&2
+    cat "$TMP_DIR/mal_derive.json" >&2 || true
+    exit 1
+  fi
+
+  if ! grep -q "SecurityPolicyError" "$TMP_DIR/mal_derive.json"; then
+    echo "[FAIL] Expected SecurityPolicyError in malicious derive response #${idx}, got:" >&2
+    cat "$TMP_DIR/mal_derive.json" >&2
+    exit 1
+  fi
+
+  mal_del_code="$(auth_curl -o /dev/null -w "%{http_code}" -X DELETE "${BASE_URL}/api/scripts/${TEMP_SCRIPT_ID}")"
+  if [[ "$mal_del_code" != "204" ]]; then
+    echo "[FAIL] Expected 204 deleting temporary negative-check script #${idx}, got ${mal_del_code}" >&2
+    exit 1
+  fi
+  TEMP_SCRIPT_ID=""
+done
 
 auth_curl "${BASE_URL}/api/datasets" > "$TMP_DIR/datasets_after_mal.json"
 "$PYTHON_BIN" - "$TMP_DIR/datasets_after_mal.json" "$baseline_ds_count" <<'PY'
@@ -275,17 +292,10 @@ from pathlib import Path
 
 datasets = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 expected_count = int(sys.argv[2])
-if any(d.get("name") == "SYN_SHOULD_NEVER_EXIST" for d in datasets) or len(datasets) != expected_count:
-    raise SystemExit(f"Unexpected dataset mutation after rejected script (count={len(datasets)}, expected={expected_count})")
+if any(str(d.get("name", "")).startswith("SYN_SHOULD_NEVER_EXIST") for d in datasets) or len(datasets) != expected_count:
+    raise SystemExit(f"Unexpected dataset mutation after rejected scripts (count={len(datasets)}, expected={expected_count})")
 PY
-
-mal_del_code="$(auth_curl -o /dev/null -w "%{http_code}" -X DELETE "${BASE_URL}/api/scripts/${TEMP_SCRIPT_ID}")"
-if [[ "$mal_del_code" != "204" ]]; then
-  echo "[FAIL] Expected 204 deleting temporary negative-check script, got ${mal_del_code}" >&2
-  exit 1
-fi
-TEMP_SCRIPT_ID=""
-echo "[PASS] 7/9 Negative script escape check: 'import os' rejected with HTTP 400 SecurityPolicyError and zero dataset side effects"
+echo "[PASS] 7/9 Negative script escape checks: 'import os', 'numpy.ctypeslib', and 'pd.read_csv' rejected with HTTP 400 SecurityPolicyError"
 
 # 8. Negative: Chat zero-mock check on POST /api/chat/stream when provider is unconfigured
 chat_code="$(auth_curl -N -m 15 -o "$TMP_DIR/chat_stream.txt" -w "%{http_code}" -X POST \

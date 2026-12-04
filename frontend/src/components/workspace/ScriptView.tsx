@@ -5,6 +5,7 @@ import {
   Database,
   ExternalLink,
   FileCode,
+  GitFork,
   Loader2,
   Play,
   Save,
@@ -353,6 +354,11 @@ export function ScriptView() {
     }
   };
 
+  const handleViewLineageGraph = async () => {
+    if (!lastDerivedDataset) return;
+    await viewDatasetMetadata(lastDerivedDataset.id);
+  };
+
   // Handle keyboard shortcuts
   const handleKeyDown = (e: React.KeyboardEvent) => {
     // Cmd/Ctrl + S to save
@@ -590,13 +596,24 @@ export function ScriptView() {
               </div>
               <div className="flex items-center gap-2">
                 {lastDerivedDataset && (
-                  <button
-                    onClick={handleOpenDerivedDataset}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium bg-primary text-white rounded hover:bg-primary/90 transition-colors"
-                  >
-                    <ExternalLink size={12} />
-                    <span>Open Derived Dataset</span>
-                  </button>
+                  <>
+                    <button
+                      onClick={handleOpenDerivedDataset}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium bg-primary text-white rounded hover:bg-primary/90 transition-colors"
+                      title="Open derived CSV data preview in Content tab"
+                    >
+                      <ExternalLink size={12} />
+                      <span>Open Derived Dataset</span>
+                    </button>
+                    <button
+                      onClick={handleViewLineageGraph}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium bg-purple-600 text-white rounded hover:bg-purple-700 transition-colors"
+                      title="Switch to Metadata tab and inspect the live SVG lineage graph"
+                    >
+                      <GitFork size={12} />
+                      <span>View Lineage Graph</span>
+                    </button>
+                  </>
                 )}
                 <button
                   onClick={() => setShowOutput(false)}

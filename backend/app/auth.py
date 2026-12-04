@@ -28,22 +28,32 @@ def is_env_truthy(value: Optional[str]) -> bool:
     return value.strip().lower() in TRUTHY_ENV_VALUES
 
 
-def constant_time_equals(left: str, right: str) -> bool:
-    """Compare two strings in constant time using SHA-256 digests."""
-    left_digest = hashlib.sha256(left.encode("utf-8")).digest()
-    right_digest = hashlib.sha256(right.encode("utf-8")).digest()
+def constant_time_bytes_equals(left: bytes, right: bytes) -> bool:
+    """Compare two byte sequences in constant time using SHA-256 digests."""
+    left_digest = hashlib.sha256(left).digest()
+    right_digest = hashlib.sha256(right).digest()
     return hmac.compare_digest(left_digest, right_digest)
 
 
-def _extract_authorization_header(headers: Iterable[Tuple[bytes, bytes]]) -> Optional[str]:
+def constant_time_equals(left: str, right: str) -> bool:
+    """Compare two strings in constant time using UTF-8 SHA-256 digests."""
+    return constant_time_bytes_equals(
+        left.encode("utf-8", errors="surrogatepass"),
+        right.encode("utf-8", errors="surrogatepass"),
+    )
+
+
+def _extract_authorization_header_bytes(
+    headers: Iterable[Tuple[bytes, bytes]],
+) -> Optional[bytes]:
     for key, raw_value in headers:
         if key.lower() == b"authorization":
-            return raw_value.decode("latin-1")
+            return raw_value
     return None
 
 
 def _verify_basic_credentials(
-    encoded_credentials: str,
+    encoded_credentials: bytes,
     expected_user: str,
     expected_password: str,
 ) -> bool:
@@ -60,6 +70,18 @@ def _verify_basic_credentials(
     user_ok = constant_time_equals(provided_user, expected_user)
     pass_ok = constant_time_equals(provided_password, expected_password)
     return user_ok and pass_ok
+
+
+def _verify_bearer_credentials(
+    raw_token_bytes: bytes,
+    expected_token: str,
+) -> bool:
+    """
+    Verify Bearer token directly at the byte level against UTF-8 encoded `expected_token`.
+    Never raises on non-ASCII UTF-8 tokens or arbitrary invalid byte sequences.
+    """
+    expected_bytes = expected_token.encode("utf-8", errors="surrogatepass")
+    return constant_time_bytes_equals(raw_token_bytes, expected_bytes)
 
 
 class TrialAuthMiddleware:
@@ -122,21 +144,24 @@ class TrialAuthMiddleware:
             await self.app(scope, receive, send)
             return
 
-        auth_header = _extract_authorization_header(scope.get("headers", ()))
+        auth_header_bytes = _extract_authorization_header_bytes(scope.get("headers", ()))
         authenticated = False
-        if auth_header:
-            parts = auth_header.strip().split(" ", 1)
+        if auth_header_bytes:
+            parts = auth_header_bytes.strip().split(b" ", 1)
             if len(parts) == 2:
                 scheme = parts[0].lower()
                 credential = parts[1].strip()
-                if scheme == "basic" and has_password and credential:
+                if scheme == b"basic" and has_password and credential:
                     authenticated = _verify_basic_credentials(
                         credential,
                         expected_user=auth_user,
                         expected_password=auth_password,
                     )
-                elif scheme == "bearer" and has_token and credential:
-                    authenticated = constant_time_equals(credential, auth_token)
+                elif scheme == b"bearer" and has_token and credential:
+                    authenticated = _verify_bearer_credentials(
+                        credential,
+                        expected_token=auth_token,
+                    )
 
         if not authenticated:
             response = JSONResponse(

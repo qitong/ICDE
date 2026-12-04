@@ -40,12 +40,32 @@ else
   ICDE_PORT="${ICDE_PORT:-8613}"
 fi
 
-# Mandatory Tailscale-only bind guard: NEVER default or silently bind to 0.0.0.0 (public 60.205.249.103)
+is_allowed_private_bind_ip() {
+  local ip="$1"
+  if [[ "$ip" == "127.0.0.1" ]]; then
+    return 0
+  fi
+  if [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+    local o1=$((10#${BASH_REMATCH[1]}))
+    local o2=$((10#${BASH_REMATCH[2]}))
+    local o3=$((10#${BASH_REMATCH[3]}))
+    local o4=$((10#${BASH_REMATCH[4]}))
+    if (( o1 <= 255 && o2 <= 255 && o3 <= 255 && o4 <= 255 )); then
+      # Tailscale CGNAT 100.64.0.0/10 (includes spark-e420 100.121.92.1)
+      if (( o1 == 100 && o2 >= 64 && o2 <= 127 )); then
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
+# Mandatory Tailscale CGNAT / loopback allowlist: reject 60.205.249.103, 192.168.*, 0.0.0.0, ::, *, empty, etc.
 if [[ "$ICDE_ALLOW_PUBLIC_BIND" != "1" ]]; then
-  if [[ -z "$ICDE_BIND_IP" || "$ICDE_BIND_IP" == "0.0.0.0" || "$ICDE_BIND_IP" == "::" || "$ICDE_BIND_IP" == "[::]" || "$ICDE_BIND_IP" == "*" ]]; then
-    echo "[SECURITY ERROR] Refusing wildcard/public host bind ICDE_BIND_IP='${ICDE_BIND_IP}'." >&2
-    echo "[SECURITY ERROR] Binding 0.0.0.0 exposes port ${ICDE_PORT} directly on public IP 60.205.249.103." >&2
-    echo "[SECURITY ERROR] Default Tailscale-only bind is 100.121.92.1:${ICDE_PORT}. Public exposure is disabled by default and requires explicit owner approval (ICDE_ALLOW_PUBLIC_BIND=1)." >&2
+  if ! is_allowed_private_bind_ip "$ICDE_BIND_IP"; then
+    echo "[SECURITY ERROR] Refusing non-allowlisted host bind ICDE_BIND_IP='${ICDE_BIND_IP}'." >&2
+    echo "[SECURITY ERROR] Only Tailscale CGNAT (100.64.0.0/10, e.g. 100.121.92.1) or loopback (127.0.0.1) is allowed without explicit owner override." >&2
+    echo "[SECURITY ERROR] Binding 0.0.0.0 or public IP 60.205.249.103 exposes port ${ICDE_PORT} publicly and requires explicit owner approval (ICDE_ALLOW_PUBLIC_BIND=1)." >&2
     exit 1
   fi
 fi

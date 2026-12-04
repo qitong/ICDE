@@ -5,6 +5,8 @@ Script execution service for running data transformation scripts in an isolated 
 from __future__ import annotations
 
 import ast
+import base64
+import io
 import json
 import os
 import re
@@ -27,7 +29,8 @@ from ..models.dataset import Dataset, DatasetFile, DatasetLineage, DatasetType
 from ..models.script import Script
 from .file_parser import FileParser
 
-ALLOWED_IMPORT_ROOTS = frozenset(
+# Exact full-module allowlist (arbitrary submodules like `numpy.ctypeslib` or `pandas.io` are forbidden)
+ALLOWED_EXACT_MODULES = frozenset(
     {
         "pandas",
         "numpy",
@@ -37,6 +40,7 @@ ALLOWED_IMPORT_ROOTS = frozenset(
         "re",
         "decimal",
         "collections",
+        "collections.abc",
         "itertools",
         "functools",
         "typing",
@@ -70,6 +74,72 @@ FORBIDDEN_DUNDER_NAMES = frozenset(
         "__file__",
         "__cached__",
         "__import__",
+    }
+)
+
+FORBIDDEN_ATTRIBUTES = frozenset(
+    {
+        # Dangerous module escape / internal namespaces
+        "ctypeslib",
+        "ctypes",
+        "f2py",
+        "testing",
+        "distutils",
+        "io",
+        "plotting",
+        "core",
+        "_libs",
+        "compat",
+        "util",
+        "eval",
+        # Pandas / DataFrame / NumPy filesystem & external I/O methods
+        "read_csv",
+        "read_table",
+        "read_fwf",
+        "read_clipboard",
+        "read_excel",
+        "read_parquet",
+        "read_orc",
+        "read_feather",
+        "read_gbq",
+        "read_html",
+        "read_xml",
+        "read_json",
+        "read_stata",
+        "read_sas",
+        "read_spss",
+        "read_pickle",
+        "read_hdf",
+        "read_sql",
+        "read_sql_table",
+        "read_sql_query",
+        "to_csv",
+        "to_parquet",
+        "to_pickle",
+        "to_excel",
+        "to_json",
+        "to_html",
+        "to_feather",
+        "to_latex",
+        "to_stata",
+        "to_gbq",
+        "to_hdf",
+        "to_sql",
+        "to_xml",
+        "to_markdown",
+        "to_clipboard",
+        "fromfile",
+        "tofile",
+        "memmap",
+        "load",
+        "save",
+        "savez",
+        "savez_compressed",
+        "loadtxt",
+        "savetxt",
+        "genfromtxt",
+        "fromregex",
+        "DataSource",
     }
 )
 
@@ -128,7 +198,8 @@ class ScriptExecutor:
 
     def validate_safety(self, code: str) -> Tuple[bool, Optional[str]]:
         """
-        Static AST security gate enforcing module allowlist, builtin blocklist, and no dunder access.
+        Static AST security gate enforcing exact module allowlist, builtin blocklist,
+        dunder blocklist, and forbidden escape/file-I/O attribute blocklist.
 
         Returns:
             Tuple of `(is_safe, error_message)`. `error_message` is prefixed with `SecurityPolicyError:`.
@@ -141,8 +212,7 @@ class ScriptExecutor:
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    root_mod = alias.name.split(".")[0]
-                    if root_mod not in ALLOWED_IMPORT_ROOTS:
+                    if alias.name not in ALLOWED_EXACT_MODULES:
                         return (
                             False,
                             f"SecurityPolicyError: Import of module '{alias.name}' is not allowed",
@@ -155,17 +225,26 @@ class ScriptExecutor:
                         "SecurityPolicyError: Relative imports are not allowed",
                     )
                 mod_name = node.module or ""
-                root_mod = mod_name.split(".")[0]
-                if root_mod not in ALLOWED_IMPORT_ROOTS:
+                if mod_name not in ALLOWED_EXACT_MODULES:
                     return (
                         False,
                         f"SecurityPolicyError: Import from module '{mod_name}' is not allowed",
                     )
                 for alias in node.names:
+                    if alias.name == "*":
+                        return (
+                            False,
+                            "SecurityPolicyError: Wildcard star imports are not allowed",
+                        )
                     if alias.name.startswith("__"):
                         return (
                             False,
                             f"SecurityPolicyError: Import of dunder attribute '{alias.name}' is not allowed",
+                        )
+                    if alias.name in FORBIDDEN_ATTRIBUTES or alias.name == "lib":
+                        return (
+                            False,
+                            f"SecurityPolicyError: Import of restricted symbol '{alias.name}' from '{mod_name}' is not allowed",
                         )
 
             elif isinstance(node, ast.Attribute):
@@ -173,6 +252,11 @@ class ScriptExecutor:
                     return (
                         False,
                         f"SecurityPolicyError: Access to dunder attribute '{node.attr}' is not allowed",
+                    )
+                if node.attr in FORBIDDEN_ATTRIBUTES:
+                    return (
+                        False,
+                        f"SecurityPolicyError: Access to restricted attribute '{node.attr}' is not allowed",
                     )
 
             elif isinstance(node, ast.Name):
@@ -204,7 +288,6 @@ class ScriptExecutor:
         Returns:
             ExecutionResult with output DataFrame or error
         """
-        # 1. Syntax check
         try:
             parsed_ast = ast.parse(code)
         except SyntaxError as exc:
@@ -213,7 +296,6 @@ class ScriptExecutor:
                 error=f"SyntaxError: {exc}",
             )
 
-        # 2. Static AST safety gate
         is_safe, safety_error = self.validate_safety(code)
         if not is_safe:
             return ExecutionResult(
@@ -221,7 +303,6 @@ class ScriptExecutor:
                 error=safety_error,
             )
 
-        # 3. Verify `transform` function is defined before spawning subprocess
         has_transform_def = any(
             isinstance(stmt, ast.FunctionDef) and stmt.name == "transform"
             for stmt in parsed_ast.body
@@ -232,7 +313,6 @@ class ScriptExecutor:
                 error="Script must define a 'transform(df)' function",
             )
 
-        # 4. Read input DataFrame in parent (supports .csv, .xlsx, .xls)
         try:
             input_df = FileParser.read_file(input_file)
         except Exception as exc:
@@ -256,7 +336,6 @@ class ScriptExecutor:
                 input_data_path = tmp_dir / "input.csv"
                 input_df.to_csv(input_data_path, index=False)
 
-            output_data_path = tmp_dir / "output.parquet"
             result_json_path = tmp_dir / "result.json"
             sanitized_env = self.build_sanitized_env(tmp_dir)
 
@@ -266,7 +345,6 @@ class ScriptExecutor:
                 str(_RUNNER_SCRIPT_PATH),
                 str(code_file),
                 str(input_data_path),
-                str(output_data_path),
                 str(result_json_path),
                 str(cpu_limit_sec),
             ]
@@ -295,7 +373,7 @@ class ScriptExecutor:
                     error=f"TimeoutError: Script execution exceeded {timeout_sec:g}s limit",
                 )
 
-            if not result_json_path.is_file():
+            if not result_json_path.is_file() or result_json_path.stat().st_size == 0:
                 if proc.returncode is not None and proc.returncode < 0:
                     sig_num = -proc.returncode
                     if sig_num in (
@@ -327,17 +405,19 @@ class ScriptExecutor:
                     error=payload.get("error") or "RuntimeError: Unknown script failure",
                 )
 
-            if not output_data_path.is_file():
+            data_b64 = payload.get("data_b64")
+            if not isinstance(data_b64, str):
                 return ExecutionResult(
                     success=False,
-                    error="RuntimeError: Script runner produced no output dataset file",
+                    error="RuntimeError: Script runner produced no serialized output payload",
                 )
 
+            raw_bytes = base64.b64decode(data_b64)
             output_fmt = payload.get("format", "parquet")
             if output_fmt == "parquet":
-                output_df = pd.read_parquet(output_data_path)
+                output_df = pd.read_parquet(io.BytesIO(raw_bytes))
             else:
-                output_df = pd.read_csv(output_data_path)
+                output_df = pd.read_csv(io.BytesIO(raw_bytes))
 
             input_rows = int(payload.get("input_rows", len(input_df)))
             output_rows = int(payload.get("output_rows", len(output_df)))
@@ -364,16 +444,6 @@ class ScriptExecutor:
         """
         Execute a script and save the result as a new derived dataset with parsed `DatasetFile`
         metadata and `DatasetLineage` record.
-
-        Args:
-            script: Script to execute
-            source_dataset: Source dataset to transform
-            output_name: Name for the output dataset
-            output_dir: Directory to save output files
-            db: Database session
-
-        Returns:
-            ExecutionResult with the created dataset
         """
         if not source_dataset.files:
             return ExecutionResult(
@@ -487,15 +557,7 @@ class ScriptExecutor:
         return result
 
     def validate_syntax(self, code: str) -> Tuple[bool, Optional[str]]:
-        """
-        Validate script syntax without executing.
-
-        Args:
-            code: Python script code
-
-        Returns:
-            Tuple of (is_valid, error_message)
-        """
+        """Validate script syntax without executing."""
         try:
             ast.parse(code)
             return True, None
@@ -503,15 +565,7 @@ class ScriptExecutor:
             return False, f"Line {exc.lineno}: {exc.msg}"
 
     def extract_referenced_columns(self, code: str) -> List[str]:
-        """
-        Extract column names referenced in the script.
-
-        Args:
-            code: Python script code
-
-        Returns:
-            List of column names found
-        """
+        """Extract column names referenced in the script."""
         pattern = r"df\[[\'\"]([^\'\"]+)[\'\"]\]"
         matches = re.findall(pattern, code)
         return list(set(matches))
