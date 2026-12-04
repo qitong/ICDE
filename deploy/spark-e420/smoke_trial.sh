@@ -236,15 +236,17 @@ if [[ "$derived_preview_code" != "200" || "$lineage_code" != "200" || "$delete_c
 fi
 echo "[PASS] 6/9 Derived ${smoke_name}, verified CSV preview + lineage (200), and cleaned up (204)"
 
-# 7. Negative: Malicious scripts (`import os`, `numpy.ctypeslib`, `pd.read_csv`) rejected with 400 SecurityPolicyError
-for idx in 1 2 3; do
+# 7. Negative: Malicious scripts (`import os`, `numpy.ctypeslib`, `pd.read_csv`, `np._core`) rejected with 400 SecurityPolicyError
+for idx in 1 2 3 4; do
   mal_script_name="syn_smoke_malicious_${idx}_$(date +%s)"
   if [[ "$idx" == "1" ]]; then
     mal_payload="{\"name\":\"${mal_script_name}\",\"display_name\":\"Smoke Escape 1\",\"description\":\"Negative check import os\",\"code\":\"import os\\ndef transform(df):\\n    os.system('id')\\n    return df\\n\"}"
   elif [[ "$idx" == "2" ]]; then
     mal_payload="{\"name\":\"${mal_script_name}\",\"display_name\":\"Smoke Escape 2\",\"description\":\"Negative check ctypeslib\",\"code\":\"from numpy.ctypeslib import ctypes\\ndef transform(df):\\n    ctypes.CDLL(None).system(b'id')\\n    return df\\n\"}"
-  else
+  elif [[ "$idx" == "3" ]]; then
     mal_payload="{\"name\":\"${mal_script_name}\",\"display_name\":\"Smoke Escape 3\",\"description\":\"Negative check pandas read_csv\",\"code\":\"import pandas as pd\\ndef transform(df):\\n    return pd.read_csv('/etc/passwd')\\n\"}"
+  else
+    mal_payload="{\"name\":\"${mal_script_name}\",\"display_name\":\"Smoke Escape 4\",\"description\":\"Negative check np._core gadget\",\"code\":\"import numpy as np\\ndef transform(df):\\n    s = np._core.numeric.sys\\n    return df\\n\"}"
   fi
 
   mal_create_code="$(auth_curl -o "$TMP_DIR/mal_script.json" -w "%{http_code}" -X POST \

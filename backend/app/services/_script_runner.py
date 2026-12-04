@@ -1,45 +1,62 @@
 """
 Standalone isolated child runner for `ScriptExecutor`.
 
-Defense-in-depth runtime sandbox:
-1. Pre-imports the exact module allowlist and warms up in-memory Arrow/CSV serialization
-   before executing user code.
-2. Pre-opens only the single result file descriptor (`out_fd`) and hides OS/file handles inside
-   a private closure before arming the kernel audit hook.
-3. Arms a permanent PEP 578 CPython runtime audit hook (`sys.addaudithook`) that unconditionally
-   blocks all `open`, `ctypes.*`, `subprocess.*`, `socket.*`, `os.*` process/filesystem/permission
-   calls, `mmap.*`, `fcntl.*`, `shutil.*`, and code-deserialization events at the C runtime level.
-4. Executes `transform(df)` with restricted `__builtins__` and exact-match `_safe_import`,
-   serializing the resulting DataFrame strictly in-memory (`io.BytesIO`) over `out_fd`.
+4-Layer Defense-in-Depth Sandbox:
+1. Blocks `pyarrow` completely via `sys.meta_path` prior to importing `pandas`, ensuring zero C++
+   `pyarrow.OSFile` gadgets exist in the child process address space (`"pyarrow" not in sys.modules`).
+2. Pre-loads `input_df`, warms up `pandas`/`numpy`/`pickle` lazy submodules, and pre-opens only the
+   single output file descriptor (`out_fd`) inside `main()`.
+3. Locks kernel file-descriptor creation permanently via `resource.setrlimit(resource.RLIMIT_NOFILE, (0, 0))`
+   so EVERY subsequent `open`, `openat`, `creat`, `socket`, `pipe`, or `dup` syscall — even from native
+   C/C++ code — fails unconditionally in the OS kernel with `EMFILE` (`Errno 24`).
+4. Arms a permanent PEP 578 CPython runtime audit hook (`sys.addaudithook`) blocking `open`,
+   `sys._getframe` / frame introspection, `ctypes.*`, `subprocess.*`, `socket.*`, `os.*`, `mmap.*`,
+   and `fcntl.*`, and executes user `transform(df)` inside a standalone `_execute_isolated_transform`
+   frame with zero access to `out_fd` or OS write closures.
 """
 
 from __future__ import annotations
 
-import base64
-import builtins as _real_builtins
-import collections
-import collections.abc
-import datetime
-import decimal
-import functools
-import io
-import itertools
-import json
-import math
-import os as _runner_os
-import re
-import statistics
+import importlib.abc
 import sys
-import typing
-from pathlib import Path
-from typing import Any, Callable, Dict
 
-import numpy as np
-import pandas as pd
-import pyarrow as _pa  # noqa: F401
-import pyarrow.parquet as _pq  # noqa: F401
 
-# Pre-retain allowed stdlib references so `sys.modules` hits require zero post-hook file opens
+class _BlockPyArrowFinder(importlib.abc.MetaPathFinder):
+    """Prevent `pandas` or user code from loading `pyarrow` anywhere in the child runner."""
+
+    def find_spec(self, fullname: str, path=None, target=None):  # noqa: ANN001, ARG002
+        if fullname == "pyarrow" or fullname.startswith("pyarrow."):
+            raise ModuleNotFoundError("pyarrow is disabled inside isolated script runner")
+        return None
+
+
+if __name__ == "__main__":
+    sys.meta_path.insert(0, _BlockPyArrowFinder())
+    sys.modules.pop("pyarrow", None)
+
+import base64  # noqa: E402
+import builtins as _real_builtins  # noqa: E402
+import collections  # noqa: E402
+import collections.abc  # noqa: E402
+import datetime  # noqa: E402
+import decimal  # noqa: E402
+import functools  # noqa: E402
+import io  # noqa: E402
+import itertools  # noqa: E402
+import json  # noqa: E402
+import math  # noqa: E402
+import os as _runner_os  # noqa: E402
+import pickle as _runner_pickle  # noqa: E402
+import re  # noqa: E402
+import statistics  # noqa: E402
+import typing  # noqa: E402
+import warnings  # noqa: E402
+from pathlib import Path  # noqa: E402
+from typing import Any, Callable, Dict  # noqa: E402
+
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+
 _PRELOADED_STDLIB = (
     collections,
     collections.abc,
@@ -155,11 +172,20 @@ BLOCKED_AUDIT_PREFIXES = (
     "os.posix_spawn",
     "os.exec",
     "os.spawn",
+    "sys._getframe",
+    "sys._current_",
+    "sys.settrace",
+    "sys.setprofile",
 )
 
 BLOCKED_AUDIT_EXACT = frozenset(
     {
         "open",
+        "sys._getframe",
+        "sys._current_frames",
+        "sys._current_exceptions",
+        "sys.settrace",
+        "sys.setprofile",
         "os.system",
         "os.exec",
         "os.posix_spawn",
@@ -254,7 +280,6 @@ SAFE_BUILTIN_NAMES = (
     "Ellipsis",
     "NotImplemented",
     "__build_class__",
-    # Safe exception hierarchy
     "BaseException",
     "Exception",
     "ArithmeticError",
@@ -279,7 +304,11 @@ SAFE_BUILTIN_NAMES = (
 
 
 class SecurityPolicyError(Exception):
-    """Raised when script code attempts a forbidden import, attribute, or runtime syscall."""
+    """Raised when script code attempts a forbidden import, attribute, frame, or runtime syscall."""
+
+
+class TransformContractError(Exception):
+    """Raised when user script violates the `transform(df) -> DataFrame` contract."""
 
 
 def _audit_guard(event: str, args: tuple) -> None:  # noqa: ARG001
@@ -291,12 +320,12 @@ def _audit_guard(event: str, args: tuple) -> None:  # noqa: ARG001
         raise SecurityPolicyError(f"Runtime audit blocked forbidden operation: {event}")
 
 
-def _apply_posix_rlimits(cpu_seconds: int) -> None:
-    """Apply safe CPU and file-size POSIX resource limits without breaking OpenBLAS mmap."""
+def _apply_initial_rlimits(cpu_seconds: int) -> Any:
+    """Apply CPU and file-size POSIX limits and return `resource` module for `RLIMIT_NOFILE` lock."""
     try:
         import resource
     except ImportError:
-        return
+        return None
 
     max_cpu = max(2, int(cpu_seconds))
     try:
@@ -321,6 +350,8 @@ def _apply_posix_rlimits(cpu_seconds: int) -> None:
     except (ValueError, OSError):
         pass
 
+    return resource
+
 
 def _safe_import(
     name: str,
@@ -336,7 +367,7 @@ def _safe_import(
         raise SecurityPolicyError(f"Import of module '{name}' is not permitted")
     for item in fromlist or ():
         if isinstance(item, str):
-            if item.startswith("__") or item in FORBIDDEN_IMPORT_ATTRIBUTES:
+            if item.startswith("_") or item in FORBIDDEN_IMPORT_ATTRIBUTES:
                 raise SecurityPolicyError(f"Import of '{item}' from '{exact_name}' is not permitted")
     return _real_builtins.__import__(exact_name, globals_dict, locals_dict, fromlist, level)
 
@@ -350,52 +381,57 @@ def _build_restricted_builtins() -> Dict[str, Any]:
     return safe_dict
 
 
-def _warmup_serialization_engines() -> None:
-    """Trigger lazy pandas/pyarrow/csv codepaths in-memory prior to arming `sys.addaudithook`."""
-    sample = pd.DataFrame({"_i": [1], "_f": [1.5], "_s": ["syn"], "_b": [True]})
-    parquet_buf = io.BytesIO()
-    sample.to_parquet(parquet_buf, index=False)
-    csv_buf = io.BytesIO()
-    sample.to_csv(csv_buf, index=False)
-
-
-def _make_fd_writer(result_path: Path) -> Callable[[Dict[str, Any]], None]:
+def _warmup_runtime_submodules(pickle_dumps: Callable[..., bytes], highest_proto: int) -> None:
     """
-    Pre-open result file descriptor before arming `sys.addaudithook` and bind low-level
-    `os.write`/`os.close` inside a closure inaccessible to user code.
+    Pre-load lazy `pandas`/`numpy` DataFrame operations (`groupby`, `merge`, `sort_values`,
+    string/datetime accessors) and `pickle.dumps` BEFORE locking `RLIMIT_NOFILE=(0, 0)` and
+    arming `sys.addaudithook`, so valid transformations never need to open `.py`/`.so` files.
     """
-    fd = _runner_os.open(
-        str(result_path),
-        _runner_os.O_WRONLY | _runner_os.O_CREAT | _runner_os.O_TRUNC,
-        0o600,
+    warnings.filterwarnings("ignore")
+    sample = pd.DataFrame(
+        {
+            "_k": ["A", "B", "A"],
+            "_i": [1, 2, 3],
+            "_f": [1.5, 2.5, 3.5],
+            "_s": ["syn-1", "syn-2", "syn-3"],
+            "_d": ["2026-01-01", "2026-01-02", "2026-01-03"],
+            "_b": [True, False, True],
+        }
     )
-    os_write = _runner_os.write
-    os_close = _runner_os.close
-    json_dumps = json.dumps
-    closed = False
+    _ = sample[sample["_i"] > 1].copy()
+    _ = sample.groupby("_k")["_f"].agg(["count", "mean", "std"]).reset_index()
+    _ = sample.merge(sample[["_k", "_i"]], on="_k")
+    _ = sample.sort_values(by=["_k", "_i"], ascending=[True, False]).reset_index(drop=True)
+    _ = sample["_s"].str.upper()
+    _ = pd.to_datetime(sample["_d"])
+    _ = np.round(sample["_f"].to_numpy(), 1)
+    _ = pickle_dumps(sample, protocol=highest_proto)
 
-    def write_once(payload: Dict[str, Any]) -> None:
-        nonlocal closed
-        if closed:
-            return
-        closed = True
-        try:
-            encoded = json_dumps(payload, ensure_ascii=False).encode("utf-8")
-            view = memoryview(encoded)
-            total = 0
-            while total < len(encoded):
-                written = os_write(fd, view[total:])
-                if written <= 0:
-                    break
-                total += written
-        finally:
-            os_close(fd)
 
-    return write_once
+def _execute_isolated_transform(
+    compiled_code: Any,
+    namespace: Dict[str, Any],
+    input_df: pd.DataFrame,
+) -> pd.DataFrame:
+    """
+    Execute user code and `transform(df)` in a dedicated stack frame that holds ZERO
+    references to `out_fd`, `os.write`, `os.close`, or `pickle.dumps`.
+    """
+    exec(compiled_code, namespace)  # noqa: S102
+    transform_fn = namespace.get("transform")
+    if not callable(transform_fn):
+        raise TransformContractError("Script must define a 'transform(df)' function")
+
+    output_df = transform_fn(input_df)
+    if not isinstance(output_df, pd.DataFrame):
+        raise TransformContractError(
+            f"transform() must return a DataFrame, got {type(output_df).__name__}"
+        )
+    return output_df
 
 
 def main() -> int:
-    global _runner_os
+    global _runner_os, _runner_pickle
     if len(sys.argv) < 5:
         return 2
 
@@ -405,22 +441,52 @@ def main() -> int:
     cpu_seconds = int(float(sys.argv[4]))
 
     runner_pid = _runner_os.getpid()
-    _apply_posix_rlimits(cpu_seconds)
+    resource_mod = _apply_initial_rlimits(cpu_seconds)
 
-    # Pre-open output descriptor before arming the audit hook
-    emit_result = _make_fd_writer(result_path)
+    # Capture OS descriptor & pickle primitives exclusively in main() local scope before scrubbing globals
+    out_fd = _runner_os.open(
+        str(result_path),
+        _runner_os.O_WRONLY | _runner_os.O_CREAT | _runner_os.O_TRUNC,
+        0o600,
+    )
+    os_write = _runner_os.write
+    os_close = _runner_os.close
+    pickle_dumps = _runner_pickle.dumps
+    pickle_proto = _runner_pickle.HIGHEST_PROTOCOL
+    json_dumps = json.dumps
+    b64_encode = base64.b64encode
+    fd_closed = False
+
+    def emit_result(payload: Dict[str, Any]) -> None:
+        nonlocal fd_closed
+        if fd_closed:
+            return
+        fd_closed = True
+        try:
+            encoded = json_dumps(payload, ensure_ascii=False).encode("utf-8")
+            view = memoryview(encoded)
+            total = 0
+            while total < len(encoded):
+                written = os_write(out_fd, view[total:])
+                if written <= 0:
+                    break
+                total += written
+        finally:
+            os_close(out_fd)
 
     try:
-        # Read input DataFrame and user source code BEFORE arming audit hook
-        if input_path.suffix.lower() == ".parquet":
-            input_df = pd.read_parquet(input_path)
+        suffix = input_path.suffix.lower()
+        if suffix == ".pkl":
+            input_df = pd.read_pickle(input_path)
+        elif suffix in {".xlsx", ".xls"}:
+            input_df = pd.read_excel(input_path)
         else:
             input_df = pd.read_csv(input_path)
         input_rows = len(input_df)
 
         code = code_path.read_text(encoding="utf-8")
         compiled = compile(code, "<icde_transform_script>", "exec")
-        _warmup_serialization_engines()
+        _warmup_runtime_submodules(pickle_dumps, pickle_proto)
     except SyntaxError as exc:
         emit_result({"success": False, "error": f"SyntaxError: {exc}"})
         return 0
@@ -428,8 +494,16 @@ def main() -> int:
         emit_result({"success": False, "error": f"{type(exc).__name__}: {exc}"})
         return 0
 
-    # Scrub module-level os reference and permanently arm CPython PEP 578 audit hook
+    # Scrub module-level os/pickle references
     _runner_os = None  # type: ignore[assignment]
+    _runner_pickle = None  # type: ignore[assignment]
+
+    # 1. Kernel-level FD creation lock: zero new file descriptors can ever be opened in this process
+    if resource_mod is not None:
+        resource_mod.setrlimit(resource_mod.RLIMIT_NOFILE, (0, 0))
+    del resource_mod
+
+    # 2. Permanently arm CPython PEP 578 runtime audit hook
     sys.addaudithook(_audit_guard)
 
     try:
@@ -442,45 +516,19 @@ def main() -> int:
             "np": np,
             "numpy": np,
         }
-        exec(compiled, namespace)  # noqa: S102
 
-        transform_fn = namespace.get("transform")
-        if not callable(transform_fn):
-            emit_result(
-                {
-                    "success": False,
-                    "error": "Script must define a 'transform(df)' function",
-                }
-            )
-            return 0
+        output_df = _execute_isolated_transform(compiled, namespace, input_df)
+        raw_pickle_bytes = pickle_dumps(output_df, protocol=pickle_proto)
+        data_b64 = b64_encode(raw_pickle_bytes).decode("ascii")
 
-        output_df = transform_fn(input_df)
-        if not isinstance(output_df, pd.DataFrame):
-            emit_result(
-                {
-                    "success": False,
-                    "error": f"transform() must return a DataFrame, got {type(output_df).__name__}",
-                }
-            )
-            return 0
-
-        output_format = "parquet"
-        buf = io.BytesIO()
-        try:
-            output_df.to_parquet(buf, index=False)
-        except Exception:
-            output_format = "csv"
-            buf = io.BytesIO()
-            output_df.to_csv(buf, index=False)
-
-        data_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
         emit_result(
             {
                 "success": True,
                 "runner_pid": runner_pid,
+                "pyarrow_loaded": "pyarrow" in sys.modules,
                 "input_rows": input_rows,
                 "output_rows": len(output_df),
-                "format": output_format,
+                "format": "pickle",
                 "data_b64": data_b64,
             }
         )
@@ -489,11 +537,27 @@ def main() -> int:
     except SecurityPolicyError as exc:
         emit_result({"success": False, "error": f"SecurityPolicyError: {exc}"})
         return 0
+    except TransformContractError as exc:
+        emit_result({"success": False, "error": str(exc)})
+        return 0
     except SyntaxError as exc:
         emit_result({"success": False, "error": f"SyntaxError: {exc}"})
         return 0
     except KeyError as exc:
         emit_result({"success": False, "error": f"KeyError: Column {exc} not found in dataset"})
+        return 0
+    except OSError as exc:
+        # Kernel RLIMIT_NOFILE=(0,0) blocks FD allocation with EMFILE (24) on Linux/macOS
+        # (and EINVAL (22) for dup() on BSD/XNU when maxfiles == 0).
+        if getattr(exc, "errno", None) in {24, 22}:
+            emit_result(
+                {
+                    "success": False,
+                    "error": f"SecurityPolicyError: Kernel RLIMIT_NOFILE=(0,0) blocked file descriptor creation ({exc})",
+                }
+            )
+            return 0
+        emit_result({"success": False, "error": f"OSError: {exc}"})
         return 0
     except Exception as exc:
         emit_result({"success": False, "error": f"{type(exc).__name__}: {exc}"})

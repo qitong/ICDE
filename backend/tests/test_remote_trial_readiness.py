@@ -363,6 +363,7 @@ def transform(df: pd.DataFrame) -> pd.DataFrame:
         assert res.runner_pid != parent_pid, (
             f"Expected isolated child PID != parent PID ({parent_pid}), got {res.runner_pid}"
         )
+        assert res.pyarrow_loaded is False, "pyarrow must never be loaded inside _script_runner.py"
         assert res.output_df is not None
         assert len(res.output_df) == 4
         assert "AGE_CENTERED" in res.output_df.columns
@@ -420,7 +421,10 @@ def transform(df: pd.DataFrame) -> pd.DataFrame:
             "def transform(df):\n    compile('1+1', '<str>', 'eval')\n    return df\n",
             "def transform(df):\n    __import__('os')\n    return df\n",
             "def transform(df):\n    x = getattr(df, 'shape')\n    return df\n",
-            # Dunder escapes
+            # Private leading-underscore & dunder escapes
+            "import numpy as np\ndef transform(df):\n    s = np._core.numeric.sys\n    return df\n",
+            "import pandas as pd\ndef transform(df):\n    x = pd._libs\n    return df\n",
+            "def transform(df):\n    x = df._mgr\n    return df\n",
             "def transform(df):\n    x = ().__class__.__bases__\n    return df\n",
             "def transform(df):\n    x = df.__dict__\n    return df\n",
         ],
@@ -433,6 +437,131 @@ def transform(df: pd.DataFrame) -> pd.DataFrame:
         assert res.success is False
         assert res.error is not None
         assert "SecurityPolicyError" in res.error
+
+    def test_round2_np_core_pyarrow_osfile_and_getframe_gadget_chain_completely_dead(
+        self, tmp_path: Path, sample_csv_file: Path
+    ):
+        """
+        Regression suite for Round 2 Cursor audit gadget chain:
+        1) `np._core.numeric.sys` blocked at AST (`private/dunder attribute '_core'`)
+        2) `sys._getframe(1)` blocked both at AST and at runtime via `sys.addaudithook`,
+           and `_execute_isolated_transform` frame has zero references to `out_fd`/`emit_result`
+        3) Kernel `RLIMIT_NOFILE == (0, 0)` blocks native C FD syscalls (`os.open`, `os.dup`, `os.pipe`)
+           with `EMFILE` even when AST & Python `"open"` audit are bypassed
+        4) `"pyarrow" not in sys.modules` and `import pyarrow` is blocked inside `_script_runner.py`
+        """
+        from app.services._script_runner import _execute_isolated_transform
+
+        # Verify isolated execution helper holds zero FD/OS/pickle local or closure variables
+        forbidden_frame_vars = {"out_fd", "emit_result", "os_write", "os_close", "pickle_dumps"}
+        assert forbidden_frame_vars.isdisjoint(set(_execute_isolated_transform.__code__.co_varnames))
+        assert _execute_isolated_transform.__closure__ is None
+
+        # 1. AST blocks `np._core.numeric.sys` and `sys._getframe(1)` with exact message
+        core_res = ScriptExecutor().execute(
+            "import numpy as np\ndef transform(df):\n    s = np._core.numeric.sys\n    return df\n",
+            sample_csv_file,
+        )
+        assert core_res.success is False
+        assert (
+            core_res.error
+            == "SecurityPolicyError: Access to private/dunder attribute '_core' is not allowed"
+        )
+
+        getframe_ast_res = ScriptExecutor().execute(
+            "def transform(df):\n    f = df._getframe(1)\n    return df\n",
+            sample_csv_file,
+        )
+        assert getframe_ast_res.success is False
+        assert "private/dunder attribute '_getframe' is not allowed" in (
+            getframe_ast_res.error or ""
+        )
+
+        # Spawn `_script_runner.py` directly (simulating complete AST bypass) to verify runtime/kernel layers
+        runner_path = REPO_ROOT / "backend" / "app" / "services" / "_script_runner.py"
+        sanitized_env = ScriptExecutor.build_sanitized_env(tmp_path)
+
+        def _run_raw_child(raw_code: str, tag: str) -> dict:
+            code_file = tmp_path / f"r2_{tag}.py"
+            res_file = tmp_path / f"r2_{tag}.json"
+            code_file.write_text(raw_code, encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    str(runner_path),
+                    str(code_file),
+                    str(sample_csv_file),
+                    str(res_file),
+                    "10",
+                ],
+                cwd=str(tmp_path),
+                env=sanitized_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            assert proc.returncode == 0, f"Runner crashed: {proc.stderr}"
+            return json.loads(res_file.read_text(encoding="utf-8"))
+
+        # 2. Direct post-hook `sys._getframe(1)` attempt -> blocked by PEP 578 `sys.addaudithook`
+        gf_payload = _run_raw_child(
+            "def transform(df):\n"
+            "    f = np._core.numeric.sys._getframe(1)\n"
+            "    return df\n",
+            "getframe_runtime",
+        )
+        assert gf_payload["success"] is False
+        assert "SecurityPolicyError" in gf_payload["error"]
+        assert "sys._getframe" in gf_payload["error"]
+
+        # 3a. Direct C-level FD allocation (`posix.pipe()` and `posix.dup(1)` do NOT emit a Python
+        #     'open' audit event, so ONLY kernel `RLIMIT_NOFILE == (0, 0)` blocks them!)
+        pipe_payload = _run_raw_child(
+            "def transform(df):\n"
+            "    posix = np._core.numeric.sys.modules['posix']\n"
+            "    posix.pipe()\n"
+            "    return df\n",
+            "kernel_nofile_pipe",
+        )
+        assert pipe_payload["success"] is False
+        assert "SecurityPolicyError" in pipe_payload["error"]
+        assert "RLIMIT_NOFILE=(0,0)" in pipe_payload["error"]
+
+        dup_payload = _run_raw_child(
+            "def transform(df):\n"
+            "    posix = np._core.numeric.sys.modules['posix']\n"
+            "    posix.dup(1)\n"
+            "    return df\n",
+            "kernel_nofile_dup",
+        )
+        assert dup_payload["success"] is False
+        assert "SecurityPolicyError" in dup_payload["error"]
+        assert "RLIMIT_NOFILE=(0,0)" in dup_payload["error"]
+
+        # 3b. Direct `posix.open('/etc/passwd', 0)` attempt -> blocked by audit hook / RLIMIT_NOFILE=(0,0)
+        open_payload = _run_raw_child(
+            "def transform(df):\n"
+            "    posix = np._core.numeric.sys.modules['posix']\n"
+            "    posix.open('/etc/passwd', 0)\n"
+            "    return df\n",
+            "kernel_nofile_open",
+        )
+        assert open_payload["success"] is False
+        assert "SecurityPolicyError" in open_payload["error"]
+
+        # 4. Confirm `pyarrow` is completely absent from `sys.modules` inside `_script_runner.py`
+        pa_payload = _run_raw_child(
+            "def transform(df):\n"
+            "    mods = np._core.numeric.sys.modules\n"
+            "    if 'pyarrow' in mods:\n"
+            "        raise RuntimeError('pyarrow should not be in sys.modules')\n"
+            "    return df\n",
+            "pyarrow_absent",
+        )
+        assert pa_payload["success"] is True
+        assert pa_payload["pyarrow_loaded"] is False
 
     def test_ctypeslib_cdll_exploit_poc_blocked_and_readonly_raw_file_untouched(
         self, tmp_path: Path, sample_csv_content: str

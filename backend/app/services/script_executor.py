@@ -9,6 +9,7 @@ import base64
 import io
 import json
 import os
+import pickle
 import re
 import shutil
 import signal
@@ -157,6 +158,7 @@ class ExecutionResult:
     stats: Optional[dict] = None
     dataset: Optional[Dataset] = None
     runner_pid: Optional[int] = None
+    pyarrow_loaded: Optional[bool] = None
 
 
 class ScriptExecutor:
@@ -178,7 +180,8 @@ class ScriptExecutor:
     @staticmethod
     def build_sanitized_env(temp_dir: Path) -> Dict[str, str]:
         """
-        Construct an explicit minimal child process environment.
+        Construct an explicit minimal child process environment with single-threaded BLAS
+        (compatible with `RLIMIT_NOFILE=(0, 0)`).
         Never forwards ICDE_AUTH_*, LLM_*, DATABASE_URL, or any *KEY*/*SECRET*/*TOKEN*/*PASSWORD* vars.
         """
         temp_str = str(temp_dir)
@@ -190,16 +193,17 @@ class ScriptExecutor:
             "TEMP": temp_str,
             "TMP": temp_str,
             "PYTHONDONTWRITEBYTECODE": "1",
-            "OPENBLAS_NUM_THREADS": "2",
-            "OMP_NUM_THREADS": "2",
-            "MKL_NUM_THREADS": "2",
-            "NUMEXPR_NUM_THREADS": "2",
+            "OPENBLAS_NUM_THREADS": "1",
+            "OMP_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+            "NUMEXPR_NUM_THREADS": "1",
+            "VECLIB_MAXIMUM_THREADS": "1",
         }
 
     def validate_safety(self, code: str) -> Tuple[bool, Optional[str]]:
         """
         Static AST security gate enforcing exact module allowlist, builtin blocklist,
-        dunder blocklist, and forbidden escape/file-I/O attribute blocklist.
+        leading-underscore private/dunder blocklist (`_*`), and forbidden escape/file-I/O attribute blocklist.
 
         Returns:
             Tuple of `(is_safe, error_message)`. `error_message` is prefixed with `SecurityPolicyError:`.
@@ -236,10 +240,10 @@ class ScriptExecutor:
                             False,
                             "SecurityPolicyError: Wildcard star imports are not allowed",
                         )
-                    if alias.name.startswith("__"):
+                    if alias.name.startswith("_"):
                         return (
                             False,
-                            f"SecurityPolicyError: Import of dunder attribute '{alias.name}' is not allowed",
+                            f"SecurityPolicyError: Import of private/dunder attribute '{alias.name}' is not allowed",
                         )
                     if alias.name in FORBIDDEN_ATTRIBUTES or alias.name == "lib":
                         return (
@@ -248,10 +252,10 @@ class ScriptExecutor:
                         )
 
             elif isinstance(node, ast.Attribute):
-                if node.attr.startswith("__"):
+                if node.attr.startswith("_"):
                     return (
                         False,
-                        f"SecurityPolicyError: Access to dunder attribute '{node.attr}' is not allowed",
+                        f"SecurityPolicyError: Access to private/dunder attribute '{node.attr}' is not allowed",
                     )
                 if node.attr in FORBIDDEN_ATTRIBUTES:
                     return (
@@ -280,13 +284,6 @@ class ScriptExecutor:
     ) -> ExecutionResult:
         """
         Execute a transformation script on input data inside an isolated child subprocess.
-
-        Args:
-            code: Python script code containing a transform(df) function
-            input_file: Path to the input data file
-
-        Returns:
-            ExecutionResult with output DataFrame or error
         """
         try:
             parsed_ast = ast.parse(code)
@@ -329,12 +326,8 @@ class ScriptExecutor:
             code_file = tmp_dir / "script.py"
             code_file.write_text(code, encoding="utf-8")
 
-            input_data_path = tmp_dir / "input.parquet"
-            try:
-                input_df.to_parquet(input_data_path, index=False)
-            except Exception:
-                input_data_path = tmp_dir / "input.csv"
-                input_df.to_csv(input_data_path, index=False)
+            input_data_path = tmp_dir / "input.pkl"
+            input_df.to_pickle(input_data_path, protocol=pickle.HIGHEST_PROTOCOL)
 
             result_json_path = tmp_dir / "result.json"
             sanitized_env = self.build_sanitized_env(tmp_dir)
@@ -413,11 +406,19 @@ class ScriptExecutor:
                 )
 
             raw_bytes = base64.b64decode(data_b64)
-            output_fmt = payload.get("format", "parquet")
-            if output_fmt == "parquet":
+            output_fmt = payload.get("format", "pickle")
+            if output_fmt == "pickle":
+                output_df = pd.read_pickle(io.BytesIO(raw_bytes))
+            elif output_fmt == "parquet":
                 output_df = pd.read_parquet(io.BytesIO(raw_bytes))
             else:
                 output_df = pd.read_csv(io.BytesIO(raw_bytes))
+
+            if not isinstance(output_df, pd.DataFrame):
+                return ExecutionResult(
+                    success=False,
+                    error=f"transform() must return a DataFrame, got {type(output_df).__name__}",
+                )
 
             input_rows = int(payload.get("input_rows", len(input_df)))
             output_rows = int(payload.get("output_rows", len(output_df)))
@@ -431,6 +432,7 @@ class ScriptExecutor:
                     "rows_excluded": input_rows - output_rows,
                 },
                 runner_pid=int(payload["runner_pid"]) if payload.get("runner_pid") else proc.pid,
+                pyarrow_loaded=bool(payload.get("pyarrow_loaded", False)),
             )
 
     def execute_and_save(
