@@ -1,0 +1,39 @@
+services:
+  icde-trial:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: icde-trial:${ICDE_IMAGE_TAG:-latest}
+    container_name: icde-trial-8613
+    ports:
+      - "${ICDE_BIND_IP:-0.0.0.0}:${ICDE_PORT:-8613}:8613"
+    environment:
+      ICDE_PORT: "8613"
+      ICDE_TRIAL_MODE: "1"
+      ICDE_AUTH_ENABLED: "1"
+      ICDE_AUTH_USER: "${ICDE_AUTH_USER:-icde-trial}"
+      ICDE_AUTH_PASSWORD: "${ICDE_AUTH_PASSWORD:-}"
+      ICDE_AUTH_TOKEN: "${ICDE_AUTH_TOKEN:-}"
+      ICDE_CORS_ORIGINS: "${ICDE_CORS_ORIGINS:-http://localhost:8613,http://127.0.0.1:8613}"
+      ICDE_STATIC_DIR: "/app/frontend/dist"
+      ICDE_UPLOAD_DIR: "/data/uploads"
+      DATABASE_URL: "sqlite:////data/db/icde.db"
+      LLM_SECRET_KEY_FILE: "/data/db/.icde_secret_key"
+      LLM_ENCRYPTION_KEY: "${LLM_ENCRYPTION_KEY:-}"
+      ICDE_SCRIPT_TIMEOUT_SECONDS: "${ICDE_SCRIPT_TIMEOUT_SECONDS:-15}"
+      ICDE_ALLOW_TRIAL_OPENCODE: "0"
+    volumes:
+      - icde_trial_8613_data:/data
+    user: "10001:10001"
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - "ALL"
+    pids_limit: 256
+    mem_limit: 8g
+    cpus: 4.0
+    restart: unless-stopped
+
+volumes:
+  icde_trial_8613_data:
+    name: icde_trial_8613_data

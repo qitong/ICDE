@@ -285,6 +285,7 @@ interface AppContextValue {
   openUploadModal: () => void;
   closeUploadModal: () => void;
   loadDatasets: () => Promise<void>;
+  refreshDatasets: () => Promise<void>;
   loadProjects: () => Promise<void>;
   switchProject: (projectId: string | null) => Promise<void>;
   loadProjectTree: () => Promise<void>;
@@ -437,16 +438,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
       dispatch({ type: 'SET_PROCESSING', payload: false });
     } catch (error) {
       console.error('Chat error:', error);
-      // Fall back to mock response if API fails
-      const errorMessage = error instanceof Error ? error.message : 'An error occurred';
+      const errorMessage = error instanceof Error ? error.message : 'An unexpected API error occurred';
 
-      // Update assistant message with error or fallback
       dispatch({
         type: 'UPDATE_LAST_MESSAGE',
         payload: {
-          content: `[API Error: ${errorMessage}]\n\n${generateMockResponse(content)}`,
+          content:
+            `Unable to complete AI assistant request: ${errorMessage}.\n\n` +
+            `Zero-Mock Policy: ICDE never fabricates clinical trial statistics when the LLM service is unavailable. ` +
+            `Please configure a valid LLM API key in Settings (gear icon above) or execute deterministic Python transformation scripts directly in the Scripts workspace.`,
         },
       });
+      dispatch({ type: 'COMPLETE_LAST_MESSAGE' });
       dispatch({ type: 'SET_PROCESSING', payload: false });
     }
   }, [
@@ -501,6 +504,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
     } catch (error) {
       console.error('Failed to load datasets:', error);
     }
+  };
+
+  const refreshDatasets = async () => {
+    await Promise.all([
+      loadDatasets(),
+      loadScripts(),
+      state.currentProjectId ? loadProjectTree() : Promise.resolve(),
+    ]);
   };
 
   const loadProjects = async () => {
@@ -689,6 +700,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         openUploadModal,
         closeUploadModal,
         loadDatasets,
+        refreshDatasets,
         loadProjects,
         switchProject,
         loadProjectTree,
@@ -713,27 +725,4 @@ export function useApp() {
     throw new Error('useApp must be used within AppProvider');
   }
   return context;
-}
-
-// Helper function to generate mock responses
-function generateMockResponse(userMessage: string): string {
-  const lowerMessage = userMessage.toLowerCase();
-
-  if (lowerMessage.includes('demographic') || lowerMessage.includes('baseline')) {
-    return 'I\'ve analyzed the demographic data from ADSL. The study includes 450 subjects with a mean age of 58.3 years (SD: 12.1). The gender distribution is 52% male and 48% female. Would you like me to generate a detailed demographics table (Table 14.1.1)?';
-  }
-
-  if (lowerMessage.includes('adverse') || lowerMessage.includes('safety')) {
-    return 'Based on ADAE, there were 1,234 adverse events reported across 312 subjects (69.3%). The most common AEs were headache (15.2%), nausea (12.8%), and fatigue (11.4%). Shall I create a summary of adverse events by system organ class?';
-  }
-
-  if (lowerMessage.includes('efficacy') || lowerMessage.includes('endpoint')) {
-    return 'The primary efficacy analysis shows a statistically significant difference between treatment groups (p < 0.001). The treatment effect estimate is -2.45 (95% CI: -3.12, -1.78). Would you like me to generate the efficacy figures?';
-  }
-
-  if (lowerMessage.includes('table') || lowerMessage.includes('generate')) {
-    return 'I can generate that table for you. Based on the SAP specifications, I\'ll use the ITT population and apply the standard formatting. The table will be ready in the Outputs folder once generated. Should I proceed?';
-  }
-
-  return 'I understand your request. Let me analyze the relevant datasets and prepare the output. Is there a specific format or population you\'d like me to focus on?';
 }

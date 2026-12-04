@@ -1,25 +1,86 @@
 """
-Script execution service for running data transformation scripts.
+Script execution service for running data transformation scripts in an isolated child process.
 """
-import re
+
+from __future__ import annotations
+
 import ast
-import traceback
-from pathlib import Path
-from dataclasses import dataclass, field
-from typing import Optional, Tuple, List, Any
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import uuid
+from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
 from sqlalchemy.orm import Session
 
-from ..models.dataset import Dataset, DatasetType
+from ..harness.workspace_guard import WorkspaceGuard
+from ..models.dataset import Dataset, DatasetFile, DatasetLineage, DatasetType
 from ..models.script import Script
 from .file_parser import FileParser
+
+ALLOWED_IMPORT_ROOTS = frozenset(
+    {
+        "pandas",
+        "numpy",
+        "math",
+        "statistics",
+        "datetime",
+        "re",
+        "decimal",
+        "collections",
+        "itertools",
+        "functools",
+        "typing",
+    }
+)
+
+FORBIDDEN_BUILTINS = frozenset(
+    {
+        "eval",
+        "exec",
+        "compile",
+        "__import__",
+        "open",
+        "input",
+        "breakpoint",
+        "globals",
+        "locals",
+        "vars",
+        "getattr",
+        "setattr",
+        "delattr",
+    }
+)
+
+FORBIDDEN_DUNDER_NAMES = frozenset(
+    {
+        "__builtins__",
+        "__loader__",
+        "__spec__",
+        "__package__",
+        "__file__",
+        "__cached__",
+        "__import__",
+    }
+)
+
+_RUNNER_SCRIPT_PATH = Path(__file__).resolve().parent / "_script_runner.py"
+_BACKEND_ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 
 
 @dataclass
 class ExecutionResult:
     """Result of script execution."""
+
     success: bool
     output_df: Optional[pd.DataFrame] = None
     error: Optional[str] = None
@@ -28,7 +89,104 @@ class ExecutionResult:
 
 
 class ScriptExecutor:
-    """Service for executing data transformation scripts."""
+    """Service for executing data transformation scripts inside an isolated Python subprocess."""
+
+    def __init__(self, timeout_seconds: Optional[float] = None) -> None:
+        self._explicit_timeout = timeout_seconds
+
+    def _get_timeout_seconds(self) -> float:
+        if self._explicit_timeout is not None:
+            return float(self._explicit_timeout)
+        raw = os.getenv("ICDE_SCRIPT_TIMEOUT_SECONDS", "15")
+        try:
+            parsed = float(raw)
+            return parsed if parsed > 0 else 15.0
+        except ValueError:
+            return 15.0
+
+    @staticmethod
+    def build_sanitized_env(temp_dir: Path) -> Dict[str, str]:
+        """
+        Construct an explicit minimal child process environment.
+        Never forwards ICDE_AUTH_*, LLM_*, DATABASE_URL, or any *KEY*/*SECRET*/*TOKEN*/*PASSWORD* vars.
+        """
+        temp_str = str(temp_dir)
+        return {
+            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            "PYTHONPATH": str(_BACKEND_ROOT_DIR),
+            "HOME": temp_str,
+            "TMPDIR": temp_str,
+            "TEMP": temp_str,
+            "TMP": temp_str,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "OPENBLAS_NUM_THREADS": "2",
+            "OMP_NUM_THREADS": "2",
+            "MKL_NUM_THREADS": "2",
+            "NUMEXPR_NUM_THREADS": "2",
+        }
+
+    def validate_safety(self, code: str) -> Tuple[bool, Optional[str]]:
+        """
+        Static AST security gate enforcing module allowlist, builtin blocklist, and no dunder access.
+
+        Returns:
+            Tuple of `(is_safe, error_message)`. `error_message` is prefixed with `SecurityPolicyError:`.
+        """
+        try:
+            tree = ast.parse(code)
+        except SyntaxError as exc:
+            return False, f"SyntaxError: {exc}"
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root_mod = alias.name.split(".")[0]
+                    if root_mod not in ALLOWED_IMPORT_ROOTS:
+                        return (
+                            False,
+                            f"SecurityPolicyError: Import of module '{alias.name}' is not allowed",
+                        )
+
+            elif isinstance(node, ast.ImportFrom):
+                if node.level and node.level > 0:
+                    return (
+                        False,
+                        "SecurityPolicyError: Relative imports are not allowed",
+                    )
+                mod_name = node.module or ""
+                root_mod = mod_name.split(".")[0]
+                if root_mod not in ALLOWED_IMPORT_ROOTS:
+                    return (
+                        False,
+                        f"SecurityPolicyError: Import from module '{mod_name}' is not allowed",
+                    )
+                for alias in node.names:
+                    if alias.name.startswith("__"):
+                        return (
+                            False,
+                            f"SecurityPolicyError: Import of dunder attribute '{alias.name}' is not allowed",
+                        )
+
+            elif isinstance(node, ast.Attribute):
+                if node.attr.startswith("__"):
+                    return (
+                        False,
+                        f"SecurityPolicyError: Access to dunder attribute '{node.attr}' is not allowed",
+                    )
+
+            elif isinstance(node, ast.Name):
+                if node.id in FORBIDDEN_BUILTINS:
+                    return (
+                        False,
+                        f"SecurityPolicyError: Use of forbidden builtin '{node.id}' is not allowed",
+                    )
+                if node.id in FORBIDDEN_DUNDER_NAMES:
+                    return (
+                        False,
+                        f"SecurityPolicyError: Reference to restricted identifier '{node.id}' is not allowed",
+                    )
+
+        return True, None
 
     def execute(
         self,
@@ -36,7 +194,7 @@ class ScriptExecutor:
         input_file: Path,
     ) -> ExecutionResult:
         """
-        Execute a transformation script on input data.
+        Execute a transformation script on input data inside an isolated child subprocess.
 
         Args:
             code: Python script code containing a transform(df) function
@@ -45,64 +203,152 @@ class ScriptExecutor:
         Returns:
             ExecutionResult with output DataFrame or error
         """
+        # 1. Syntax check
         try:
-            # Load input data
+            parsed_ast = ast.parse(code)
+        except SyntaxError as exc:
+            return ExecutionResult(
+                success=False,
+                error=f"SyntaxError: {exc}",
+            )
+
+        # 2. Static AST safety gate
+        is_safe, safety_error = self.validate_safety(code)
+        if not is_safe:
+            return ExecutionResult(
+                success=False,
+                error=safety_error,
+            )
+
+        # 3. Verify `transform` function is defined before spawning subprocess
+        has_transform_def = any(
+            isinstance(stmt, ast.FunctionDef) and stmt.name == "transform"
+            for stmt in parsed_ast.body
+        )
+        if not has_transform_def and "def transform" not in code:
+            return ExecutionResult(
+                success=False,
+                error="Script must define a 'transform(df)' function",
+            )
+
+        # 4. Read input DataFrame in parent (supports .csv, .xlsx, .xls)
+        try:
             input_df = FileParser.read_file(input_file)
-            input_rows = len(input_df)
+        except Exception as exc:
+            return ExecutionResult(
+                success=False,
+                error=f"{type(exc).__name__}: {exc}",
+            )
 
-            # Validate script has transform function
-            if 'def transform' not in code:
+        timeout_sec = self._get_timeout_seconds()
+        cpu_limit_sec = max(2, int(timeout_sec) + 2)
+
+        with tempfile.TemporaryDirectory(prefix="icde_script_") as tmp_dir_str:
+            tmp_dir = Path(tmp_dir_str)
+            code_file = tmp_dir / "script.py"
+            code_file.write_text(code, encoding="utf-8")
+
+            input_data_path = tmp_dir / "input.parquet"
+            try:
+                input_df.to_parquet(input_data_path, index=False)
+            except Exception:
+                input_data_path = tmp_dir / "input.csv"
+                input_df.to_csv(input_data_path, index=False)
+
+            output_data_path = tmp_dir / "output.parquet"
+            result_json_path = tmp_dir / "result.json"
+            sanitized_env = self.build_sanitized_env(tmp_dir)
+
+            cmd = [
+                sys.executable,
+                "-I",
+                str(_RUNNER_SCRIPT_PATH),
+                str(code_file),
+                str(input_data_path),
+                str(output_data_path),
+                str(result_json_path),
+                str(cpu_limit_sec),
+            ]
+
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(tmp_dir),
+                env=sanitized_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+
+            try:
+                _, stderr_text = proc.communicate(timeout=timeout_sec)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, AttributeError):
+                    proc.kill()
+                proc.communicate()
                 return ExecutionResult(
                     success=False,
-                    error="Script must define a 'transform(df)' function"
+                    error=f"TimeoutError: Script execution exceeded {timeout_sec:g}s limit",
                 )
 
-            # Execute script
-            namespace = {'pd': pd, 'pandas': pd}
-            exec(code, namespace)
-
-            if 'transform' not in namespace:
+            if not result_json_path.is_file():
+                if proc.returncode is not None and proc.returncode < 0:
+                    sig_num = -proc.returncode
+                    if sig_num in (
+                        getattr(signal, "SIGXCPU", 24),
+                        getattr(signal, "SIGKILL", 9),
+                    ):
+                        return ExecutionResult(
+                            success=False,
+                            error=f"TimeoutError: Script execution terminated by resource limit (signal {sig_num})",
+                        )
+                stderr_snippet = (stderr_text or "").strip()[-300:]
+                detail = stderr_snippet or f"Subprocess exited with code {proc.returncode}"
                 return ExecutionResult(
                     success=False,
-                    error="Script must define a 'transform(df)' function"
+                    error=f"RuntimeError: {detail}",
                 )
 
-            transform_func = namespace['transform']
-            output_df = transform_func(input_df)
-
-            # Validate output
-            if not isinstance(output_df, pd.DataFrame):
+            try:
+                payload = json.loads(result_json_path.read_text(encoding="utf-8"))
+            except Exception as exc:
                 return ExecutionResult(
                     success=False,
-                    error=f"transform() must return a DataFrame, got {type(output_df).__name__}"
+                    error=f"RuntimeError: Invalid runner output ({exc})",
                 )
 
-            output_rows = len(output_df)
+            if not payload.get("success"):
+                return ExecutionResult(
+                    success=False,
+                    error=payload.get("error") or "RuntimeError: Unknown script failure",
+                )
+
+            if not output_data_path.is_file():
+                return ExecutionResult(
+                    success=False,
+                    error="RuntimeError: Script runner produced no output dataset file",
+                )
+
+            output_fmt = payload.get("format", "parquet")
+            if output_fmt == "parquet":
+                output_df = pd.read_parquet(output_data_path)
+            else:
+                output_df = pd.read_csv(output_data_path)
+
+            input_rows = int(payload.get("input_rows", len(input_df)))
+            output_rows = int(payload.get("output_rows", len(output_df)))
 
             return ExecutionResult(
                 success=True,
                 output_df=output_df,
                 stats={
-                    'input_rows': input_rows,
-                    'output_rows': output_rows,
-                    'rows_excluded': input_rows - output_rows,
-                }
-            )
-
-        except SyntaxError as e:
-            return ExecutionResult(
-                success=False,
-                error=f"SyntaxError: {str(e)}"
-            )
-        except KeyError as e:
-            return ExecutionResult(
-                success=False,
-                error=f"KeyError: Column {str(e)} not found in dataset"
-            )
-        except Exception as e:
-            return ExecutionResult(
-                success=False,
-                error=f"{type(e).__name__}: {str(e)}"
+                    "input_rows": input_rows,
+                    "output_rows": output_rows,
+                    "rows_excluded": input_rows - output_rows,
+                },
             )
 
     def execute_and_save(
@@ -114,7 +360,8 @@ class ScriptExecutor:
         db: Session,
     ) -> ExecutionResult:
         """
-        Execute a script and save the result as a new derived dataset.
+        Execute a script and save the result as a new derived dataset with parsed `DatasetFile`
+        metadata and `DatasetLineage` record.
 
         Args:
             script: Script to execute
@@ -126,66 +373,113 @@ class ScriptExecutor:
         Returns:
             ExecutionResult with the created dataset
         """
-        # Find the data file in source dataset
         if not source_dataset.files:
             return ExecutionResult(
                 success=False,
-                error="Source dataset has no files"
+                error="Source dataset has no files",
             )
 
-        # Use the first file (assuming single file per dataset for MVP)
         source_file = source_dataset.files[0]
         input_path = Path(source_file.file_path)
 
         if not input_path.exists():
             return ExecutionResult(
                 success=False,
-                error=f"Source file not found: {input_path}"
+                error=f"Source file not found: {input_path}",
             )
 
-        # Execute script
-        result = self.execute(script.code, input_path)
-
-        if not result.success:
-            return result
-
-        # Create output directory
-        import uuid
-        dataset_id = str(uuid.uuid4())
-        dataset_dir = output_dir / dataset_id
-        dataset_dir.mkdir(parents=True, exist_ok=True)
-
-        # Save output file
-        output_file = dataset_dir / f"{dataset_id}.parquet"
-        result.output_df.to_parquet(output_file, index=False)
-
-        # Also save as CSV for compatibility
-        csv_file = dataset_dir / f"{dataset_id}.csv"
-        result.output_df.to_csv(csv_file, index=False)
-
-        # Create derived dataset record
-        derived_dataset = Dataset(
-            id=dataset_id,
-            name=output_name,
-            type=DatasetType.DERIVED,
-            source_dataset_id=source_dataset.id,
-            script_id=script.id,
-            patient_id_column=source_dataset.patient_id_column,
-            row_count=len(result.output_df),
-            column_count=len(result.output_df.columns),
-            folder_path=str(dataset_dir),
-            file_count=1,
-            total_size=output_file.stat().st_size,
+        raw_input_sha256 = (
+            WorkspaceGuard.compute_sha256(input_path)
+            if source_dataset.type == DatasetType.RAW
+            else None
         )
 
-        db.add(derived_dataset)
+        result = self.execute(script.code, input_path)
+        if not result.success or result.output_df is None:
+            return result
 
-        # Update script usage
-        script.usage_count += 1
-        script.last_used_at = datetime.utcnow()
+        if raw_input_sha256 is not None:
+            actual_sha256 = WorkspaceGuard.compute_sha256(input_path)
+            if actual_sha256 != raw_input_sha256:
+                return ExecutionResult(
+                    success=False,
+                    error="SecurityPolicyError: Source RAW dataset file was modified during execution",
+                )
 
-        db.commit()
-        db.refresh(derived_dataset)
+        dataset_id = str(uuid.uuid4())
+        dataset_dir = Path(output_dir) / dataset_id
+        dataset_dir.mkdir(parents=True, exist_ok=True)
+
+        parquet_path = dataset_dir / f"{dataset_id}.parquet"
+        csv_path = dataset_dir / f"{dataset_id}.csv"
+
+        clean_name = output_name.strip() or f"{source_dataset.name}_derived"
+
+        try:
+            result.output_df.to_parquet(parquet_path, index=False)
+            result.output_df.to_csv(csv_path, index=False)
+
+            row_count, column_count, _, column_info_json = FileParser.parse_file(csv_path)
+            csv_size = csv_path.stat().st_size
+
+            derived_dataset = Dataset(
+                id=dataset_id,
+                name=clean_name,
+                description=(
+                    f"Derived from {source_dataset.name} via script "
+                    f"{script.display_name or script.name}"
+                ),
+                type=DatasetType.DERIVED,
+                project_id=source_dataset.project_id,
+                study_name=source_dataset.study_name,
+                version_name=source_dataset.version_name,
+                source_dataset_id=source_dataset.id,
+                script_id=script.id,
+                patient_id_column=source_dataset.patient_id_column or "SUBJID",
+                row_count=row_count,
+                column_count=column_count,
+                folder_path=str(dataset_dir),
+                file_count=1,
+                total_size=csv_size,
+            )
+            db.add(derived_dataset)
+
+            derived_file = DatasetFile(
+                id=str(uuid.uuid4()),
+                dataset_id=dataset_id,
+                file_name=csv_path.name,
+                original_name=f"{clean_name}.csv",
+                file_path=str(csv_path),
+                file_type="csv",
+                file_size=csv_size,
+                row_count=row_count,
+                column_count=column_count,
+                column_info=column_info_json,
+                parse_status="parsed",
+            )
+            db.add(derived_file)
+
+            lineage_record = DatasetLineage(
+                id=str(uuid.uuid4()),
+                parent_id=source_dataset.id,
+                child_id=dataset_id,
+                relationship="DERIVED_FROM",
+                script_id=script.id,
+            )
+            db.add(lineage_record)
+
+            script.usage_count = (script.usage_count or 0) + 1
+            script.last_used_at = datetime.utcnow()
+
+            db.commit()
+            db.refresh(derived_dataset)
+        except Exception as exc:
+            db.rollback()
+            shutil.rmtree(dataset_dir, ignore_errors=True)
+            return ExecutionResult(
+                success=False,
+                error=f"{type(exc).__name__}: {exc}",
+            )
 
         result.dataset = derived_dataset
         return result
@@ -203,16 +497,12 @@ class ScriptExecutor:
         try:
             ast.parse(code)
             return True, None
-        except SyntaxError as e:
-            return False, f"Line {e.lineno}: {e.msg}"
+        except SyntaxError as exc:
+            return False, f"Line {exc.lineno}: {exc.msg}"
 
     def extract_referenced_columns(self, code: str) -> List[str]:
         """
         Extract column names referenced in the script.
-
-        This is a simple regex-based extraction. It looks for patterns like:
-        - df['column_name']
-        - df["column_name"]
 
         Args:
             code: Python script code
@@ -220,7 +510,6 @@ class ScriptExecutor:
         Returns:
             List of column names found
         """
-        # Pattern to match df['col'] or df["col"]
         pattern = r"df\[[\'\"]([^\'\"]+)[\'\"]\]"
         matches = re.findall(pattern, code)
         return list(set(matches))

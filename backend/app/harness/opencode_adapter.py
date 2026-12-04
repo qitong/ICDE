@@ -30,6 +30,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Protocol, Set, Tupl
 import httpx
 from sqlalchemy.orm import Session
 
+from app.auth import is_env_truthy
 from app.config import DATABASE_URL, UPLOAD_DIR
 from app.mcp.tools import TOOL_DEFINITIONS
 from app.models.chat import ChatMessage, Conversation, LLMSetting
@@ -460,6 +461,12 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
         self._mcp_http_url = mcp_http_url
         self._active_leases: Dict[str, _ActiveSessionLease] = {}
 
+    @staticmethod
+    def _is_local_binary_blocked_by_trial_mode() -> bool:
+        trial_mode = is_env_truthy(os.environ.get("ICDE_TRIAL_MODE"))
+        allow_trial_opencode = is_env_truthy(os.environ.get("ICDE_ALLOW_TRIAL_OPENCODE"))
+        return trial_mode and not allow_trial_opencode
+
     def _resolve_runtime_target(self) -> Tuple[str, Optional[str], Optional[str], Optional[OpenCodeTransport]]:
         """
         Determine runtime mode: `(mode, server_url, binary_path, transport)`.
@@ -474,6 +481,9 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                 use_global_event_stream=True,
             )
             return "remote_server", server_url, None, transport
+
+        if self._is_local_binary_blocked_by_trial_mode():
+            return "unavailable", None, None, None
 
         binary = self._explicit_binary_path or os.environ.get("OPENCODE_BINARY") or shutil.which("opencode")
         if binary:
@@ -544,6 +554,11 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
             available = await transport.check_health()
             if not available and mode == "remote_server":
                 diagnostic = f"OpenCode server at {server_url} is unreachable."
+        elif self._is_local_binary_blocked_by_trial_mode():
+            diagnostic = (
+                "Local OpenCode daemon auto-spawning is disabled in ICDE_TRIAL_MODE. "
+                "Configure OPENCODE_SERVER_URL or explicitly set ICDE_ALLOW_TRIAL_OPENCODE=1."
+            )
         else:
             diagnostic = (
                 "OpenCode binary ('opencode') is not found on PATH and OPENCODE_SERVER_URL is not set. "
@@ -625,10 +640,16 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
 
         mode, _, _, transport = self._resolve_runtime_target()
         if transport is None:
-            diag = (
-                "OpenCode runtime is unavailable: 'opencode' binary not found on PATH and "
-                "OPENCODE_SERVER_URL is not configured."
-            )
+            if self._is_local_binary_blocked_by_trial_mode():
+                diag = (
+                    "OpenCode local binary spawning is disabled in ICDE_TRIAL_MODE. "
+                    "Configure OPENCODE_SERVER_URL or set ICDE_ALLOW_TRIAL_OPENCODE=1."
+                )
+            else:
+                diag = (
+                    "OpenCode runtime is unavailable: 'opencode' binary not found on PATH and "
+                    "OPENCODE_SERVER_URL is not configured."
+                )
             assistant_msg.status = "error"
             assistant_msg.error_message = diag
             db.commit()

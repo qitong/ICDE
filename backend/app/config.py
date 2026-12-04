@@ -8,8 +8,21 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{BASE_DIR}/icde.db")
 
 # File uploads
-UPLOAD_DIR = BASE_DIR / "uploads"
-UPLOAD_DIR.mkdir(exist_ok=True)
+UPLOAD_DIR = Path(os.getenv("ICDE_UPLOAD_DIR", str(BASE_DIR / "uploads")))
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+# Frontend static build directory (for single-port same-origin hosting)
+STATIC_DIR = Path(os.getenv("ICDE_STATIC_DIR", str(BASE_DIR.parent / "frontend" / "dist")))
+
+# Allowed CORS origins (comma-separated)
+CORS_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv(
+        "ICDE_CORS_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173",
+    ).split(",")
+    if origin.strip()
+]
 
 # Persistent encryption key file for LLM API keys (fallback when LLM_ENCRYPTION_KEY env var is unset)
 SECRET_KEY_FILE = Path(os.getenv("LLM_SECRET_KEY_FILE", str(BASE_DIR / ".icde_secret_key")))

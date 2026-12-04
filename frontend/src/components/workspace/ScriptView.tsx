@@ -1,6 +1,11 @@
 import { useApp } from '../../contexts/AppContext';
+import { api } from '../../services/api';
+import type { Dataset } from '../../types';
 import {
+  Database,
+  ExternalLink,
   FileCode,
+  Loader2,
   Play,
   Save,
   RotateCcw,
@@ -9,7 +14,7 @@ import {
   Copy,
   Check,
 } from 'lucide-react';
-import { useState, useRef, useEffect, useCallback } from 'react';
+import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 
 // Token types for syntax highlighting
 type TokenType = 'keyword' | 'builtin' | 'string' | 'comment' | 'number' | 'function' | 'decorator' | 'self' | 'default';
@@ -138,29 +143,79 @@ function getTokenClass(type: TokenType): string {
   }
 }
 
+function buildDefaultDerivedName(sourceName: string, scriptName: string): string {
+  const prefix = sourceName.startsWith('SYN_') ? sourceName : `SYN_${sourceName}`;
+  const suffix = Math.floor(1000 + (Date.now() % 9000));
+  return `${prefix}_${scriptName}_${suffix}`;
+}
+
 export function ScriptView() {
-  const { state, updateScript } = useApp();
+  const {
+    state,
+    dispatch,
+    updateScript,
+    refreshDatasets,
+    viewFile,
+    viewDatasetMetadata,
+  } = useApp();
   const { scripts, selectedScriptId } = state;
 
   const selectedScript = scripts.find((s) => s.id === selectedScriptId);
 
+  const candidateDatasets = useMemo(() => {
+    const projectScoped = state.currentProjectId
+      ? state.datasets.filter((d) => d.project_id === state.currentProjectId)
+      : state.datasets;
+    return projectScoped.length > 0 ? projectScoped : state.datasets;
+  }, [state.datasets, state.currentProjectId]);
+
   const [code, setCode] = useState(selectedScript?.code || '');
   const [hasChanges, setHasChanges] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [isRunning, setIsRunning] = useState(false);
   const [copied, setCopied] = useState(false);
   const [showOutput, setShowOutput] = useState(false);
   const [output, setOutput] = useState<string | null>(null);
+  const [outputIsError, setOutputIsError] = useState(false);
+  const [selectedSourceId, setSelectedSourceId] = useState<string>('');
+  const [outputName, setOutputName] = useState<string>('');
+  const [outputNameDirty, setOutputNameDirty] = useState(false);
+  const [lastDerivedDataset, setLastDerivedDataset] = useState<Dataset | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const codeDisplayRef = useRef<HTMLDivElement>(null);
 
-  // Update code when selected script changes
+  const effectiveSourceDataset = useMemo(() => {
+    if (selectedSourceId) {
+      const explicit = candidateDatasets.find((d) => d.id === selectedSourceId);
+      if (explicit) return explicit;
+    }
+    const preferredSynAdsl = candidateDatasets.find((d) => d.name === 'SYN_ADSL_v2');
+    if (preferredSynAdsl) return preferredSynAdsl;
+    if (state.selectedDatasetId) {
+      const activeDs = candidateDatasets.find((d) => d.id === state.selectedDatasetId);
+      if (activeDs) return activeDs;
+    }
+    return candidateDatasets[0] ?? null;
+  }, [candidateDatasets, selectedSourceId, state.selectedDatasetId]);
+
+  // Update code and default output name when selected script or source dataset changes
   useEffect(() => {
     if (selectedScript) {
       setCode(selectedScript.code);
       setHasChanges(false);
+      setOutputNameDirty(false);
+      if (effectiveSourceDataset) {
+        setOutputName(buildDefaultDerivedName(effectiveSourceDataset.name, selectedScript.name));
+      }
     }
   }, [selectedScript?.id]);
+
+  useEffect(() => {
+    if (selectedScript && effectiveSourceDataset && !outputNameDirty) {
+      setOutputName(buildDefaultDerivedName(effectiveSourceDataset.name, selectedScript.name));
+    }
+  }, [effectiveSourceDataset?.id, selectedScript?.id, outputNameDirty]);
 
   // Sync scroll between textarea and code display
   const handleScroll = useCallback(() => {
@@ -203,9 +258,99 @@ export function ScriptView() {
     setTimeout(() => setCopied(false), 2000);
   };
 
-  const handleRun = () => {
+  const handleSourceChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
+    const nextId = e.target.value;
+    setSelectedSourceId(nextId);
+    const nextDs = candidateDatasets.find((d) => d.id === nextId);
+    if (nextDs && selectedScript) {
+      setOutputName(buildDefaultDerivedName(nextDs.name, selectedScript.name));
+      setOutputNameDirty(false);
+    }
+  };
+
+  const handleRun = async () => {
+    if (!selectedScript) return;
+
     setShowOutput(true);
-    setOutput('Running script...\n\n# Script execution is not implemented yet.\n# In production, this would execute the script and show results.');
+    setLastDerivedDataset(null);
+
+    if (!effectiveSourceDataset) {
+      setOutputIsError(true);
+      setOutput('Cannot run script: no source dataset is available in the current workspace.');
+      return;
+    }
+
+    const targetOutputName =
+      outputName.trim() || buildDefaultDerivedName(effectiveSourceDataset.name, selectedScript.name);
+
+    setIsRunning(true);
+    setOutputIsError(false);
+    dispatch({ type: 'SET_ANALYSIS_STATUS', payload: 'running' });
+
+    try {
+      const stepsLog: string[] = [];
+      if (hasChanges) {
+        stepsLog.push(`Saving updated code for ${selectedScript.name}.py...`);
+        setOutput(stepsLog.join('\n'));
+        await updateScript(selectedScript.id, { code });
+        setHasChanges(false);
+      }
+
+      stepsLog.push(
+        `Executing ${selectedScript.name}.py in isolated Python subprocess against "${effectiveSourceDataset.name}"...`
+      );
+      setOutput(stepsLog.join('\n'));
+
+      const derived = await api.deriveDataset(effectiveSourceDataset.id, {
+        script_id: selectedScript.id,
+        output_name: targetOutputName,
+      });
+
+      const hydratedDerived =
+        derived.files && derived.files.length > 0 ? derived : await api.getDataset(derived.id);
+
+      await refreshDatasets();
+      setLastDerivedDataset(hydratedDerived);
+      setOutputName(buildDefaultDerivedName(effectiveSourceDataset.name, selectedScript.name));
+      setOutputNameDirty(false);
+      dispatch({ type: 'SET_ANALYSIS_STATUS', payload: 'complete' });
+
+      stepsLog.push('');
+      stepsLog.push(`Created derived dataset "${hydratedDerived.name}"`);
+      stepsLog.push(`  Dataset ID : ${hydratedDerived.id}`);
+      stepsLog.push(`  Source     : ${effectiveSourceDataset.name} (${effectiveSourceDataset.type})`);
+      stepsLog.push(
+        `  Dimensions : ${hydratedDerived.row_count ?? 0} rows × ${hydratedDerived.column_count ?? 0} columns`
+      );
+      if (hydratedDerived.files && hydratedDerived.files.length > 0) {
+        stepsLog.push(
+          `  Output CSV : ${hydratedDerived.files[0].original_name} (${hydratedDerived.files[0].parse_status})`
+        );
+      }
+      setOutput(stepsLog.join('\n'));
+    } catch (error) {
+      const errMsg = error instanceof Error ? error.message : 'Script execution failed';
+      setOutputIsError(true);
+      setOutput(`Execution failed:\n${errMsg}`);
+      dispatch({ type: 'SET_ANALYSIS_STATUS', payload: 'error' });
+    } finally {
+      setIsRunning(false);
+    }
+  };
+
+  const handleOpenDerivedDataset = async () => {
+    if (!lastDerivedDataset) return;
+    const primaryFile = lastDerivedDataset.files?.[0];
+    if (primaryFile) {
+      await viewFile(
+        lastDerivedDataset.id,
+        primaryFile.id,
+        primaryFile.original_name,
+        primaryFile.file_type
+      );
+    } else {
+      await viewDatasetMetadata(lastDerivedDataset.id);
+    }
   };
 
   // Handle keyboard shortcuts
@@ -213,7 +358,7 @@ export function ScriptView() {
     // Cmd/Ctrl + S to save
     if ((e.metaKey || e.ctrlKey) && e.key === 's') {
       e.preventDefault();
-      handleSave();
+      void handleSave();
     }
 
     // Handle Tab for indentation
@@ -247,7 +392,7 @@ export function ScriptView() {
         </div>
         <h3 className="text-lg font-semibold text-primary mb-2">No Script Selected</h3>
         <p className="text-muted text-sm max-w-md">
-          Select a script from the sidebar to view and edit its code.
+          Select a script from the sidebar to view, edit, and run its transformation logic.
         </p>
       </div>
     );
@@ -286,7 +431,7 @@ export function ScriptView() {
             </button>
             <button
               onClick={handleReset}
-              disabled={!hasChanges}
+              disabled={!hasChanges || isRunning}
               className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-muted hover:text-foreground hover:bg-gray-100 rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
               title="Reset changes"
             >
@@ -295,7 +440,7 @@ export function ScriptView() {
             </button>
             <button
               onClick={handleSave}
-              disabled={!hasChanges || isSaving}
+              disabled={!hasChanges || isSaving || isRunning}
               className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs bg-primary text-white rounded hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
               title="Save (Cmd+S)"
             >
@@ -304,11 +449,12 @@ export function ScriptView() {
             </button>
             <button
               onClick={handleRun}
-              className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs bg-green-600 text-white rounded hover:bg-green-700 transition-colors"
-              title="Run script"
+              disabled={isRunning || candidateDatasets.length === 0}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs bg-green-600 text-white rounded hover:bg-green-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+              title="Execute transformation in isolated subprocess and persist derived dataset"
             >
-              <Play size={14} />
-              Run
+              {isRunning ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}
+              {isRunning ? 'Running...' : 'Run'}
             </button>
           </div>
         </div>
@@ -329,6 +475,50 @@ export function ScriptView() {
             </div>
           </div>
         )}
+
+        {/* Interactive Run Configuration Toolbar */}
+        <div className="mt-3 pt-2.5 border-t border-border/70 flex flex-wrap items-center gap-2.5 text-xs">
+          <div className="flex items-center gap-1.5 text-muted font-medium">
+            <Database size={13} className="text-blue-500" />
+            <span>Source Dataset:</span>
+          </div>
+          <select
+            aria-label="Source Dataset"
+            value={effectiveSourceDataset?.id || ''}
+            onChange={handleSourceChange}
+            disabled={isRunning || candidateDatasets.length === 0}
+            className="h-7 px-2 rounded border border-border bg-background text-foreground text-xs focus:outline-none focus:border-primary"
+          >
+            {candidateDatasets.length === 0 ? (
+              <option value="">No datasets available</option>
+            ) : (
+              candidateDatasets.map((ds) => (
+                <option key={ds.id} value={ds.id}>
+                  {ds.name} ({ds.type}{ds.row_count != null ? `, N=${ds.row_count}` : ''})
+                </option>
+              ))
+            )}
+          </select>
+
+          <span className="text-muted font-medium ml-1">Derived Output:</span>
+          <input
+            aria-label="Derived Output Dataset Name"
+            type="text"
+            value={outputName}
+            onChange={(e) => {
+              setOutputName(e.target.value);
+              setOutputNameDirty(true);
+            }}
+            disabled={isRunning}
+            placeholder="SYN_derived_output"
+            className="h-7 px-2.5 min-w-[220px] flex-1 max-w-xs rounded border border-border bg-background text-foreground font-mono text-xs focus:outline-none focus:border-primary"
+          />
+          {hasChanges && (
+            <span className="text-[11px] text-amber-600">
+              Unsaved edits will be auto-saved on Run
+            </span>
+          )}
+        </div>
       </div>
 
       {/* Code editor area */}
@@ -396,16 +586,31 @@ export function ScriptView() {
             <div className="flex items-center justify-between px-4 py-2 bg-gray-100 border-b border-border">
               <div className="flex items-center gap-2 text-sm text-foreground">
                 <Terminal size={14} />
-                Output
+                <span>Execution Output</span>
               </div>
-              <button
-                onClick={() => setShowOutput(false)}
-                className="text-muted hover:text-foreground text-xs px-2 py-1 hover:bg-gray-200 rounded"
-              >
-                ✕
-              </button>
+              <div className="flex items-center gap-2">
+                {lastDerivedDataset && (
+                  <button
+                    onClick={handleOpenDerivedDataset}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium bg-primary text-white rounded hover:bg-primary/90 transition-colors"
+                  >
+                    <ExternalLink size={12} />
+                    <span>Open Derived Dataset</span>
+                  </button>
+                )}
+                <button
+                  onClick={() => setShowOutput(false)}
+                  className="text-muted hover:text-foreground text-xs px-2 py-1 hover:bg-gray-200 rounded"
+                >
+                  ✕
+                </button>
+              </div>
             </div>
-            <pre className="p-4 text-xs font-mono text-muted overflow-auto h-[calc(100%-36px)]">
+            <pre
+              className={`p-4 text-xs font-mono overflow-auto h-[calc(100%-36px)] ${
+                outputIsError ? 'text-red-600' : 'text-foreground'
+              }`}
+            >
               {output}
             </pre>
           </div>
@@ -420,7 +625,7 @@ export function ScriptView() {
           <span>UTF-8</span>
         </div>
         <div className="flex items-center gap-4">
-          <span>Python</span>
+          <span>Python (Subprocess Isolated)</span>
           <span>v{selectedScript.version}</span>
           <span>Used {selectedScript.usage_count} times</span>
         </div>
