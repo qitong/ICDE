@@ -1,18 +1,28 @@
 """
-Comprehensive white-box and black-box readiness tests for ICDE Remote GPU Synthetic Trial (:8613).
+Comprehensive white-box, black-box, and negative security readiness tests for
+ICDE Remote GPU Synthetic Trial (Tailscale default `100.121.92.1:8613`).
 
 Covers:
 1. `TrialAuthMiddleware` (pure ASGI, `/healthz` exemption, fail-closed `503`, Basic/Bearer constant-time auth, SSE streaming)
 2. Single-port static SPA serving & path-traversal security
-3. Hardened subprocess `ScriptExecutor` (AST allowlist/dunder gate, timeout kill, env scrubbing, `DatasetFile` + preview persistence)
-4. Idempotent `SYN-*` synthetic trial data seeder (`SYN-ONCO-2026`, `0o444` locks, `SYN-SUBJ-*` invariants)
-5. Trial-mode OpenCode local daemon guard (`ICDE_TRIAL_MODE=1`)
-6. End-to-end execution of `deploy/spark-e420/smoke_trial.sh` + deployment artifact validation
+3. Hardened subprocess `ScriptExecutor`:
+   - Zero in-process `exec(` in `script_executor.py`
+   - Distinct child PID (`runner_pid != os.getpid()`)
+   - Negative tests blocking forbidden imports (`os`, `sys`, `subprocess`, `socket`, `pathlib`, `shutil`, `builtins`),
+     forbidden builtins (`open`, `eval`, `exec`, `compile`, `__import__`, `getattr`), and dunder escapes (`().__class__.__bases__`)
+   - Wall-clock timeout kill (`while True: pass`) and child environment secret scrubbing
+   - `DatasetFile` + CSV preview persistence on `/derive`
+4. Zero-Mock Chat Guard & Trial-Mode OpenCode Guard:
+   - Static repo scan of `frontend/src` confirming `generateMockResponse` and fabricated trial numbers are completely absent
+   - Unconfigured `/api/chat/stream` returns truthful SSE error chunk with zero fabricated clinical numbers
+   - `ICDE_TRIAL_MODE=1` disables local `opencode serve` binary auto-spawning
+5. Idempotent `SYN-*` synthetic trial data seeder (`SYN-ONCO-2026`, `0o444` locks, `SYN-SUBJ-*` invariants)
+6. Tailscale-only default bind (`100.121.92.1:8613`), `deploy_trial.sh` `0.0.0.0` public-bind rejection, and live `smoke_trial.sh` positive + negative execution
 """
 
 from __future__ import annotations
 
-import base64
+import ast
 import io
 import json
 import os
@@ -69,7 +79,6 @@ class TestTrialAuthMiddleware:
     def test_healthz_unauthenticated_when_trial_mode_unconfigured_and_configured(
         self, trial_client: TestClient, monkeypatch: pytest.MonkeyPatch
     ):
-        # Even when trial mode lacks credentials (fail-closed 503 on other routes), /healthz stays 200
         monkeypatch.setenv("ICDE_TRIAL_MODE", "1")
         monkeypatch.delenv("ICDE_AUTH_PASSWORD", raising=False)
         monkeypatch.delenv("ICDE_AUTH_TOKEN", raising=False)
@@ -81,7 +90,6 @@ class TestTrialAuthMiddleware:
         head_resp = trial_client.head("/healthz")
         assert head_resp.status_code == 200
 
-        # Also 200 without credentials when auth credentials are set
         monkeypatch.setenv("ICDE_AUTH_PASSWORD", "s3cr3t-trial-pass")
         assert trial_client.get("/healthz").status_code == 200
         assert trial_client.head("/healthz").status_code == 200
@@ -138,7 +146,6 @@ class TestTrialAuthMiddleware:
             ("POST", "/api/harness/mcp"),
         ]
 
-        # Missing credentials -> 401 + WWW-Authenticate
         for method, path in protected_targets:
             body = {"message": "hello"} if path == "/api/chat/stream" else (
                 {"jsonrpc": "2.0", "id": 1, "method": "tools/list"} if path == "/api/harness/mcp" else None
@@ -148,7 +155,6 @@ class TestTrialAuthMiddleware:
             assert "Basic realm=" in resp.headers.get("www-authenticate", "")
             assert resp.json() == {"detail": "Authentication required"}
 
-        # Wrong credentials -> 401
         assert (
             trial_client.get("/api/projects", auth=("trial-pi", "wrong-password")).status_code
             == 401
@@ -170,7 +176,6 @@ class TestTrialAuthMiddleware:
             == 401
         )
 
-        # Valid Basic auth -> 200
         html_resp = trial_client.get("/", auth=("trial-pi", "correct-horse-battery-staple"))
         assert html_resp.status_code == 200
         assert "ICDE" in html_resp.text
@@ -180,7 +185,6 @@ class TestTrialAuthMiddleware:
         )
         assert proj_resp.status_code == 200
 
-        # Valid Bearer token -> 200 on REST and MCP JSON-RPC
         bearer_headers = {"Authorization": "Bearer bearer-trial-token-999"}
         assert trial_client.get("/api/projects", headers=bearer_headers).status_code == 200
         mcp_resp = trial_client.post(
@@ -196,7 +200,6 @@ class TestTrialAuthMiddleware:
     ):
         monkeypatch.setenv("ICDE_TRIAL_MODE", "1")
         monkeypatch.setenv("ICDE_AUTH_PASSWORD", "sse-pass-12345")
-        # Default username when ICDE_AUTH_USER is unset is "icde-trial"
         monkeypatch.delenv("ICDE_AUTH_USER", raising=False)
 
         with trial_client.stream(
@@ -210,7 +213,6 @@ class TestTrialAuthMiddleware:
             lines = [line for line in response.iter_lines() if line.startswith("data: ")]
             assert len(lines) >= 1
             first_event = json.loads(lines[0][6:])
-            # Without configured LLM key, stream yields structured error frame cleanly without crashing ASGI
             assert first_event["type"] in {"content", "error", "done"}
 
 
@@ -236,7 +238,6 @@ class TestStaticSpaAndHealthz:
         )
         (static_dir / "assets" / "app.js").write_text("window.__ICDE_APP__ = true;")
 
-        # Symlink inside static_dir pointing outside static_root
         escape_symlink = static_dir / "assets" / "escape.js"
         escape_symlink.symlink_to(outside_secret)
 
@@ -246,7 +247,6 @@ class TestStaticSpaAndHealthz:
 
         custom_app = create_app(static_dir=static_dir)
         with TestClient(custom_app) as client:
-            # 1. Root & SPA deep links serve index.html
             root_resp = client.get("/")
             assert root_resp.status_code == 200
             assert "SPA_INDEX" in root_resp.text
@@ -255,12 +255,10 @@ class TestStaticSpaAndHealthz:
             assert deep_resp.status_code == 200
             assert "SPA_INDEX" in deep_resp.text
 
-            # 2. Existing static asset serves JS
             js_resp = client.get("/assets/app.js")
             assert js_resp.status_code == 200
             assert "window.__ICDE_APP__ = true;" in js_resp.text
 
-            # 3. Missing asset & unknown API routes return 404 (never SPA HTML)
             missing_js = client.get("/assets/missing.js")
             assert missing_js.status_code == 404
             assert "SPA_INDEX" not in missing_js.text
@@ -269,7 +267,6 @@ class TestStaticSpaAndHealthz:
             assert missing_api.status_code == 404
             assert missing_api.json() == {"detail": "Not Found"}
 
-            # 4. Path traversal & symlink escapes blocked with 404 and zero secret disclosure
             for attack_path in [
                 "/%2e%2e/outside_secret.txt",
                 "/assets/%2e%2e/%2e%2e/outside_secret.txt",
@@ -286,9 +283,27 @@ class TestStaticSpaAndHealthz:
 
 
 class TestHardenedSubprocessScriptExecutor:
-    """Verify child subprocess isolation, AST gate, timeout, env scrubbing, and DatasetFile creation."""
+    """Verify zero in-process exec, distinct child PID, AST gate, timeout, env scrubbing, and DatasetFile."""
 
-    def test_valid_transform_executes_in_isolated_subprocess(self, sample_csv_file: Path):
+    def test_script_executor_has_zero_in_process_exec_and_runs_in_distinct_child_pid(
+        self, sample_csv_file: Path
+    ):
+        executor_source_path = (
+            REPO_ROOT / "backend" / "app" / "services" / "script_executor.py"
+        )
+        source_text = executor_source_path.read_text(encoding="utf-8")
+        parsed_tree = ast.parse(source_text)
+
+        # Confirm zero `exec(...)` or `eval(...)` calls exist anywhere in script_executor.py
+        exec_calls = [
+            node
+            for node in ast.walk(parsed_tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in {"exec", "eval"}
+        ]
+        assert exec_calls == [], "script_executor.py must NEVER execute user code in-process via exec()/eval()"
+
         code = """
 import math
 import statistics
@@ -301,9 +316,14 @@ def transform(df: pd.DataFrame) -> pd.DataFrame:
     out["AGE_CENTERED"] = np.round(out["AGE"] - math.floor(mean_age), 1)
     return out
 """
-        executor = ScriptExecutor()
-        res = executor.execute(code, sample_csv_file)
+        parent_pid = os.getpid()
+        res = ScriptExecutor().execute(code, sample_csv_file)
         assert res.success is True
+        assert res.runner_pid is not None
+        assert res.runner_pid > 0
+        assert res.runner_pid != parent_pid, (
+            f"Expected isolated child PID != parent PID ({parent_pid}), got {res.runner_pid}"
+        )
         assert res.output_df is not None
         assert len(res.output_df) == 4
         assert "AGE_CENTERED" in res.output_df.columns
@@ -333,15 +353,25 @@ def transform(df: pd.DataFrame) -> pd.DataFrame:
     @pytest.mark.parametrize(
         "malicious_code",
         [
+            # Forbidden imports
             "import os\ndef transform(df):\n    return df\n",
+            "import sys\ndef transform(df):\n    return df\n",
             "import subprocess\ndef transform(df):\n    return df\n",
             "import socket\ndef transform(df):\n    return df\n",
+            "import pathlib\ndef transform(df):\n    return df\n",
             "from pathlib import Path\ndef transform(df):\n    return df\n",
+            "import shutil\ndef transform(df):\n    return df\n",
+            "import builtins\ndef transform(df):\n    return df\n",
+            # Forbidden builtins
             "def transform(df):\n    open('/etc/passwd').read()\n    return df\n",
             "def transform(df):\n    eval('1+1')\n    return df\n",
+            "def transform(df):\n    exec('x = 1')\n    return df\n",
+            "def transform(df):\n    compile('1+1', '<str>', 'eval')\n    return df\n",
             "def transform(df):\n    __import__('os')\n    return df\n",
-            "def transform(df):\n    x = ().__class__.__bases__\n    return df\n",
             "def transform(df):\n    x = getattr(df, 'shape')\n    return df\n",
+            # Dunder escapes
+            "def transform(df):\n    x = ().__class__.__bases__\n    return df\n",
+            "def transform(df):\n    x = df.__dict__\n    return df\n",
         ],
     )
     def test_blocks_forbidden_imports_builtins_and_dunder_escapes(
@@ -372,7 +402,6 @@ def transform(df: pd.DataFrame) -> pd.DataFrame:
         ):
             assert forbidden_key not in sanitized
 
-        # Also verify actual child subprocess `os.environ` spawned with `sanitized`
         probe = subprocess.run(
             [
                 sys.executable,
@@ -437,14 +466,12 @@ def transform(df: pd.DataFrame) -> pd.DataFrame:
         derived_data = derive_resp.json()
         derived_id = derived_data["id"]
 
-        # Verify DatasetFile was created and attached immediately
         assert len(derived_data["files"]) == 1
         file_entry = derived_data["files"][0]
         assert file_entry["parse_status"] == "parsed"
         assert file_entry["file_type"] == "csv"
         assert file_entry["row_count"] == 3
 
-        # Verify GET /api/datasets/{id}/files/{file_id}/preview works immediately
         preview_resp = trial_client.get(
             f"/api/datasets/{derived_id}/files/{file_entry['id']}/preview"
         )
@@ -453,14 +480,117 @@ def transform(df: pd.DataFrame) -> pd.DataFrame:
         assert preview_json["row_count"] == 3
         assert len(preview_json["sample_rows"]) == 3
 
-        # Verify lineage endpoint includes derivation source
         lineage_resp = trial_client.get(f"/api/datasets/{derived_id}/lineage")
         assert lineage_resp.status_code == 200
         assert any(a["id"] == source_id for a in lineage_resp.json()["ancestors"])
 
 
 # ==============================================================================
-# 4. T-05: Idempotent `SYN-*` Synthetic Trial Seeder
+# 4. T-04: Zero-Mock Chat Fabrication Guard & Trial-Mode OpenCode Guard
+# ==============================================================================
+
+
+class TestZeroMockAndTrialOpenCodeGuard:
+    """Verify complete removal of `generateMockResponse`, truthful chat errors, and OpenCode guard."""
+
+    def test_frontend_src_contains_zero_mock_response_or_fake_clinical_numbers(self):
+        frontend_src = REPO_ROOT / "frontend" / "src"
+        forbidden_literals = [
+            "generateMockResponse",
+            "450 subjects",
+            "58.3 years",
+            "1,234 adverse events",
+            "312 subjects",
+            "p < 0.001",
+            "p = 0.003",
+            "150 patients",
+            "-2.45 (95% CI",
+            "http://localhost:8000",
+            "127.0.0.1:8000",
+        ]
+
+        scanned_files = list(frontend_src.rglob("*.ts")) + list(frontend_src.rglob("*.tsx"))
+        assert len(scanned_files) > 0
+
+        for src_file in scanned_files:
+            content = src_file.read_text(encoding="utf-8")
+            for literal in forbidden_literals:
+                assert literal not in content, (
+                    f"Forbidden mock/hardcoded literal {literal!r} found in {src_file}"
+                )
+
+    def test_unconfigured_chat_stream_returns_truthful_error_with_zero_fabricated_numbers(
+        self, trial_client: TestClient
+    ):
+        with trial_client.stream(
+            "POST",
+            "/api/chat/stream",
+            json={
+                "message": "Analyze demographic baseline, adverse events, and primary efficacy endpoint",
+                "provider": "openai",
+                "mode": "chat",
+            },
+        ) as resp:
+            assert resp.status_code == 200
+            raw_stream = "".join(list(resp.iter_text()))
+
+        data_frames = [
+            json.loads(line[6:])
+            for line in raw_stream.splitlines()
+            if line.startswith("data: ")
+        ]
+        assert any(frame.get("type") == "error" for frame in data_frames)
+
+        for fake_phrase in (
+            "450 subjects",
+            "58.3 years",
+            "1,234 adverse events",
+            "312 subjects",
+            "p < 0.001",
+            "p = 0.003",
+            "150 patients",
+            "-2.45",
+        ):
+            assert fake_phrase not in raw_stream
+
+    async def test_trial_mode_disables_local_opencode_binary_spawning(
+        self, test_db, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        marker_file = tmp_path / "spawned_marker.txt"
+        fake_opencode = tmp_path / "opencode"
+        fake_opencode.write_text(
+            f"#!/bin/sh\necho spawned > {marker_file}\nexit 1\n", encoding="utf-8"
+        )
+        fake_opencode.chmod(0o755)
+
+        monkeypatch.delenv("OPENCODE_SERVER_URL", raising=False)
+        monkeypatch.setenv("OPENCODE_BINARY", str(fake_opencode))
+        monkeypatch.setenv("ICDE_TRIAL_MODE", "1")
+        monkeypatch.delenv("ICDE_ALLOW_TRIAL_OPENCODE", raising=False)
+
+        adapter = OpenCodeHarnessAdapter(upload_dir=tmp_path / "uploads")
+        status = await adapter.health_status(test_db)
+        assert status.available is False
+        assert status.mode == "unavailable"
+        assert "ICDE_TRIAL_MODE" in (status.diagnostic or "")
+
+        turn_result = await adapter.run_turn(
+            HarnessTurnRequest(message="Run trial check"), test_db
+        )
+        assert any(
+            ev.type == "error" and ev.code == "OPENCODE_UNAVAILABLE"
+            for ev in turn_result.events
+        )
+        assert not marker_file.exists(), "Local opencode binary must NEVER be spawned in trial mode"
+
+        monkeypatch.setenv("ICDE_ALLOW_TRIAL_OPENCODE", "1")
+        opt_in_status = await adapter.health_status(test_db)
+        assert opt_in_status.mode == "local_binary"
+        assert opt_in_status.available is True
+
+
+# ==============================================================================
+# 5. T-05: Idempotent `SYN-*` Synthetic Trial Seeder
 # ==============================================================================
 
 
@@ -510,12 +640,10 @@ class TestSyntheticTrialSeeder:
                     assert file_perms == 0o444
                     assert dir_perms == 0o555
 
-            # Second run without reset must be idempotent
             second_run = seed_synthetic_trial_data(db=session, upload_dir=upload_dir)
             assert second_run["status"] == "already_seeded"
             assert session.query(Dataset).count() == 5
 
-            # Reset run cleanly unlocks, recreates, and re-locks
             reset_run = seed_synthetic_trial_data(
                 db=session, upload_dir=upload_dir, reset=True
             )
@@ -529,59 +657,14 @@ class TestSyntheticTrialSeeder:
 
 
 # ==============================================================================
-# 5. T-04: Trial-Mode OpenCode Local Daemon Guard
-# ==============================================================================
-
-
-class TestTrialModeOpenCodeGuard:
-    """Verify `ICDE_TRIAL_MODE=1` disables local `opencode serve` binary auto-spawning."""
-
-    async def test_trial_mode_disables_local_opencode_binary_spawning(
-        self, test_db, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ):
-        marker_file = tmp_path / "spawned_marker.txt"
-        fake_opencode = tmp_path / "opencode"
-        fake_opencode.write_text(
-            f"#!/bin/sh\necho spawned > {marker_file}\nexit 1\n", encoding="utf-8"
-        )
-        fake_opencode.chmod(0o755)
-
-        monkeypatch.delenv("OPENCODE_SERVER_URL", raising=False)
-        monkeypatch.setenv("OPENCODE_BINARY", str(fake_opencode))
-        monkeypatch.setenv("ICDE_TRIAL_MODE", "1")
-        monkeypatch.delenv("ICDE_ALLOW_TRIAL_OPENCODE", raising=False)
-
-        adapter = OpenCodeHarnessAdapter(upload_dir=tmp_path / "uploads")
-        status = await adapter.health_status(test_db)
-        assert status.available is False
-        assert status.mode == "unavailable"
-        assert "ICDE_TRIAL_MODE" in (status.diagnostic or "")
-
-        turn_result = await adapter.run_turn(
-            HarnessTurnRequest(message="Run trial check"), test_db
-        )
-        assert any(
-            ev.type == "error" and ev.code == "OPENCODE_UNAVAILABLE"
-            for ev in turn_result.events
-        )
-        assert not marker_file.exists(), "Local opencode binary must NEVER be spawned in trial mode"
-
-        # Explicit opt-in re-enables binary detection
-        monkeypatch.setenv("ICDE_ALLOW_TRIAL_OPENCODE", "1")
-        opt_in_status = await adapter.health_status(test_db)
-        assert opt_in_status.mode == "local_binary"
-        assert opt_in_status.available is True
-
-
-# ==============================================================================
-# 6. T-06: Deploy Scripts Syntax & Live `smoke_trial.sh` End-to-End Verification
+# 6. T-06: Tailscale Default Bind, Public-Bind Rejection & Live `smoke_trial.sh`
 # ==============================================================================
 
 
 class TestDeployArtifactsValidation:
-    """Verify shell scripts, Dockerfile/Compose security settings, and live `smoke_trial.sh` execution."""
+    """Verify Tailscale-only default bind, `deploy_trial.sh` 0.0.0.0 rejection, and live `smoke_trial.sh`."""
 
-    def test_deploy_scripts_bash_syntax_and_container_hardening_invariants(self):
+    def test_deploy_scripts_syntax_and_tailscale_only_default_bind(self):
         deploy_dir = REPO_ROOT / "deploy" / "spark-e420"
         scripts = [
             deploy_dir / "entrypoint.sh",
@@ -609,13 +692,49 @@ class TestDeployArtifactsValidation:
 
         compose_text = (deploy_dir / "docker-compose.trial.yml").read_text(encoding="utf-8")
         assert "container_name: icde-trial-8613" in compose_text
+        assert "${ICDE_BIND_IP:-100.121.92.1}:${ICDE_PORT:-8613}:8613" in compose_text
+        assert "0.0.0.0" not in compose_text
         assert "icde_trial_8613_data:/data" in compose_text
         assert 'user: "10001:10001"' in compose_text
         assert "no-new-privileges:true" in compose_text
         assert "pids_limit: 256" in compose_text
         assert "mem_limit: 8g" in compose_text
 
-    def test_smoke_trial_script_passes_against_live_ephemeral_server(
+        env_example_text = (deploy_dir / ".env.trial.example").read_text(encoding="utf-8")
+        assert "ICDE_BIND_IP=100.121.92.1" in env_example_text
+        assert "ICDE_BIND_IP=0.0.0.0" not in env_example_text
+
+    @pytest.mark.parametrize("bad_bind_ip", ["0.0.0.0", "::", "*", ""])
+    def test_deploy_trial_rejects_public_wildcard_bind_without_explicit_override(
+        self, tmp_path: Path, bad_bind_ip: str
+    ):
+        deploy_script = REPO_ROOT / "deploy" / "spark-e420" / "deploy_trial.sh"
+        dummy_env_file = tmp_path / ".env.trial"
+        dummy_env_file.write_text(
+            "ICDE_AUTH_USER=icde-trial\nICDE_AUTH_PASSWORD=valid-non-placeholder-secret\n",
+            encoding="utf-8",
+        )
+
+        env = {
+            **os.environ,
+            "ENV_FILE": str(dummy_env_file),
+            "ICDE_BIND_IP": bad_bind_ip,
+        }
+        env.pop("ICDE_ALLOW_PUBLIC_BIND", None)
+
+        proc = subprocess.run(
+            ["bash", str(deploy_script)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert proc.returncode != 0, f"deploy_trial.sh must reject ICDE_BIND_IP={bad_bind_ip!r}"
+        assert "60.205.249.103" in proc.stderr
+        assert "100.121.92.1" in proc.stderr
+
+    def test_smoke_trial_script_passes_positive_and_negative_checks_against_live_server(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         db_file = tmp_path / "live_smoke.db"
@@ -674,7 +793,6 @@ class TestDeployArtifactsValidation:
         thread.start()
 
         try:
-            # Wait until /healthz responds
             for _ in range(40):
                 if server.started:
                     break
@@ -682,12 +800,15 @@ class TestDeployArtifactsValidation:
 
             smoke_env = {
                 **os.environ,
-                "BASE_URL": f"http://127.0.0.1:{port}",
+                "ICDE_BIND_IP": "127.0.0.1",
+                "ICDE_PORT": str(port),
                 "ICDE_AUTH_USER": "icde-trial",
                 "ICDE_AUTH_PASSWORD": "smoke-test-strong-pass",
                 "ICDE_AUTH_TOKEN": "smoke-test-strong-bearer",
                 "PYTHON_BIN": sys.executable,
             }
+            smoke_env.pop("BASE_URL", None)
+
             smoke_proc = subprocess.run(
                 ["bash", str(REPO_ROOT / "deploy" / "spark-e420" / "smoke_trial.sh")],
                 env=smoke_env,
@@ -699,6 +820,8 @@ class TestDeployArtifactsValidation:
             assert smoke_proc.returncode == 0, (
                 f"smoke_trial.sh failed:\nSTDOUT:\n{smoke_proc.stdout}\nSTDERR:\n{smoke_proc.stderr}"
             )
+            assert "7/9 Negative script escape check" in smoke_proc.stdout
+            assert "8/9 Negative zero-mock chat check" in smoke_proc.stdout
             assert "SMOKE_TRIAL_PASS" in smoke_proc.stdout
         finally:
             server.should_exit = True

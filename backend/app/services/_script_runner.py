@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import builtins as _real_builtins
 import json
+import os as _runner_os
 import sys
 from pathlib import Path
 from typing import Any, Dict
 
 import numpy as np
 import pandas as pd
+
+_RUNNER_PID = _runner_os.getpid()
 
 ALLOWED_IMPORT_ROOTS = frozenset(
     {
@@ -242,6 +245,7 @@ def main() -> int:
             result_path,
             {
                 "success": True,
+                "runner_pid": _RUNNER_PID,
                 "input_rows": input_rows,
                 "output_rows": len(output_df),
                 "format": output_format,

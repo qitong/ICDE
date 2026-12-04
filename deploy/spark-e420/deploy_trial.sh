@@ -7,15 +7,57 @@ COMPOSE_FILE="$SCRIPT_DIR/docker-compose.trial.yml"
 ENV_FILE="${ENV_FILE:-$SCRIPT_DIR/.env.trial}"
 CONTAINER_NAME="icde-trial-8613"
 
+# Preserve explicit caller environment overrides over .env.trial
+CLI_BIND_SET="${ICDE_BIND_IP+yes}"
+CLI_BIND_VAL="${ICDE_BIND_IP-}"
+CLI_ALLOW_PUBLIC_SET="${ICDE_ALLOW_PUBLIC_BIND+yes}"
+CLI_ALLOW_PUBLIC_VAL="${ICDE_ALLOW_PUBLIC_BIND-}"
+CLI_PORT_SET="${ICDE_PORT+yes}"
+CLI_PORT_VAL="${ICDE_PORT-}"
+
+if [[ -f "$ENV_FILE" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+  set +a
+fi
+
+if [[ "$CLI_BIND_SET" == "yes" ]]; then
+  ICDE_BIND_IP="$CLI_BIND_VAL"
+elif [[ -z "${ICDE_BIND_IP+yes}" ]]; then
+  ICDE_BIND_IP="100.121.92.1"
+fi
+
+if [[ "$CLI_ALLOW_PUBLIC_SET" == "yes" ]]; then
+  ICDE_ALLOW_PUBLIC_BIND="$CLI_ALLOW_PUBLIC_VAL"
+else
+  ICDE_ALLOW_PUBLIC_BIND="${ICDE_ALLOW_PUBLIC_BIND:-0}"
+fi
+
+if [[ "$CLI_PORT_SET" == "yes" ]]; then
+  ICDE_PORT="$CLI_PORT_VAL"
+else
+  ICDE_PORT="${ICDE_PORT:-8613}"
+fi
+
+# Mandatory Tailscale-only bind guard: NEVER default or silently bind to 0.0.0.0 (public 60.205.249.103)
+if [[ "$ICDE_ALLOW_PUBLIC_BIND" != "1" ]]; then
+  if [[ -z "$ICDE_BIND_IP" || "$ICDE_BIND_IP" == "0.0.0.0" || "$ICDE_BIND_IP" == "::" || "$ICDE_BIND_IP" == "[::]" || "$ICDE_BIND_IP" == "*" ]]; then
+    echo "[SECURITY ERROR] Refusing wildcard/public host bind ICDE_BIND_IP='${ICDE_BIND_IP}'." >&2
+    echo "[SECURITY ERROR] Binding 0.0.0.0 exposes port ${ICDE_PORT} directly on public IP 60.205.249.103." >&2
+    echo "[SECURITY ERROR] Default Tailscale-only bind is 100.121.92.1:${ICDE_PORT}. Public exposure is disabled by default and requires explicit owner approval (ICDE_ALLOW_PUBLIC_BIND=1)." >&2
+    exit 1
+  fi
+fi
+
+export ICDE_BIND_IP
+export ICDE_PORT
+export ICDE_ALLOW_PUBLIC_BIND
+
 if [[ ! -f "$ENV_FILE" ]]; then
   echo "[ERROR] Missing ${ENV_FILE}. Copy ${SCRIPT_DIR}/.env.trial.example to ${ENV_FILE} and configure strong credentials." >&2
   exit 1
 fi
-
-set -a
-# shellcheck disable=SC1090
-source "$ENV_FILE"
-set +a
 
 if [[ -z "${ICDE_AUTH_PASSWORD:-}" && -z "${ICDE_AUTH_TOKEN:-}" ]]; then
   echo "[ERROR] Refusing deployment: set ICDE_AUTH_PASSWORD and/or ICDE_AUTH_TOKEN in ${ENV_FILE}." >&2
@@ -27,7 +69,12 @@ if [[ "${ICDE_AUTH_PASSWORD:-}" == "CHANGE_ME_STRONG_RANDOM_PASSWORD" || "${ICDE
   exit 1
 fi
 
-TRIAL_PORT="${ICDE_PORT:-8613}"
+TRIAL_PORT="$ICDE_PORT"
+PROBE_HOST="$ICDE_BIND_IP"
+if [[ "$PROBE_HOST" == "0.0.0.0" || "$PROBE_HOST" == "::" || "$PROBE_HOST" == "[::]" || "$PROBE_HOST" == "*" ]]; then
+  PROBE_HOST="127.0.0.1"
+fi
+
 GIT_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD)"
 GIT_SHORT_SHA="$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD)"
 export ICDE_IMAGE_TAG="${ICDE_IMAGE_TAG:-$GIT_SHORT_SHA}"
@@ -35,11 +82,11 @@ export ICDE_IMAGE_TAG="${ICDE_IMAGE_TAG:-$GIT_SHORT_SHA}"
 is_port_listening() {
   local port="$1"
   if command -v ss >/dev/null 2>&1; then
-    ss -ltn "( sport = :${port} )" 2>/dev/null | grep -q ":${port}"
+    ss -tlnH "( sport = :${port} )" 2>/dev/null | grep -q ":${port}"
   elif command -v lsof >/dev/null 2>&1; then
     lsof -nP -iTCP:"${port}" -sTCP:LISTEN >/dev/null 2>&1
   else
-    python3 -c "import socket, sys; s = socket.socket(); rc = s.connect_ex(('127.0.0.1', int(sys.argv[1]))); s.close(); sys.exit(0 if rc == 0 else 1)" "$port"
+    python3 -c "import socket, sys; s = socket.socket(); rc = s.connect_ex((sys.argv[1], int(sys.argv[2]))); s.close(); sys.exit(0 if rc == 0 else 1)" "$PROBE_HOST" "$port"
   fi
 }
 
@@ -64,16 +111,35 @@ fi
 PRE_8600="$(port_snapshot 8600)"
 PRE_8601="$(port_snapshot 8601)"
 
-echo "[deploy] Deploying ${CONTAINER_NAME} @ git SHA ${GIT_SHA} (image icde-trial:${ICDE_IMAGE_TAG})"
+echo "[deploy] Deploying ${CONTAINER_NAME} @ git SHA ${GIT_SHA} on ${ICDE_BIND_IP}:${TRIAL_PORT} (image icde-trial:${ICDE_IMAGE_TAG})"
 echo "[deploy] Pre-deploy adjacent status: 8600=${PRE_8600}, 8601=${PRE_8601}"
 
 docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" build
 docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" up -d
 
-echo "[deploy] Waiting for http://127.0.0.1:${TRIAL_PORT}/healthz..."
+# Verify host socket bind strictly matches ICDE_BIND_IP and never wildcard 0.0.0.0/[::]
+if command -v ss >/dev/null 2>&1; then
+  ss_listeners="$(ss -tlnH "( sport = :${TRIAL_PORT} )" || true)"
+  if [[ "$ICDE_ALLOW_PUBLIC_BIND" != "1" ]]; then
+    if echo "$ss_listeners" | grep -Eq "(^|[[:space:]])(0\.0\.0\.0|\*|\[::\]):${TRIAL_PORT}([[:space:]]|$)"; then
+      echo "[SECURITY ERROR] Wildcard listener detected on :${TRIAL_PORT}!" >&2
+      echo "$ss_listeners" >&2
+      docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" down --remove-orphans || true
+      exit 1
+    fi
+    if ! echo "$ss_listeners" | grep -Fq "${ICDE_BIND_IP}:${TRIAL_PORT}"; then
+      echo "[SECURITY ERROR] Expected strict listener ${ICDE_BIND_IP}:${TRIAL_PORT}, got:" >&2
+      echo "$ss_listeners" >&2
+      exit 1
+    fi
+    echo "[deploy] Verified strict Tailscale/non-wildcard host bind: ${ICDE_BIND_IP}:${TRIAL_PORT}"
+  fi
+fi
+
+echo "[deploy] Waiting for http://${PROBE_HOST}:${TRIAL_PORT}/healthz..."
 ready=0
 for _ in $(seq 1 30); do
-  code="$(curl -sS -m 2 -o /dev/null -w "%{http_code}" "http://127.0.0.1:${TRIAL_PORT}/healthz" 2>/dev/null || echo "000")"
+  code="$(curl -sS -m 2 -o /dev/null -w "%{http_code}" "http://${PROBE_HOST}:${TRIAL_PORT}/healthz" 2>/dev/null || echo "000")"
   if [[ "$code" == "200" ]]; then
     ready=1
     break
@@ -87,7 +153,7 @@ if [[ "$ready" != "1" ]]; then
   exit 1
 fi
 
-ENV_FILE="$ENV_FILE" BASE_URL="http://127.0.0.1:${TRIAL_PORT}" "$SCRIPT_DIR/smoke_trial.sh"
+ENV_FILE="$ENV_FILE" ICDE_BIND_IP="$ICDE_BIND_IP" ICDE_PORT="$TRIAL_PORT" BASE_URL="http://${PROBE_HOST}:${TRIAL_PORT}" "$SCRIPT_DIR/smoke_trial.sh"
 
 POST_8600="$(port_snapshot 8600)"
 POST_8601="$(port_snapshot 8601)"
@@ -110,7 +176,8 @@ timestamp_utc: ${TIMESTAMP_UTC}
 git_sha: ${GIT_SHA}
 image: icde-trial:${ICDE_IMAGE_TAG}
 container: ${CONTAINER_NAME} (${DEPLOYED_CID})
-trial_url: http://127.0.0.1:${TRIAL_PORT}
+host_bind: ${ICDE_BIND_IP}:${TRIAL_PORT}
+trial_url: http://${PROBE_HOST}:${TRIAL_PORT}
 port_8600_before_after: ${PRE_8600} -> ${POST_8600}
 port_8601_before_after: ${PRE_8601} -> ${POST_8601}
 smoke_status: PASS

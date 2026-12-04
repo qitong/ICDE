@@ -6,7 +6,7 @@ services:
     image: icde-trial:${ICDE_IMAGE_TAG:-latest}
     container_name: icde-trial-8613
     ports:
-      - "${ICDE_BIND_IP:-0.0.0.0}:${ICDE_PORT:-8613}:8613"
+      - "${ICDE_BIND_IP:-100.121.92.1}:${ICDE_PORT:-8613}:8613"
     environment:
       ICDE_PORT: "8613"
       ICDE_TRIAL_MODE: "1"
@@ -14,7 +14,7 @@ services:
       ICDE_AUTH_USER: "${ICDE_AUTH_USER:-icde-trial}"
       ICDE_AUTH_PASSWORD: "${ICDE_AUTH_PASSWORD:-}"
       ICDE_AUTH_TOKEN: "${ICDE_AUTH_TOKEN:-}"
-      ICDE_CORS_ORIGINS: "${ICDE_CORS_ORIGINS:-http://localhost:8613,http://127.0.0.1:8613}"
+      ICDE_CORS_ORIGINS: "${ICDE_CORS_ORIGINS:-http://100.121.92.1:8613,http://localhost:8613,http://127.0.0.1:8613}"
       ICDE_STATIC_DIR: "/app/frontend/dist"
       ICDE_UPLOAD_DIR: "/data/uploads"
       DATABASE_URL: "sqlite:////data/db/icde.db"

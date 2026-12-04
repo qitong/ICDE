@@ -86,6 +86,7 @@ class ExecutionResult:
     error: Optional[str] = None
     stats: Optional[dict] = None
     dataset: Optional[Dataset] = None
+    runner_pid: Optional[int] = None
 
 
 class ScriptExecutor:
@@ -349,6 +350,7 @@ class ScriptExecutor:
                     "output_rows": output_rows,
                     "rows_excluded": input_rows - output_rows,
                 },
+                runner_pid=int(payload["runner_pid"]) if payload.get("runner_pid") else proc.pid,
             )
 
     def execute_and_save(
