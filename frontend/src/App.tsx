@@ -2,11 +2,21 @@ import { useCallback } from 'react';
 import { Sidebar, MainWorkspace, ChatPanel } from './components/layout';
 import { UploadModal } from './components/upload';
 import { ProjectSelector } from './components/header';
-import { Bell, HelpCircle, User } from 'lucide-react';
+import { Bell, HelpCircle, ShieldAlert, User } from 'lucide-react';
 import { useApp } from './contexts/AppContext';
 
 function Header() {
   const { state } = useApp();
+
+  const activeProject = state.projects.find((p) => p.id === state.currentProjectId);
+  const isSyntheticTrial = Boolean(
+    activeProject?.name?.startsWith('SYN-') ||
+      state.datasets.some(
+        (d) =>
+          (!state.currentProjectId || d.project_id === state.currentProjectId) &&
+          d.name.startsWith('SYN_')
+      )
+  );
 
   return (
     <header className="h-[52px] border-b border-border bg-background flex items-center justify-between px-4">
@@ -27,6 +37,17 @@ function Header() {
 
         {/* Project selector */}
         <ProjectSelector />
+
+        {/* Synthetic Trial Data Notice Badge */}
+        {isSyntheticTrial && (
+          <div
+            className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-50 border border-amber-300 text-amber-900 text-xs font-medium"
+            title="All subjects, labs, and adverse events in this project are 100% deterministically generated synthetic records (SYN-*)."
+          >
+            <ShieldAlert size={13} className="text-amber-600 shrink-0" />
+            <span>100% Synthetic Trial Data (SYN-*) — No Real Patient Data</span>
+          </div>
+        )}
       </div>
 
       {/* Right: Actions */}
@@ -38,6 +59,8 @@ function Header() {
               ? 'bg-warning animate-pulse'
               : state.analysisStatus === 'complete'
               ? 'bg-success'
+              : state.analysisStatus === 'error'
+              ? 'bg-red-500'
               : 'bg-border'
           }`} />
           <span className="text-xs text-muted capitalize">
