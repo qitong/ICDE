@@ -453,7 +453,7 @@ def transform(df: pd.DataFrame) -> pd.DataFrame:
         from app.services._script_runner import _execute_isolated_transform
 
         # Verify isolated execution helper holds zero FD/OS/pickle local or closure variables
-        forbidden_frame_vars = {"out_fd", "emit_result", "os_write", "os_close", "pickle_dumps"}
+        forbidden_frame_vars = {"out_fd", "emit_result", "os_write", "os_close"}
         assert forbidden_frame_vars.isdisjoint(set(_execute_isolated_transform.__code__.co_varnames))
         assert _execute_isolated_transform.__closure__ is None
 
@@ -562,6 +562,141 @@ def transform(df: pd.DataFrame) -> pd.DataFrame:
         )
         assert pa_payload["success"] is True
         assert pa_payload["pyarrow_loaded"] is False
+
+    def test_round3_zero_pickle_ipc_and_reduce_cell_gadget_blocked_at_ast_and_runtime(
+        self, tmp_path: Path, sample_csv_file: Path
+    ):
+        """
+        Regression suite for Round 3 Cursor review finding (child->parent IPC trust boundary):
+        1) Zero `pickle` imports or `read_pickle`/`to_pickle`/`pickle.loads`/`pickle.dumps` calls
+           exist anywhere in `script_executor.py` or `_script_runner.py`.
+        2) `def __reduce__`, `def _helper`, and `class _Evil` are rejected at AST parse time.
+        3) Even if AST check is completely bypassed in `_script_runner.py`, returning a custom
+           `CellObj` (with or without `__reduce__`) or non-tabular container in a DataFrame cell
+           is rejected in the child by `_sanitize_tabular_cell` before serialization, and zero
+           files/effects occur in the parent process!
+        """
+        for rel_file in ("script_executor.py", "_script_runner.py"):
+            fpath = REPO_ROOT / "backend" / "app" / "services" / rel_file
+            tree = ast.parse(fpath.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        assert "pickle" not in alias.name, f"Forbidden pickle import in {rel_file}"
+                elif isinstance(node, ast.ImportFrom):
+                    assert "pickle" not in (node.module or ""), f"Forbidden pickle import in {rel_file}"
+                elif isinstance(node, ast.Attribute):
+                    assert node.attr not in {
+                        "read_pickle",
+                        "to_pickle",
+                    }, f"Forbidden {node.attr} attribute call in {rel_file}"
+                elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                    if isinstance(node.func.value, ast.Name) and node.func.value.id in {
+                        "pickle",
+                        "_pickle",
+                        "_runner_pickle",
+                    }:
+                        pytest.fail(f"Forbidden pickle call in {rel_file}")
+
+        pwned_marker = tmp_path / "parent_unpickle_pwned.txt"
+        reduce_poc = f"""
+import pandas as pd
+
+class CellObj:
+    def __reduce__(self):
+        return (print, ("PWNED",))
+
+def transform(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    out["EXPLOIT"] = [CellObj() for _ in range(len(out))]
+    return out
+"""
+        # 1. Blocked at AST by `ScriptExecutor` (`def __reduce__` starts with `_`)
+        ast_res = ScriptExecutor().execute(reduce_poc, sample_csv_file)
+        assert ast_res.success is False
+        assert ast_res.error == "SecurityPolicyError: Definition of private/dunder '__reduce__' is not allowed"
+        assert not pwned_marker.exists()
+
+        # Also block leading-underscore top-level function and class definitions
+        for underscore_def in (
+            "def _secret_helper(x):\n    return x\ndef transform(df):\n    return df\n",
+            "class _Hidden:\n    pass\ndef transform(df):\n    return df\n",
+        ):
+            ud_res = ScriptExecutor().execute(underscore_def, sample_csv_file)
+            assert ud_res.success is False
+            assert "SecurityPolicyError: Definition of private/dunder" in (ud_res.error or "")
+
+        # 2. Spawn `_script_runner.py` directly (simulating complete AST bypass) with `CellObj.__reduce__`
+        #    trying to create `pwned_marker` if unpickled in parent!
+        runner_path = REPO_ROOT / "backend" / "app" / "services" / "_script_runner.py"
+        sanitized_env = ScriptExecutor.build_sanitized_env(tmp_path)
+
+        bypass_reduce_code = f"""
+import pathlib
+
+class CellObj:
+    def __reduce__(self):
+        return (pathlib.Path({str(pwned_marker)!r}).write_text, ("PWNED",))
+
+def transform(df):
+    out = df.copy()
+    out["EXPLOIT"] = [CellObj() for _ in range(len(out))]
+    return out
+"""
+        # Note: `import pathlib` would be blocked by `_safe_import`, so build `__reduce__` using allowed `eval`-free
+        # builtin `type` or `str` AND also test via `np._core.numeric.sys.modules['posix'].system`!
+        bypass_posix_reduce_code = f"""
+class CellObj:
+    def __reduce__(self):
+        posix = np._core.numeric.sys.modules['posix']
+        return (posix.system, ("touch {pwned_marker}",))
+
+def transform(df):
+    out = df.copy()
+    out["EXPLOIT"] = [CellObj() for _ in range(len(out))]
+    return out
+"""
+        for tag, code_snippet in [
+            ("ast_bypass_posix_reduce", bypass_posix_reduce_code),
+            ("ast_bypass_import_pathlib", bypass_reduce_code),
+            (
+                "ast_bypass_plain_obj",
+                "class PlainCell:\n    pass\ndef transform(df):\n    out = df.copy()\n    out['OBJ'] = [PlainCell() for _ in range(len(out))]\n    return out\n",
+            ),
+            (
+                "ast_bypass_pickle_blocked",
+                "def transform(df):\n    mods = np._core.numeric.sys.modules\n    if 'pickle' in mods or '_pickle' in mods:\n        raise RuntimeError('pickle still loaded')\n    return df\n",
+            ),
+        ]:
+            code_file = tmp_path / f"r3_{tag}.py"
+            res_file = tmp_path / f"r3_{tag}.json"
+            code_file.write_text(code_snippet, encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    str(runner_path),
+                    str(code_file),
+                    str(sample_csv_file),
+                    str(res_file),
+                    "10",
+                ],
+                cwd=str(tmp_path),
+                env=sanitized_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            assert proc.returncode == 0
+            payload = json.loads(res_file.read_text(encoding="utf-8"))
+            if tag == "ast_bypass_pickle_blocked":
+                assert payload["success"] is True
+                assert payload["format"] == "json_tabular"
+            else:
+                assert payload["success"] is False
+                assert "SecurityPolicyError" in payload["error"]
+            assert not pwned_marker.exists()
 
     def test_ctypeslib_cdll_exploit_poc_blocked_and_readonly_raw_file_untouched(
         self, tmp_path: Path, sample_csv_content: str

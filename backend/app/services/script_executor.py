@@ -1,15 +1,15 @@
 """
 Script execution service for running data transformation scripts in an isolated child process.
+
+Uses Zero-Pickle Pure-JSON Tabular IPC between child `_script_runner.py` and parent so
+arbitrary Python object deserialization (`__reduce__`) across the trust boundary is impossible.
 """
 
 from __future__ import annotations
 
 import ast
-import base64
-import io
 import json
 import os
-import pickle
 import re
 import shutil
 import signal
@@ -20,7 +20,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 from sqlalchemy.orm import Session
@@ -148,6 +148,33 @@ _RUNNER_SCRIPT_PATH = Path(__file__).resolve().parent / "_script_runner.py"
 _BACKEND_ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 
 
+def _reconstruct_tabular_dataframe(tabular: Dict[str, Any]) -> pd.DataFrame:
+    """Reconstruct a DataFrame purely from validated JSON arrays and primitive dtype hints."""
+    columns = tabular.get("columns")
+    dtypes = tabular.get("dtypes")
+    rows = tabular.get("rows")
+
+    if not isinstance(columns, list) or not isinstance(rows, list):
+        raise ValueError("Malformed JSON tabular payload from script runner")
+
+    col_names = [str(c) for c in columns]
+    df = pd.DataFrame(rows, columns=col_names)
+
+    if isinstance(dtypes, list) and len(dtypes) == len(col_names):
+        for col_name, dtype_hint in zip(col_names, dtypes):
+            if dtype_hint == "datetime":
+                df[col_name] = pd.to_datetime(df[col_name])
+            elif len(rows) == 0:
+                if dtype_hint == "int":
+                    df[col_name] = df[col_name].astype("int64")
+                elif dtype_hint == "float":
+                    df[col_name] = df[col_name].astype("float64")
+                elif dtype_hint == "bool":
+                    df[col_name] = df[col_name].astype("bool")
+
+    return df
+
+
 @dataclass
 class ExecutionResult:
     """Result of script execution."""
@@ -203,7 +230,8 @@ class ScriptExecutor:
     def validate_safety(self, code: str) -> Tuple[bool, Optional[str]]:
         """
         Static AST security gate enforcing exact module allowlist, builtin blocklist,
-        leading-underscore private/dunder blocklist (`_*`), and forbidden escape/file-I/O attribute blocklist.
+        leading-underscore private/dunder blocklist (`_*`) on attributes, imports, functions,
+        and classes, and forbidden escape/file-I/O attribute blocklist.
 
         Returns:
             Tuple of `(is_safe, error_message)`. `error_message` is prefixed with `SecurityPolicyError:`.
@@ -250,6 +278,13 @@ class ScriptExecutor:
                             False,
                             f"SecurityPolicyError: Import of restricted symbol '{alias.name}' from '{mod_name}' is not allowed",
                         )
+
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if node.name.startswith("_"):
+                    return (
+                        False,
+                        f"SecurityPolicyError: Definition of private/dunder '{node.name}' is not allowed",
+                    )
 
             elif isinstance(node, ast.Attribute):
                 if node.attr.startswith("_"):
@@ -398,26 +433,19 @@ class ScriptExecutor:
                     error=payload.get("error") or "RuntimeError: Unknown script failure",
                 )
 
-            data_b64 = payload.get("data_b64")
-            if not isinstance(data_b64, str):
+            tabular_payload = payload.get("tabular")
+            if not isinstance(tabular_payload, dict):
                 return ExecutionResult(
                     success=False,
-                    error="RuntimeError: Script runner produced no serialized output payload",
+                    error="RuntimeError: Script runner produced no JSON tabular output payload",
                 )
 
-            raw_bytes = base64.b64decode(data_b64)
-            output_fmt = payload.get("format", "pickle")
-            if output_fmt == "pickle":
-                output_df = pd.read_pickle(io.BytesIO(raw_bytes))
-            elif output_fmt == "parquet":
-                output_df = pd.read_parquet(io.BytesIO(raw_bytes))
-            else:
-                output_df = pd.read_csv(io.BytesIO(raw_bytes))
-
-            if not isinstance(output_df, pd.DataFrame):
+            try:
+                output_df = _reconstruct_tabular_dataframe(tabular_payload)
+            except Exception as exc:
                 return ExecutionResult(
                     success=False,
-                    error=f"transform() must return a DataFrame, got {type(output_df).__name__}",
+                    error=f"RuntimeError: Failed to reconstruct tabular output ({exc})",
                 )
 
             input_rows = int(payload.get("input_rows", len(input_df)))

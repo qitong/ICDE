@@ -1,18 +1,22 @@
 """
-Standalone isolated child runner for `ScriptExecutor`.
+Standalone isolated child runner for `ScriptExecutor` using Zero-Pickle Pure-JSON Tabular IPC.
 
-4-Layer Defense-in-Depth Sandbox:
-1. Blocks `pyarrow` completely via `sys.meta_path` prior to importing `pandas`, ensuring zero C++
-   `pyarrow.OSFile` gadgets exist in the child process address space (`"pyarrow" not in sys.modules`).
-2. Pre-loads `input_df`, warms up `pandas`/`numpy`/`pickle` lazy submodules, and pre-opens only the
-   single output file descriptor (`out_fd`) inside `main()`.
+5-Layer Defense-in-Depth Sandbox:
+1. Blocks `pyarrow` prior to importing `pandas` and blocks `pickle`/`_pickle` immediately after
+   `numpy`/`pandas` warmup via `sys.meta_path`, ensuring zero native file/deserialization gadgets
+   remain in `sys.modules`.
+2. Pre-loads `input_df`, warms up `pandas`/`numpy` lazy submodules, and pre-opens only the single
+   output file descriptor (`out_fd`) inside `main()`.
 3. Locks kernel file-descriptor creation permanently via `resource.setrlimit(resource.RLIMIT_NOFILE, (0, 0))`
    so EVERY subsequent `open`, `openat`, `creat`, `socket`, `pipe`, or `dup` syscall — even from native
-   C/C++ code — fails unconditionally in the OS kernel with `EMFILE` (`Errno 24`).
+   C/C++ code — fails unconditionally in the OS kernel.
 4. Arms a permanent PEP 578 CPython runtime audit hook (`sys.addaudithook`) blocking `open`,
    `sys._getframe` / frame introspection, `ctypes.*`, `subprocess.*`, `socket.*`, `os.*`, `mmap.*`,
    and `fcntl.*`, and executes user `transform(df)` inside a standalone `_execute_isolated_transform`
    frame with zero access to `out_fd` or OS write closures.
+5. Serializes `output_df` strictly as pure JSON tabular primitives (`allow_nan=False`), rejecting any
+   custom or non-scalar Python object in any DataFrame cell so the parent process reconstructs the
+   DataFrame via `json.loads` with zero object deserialization (`__reduce__` impossible by construction).
 """
 
 from __future__ import annotations
@@ -30,29 +34,39 @@ class _BlockPyArrowFinder(importlib.abc.MetaPathFinder):
         return None
 
 
+class _BlockForbiddenModulesFinder(importlib.abc.MetaPathFinder):
+    """Block `pyarrow`, `pickle`, and `_pickle` once `numpy`/`pandas` warmup completes."""
+
+    def find_spec(self, fullname: str, path=None, target=None):  # noqa: ANN001, ARG002
+        if (
+            fullname in {"pyarrow", "pickle", "_pickle"}
+            or fullname.startswith("pyarrow.")
+            or fullname.startswith("pickle.")
+        ):
+            raise ModuleNotFoundError(f"{fullname} is disabled inside isolated script runner")
+        return None
+
+
 if __name__ == "__main__":
     sys.meta_path.insert(0, _BlockPyArrowFinder())
     sys.modules.pop("pyarrow", None)
 
-import base64  # noqa: E402
 import builtins as _real_builtins  # noqa: E402
 import collections  # noqa: E402
 import collections.abc  # noqa: E402
 import datetime  # noqa: E402
 import decimal  # noqa: E402
 import functools  # noqa: E402
-import io  # noqa: E402
 import itertools  # noqa: E402
 import json  # noqa: E402
 import math  # noqa: E402
 import os as _runner_os  # noqa: E402
-import pickle as _runner_pickle  # noqa: E402
 import re  # noqa: E402
 import statistics  # noqa: E402
 import typing  # noqa: E402
 import warnings  # noqa: E402
 from pathlib import Path  # noqa: E402
-from typing import Any, Callable, Dict  # noqa: E402
+from typing import Any, Dict, List  # noqa: E402
 
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
@@ -304,7 +318,7 @@ SAFE_BUILTIN_NAMES = (
 
 
 class SecurityPolicyError(Exception):
-    """Raised when script code attempts a forbidden import, attribute, frame, or runtime syscall."""
+    """Raised when script code attempts a forbidden import, attribute, frame, cell type, or syscall."""
 
 
 class TransformContractError(Exception):
@@ -381,11 +395,10 @@ def _build_restricted_builtins() -> Dict[str, Any]:
     return safe_dict
 
 
-def _warmup_runtime_submodules(pickle_dumps: Callable[..., bytes], highest_proto: int) -> None:
+def _warmup_runtime_submodules() -> None:
     """
     Pre-load lazy `pandas`/`numpy` DataFrame operations (`groupby`, `merge`, `sort_values`,
-    string/datetime accessors) and `pickle.dumps` BEFORE locking `RLIMIT_NOFILE=(0, 0)` and
-    arming `sys.addaudithook`, so valid transformations never need to open `.py`/`.so` files.
+    string/datetime accessors) BEFORE locking `RLIMIT_NOFILE=(0, 0)` and arming `sys.addaudithook`.
     """
     warnings.filterwarnings("ignore")
     sample = pd.DataFrame(
@@ -405,7 +418,93 @@ def _warmup_runtime_submodules(pickle_dumps: Callable[..., bytes], highest_proto
     _ = sample["_s"].str.upper()
     _ = pd.to_datetime(sample["_d"])
     _ = np.round(sample["_f"].to_numpy(), 1)
-    _ = pickle_dumps(sample, protocol=highest_proto)
+
+
+def _sanitize_tabular_cell(val: Any) -> Any:
+    """
+    Convert a single DataFrame cell into a strict JSON primitive (`None`, `bool`, `int`, `float`, `str`).
+    Fails closed with `SecurityPolicyError` on any custom class instance or non-tabular object.
+    """
+    if val is None or val is pd.NA or val is pd.NaT:
+        return None
+
+    val_type = type(val)
+    if getattr(val_type, "__module__", "") == "__icde_script__":
+        raise SecurityPolicyError(
+            f"Unsupported non-tabular custom object '{val_type.__name__}' in DataFrame cell"
+        )
+
+    if val_type is bool or isinstance(val, np.bool_):
+        return bool(val)
+
+    if val_type is int or isinstance(val, np.integer):
+        return int(val)
+
+    if val_type is float or isinstance(val, np.floating):
+        num = float(val)
+        return num if math.isfinite(num) else None
+
+    if val_type is decimal.Decimal:
+        num = float(val)
+        return num if math.isfinite(num) else None
+
+    if val_type is str or isinstance(val, np.str_):
+        return str(val)
+
+    if isinstance(val, (pd.Timestamp, datetime.datetime, datetime.date, np.datetime64)):
+        if pd.isna(val):
+            return None
+        if isinstance(val, datetime.date) and not isinstance(val, datetime.datetime):
+            return val.isoformat()
+        return pd.Timestamp(val).isoformat()
+
+    if isinstance(val, (pd.Timedelta, datetime.timedelta, np.timedelta64)):
+        if pd.isna(val):
+            return None
+        return str(val)
+
+    raise SecurityPolicyError(
+        f"Unsupported non-tabular object of type '{val_type.__name__}' in DataFrame cell"
+    )
+
+
+def _serialize_tabular_dataframe(df: pd.DataFrame) -> Dict[str, Any]:
+    """Serialize a DataFrame into pure JSON primitives (columns, dtype hints, and row arrays)."""
+    columns: List[str] = []
+    for col in df.columns:
+        col_type = type(col)
+        if getattr(col_type, "__module__", "") == "__icde_script__" or not isinstance(
+            col, (str, int, float, bool, np.generic)
+        ):
+            raise SecurityPolicyError(
+                f"Unsupported non-primitive column identifier of type '{col_type.__name__}'"
+            )
+        columns.append(str(col))
+
+    dtypes_meta: List[str] = []
+    n_cols = len(columns)
+    for col_idx in range(n_cols):
+        series_dtype = df.iloc[:, col_idx].dtype
+        if pd.api.types.is_bool_dtype(series_dtype):
+            dtypes_meta.append("bool")
+        elif pd.api.types.is_integer_dtype(series_dtype):
+            dtypes_meta.append("int")
+        elif pd.api.types.is_float_dtype(series_dtype):
+            dtypes_meta.append("float")
+        elif pd.api.types.is_datetime64_any_dtype(series_dtype):
+            dtypes_meta.append("datetime")
+        else:
+            dtypes_meta.append("string")
+
+    rows: List[List[Any]] = []
+    for raw_row in df.itertuples(index=False, name=None):
+        rows.append([_sanitize_tabular_cell(cell) for cell in raw_row])
+
+    return {
+        "columns": columns,
+        "dtypes": dtypes_meta,
+        "rows": rows,
+    }
 
 
 def _execute_isolated_transform(
@@ -415,7 +514,7 @@ def _execute_isolated_transform(
 ) -> pd.DataFrame:
     """
     Execute user code and `transform(df)` in a dedicated stack frame that holds ZERO
-    references to `out_fd`, `os.write`, `os.close`, or `pickle.dumps`.
+    references to `out_fd`, `os.write`, or `os.close`.
     """
     exec(compiled_code, namespace)  # noqa: S102
     transform_fn = namespace.get("transform")
@@ -431,7 +530,7 @@ def _execute_isolated_transform(
 
 
 def main() -> int:
-    global _runner_os, _runner_pickle
+    global _runner_os
     if len(sys.argv) < 5:
         return 2
 
@@ -443,7 +542,7 @@ def main() -> int:
     runner_pid = _runner_os.getpid()
     resource_mod = _apply_initial_rlimits(cpu_seconds)
 
-    # Capture OS descriptor & pickle primitives exclusively in main() local scope before scrubbing globals
+    # Capture OS descriptor exclusively in main() local scope before scrubbing globals
     out_fd = _runner_os.open(
         str(result_path),
         _runner_os.O_WRONLY | _runner_os.O_CREAT | _runner_os.O_TRUNC,
@@ -451,10 +550,7 @@ def main() -> int:
     )
     os_write = _runner_os.write
     os_close = _runner_os.close
-    pickle_dumps = _runner_pickle.dumps
-    pickle_proto = _runner_pickle.HIGHEST_PROTOCOL
     json_dumps = json.dumps
-    b64_encode = base64.b64encode
     fd_closed = False
 
     def emit_result(payload: Dict[str, Any]) -> None:
@@ -463,7 +559,7 @@ def main() -> int:
             return
         fd_closed = True
         try:
-            encoded = json_dumps(payload, ensure_ascii=False).encode("utf-8")
+            encoded = json_dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
             view = memoryview(encoded)
             total = 0
             while total < len(encoded):
@@ -476,9 +572,7 @@ def main() -> int:
 
     try:
         suffix = input_path.suffix.lower()
-        if suffix == ".pkl":
-            input_df = pd.read_pickle(input_path)
-        elif suffix in {".xlsx", ".xls"}:
+        if suffix in {".xlsx", ".xls"}:
             input_df = pd.read_excel(input_path)
         else:
             input_df = pd.read_csv(input_path)
@@ -486,7 +580,7 @@ def main() -> int:
 
         code = code_path.read_text(encoding="utf-8")
         compiled = compile(code, "<icde_transform_script>", "exec")
-        _warmup_runtime_submodules(pickle_dumps, pickle_proto)
+        _warmup_runtime_submodules()
     except SyntaxError as exc:
         emit_result({"success": False, "error": f"SyntaxError: {exc}"})
         return 0
@@ -494,9 +588,12 @@ def main() -> int:
         emit_result({"success": False, "error": f"{type(exc).__name__}: {exc}"})
         return 0
 
-    # Scrub module-level os/pickle references
+    # Evict and block `pickle`, `_pickle`, and `pyarrow` completely before executing user code
+    sys.meta_path.insert(0, _BlockForbiddenModulesFinder())
+    sys.modules.pop("pickle", None)
+    sys.modules.pop("_pickle", None)
+    sys.modules.pop("pyarrow", None)
     _runner_os = None  # type: ignore[assignment]
-    _runner_pickle = None  # type: ignore[assignment]
 
     # 1. Kernel-level FD creation lock: zero new file descriptors can ever be opened in this process
     if resource_mod is not None:
@@ -518,8 +615,7 @@ def main() -> int:
         }
 
         output_df = _execute_isolated_transform(compiled, namespace, input_df)
-        raw_pickle_bytes = pickle_dumps(output_df, protocol=pickle_proto)
-        data_b64 = b64_encode(raw_pickle_bytes).decode("ascii")
+        tabular_payload = _serialize_tabular_dataframe(output_df)
 
         emit_result(
             {
@@ -528,8 +624,8 @@ def main() -> int:
                 "pyarrow_loaded": "pyarrow" in sys.modules,
                 "input_rows": input_rows,
                 "output_rows": len(output_df),
-                "format": "pickle",
-                "data_b64": data_b64,
+                "format": "json_tabular",
+                "tabular": tabular_payload,
             }
         )
         return 0
@@ -547,8 +643,6 @@ def main() -> int:
         emit_result({"success": False, "error": f"KeyError: Column {exc} not found in dataset"})
         return 0
     except OSError as exc:
-        # Kernel RLIMIT_NOFILE=(0,0) blocks FD allocation with EMFILE (24) on Linux/macOS
-        # (and EINVAL (22) for dup() on BSD/XNU when maxfiles == 0).
         if getattr(exc, "errno", None) in {24, 22}:
             emit_result(
                 {
