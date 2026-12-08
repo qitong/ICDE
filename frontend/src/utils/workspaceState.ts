@@ -1,0 +1,316 @@
+import type { AppAction, AppState, ChatMessage, Message } from '../types';
+import { buildProjectWorkspaceResetState } from './treeFilter';
+
+export const DEFAULT_SIDEBAR_WIDTH = 256;
+export const MIN_SIDEBAR_WIDTH = 200;
+export const MAX_SIDEBAR_WIDTH = 600;
+
+export function createInitialMessages(): Message[] {
+  return [
+    {
+      id: 'welcome-1',
+      role: 'system',
+      content:
+        'Welcome to ICDE. I can help you analyze clinical trial data, generate TLFs (Tables, Listings, Figures), and answer questions about your active project datasets. How can I assist you today?',
+      timestamp: new Date(),
+      status: 'complete',
+    },
+  ];
+}
+
+export function createInitialAppState(options?: {
+  persistedProjectId?: string | null;
+  persistedSidebarWidth?: number;
+}): AppState {
+  return {
+    selectedFileId: null,
+    expandedFolders: new Set(['folder-datasets', 'folder-scripts']),
+    preSearchExpandedFolders: null,
+    sidebarSearchQuery: '',
+    files: [],
+    sidebarCollapsed: false,
+    sidebarWidth: options?.persistedSidebarWidth ?? DEFAULT_SIDEBAR_WIDTH,
+    activeTab: 'content',
+    canvasContent: null,
+    messages: createInitialMessages(),
+    isProcessing: false,
+    currentConversationId: null,
+    currentProvider: 'openai',
+    conversations: [],
+    conversationsLoading: false,
+    historyDrawerOpen: false,
+    analysisStatus: 'idle',
+    currentDataSource: '',
+    uploadModalOpen: false,
+    datasets: [],
+    currentProjectId: options?.persistedProjectId ?? null,
+    projects: [],
+    projectTree: null,
+    unassignedDatasets: [],
+    unassignedScripts: [],
+    selectedDatasetId: null,
+    metadataData: null,
+    metadataLoading: false,
+    scripts: [],
+    selectedScriptId: null,
+    selectedFilePreview: null,
+    filePreviewData: null,
+    filePreviewLoading: false,
+  };
+}
+
+export function mapApiChatMessagesToUiMessages(apiMessages: ChatMessage[]): Message[] {
+  return apiMessages.map((msg) => ({
+    id: msg.id,
+    role: msg.role,
+    content: msg.content,
+    timestamp: new Date(msg.created_at),
+    status: msg.status === 'error' ? 'error' : 'complete',
+  }));
+}
+
+export interface TwoStepDeleteOutcome<T> {
+  executed: boolean;
+  nextItems: T[];
+  errorMessage: string | null;
+}
+
+/**
+ * Pure 2-step confirmation deletion executor shared by project and conversation deletion flows:
+ * - `decision === 'cancel'`: fires ZERO network calls and returns `items` verbatim.
+ * - `decision === 'confirm'`: awaits `performDelete(targetId)`; ONLY removes `targetId` from
+ *   `items` when the call resolves (HTTP 204/200). On non-204 / thrown error, preserves `items`
+ *   unchanged and returns `errorMessage`.
+ */
+export async function executeTwoStepDelete<T extends { id: string }>(
+  items: T[],
+  targetId: string,
+  decision: 'cancel' | 'confirm',
+  performDelete: (id: string) => Promise<void>
+): Promise<TwoStepDeleteOutcome<T>> {
+  if (decision === 'cancel') {
+    return {
+      executed: false,
+      nextItems: items,
+      errorMessage: null,
+    };
+  }
+
+  try {
+    await performDelete(targetId);
+    return {
+      executed: true,
+      nextItems: items.filter((item) => item.id !== targetId),
+      errorMessage: null,
+    };
+  } catch (err) {
+    return {
+      executed: false,
+      nextItems: items,
+      errorMessage: err instanceof Error ? err.message : 'Deletion failed',
+    };
+  }
+}
+
+export function appReducer(state: AppState, action: AppAction): AppState {
+  switch (action.type) {
+    case 'SELECT_FILE':
+      return { ...state, selectedFileId: action.payload };
+    case 'TOGGLE_FOLDER': {
+      const newExpanded = new Set(state.expandedFolders);
+      if (newExpanded.has(action.payload)) {
+        newExpanded.delete(action.payload);
+      } else {
+        newExpanded.add(action.payload);
+      }
+      return { ...state, expandedFolders: newExpanded };
+    }
+    case 'SET_EXPANDED_FOLDERS':
+      return { ...state, expandedFolders: new Set(action.payload) };
+    case 'SET_SIDEBAR_SEARCH_QUERY': {
+      const nextQuery = action.payload;
+      const wasSearching = state.sidebarSearchQuery.trim().length > 0;
+      const willSearch = nextQuery.trim().length > 0;
+
+      if (!wasSearching && willSearch) {
+        return {
+          ...state,
+          sidebarSearchQuery: nextQuery,
+          preSearchExpandedFolders: new Set(state.expandedFolders),
+        };
+      }
+
+      if (wasSearching && !willSearch) {
+        const restored = state.preSearchExpandedFolders
+          ? new Set(state.preSearchExpandedFolders)
+          : state.expandedFolders;
+        return {
+          ...state,
+          sidebarSearchQuery: '',
+          expandedFolders: restored,
+          preSearchExpandedFolders: null,
+        };
+      }
+
+      return { ...state, sidebarSearchQuery: nextQuery };
+    }
+    case 'TOGGLE_SIDEBAR':
+      return { ...state, sidebarCollapsed: !state.sidebarCollapsed };
+    case 'SET_SIDEBAR_WIDTH':
+      return { ...state, sidebarWidth: action.payload };
+    case 'SET_ACTIVE_TAB':
+      return { ...state, activeTab: action.payload };
+    case 'SET_CANVAS_CONTENT':
+      return { ...state, canvasContent: action.payload };
+    case 'ADD_MESSAGE':
+      return { ...state, messages: [...state.messages, action.payload] };
+    case 'UPDATE_LAST_MESSAGE': {
+      const messages = [...state.messages];
+      const lastMessage = messages[messages.length - 1];
+      if (lastMessage && lastMessage.role === 'assistant') {
+        messages[messages.length - 1] = {
+          ...lastMessage,
+          content: lastMessage.content + action.payload.content,
+        };
+      }
+      return { ...state, messages };
+    }
+    case 'COMPLETE_LAST_MESSAGE': {
+      const messages = [...state.messages];
+      const lastMessage = messages[messages.length - 1];
+      if (lastMessage && lastMessage.role === 'assistant') {
+        messages[messages.length - 1] = {
+          ...lastMessage,
+          status: 'complete',
+        };
+      }
+      return { ...state, messages };
+    }
+    case 'UPSERT_LAST_MESSAGE_TOOL_CALL': {
+      const messages = [...state.messages];
+      const lastMessage = messages[messages.length - 1];
+      if (lastMessage && lastMessage.role === 'assistant') {
+        const existingCalls = lastMessage.toolCalls ? [...lastMessage.toolCalls] : [];
+        const idx = existingCalls.findIndex((c) => c.call_id === action.payload.call_id);
+        if (idx >= 0) {
+          existingCalls[idx] = { ...existingCalls[idx], ...action.payload };
+        } else {
+          existingCalls.push(action.payload);
+        }
+        messages[messages.length - 1] = {
+          ...lastMessage,
+          toolCalls: existingCalls,
+        };
+      }
+      return { ...state, messages };
+    }
+    case 'UPSERT_LAST_MESSAGE_APPROVAL': {
+      const messages = [...state.messages];
+      const lastMessage = messages[messages.length - 1];
+      if (lastMessage && lastMessage.role === 'assistant') {
+        const existingApprovals = lastMessage.approvals ? [...lastMessage.approvals] : [];
+        const idx = existingApprovals.findIndex(
+          (a) => a.approval_id === action.payload.approval_id
+        );
+        if (idx >= 0) {
+          existingApprovals[idx] = { ...existingApprovals[idx], ...action.payload };
+        } else {
+          existingApprovals.push(action.payload);
+        }
+        messages[messages.length - 1] = {
+          ...lastMessage,
+          approvals: existingApprovals,
+        };
+      }
+      return { ...state, messages };
+    }
+    case 'UPDATE_APPROVAL_STATUS': {
+      const messages = state.messages.map((msg) => {
+        if (!msg.approvals || msg.approvals.length === 0) return msg;
+        return {
+          ...msg,
+          approvals: msg.approvals.map((appr) =>
+            appr.approval_id === action.payload.approval_id
+              ? {
+                  ...appr,
+                  status: action.payload.status,
+                  selected_option: action.payload.selected_option ?? appr.selected_option,
+                }
+              : appr
+          ),
+        };
+      });
+      return { ...state, messages };
+    }
+    case 'SET_PROCESSING':
+      return { ...state, isProcessing: action.payload };
+    case 'SET_CONVERSATION_ID':
+      return { ...state, currentConversationId: action.payload };
+    case 'SET_PROVIDER':
+      return { ...state, currentProvider: action.payload };
+    case 'CLEAR_MESSAGES':
+      return {
+        ...state,
+        messages: createInitialMessages(),
+        currentConversationId: null,
+      };
+    case 'SET_CONVERSATIONS':
+      return { ...state, conversations: action.payload };
+    case 'SET_CONVERSATIONS_LOADING':
+      return { ...state, conversationsLoading: action.payload };
+    case 'SET_HISTORY_DRAWER_OPEN':
+      return { ...state, historyDrawerOpen: action.payload };
+    case 'RESTORE_CONVERSATION':
+      return {
+        ...state,
+        currentConversationId: action.payload.conversationId,
+        messages:
+          action.payload.messages.length > 0
+            ? action.payload.messages
+            : createInitialMessages(),
+        historyDrawerOpen: false,
+      };
+    case 'SET_ANALYSIS_STATUS':
+      return { ...state, analysisStatus: action.payload };
+    case 'SET_DATA_SOURCE':
+      return { ...state, currentDataSource: action.payload };
+    case 'SET_UPLOAD_MODAL_OPEN':
+      return { ...state, uploadModalOpen: action.payload };
+    case 'SET_DATASETS':
+      return { ...state, datasets: action.payload };
+    case 'ADD_DATASET':
+      return { ...state, datasets: [action.payload, ...state.datasets] };
+    case 'SET_CURRENT_PROJECT':
+      return { ...state, currentProjectId: action.payload };
+    case 'RESET_PROJECT_WORKSPACE':
+      return buildProjectWorkspaceResetState(state, action.payload, createInitialMessages());
+    case 'SET_PROJECTS':
+      return { ...state, projects: action.payload };
+    case 'SET_PROJECT_TREE':
+      return { ...state, projectTree: action.payload };
+    case 'SET_UNASSIGNED_ASSETS':
+      return {
+        ...state,
+        unassignedDatasets: action.payload.datasets,
+        unassignedScripts: action.payload.scripts,
+      };
+    case 'SET_SELECTED_DATASET':
+      return { ...state, selectedDatasetId: action.payload };
+    case 'SET_METADATA_DATA':
+      return { ...state, metadataData: action.payload };
+    case 'SET_METADATA_LOADING':
+      return { ...state, metadataLoading: action.payload };
+    case 'SET_SCRIPTS':
+      return { ...state, scripts: action.payload };
+    case 'SET_SELECTED_SCRIPT':
+      return { ...state, selectedScriptId: action.payload };
+    case 'SET_SELECTED_FILE_PREVIEW':
+      return { ...state, selectedFilePreview: action.payload };
+    case 'SET_FILE_PREVIEW_DATA':
+      return { ...state, filePreviewData: action.payload };
+    case 'SET_FILE_PREVIEW_LOADING':
+      return { ...state, filePreviewLoading: action.payload };
+    default:
+      return state;
+  }
+}

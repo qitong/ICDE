@@ -181,6 +181,7 @@ export function ScriptCreateModal({ isOpen, onClose, initialFolder = '' }: Scrip
         code,
         language,
         created_by: 'user',
+        project_id: state.currentProjectId || undefined,
       };
 
       const newScript = await createScript(scriptData);

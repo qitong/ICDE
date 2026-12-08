@@ -164,10 +164,10 @@ export function ScriptView() {
   const selectedScript = scripts.find((s) => s.id === selectedScriptId);
 
   const candidateDatasets = useMemo(() => {
-    const projectScoped = state.currentProjectId
-      ? state.datasets.filter((d) => d.project_id === state.currentProjectId)
-      : state.datasets;
-    return projectScoped.length > 0 ? projectScoped : state.datasets;
+    if (!state.currentProjectId) {
+      return [];
+    }
+    return state.datasets.filter((d) => d.project_id === state.currentProjectId);
   }, [state.datasets, state.currentProjectId]);
 
   const [code, setCode] = useState(selectedScript?.code || '');
@@ -302,13 +302,19 @@ export function ScriptView() {
       );
       setOutput(stepsLog.join('\n'));
 
-      const derived = await api.deriveDataset(effectiveSourceDataset.id, {
-        script_id: selectedScript.id,
-        output_name: targetOutputName,
-      });
+      const derived = await api.deriveDataset(
+        effectiveSourceDataset.id,
+        {
+          script_id: selectedScript.id,
+          output_name: targetOutputName,
+        },
+        state.currentProjectId || undefined
+      );
 
       const hydratedDerived =
-        derived.files && derived.files.length > 0 ? derived : await api.getDataset(derived.id);
+        derived.files && derived.files.length > 0
+          ? derived
+          : await api.getDataset(derived.id, state.currentProjectId || undefined);
 
       await refreshDatasets();
       setLastDerivedDataset(hydratedDerived);

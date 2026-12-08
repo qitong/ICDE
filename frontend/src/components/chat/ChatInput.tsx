@@ -32,17 +32,30 @@ export function ChatInput({ onOpenSettings }: ChatInputProps) {
     }
   }, [message]);
 
-  // Fetch mentionable items when query changes
+  // Clear pending @ mentions and dropdown whenever active project workspace switches
+  useEffect(() => {
+    setMentions([]);
+    setMentionableItems([]);
+    setShowMentionDropdown(false);
+    setMentionQuery('');
+    setMentionStartIndex(-1);
+  }, [state.currentProjectId]);
+
+  // Fetch mentionable items strictly scoped to active currentProjectId
   useEffect(() => {
     if (!showMentionDropdown) return;
 
+    if (!state.currentProjectId) {
+      setMentionableItems([]);
+      setMentionLoading(false);
+      return;
+    }
+
+    const activeProjectId = state.currentProjectId;
     const fetchItems = async () => {
       setMentionLoading(true);
       try {
-        const result = await getMentionableItems(
-          state.currentProjectId || undefined,
-          mentionQuery
-        );
+        const result = await getMentionableItems(activeProjectId, mentionQuery);
 
         // Flatten results
         const items: MentionableItem[] = [

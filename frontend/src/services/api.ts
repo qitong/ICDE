@@ -10,6 +10,7 @@ import type {
   Project,
   ProjectCreate,
   ProjectTree,
+  UnassignedAssets,
   SetRelationshipRequest,
   ChatRequest,
   ChatResponse,
@@ -26,21 +27,54 @@ const API_BASE_URL = ((import.meta.env.VITE_API_BASE_URL as string | undefined) 
 
 class ApiError extends Error {
   status: number;
+  code?: string;
+  opId?: string;
+  reconciliationStatus?: string;
 
-  constructor(status: number, message: string) {
+  constructor(
+    status: number,
+    message: string,
+    extra?: { code?: string; opId?: string; reconciliationStatus?: string }
+  ) {
     super(message);
     this.status = status;
     this.name = 'ApiError';
+    this.code = extra?.code;
+    this.opId = extra?.opId;
+    this.reconciliationStatus = extra?.reconciliationStatus;
   }
+}
+
+function formatErrorMessage(status: number, errorData: Record<string, unknown>): string {
+  const detail = errorData.detail;
+  if (typeof detail === 'string' && detail.trim()) {
+    return detail;
+  }
+  if (Array.isArray(detail) && detail.length > 0) {
+    const first = detail[0] as Record<string, unknown>;
+    if (first && typeof first.msg === 'string') {
+      return first.msg;
+    }
+  }
+  if (detail && typeof detail === 'object') {
+    const obj = detail as Record<string, unknown>;
+    if (typeof obj.message === 'string') return obj.message;
+    return JSON.stringify(detail);
+  }
+  return `HTTP error ${status}`;
 }
 
 async function handleResponse<T>(response: Response): Promise<T> {
   if (!response.ok) {
-    const errorData = await response.json().catch(() => ({}));
-    throw new ApiError(
-      response.status,
-      errorData.detail || `HTTP error ${response.status}`
-    );
+    const errorData = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+    throw new ApiError(response.status, formatErrorMessage(response.status, errorData), {
+      code: typeof errorData.code === 'string' ? errorData.code : undefined,
+      opId: typeof errorData.op_id === 'string' ? errorData.op_id : undefined,
+      reconciliationStatus:
+        typeof errorData.reconciliation_status === 'string'
+          ? errorData.reconciliation_status
+          : undefined,
+    });
   }
 
   // Handle 204 No Content
@@ -62,6 +96,11 @@ interface CreateDatasetOptions {
   version_name?: string;
 }
 
+interface ScopedListOptions {
+  projectId?: string;
+  unassignedOnly?: boolean;
+}
+
 export const api = {
   // Projects
   async createProject(project: ProjectCreate): Promise<Project> {
@@ -78,6 +117,11 @@ export const api = {
   async listProjects(): Promise<Project[]> {
     const response = await fetch(`${API_BASE_URL}/api/projects`);
     return handleResponse<Project[]>(response);
+  },
+
+  async listUnassignedAssets(): Promise<UnassignedAssets> {
+    const response = await fetch(`${API_BASE_URL}/api/projects/unassigned`);
+    return handleResponse<UnassignedAssets>(response);
   },
 
   async getProject(id: string): Promise<Project> {
@@ -120,29 +164,51 @@ export const api = {
     return handleResponse<Dataset>(response);
   },
 
-  async listDatasets(): Promise<Dataset[]> {
-    const response = await fetch(`${API_BASE_URL}/api/datasets`);
+  async listDatasets(options?: ScopedListOptions): Promise<Dataset[]> {
+    const params = new URLSearchParams();
+    if (options?.unassignedOnly) {
+      params.set('unassigned_only', 'true');
+    } else if (options?.projectId) {
+      params.set('project_id', options.projectId);
+    }
+    const qs = params.toString();
+    const response = await fetch(`${API_BASE_URL}/api/datasets${qs ? `?${qs}` : ''}`);
     return handleResponse<Dataset[]>(response);
   },
 
-  async getDataset(id: string): Promise<Dataset> {
-    const response = await fetch(`${API_BASE_URL}/api/datasets/${id}`);
+  async getDataset(id: string, projectId?: string): Promise<Dataset> {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
+    const response = await fetch(`${API_BASE_URL}/api/datasets/${id}${qs}`);
     return handleResponse<Dataset>(response);
   },
 
-  async deleteDataset(id: string): Promise<void> {
-    const response = await fetch(`${API_BASE_URL}/api/datasets/${id}`, {
+  async deleteDataset(id: string, projectId?: string): Promise<void> {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
+    const response = await fetch(`${API_BASE_URL}/api/datasets/${id}${qs}`, {
       method: 'DELETE',
     });
     return handleResponse<void>(response);
   },
 
+  async assignDatasetToProject(datasetId: string, projectId: string): Promise<Dataset> {
+    const response = await fetch(`${API_BASE_URL}/api/datasets/${datasetId}/assign-project`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ project_id: projectId }),
+    });
+    return handleResponse<Dataset>(response);
+  },
+
   async setDatasetRelationship(
     datasetId: string,
-    request: SetRelationshipRequest
+    request: SetRelationshipRequest,
+    projectId?: string
   ): Promise<Dataset> {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
     const response = await fetch(
-      `${API_BASE_URL}/api/datasets/${datasetId}/relationship`,
+      `${API_BASE_URL}/api/datasets/${datasetId}/relationship${qs}`,
       {
         method: 'PUT',
         headers: {
@@ -171,9 +237,10 @@ export const api = {
     return handleResponse<DatasetFile[]>(response);
   },
 
-  async getFilePreview(datasetId: string, fileId: string): Promise<FilePreview> {
+  async getFilePreview(datasetId: string, fileId: string, projectId?: string): Promise<FilePreview> {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
     const response = await fetch(
-      `${API_BASE_URL}/api/datasets/${datasetId}/files/${fileId}/preview`
+      `${API_BASE_URL}/api/datasets/${datasetId}/files/${fileId}/preview${qs}`
     );
     return handleResponse<FilePreview>(response);
   },
@@ -195,9 +262,10 @@ export const api = {
   },
 
   // Dataset Versioning
-  async getDatasetVersions(datasetId: string): Promise<Dataset[]> {
+  async getDatasetVersions(datasetId: string, projectId?: string): Promise<Dataset[]> {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
     const response = await fetch(
-      `${API_BASE_URL}/api/datasets/${datasetId}/versions`
+      `${API_BASE_URL}/api/datasets/${datasetId}/versions${qs}`
     );
     return handleResponse<Dataset[]>(response);
   },
@@ -205,10 +273,12 @@ export const api = {
   // Dataset Derivation
   async deriveDataset(
     sourceDatasetId: string,
-    request: DeriveDatasetRequest
+    request: DeriveDatasetRequest,
+    projectId?: string
   ): Promise<Dataset> {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
     const response = await fetch(
-      `${API_BASE_URL}/api/datasets/${sourceDatasetId}/derive`,
+      `${API_BASE_URL}/api/datasets/${sourceDatasetId}/derive${qs}`,
       {
         method: 'POST',
         headers: {
@@ -220,17 +290,19 @@ export const api = {
     return handleResponse<Dataset>(response);
   },
 
-  async getDerivedDatasets(datasetId: string): Promise<Dataset[]> {
+  async getDerivedDatasets(datasetId: string, projectId?: string): Promise<Dataset[]> {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
     const response = await fetch(
-      `${API_BASE_URL}/api/datasets/${datasetId}/derived`
+      `${API_BASE_URL}/api/datasets/${datasetId}/derived${qs}`
     );
     return handleResponse<Dataset[]>(response);
   },
 
   // Dataset Lineage
-  async getDatasetLineage(datasetId: string): Promise<DatasetLineage> {
+  async getDatasetLineage(datasetId: string, projectId?: string): Promise<DatasetLineage> {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
     const response = await fetch(
-      `${API_BASE_URL}/api/datasets/${datasetId}/lineage`
+      `${API_BASE_URL}/api/datasets/${datasetId}/lineage${qs}`
     );
     return handleResponse<DatasetLineage>(response);
   },
@@ -247,25 +319,34 @@ export const api = {
     return handleResponse<Script>(response);
   },
 
-  async listScripts(): Promise<Script[]> {
-    const response = await fetch(`${API_BASE_URL}/api/scripts`);
+  async listScripts(options?: ScopedListOptions): Promise<Script[]> {
+    const params = new URLSearchParams();
+    if (options?.unassignedOnly) {
+      params.set('unassigned_only', 'true');
+    } else if (options?.projectId) {
+      params.set('project_id', options.projectId);
+    }
+    const qs = params.toString();
+    const response = await fetch(`${API_BASE_URL}/api/scripts${qs ? `?${qs}` : ''}`);
     return handleResponse<Script[]>(response);
   },
 
-  async getScript(id: string): Promise<Script> {
-    const response = await fetch(`${API_BASE_URL}/api/scripts/${id}`);
+  async getScript(id: string, projectId?: string): Promise<Script> {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
+    const response = await fetch(`${API_BASE_URL}/api/scripts/${id}${qs}`);
     return handleResponse<Script>(response);
   },
 
-  async searchScripts(query: string): Promise<Script[]> {
-    const response = await fetch(
-      `${API_BASE_URL}/api/scripts/search?q=${encodeURIComponent(query)}`
-    );
+  async searchScripts(query: string, projectId?: string): Promise<Script[]> {
+    const params = new URLSearchParams({ q: query });
+    if (projectId) params.set('project_id', projectId);
+    const response = await fetch(`${API_BASE_URL}/api/scripts/search?${params}`);
     return handleResponse<Script[]>(response);
   },
 
-  async updateScript(id: string, data: Partial<ScriptCreate>): Promise<Script> {
-    const response = await fetch(`${API_BASE_URL}/api/scripts/${id}`, {
+  async updateScript(id: string, data: Partial<ScriptCreate>, projectId?: string): Promise<Script> {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
+    const response = await fetch(`${API_BASE_URL}/api/scripts/${id}${qs}`, {
       method: 'PUT',
       headers: {
         'Content-Type': 'application/json',
@@ -275,11 +356,23 @@ export const api = {
     return handleResponse<Script>(response);
   },
 
-  async deleteScript(id: string): Promise<void> {
-    const response = await fetch(`${API_BASE_URL}/api/scripts/${id}`, {
+  async deleteScript(id: string, projectId?: string): Promise<void> {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
+    const response = await fetch(`${API_BASE_URL}/api/scripts/${id}${qs}`, {
       method: 'DELETE',
     });
     return handleResponse<void>(response);
+  },
+
+  async assignScriptToProject(scriptId: string, projectId: string): Promise<Script> {
+    const response = await fetch(`${API_BASE_URL}/api/scripts/${scriptId}/assign-project`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ project_id: projectId }),
+    });
+    return handleResponse<Script>(response);
   },
 
   // ============== Chat ==============
@@ -306,16 +399,21 @@ export const api = {
     return handleResponse<Conversation[]>(response);
   },
 
-  async getConversation(conversationId: string): Promise<ConversationWithMessages> {
+  async getConversation(
+    conversationId: string,
+    projectId?: string
+  ): Promise<ConversationWithMessages> {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
     const response = await fetch(
-      `${API_BASE_URL}/api/chat/conversations/${conversationId}`
+      `${API_BASE_URL}/api/chat/conversations/${conversationId}${qs}`
     );
     return handleResponse<ConversationWithMessages>(response);
   },
 
-  async deleteConversation(conversationId: string): Promise<void> {
+  async deleteConversation(conversationId: string, projectId?: string): Promise<void> {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
     const response = await fetch(
-      `${API_BASE_URL}/api/chat/conversations/${conversationId}`,
+      `${API_BASE_URL}/api/chat/conversations/${conversationId}${qs}`,
       { method: 'DELETE' }
     );
     return handleResponse<void>(response);
@@ -390,11 +488,8 @@ export async function* streamChatMessage(
   });
 
   if (!response.ok) {
-    const errorData = await response.json().catch(() => ({}));
-    throw new ApiError(
-      response.status,
-      errorData.detail || `HTTP error ${response.status}`
-    );
+    const errorData = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+    throw new ApiError(response.status, formatErrorMessage(response.status, errorData));
   }
 
   const reader = response.body?.getReader();
@@ -412,9 +507,8 @@ export async function* streamChatMessage(
 
       buffer += decoder.decode(value, { stream: true });
 
-      // Parse SSE events
       const lines = buffer.split('\n');
-      buffer = lines.pop() || ''; // Keep incomplete line in buffer
+      buffer = lines.pop() || '';
 
       for (const line of lines) {
         if (line.startsWith('data: ')) {

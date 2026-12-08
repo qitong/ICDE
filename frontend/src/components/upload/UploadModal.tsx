@@ -1,5 +1,5 @@
 import React, { useState, useRef, useCallback } from 'react';
-import { X, Upload, FileSpreadsheet, AlertCircle, CheckCircle2, Loader2 } from 'lucide-react';
+import { X, Upload, FileSpreadsheet, AlertCircle, CheckCircle2, Loader2, FolderOpen } from 'lucide-react';
 import { api } from '../../services/api';
 import { TablePreview } from './TablePreview';
 import { DatasetRelationModal } from '../modals';
@@ -33,6 +33,7 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const allowedExtensions = ['.csv', '.xlsx', '.xls'];
+  const activeProject = state.projects.find((p) => p.id === state.currentProjectId);
 
   const handleFileSelect = useCallback((selectedFiles: FileList | null) => {
     if (!selectedFiles) return;
@@ -81,6 +82,10 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
   };
 
   const handleUpload = async () => {
+    if (!state.currentProjectId) {
+      setError('请先在顶栏选择或新建一个课题项目后再上传数据集');
+      return;
+    }
     if (!datasetName.trim() || files.length === 0) return;
 
     setStep('uploading');
@@ -88,10 +93,11 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
     setUploadProgress(0);
 
     try {
-      // Create dataset
+      // Create dataset strictly attributed to currentProjectId
       const dataset = await api.createDataset({
         name: datasetName.trim(),
         description: description.trim() || undefined,
+        project_id: state.currentProjectId,
       });
       setUploadProgress(20);
 
@@ -110,7 +116,11 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
 
         if (uploadedFile.parse_status === 'parsed') {
           try {
-            const preview = await api.getFilePreview(dataset.id, uploadedFile.id);
+            const preview = await api.getFilePreview(
+              dataset.id,
+              uploadedFile.id,
+              state.currentProjectId
+            );
             columns = preview.columns;
           } catch {
             // Ignore preview errors
@@ -127,7 +137,7 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
       }
 
       // Refresh dataset to get updated info
-      const refreshedDataset = await api.getDataset(dataset.id);
+      const refreshedDataset = await api.getDataset(dataset.id, state.currentProjectId);
       setCreatedDataset(refreshedDataset);
       setFiles(updatedFiles);
       setStep('preview');
@@ -185,6 +195,19 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
         <div className="flex-1 overflow-y-auto p-6">
           {step === 'input' && (
             <div className="space-y-6">
+              {/* Active Project Attribution Badge */}
+              <div className="flex items-center justify-between px-3.5 py-2.5 rounded-lg bg-primary/5 border border-primary/20 text-xs">
+                <div className="flex items-center gap-2 text-foreground">
+                  <FolderOpen size={15} className="text-primary shrink-0" />
+                  <span>当前归属课题项目：</span>
+                  {activeProject ? (
+                    <strong className="text-primary font-semibold">{activeProject.name}</strong>
+                  ) : (
+                    <span className="text-red-600 font-medium">未选择课题项目（请先新建或选择课题）</span>
+                  )}
+                </div>
+              </div>
+
               {/* Dataset name */}
               <div>
                 <label className="block text-sm font-medium text-foreground mb-2">
@@ -341,7 +364,7 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
               </button>
               <button
                 onClick={handleUpload}
-                disabled={!datasetName.trim() || files.length === 0}
+                disabled={!state.currentProjectId || !datasetName.trim() || files.length === 0}
                 className="px-4 py-2 text-sm font-medium text-white bg-primary
                   hover:bg-primary/90 rounded-lg transition-colors
                   disabled:opacity-50 disabled:cursor-not-allowed"
