@@ -1,5 +1,6 @@
 """LLM Service for managing multiple LLM providers."""
 
+from datetime import datetime, timezone
 import json
 import logging
 import os
@@ -277,7 +278,7 @@ class LLMService:
 
         # Get available datasets
         dataset_query = self.db.query(Dataset)
-        if project_id:
+        if project_id is not None:
             dataset_query = dataset_query.filter(Dataset.project_id == project_id)
         datasets = dataset_query.all()
 
@@ -292,8 +293,11 @@ class LLMService:
                 "type": ds.type.value if ds.type else None,
             })
 
-        # Get available scripts
-        scripts = self.db.query(Script).all()
+        # Get available scripts (strictly project-scoped when project_id is set)
+        script_query = self.db.query(Script)
+        if project_id is not None:
+            script_query = script_query.filter(Script.project_id == project_id)
+        scripts = script_query.all()
         for script in scripts:
             context.available_scripts.append({
                 "id": script.id,
@@ -305,17 +309,23 @@ class LLMService:
 
         # Process mentions to get detailed file context
         for mention in mentions:
-            file_context = self._get_file_context(mention)
+            file_context = self._get_file_context(mention, project_id=project_id)
             if file_context:
                 context.mentioned_files.append(file_context)
 
         return context
 
-    def _get_file_context(self, mention: MentionRef) -> Optional[FileContext]:
-        """Get detailed context for a mentioned file."""
+    def _get_file_context(
+        self,
+        mention: MentionRef,
+        project_id: Optional[str] = None,
+    ) -> Optional[FileContext]:
+        """Get detailed context for a mentioned file, guarded by `project_id`."""
         if mention.type == "dataset":
             dataset = self.db.query(Dataset).filter(Dataset.id == mention.id).first()
             if dataset:
+                if project_id is not None and dataset.project_id != project_id:
+                    return None
                 # Get column info from first file
                 columns = None
                 if dataset.files:
@@ -348,6 +358,8 @@ class LLMService:
 
             file = self.db.query(DatasetFile).filter(DatasetFile.id == file_id).first()
             if file:
+                if project_id is not None and (not file.dataset or file.dataset.project_id != project_id):
+                    return None
                 columns = None
                 if file.column_info:
                     try:
@@ -370,6 +382,8 @@ class LLMService:
         elif mention.type == "script":
             script = self.db.query(Script).filter(Script.id == mention.id).first()
             if script:
+                if project_id is not None and script.project_id != project_id:
+                    return None
                 params_schema = None
                 if script.parameters_schema:
                     try:
@@ -448,6 +462,10 @@ class LLMService:
         conversation = None
         if conversation_id:
             conversation = self.db.query(Conversation).filter(Conversation.id == conversation_id).first()
+            if conversation and conversation.project_id != project_id:
+                raise PermissionError(
+                    "CONVERSATION_PROJECT_MISMATCH: Conversation project_id does not match request project_id"
+                )
 
         if not conversation:
             conversation = Conversation(project_id=project_id)
@@ -504,6 +522,7 @@ class LLMService:
         if not conversation.title and len(history_messages) == 0:
             # Generate title from first message (truncate to 50 chars)
             conversation.title = message[:50] + ("..." if len(message) > 50 else "")
+        conversation.updated_at = datetime.now(timezone.utc)
 
         self.db.commit()
 
@@ -529,6 +548,10 @@ class LLMService:
         conversation = None
         if conversation_id:
             conversation = self.db.query(Conversation).filter(Conversation.id == conversation_id).first()
+            if conversation and conversation.project_id != project_id:
+                raise PermissionError(
+                    "CONVERSATION_PROJECT_MISMATCH: Conversation project_id does not match request project_id"
+                )
 
         if not conversation:
             conversation = Conversation(project_id=project_id)
@@ -593,6 +616,7 @@ class LLMService:
             # Update conversation title from first message
             if not conversation.title and len(history_messages) == 0:
                 conversation.title = message[:50] + ("..." if len(message) > 50 else "")
+            conversation.updated_at = datetime.now(timezone.utc)
 
             self.db.commit()
 

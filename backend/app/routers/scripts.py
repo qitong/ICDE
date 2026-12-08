@@ -1,17 +1,42 @@
 """
-API routes for Script management.
+API routes for Script management with per-project (`project_id`) workspace isolation.
 """
 import json
+from pathlib import Path
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy.orm import Session
-from sqlalchemy import or_
 
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import or_
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+import app.config as app_config
 from ..database import get_db
+from ..models.dataset import Dataset
+from ..models.project import Project
 from ..models.script import Script
-from ..schemas.script import ScriptCreate, ScriptUpdate, ScriptResponse
+from ..schemas.dataset import DatasetResponse
+from ..schemas.script import (
+    AssignScriptProjectRequest,
+    RunScriptRequest,
+    ScriptCreate,
+    ScriptResponse,
+    ScriptUpdate,
+)
+from ..services.script_executor import ScriptExecutor
 
 router = APIRouter(prefix="/api/scripts", tags=["scripts"])
+
+
+def _resolve_active_upload_dir() -> Path:
+    from . import datasets as datasets_router_mod
+
+    cfg_dir = Path(app_config.UPLOAD_DIR)
+    ds_dir = Path(datasets_router_mod.UPLOAD_DIR)
+    default_dir = app_config.BASE_DIR / "uploads"
+    if ds_dir != default_dir and cfg_dir == default_dir:
+        return ds_dir
+    return cfg_dir
 
 
 def _serialize_json_field(value) -> Optional[str]:
@@ -29,18 +54,58 @@ def _serialize_json_field(value) -> Optional[str]:
     return json.dumps(value, ensure_ascii=False)
 
 
+def _get_scoped_script(
+    db: Session,
+    script_id: str,
+    project_id: Optional[str] = None,
+) -> Script:
+    script = db.query(Script).filter(Script.id == script_id).first()
+    if not script:
+        raise HTTPException(status_code=404, detail="Script not found")
+    if project_id is not None and script.project_id != project_id:
+        raise HTTPException(
+            status_code=422,
+            detail="CROSS_PROJECT_SCRIPT_ACCESS_DENIED: Script does not belong to requested project_id",
+        )
+    return script
+
+
 @router.post("", response_model=ScriptResponse, status_code=201)
 async def create_script(
     script_data: ScriptCreate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
-    """Create a new script."""
-    # Check for duplicate name
-    existing = db.query(Script).filter(Script.name == script_data.name).first()
+    """Create a new script with per-project name uniqueness."""
+    if script_data.project_id is not None:
+        project = db.query(Project).filter(Project.id == script_data.project_id).first()
+        if not project:
+            raise HTTPException(status_code=404, detail="Project not found")
+        existing = (
+            db.query(Script)
+            .filter(
+                Script.project_id == script_data.project_id,
+                Script.name == script_data.name,
+            )
+            .first()
+        )
+    else:
+        existing = (
+            db.query(Script)
+            .filter(
+                Script.project_id.is_(None),
+                Script.name == script_data.name,
+            )
+            .first()
+        )
+
     if existing:
-        raise HTTPException(status_code=400, detail="Script with this name already exists")
+        raise HTTPException(
+            status_code=409,
+            detail="Script with this name already exists in this project scope",
+        )
 
     script = Script(
+        project_id=script_data.project_id,
         name=script_data.name,
         display_name=script_data.display_name,
         description=script_data.description,
@@ -59,49 +124,85 @@ async def create_script(
     )
 
     db.add(script)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Script with this name already exists in this project scope",
+        ) from exc
     db.refresh(script)
 
     return ScriptResponse.from_orm(script)
 
 
 @router.get("", response_model=List[ScriptResponse])
-async def list_scripts(db: Session = Depends(get_db)):
-    """List all scripts."""
-    scripts = db.query(Script).order_by(Script.usage_count.desc()).all()
+async def list_scripts(
+    project_id: Optional[str] = Query(None),
+    unassigned_only: bool = Query(False),
+    db: Session = Depends(get_db),
+):
+    """
+    List scripts with optional `project_id` workspace isolation or `unassigned_only=true`.
+    When `project_id` is passed, strictly returns `Script.project_id == project_id` (never NULL).
+    """
+    if unassigned_only and project_id is not None:
+        raise HTTPException(
+            status_code=422,
+            detail="Cannot specify both project_id and unassigned_only=true",
+        )
+
+    query = db.query(Script)
+    if unassigned_only:
+        query = query.filter(Script.project_id.is_(None))
+    elif project_id is not None:
+        query = query.filter(Script.project_id == project_id)
+
+    scripts = query.order_by(Script.usage_count.desc()).all()
     return [ScriptResponse.from_orm(s) for s in scripts]
 
 
 @router.get("/search", response_model=List[ScriptResponse])
 async def search_scripts(
     q: str = Query(..., min_length=1),
-    db: Session = Depends(get_db)
+    project_id: Optional[str] = Query(None),
+    unassigned_only: bool = Query(False),
+    db: Session = Depends(get_db),
 ):
-    """Search scripts by name, description, or keywords."""
-    search_term = f"%{q}%"
+    """Search scripts by name, description, or keywords within project scope."""
+    if unassigned_only and project_id is not None:
+        raise HTTPException(
+            status_code=422,
+            detail="Cannot specify both project_id and unassigned_only=true",
+        )
 
-    scripts = db.query(Script).filter(
+    search_term = f"%{q}%"
+    query = db.query(Script).filter(
         or_(
             Script.name.ilike(search_term),
             Script.display_name.ilike(search_term),
             Script.description.ilike(search_term),
             Script.keywords.ilike(search_term),
         )
-    ).order_by(Script.usage_count.desc()).all()
+    )
+    if unassigned_only:
+        query = query.filter(Script.project_id.is_(None))
+    elif project_id is not None:
+        query = query.filter(Script.project_id == project_id)
 
+    scripts = query.order_by(Script.usage_count.desc()).all()
     return [ScriptResponse.from_orm(s) for s in scripts]
 
 
 @router.get("/{script_id}", response_model=ScriptResponse)
 async def get_script(
     script_id: str,
-    db: Session = Depends(get_db)
+    project_id: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
 ):
-    """Get a script by ID."""
-    script = db.query(Script).filter(Script.id == script_id).first()
-    if not script:
-        raise HTTPException(status_code=404, detail="Script not found")
-
+    """Get a script by ID with optional `project_id` guard."""
+    script = _get_scoped_script(db, script_id, project_id=project_id)
     return ScriptResponse.from_orm(script)
 
 
@@ -109,14 +210,12 @@ async def get_script(
 async def update_script(
     script_id: str,
     script_data: ScriptUpdate,
-    db: Session = Depends(get_db)
+    project_id: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
 ):
-    """Update a script."""
-    script = db.query(Script).filter(Script.id == script_id).first()
-    if not script:
-        raise HTTPException(status_code=404, detail="Script not found")
+    """Update a script with optional `project_id` guard."""
+    script = _get_scoped_script(db, script_id, project_id=project_id)
 
-    # Update fields
     if script_data.display_name is not None:
         script.display_name = script_data.display_name
     if script_data.description is not None:
@@ -149,14 +248,116 @@ async def update_script(
 @router.delete("/{script_id}", status_code=204)
 async def delete_script(
     script_id: str,
-    db: Session = Depends(get_db)
+    project_id: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
 ):
-    """Delete a script."""
-    script = db.query(Script).filter(Script.id == script_id).first()
-    if not script:
-        raise HTTPException(status_code=404, detail="Script not found")
+    """Delete a script with optional `project_id` guard."""
+    script = _get_scoped_script(db, script_id, project_id=project_id)
 
     db.delete(script)
     db.commit()
 
     return None
+
+
+@router.post("/{script_id}/run", response_model=DatasetResponse, status_code=201)
+async def run_script_on_dataset(
+    script_id: str,
+    run_request: RunScriptRequest,
+    project_id: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """
+    Execute a script against a source dataset, strictly enforcing same-project ownership.
+    Rejects cross-project execution (`HTTP 422`, `CROSS_PROJECT_SCRIPT_ACCESS_DENIED`)
+    with zero derived output created.
+    """
+    guard_project_id = project_id if project_id is not None else run_request.project_id
+    script = _get_scoped_script(db, script_id, project_id=guard_project_id)
+
+    source = db.query(Dataset).filter(Dataset.id == run_request.source_dataset_id).first()
+    if not source:
+        raise HTTPException(status_code=404, detail="Source dataset not found")
+
+    if guard_project_id is not None and source.project_id != guard_project_id:
+        raise HTTPException(
+            status_code=422,
+            detail="CROSS_PROJECT_SCRIPT_ACCESS_DENIED: Source dataset does not belong to requested project_id",
+        )
+
+    if script.project_id != source.project_id:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "CROSS_PROJECT_SCRIPT_ACCESS_DENIED: Script project_id does not match "
+                "source dataset project_id"
+            ),
+        )
+
+    executor = ScriptExecutor()
+    result = executor.execute_and_save(
+        script=script,
+        source_dataset=source,
+        output_name=run_request.output_name,
+        output_dir=_resolve_active_upload_dir(),
+        db=db,
+    )
+    if not result.success:
+        raise HTTPException(status_code=400, detail=result.error)
+
+    return result.dataset
+
+
+@router.post("/{script_id}/assign-project", response_model=ScriptResponse)
+@router.patch("/{script_id}/project", response_model=ScriptResponse)
+async def assign_script_to_project(
+    script_id: str,
+    payload: AssignScriptProjectRequest,
+    db: Session = Depends(get_db),
+):
+    """
+    Explicitly move a legacy unassigned (`project_id IS NULL`) script into a target project.
+    Validates target project exists (404), forbids cross-project hijacking (409), and checks
+    per-project name uniqueness (409 on collision).
+    """
+    script = db.query(Script).filter(Script.id == script_id).first()
+    if not script:
+        raise HTTPException(status_code=404, detail="Script not found")
+
+    target_project = db.query(Project).filter(Project.id == payload.project_id).first()
+    if not target_project:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    if script.project_id is not None:
+        if script.project_id == target_project.id:
+            return ScriptResponse.from_orm(script)
+        raise HTTPException(
+            status_code=409,
+            detail="CROSS_PROJECT_REASSIGN_FORBIDDEN: Script is already assigned to another project",
+        )
+
+    collision = (
+        db.query(Script)
+        .filter(
+            Script.project_id == target_project.id,
+            Script.name == script.name,
+        )
+        .first()
+    )
+    if collision:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Script with name '{script.name}' already exists in target project",
+        )
+
+    script.project_id = target_project.id
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=f"Script with name '{script.name}' already exists in target project",
+        ) from exc
+    db.refresh(script)
+    return ScriptResponse.from_orm(script)

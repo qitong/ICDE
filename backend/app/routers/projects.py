@@ -1,24 +1,62 @@
-import uuid
 from collections import defaultdict
+from pathlib import Path
 from typing import List
+import uuid
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy.orm import Session
 
+import app.config as app_config
 from ..database import get_db
-from ..models.project import Project
+from ..models.chat import Conversation
 from ..models.dataset import Dataset
+from ..models.project import Project
+from ..models.script import Script
+from ..schemas.dataset import DatasetResponse
 from ..schemas.project import (
+    DatasetSummary,
     ProjectCreate,
-    ProjectUpdate,
     ProjectResponse,
     ProjectTree,
+    ProjectUpdate,
     Study,
     StudyVersion,
-    DatasetSummary,
+    UnassignedAssetsResponse,
 )
+from ..schemas.script import ScriptResponse
+from ..services.deletion_coordinator import DeletionCoordinator, DeletionError
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
+
+
+def _resolve_active_upload_dir() -> Path:
+    """Resolve active upload directory, honoring test overrides on either config or datasets router."""
+    from . import datasets as datasets_router_mod
+
+    cfg_dir = Path(app_config.UPLOAD_DIR)
+    ds_dir = Path(datasets_router_mod.UPLOAD_DIR)
+    default_dir = app_config.BASE_DIR / "uploads"
+    if ds_dir != default_dir and cfg_dir == default_dir:
+        return ds_dir
+    return cfg_dir
+
+
+def _build_project_response(db: Session, project: Project) -> ProjectResponse:
+    dataset_count = db.query(Dataset).filter(Dataset.project_id == project.id).count()
+    script_count = db.query(Script).filter(Script.project_id == project.id).count()
+    conversation_count = (
+        db.query(Conversation).filter(Conversation.project_id == project.id).count()
+    )
+    return ProjectResponse(
+        id=project.id,
+        name=project.name,
+        description=project.description,
+        dataset_count=dataset_count,
+        script_count=script_count,
+        conversation_count=conversation_count,
+        created_at=project.created_at,
+        updated_at=project.updated_at,
+    )
 
 
 @router.post("", response_model=ProjectResponse, status_code=201)
@@ -26,7 +64,7 @@ async def create_project(
     project_in: ProjectCreate,
     db: Session = Depends(get_db),
 ):
-    """Create a new project."""
+    """Create a new project workspace."""
     project = Project(
         id=str(uuid.uuid4()),
         name=project_in.name,
@@ -37,23 +75,49 @@ async def create_project(
     db.commit()
     db.refresh(project)
 
-    return project
+    return _build_project_response(db, project)
 
 
 @router.get("", response_model=List[ProjectResponse])
 async def list_projects(db: Session = Depends(get_db)):
-    """List all projects."""
+    """List all project workspaces with accurate asset counts."""
     projects = db.query(Project).order_by(Project.updated_at.desc()).all()
-    return projects
+    return [_build_project_response(db, p) for p in projects]
+
+
+@router.get("/unassigned", response_model=UnassignedAssetsResponse)
+async def list_unassigned_assets(db: Session = Depends(get_db)):
+    """
+    List legacy unassigned (`project_id IS NULL`) datasets and scripts separately.
+    These assets are never silently mixed into any active project tree.
+    """
+    unassigned_datasets = (
+        db.query(Dataset)
+        .filter(Dataset.project_id.is_(None))
+        .order_by(Dataset.created_at.desc())
+        .all()
+    )
+    unassigned_scripts = (
+        db.query(Script)
+        .filter(Script.project_id.is_(None))
+        .order_by(Script.usage_count.desc(), Script.created_at.desc())
+        .all()
+    )
+    return UnassignedAssetsResponse(
+        dataset_count=len(unassigned_datasets),
+        script_count=len(unassigned_scripts),
+        datasets=[DatasetResponse.from_orm_with_type(d) for d in unassigned_datasets],
+        scripts=[ScriptResponse.from_orm(s) for s in unassigned_scripts],
+    )
 
 
 @router.get("/{project_id}", response_model=ProjectResponse)
 async def get_project(project_id: str, db: Session = Depends(get_db)):
-    """Get project details."""
+    """Get project details with asset counts."""
     project = db.query(Project).filter(Project.id == project_id).first()
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
-    return project
+    return _build_project_response(db, project)
 
 
 @router.put("/{project_id}", response_model=ProjectResponse)
@@ -62,7 +126,7 @@ async def update_project(
     project_in: ProjectUpdate,
     db: Session = Depends(get_db),
 ):
-    """Update a project."""
+    """Update/rename a project workspace."""
     project = db.query(Project).filter(Project.id == project_id).first()
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
@@ -75,20 +139,23 @@ async def update_project(
     db.commit()
     db.refresh(project)
 
-    return project
+    return _build_project_response(db, project)
 
 
 @router.delete("/{project_id}", status_code=204)
 async def delete_project(project_id: str, db: Session = Depends(get_db)):
-    """Delete a project and all its datasets."""
+    """Delete a project and all its scoped assets via unified 3-phase crash-safe deletion."""
     project = db.query(Project).filter(Project.id == project_id).first()
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
 
-    db.delete(project)
-    db.commit()
+    coordinator = DeletionCoordinator(db, upload_dir=_resolve_active_upload_dir())
+    try:
+        coordinator.delete_project(project)
+    except DeletionError as exc:
+        return exc.to_json_response()
 
-    return None
+    return Response(status_code=204)
 
 
 @router.get("/{project_id}/tree", response_model=ProjectTree)
@@ -98,7 +165,7 @@ async def get_project_tree(project_id: str, db: Session = Depends(get_db)):
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
 
-    # Get all datasets for this project
+    # Get strictly datasets belonging to this project_id (never NULL)
     datasets = (
         db.query(Dataset)
         .filter(Dataset.project_id == project_id)
@@ -106,8 +173,6 @@ async def get_project_tree(project_id: str, db: Session = Depends(get_db)):
         .all()
     )
 
-    # Build hierarchical structure
-    # study_name -> version_name -> list of datasets
     study_map = defaultdict(lambda: defaultdict(list))
 
     for dataset in datasets:
@@ -123,7 +188,6 @@ async def get_project_tree(project_id: str, db: Session = Depends(get_db)):
         )
         study_map[study_name][version_name].append(dataset_summary)
 
-    # Convert to Study/StudyVersion structure
     studies = []
     for study_name in sorted(study_map.keys()):
         versions = []

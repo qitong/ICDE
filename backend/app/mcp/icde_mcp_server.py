@@ -21,7 +21,7 @@ from typing import Any, Callable, Dict, IO, List, Optional
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
-from .tools import EventSink, ICDEMCPTools, TOOL_DEFINITIONS
+from .tools import CrossProjectToolAccessError, EventSink, ICDEMCPTools, TOOL_DEFINITIONS
 
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
@@ -40,11 +40,13 @@ class ICDEMCPServer:
         upload_dir: Optional[Path] = None,
         event_sink: Optional[EventSink] = None,
         conversation_id: Optional[str] = None,
+        project_id: Optional[str] = None,
     ) -> None:
         self._session_factory = session_factory
         self._upload_dir = upload_dir
         self._event_sink = event_sink
         self._conversation_id = conversation_id
+        self._project_id = project_id
         self._initialized = False
 
     @classmethod
@@ -55,6 +57,7 @@ class ICDEMCPServer:
         upload_dir: Optional[Path] = None,
         event_sink: Optional[EventSink] = None,
         conversation_id: Optional[str] = None,
+        project_id: Optional[str] = None,
     ) -> "ICDEMCPServer":
         """Create an MCP server bound to an existing SQLAlchemy `Session` (e.g. in tests/HTTP)."""
         server = cls(
@@ -62,6 +65,7 @@ class ICDEMCPServer:
             upload_dir=upload_dir,
             event_sink=event_sink,
             conversation_id=conversation_id,
+            project_id=project_id,
         )
         server._owns_session = False  # type: ignore[attr-defined]
         return server
@@ -174,6 +178,7 @@ class ICDEMCPServer:
                     upload_dir=self._upload_dir,
                     event_sink=self._event_sink,
                     conversation_id=self._conversation_id,
+                    project_id=self._project_id,
                 )
                 result_payload = tools.call_tool(tool_name, arguments)
                 return {
@@ -197,10 +202,12 @@ class ICDEMCPServer:
                     "error": {"code": -32601, "message": str(exc)},
                 }
             except Exception as exc:
-                error_payload = {
+                error_payload: Dict[str, Any] = {
                     "error": str(exc),
                     "error_type": type(exc).__name__,
                 }
+                if isinstance(exc, CrossProjectToolAccessError) or "CROSS_PROJECT_TOOL_ACCESS_DENIED" in str(exc):
+                    error_payload["code"] = "CROSS_PROJECT_TOOL_ACCESS_DENIED"
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -259,18 +266,23 @@ class ICDEMCPServer:
 def main() -> None:
     """CLI entrypoint for `python -m app.mcp.icde_mcp_server`."""
     from app.config import DATABASE_URL, UPLOAD_DIR
-    from app.models.base import Base
+    from app.database import init_db
     import app.models  # noqa: F401 - register ORM models
 
     db_url = os.environ.get("ICDE_DATABASE_URL") or os.environ.get("DATABASE_URL") or DATABASE_URL
     upload_path_str = os.environ.get("ICDE_UPLOAD_DIR")
     upload_dir = Path(upload_path_str) if upload_path_str else UPLOAD_DIR
+    bound_project_id = (os.environ.get("ICDE_PROJECT_ID") or "").strip() or None
 
     engine = create_engine(db_url, connect_args={"check_same_thread": False})
-    Base.metadata.create_all(bind=engine)
+    init_db(engine)
     session_factory = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
-    server = ICDEMCPServer(session_factory=session_factory, upload_dir=upload_dir)
+    server = ICDEMCPServer(
+        session_factory=session_factory,
+        upload_dir=upload_dir,
+        project_id=bound_project_id,
+    )
     server.serve_stdio()
 
 

@@ -1,27 +1,60 @@
-from pydantic import BaseModel, Field
-from typing import Optional, List
 from datetime import datetime
+from typing import List, Optional
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from .dataset import DatasetResponse
+from .script import ScriptResponse
 
 
 class ProjectCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=255)
     description: Optional[str] = None
 
+    @field_validator("name")
+    @classmethod
+    def validate_non_blank_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Project name must not be empty or whitespace-only")
+        return cleaned
+
 
 class ProjectUpdate(BaseModel):
-    name: Optional[str] = Field(None, min_length=1, max_length=255)
+    name: Optional[str] = Field(None, max_length=255)
     description: Optional[str] = None
+
+    @field_validator("name")
+    @classmethod
+    def validate_optional_non_blank_name(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Project name must not be empty or whitespace-only")
+        return cleaned
 
 
 class ProjectResponse(BaseModel):
     id: str
     name: str
     description: Optional[str] = None
+    dataset_count: int = 0
+    script_count: int = 0
+    conversation_count: int = 0
     created_at: datetime
     updated_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
+
+
+class UnassignedAssetsResponse(BaseModel):
+    """Legacy `project_id IS NULL` assets isolated from active project workspaces."""
+
+    dataset_count: int = 0
+    script_count: int = 0
+    datasets: List[DatasetResponse] = Field(default_factory=list)
+    scripts: List[ScriptResponse] = Field(default_factory=list)
 
 
 class DatasetSummary(BaseModel):
@@ -32,8 +65,7 @@ class DatasetSummary(BaseModel):
     file_count: int
     created_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class StudyVersion(BaseModel):

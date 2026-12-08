@@ -237,16 +237,21 @@ class OpenCodeConfigBuilder:
                 "url": self.mcp_http_url,
                 "enabled": True,
             }
+            if project_id:
+                mcp_entry["headers"] = {"X-ICDE-Project-ID": "{env:ICDE_PROJECT_ID}"}
         else:
+            mcp_env_map: Dict[str, str] = {
+                "PYTHONPATH": str(backend_root),
+                "DATABASE_URL": "{env:ICDE_DATABASE_URL}",
+                "ICDE_UPLOAD_DIR": "{env:ICDE_UPLOAD_DIR}",
+            }
+            if project_id:
+                mcp_env_map["ICDE_PROJECT_ID"] = "{env:ICDE_PROJECT_ID}"
             mcp_entry = {
                 "type": "local",
                 "command": [sys.executable, "-m", "app.mcp.icde_mcp_server"],
                 "enabled": True,
-                "environment": {
-                    "PYTHONPATH": str(backend_root),
-                    "DATABASE_URL": "{env:ICDE_DATABASE_URL}",
-                    "ICDE_UPLOAD_DIR": "{env:ICDE_UPLOAD_DIR}",
-                },
+                "environment": mcp_env_map,
             }
 
         config_dict: Dict[str, Any] = {

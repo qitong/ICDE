@@ -8,6 +8,7 @@ from .base import Base
 
 if TYPE_CHECKING:
     from .dataset import Dataset
+    from .script import Script
 
 
 def generate_uuid() -> str:
@@ -15,7 +16,7 @@ def generate_uuid() -> str:
 
 
 class Project(Base):
-    """Project model for organizing datasets."""
+    """Project model for organizing same-instance clinical project workspace assets."""
     __tablename__ = "projects"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
@@ -29,6 +30,11 @@ class Project(Base):
     # Relationships
     datasets: Mapped[List["Dataset"]] = relationship(
         "Dataset",
+        back_populates="project",
+        cascade="all, delete-orphan"
+    )
+    scripts: Mapped[List["Script"]] = relationship(
+        "Script",
         back_populates="project",
         cascade="all, delete-orphan"
     )

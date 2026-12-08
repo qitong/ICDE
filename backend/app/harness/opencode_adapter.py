@@ -603,6 +603,13 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                 .filter(Conversation.id == request.conversation_id)
                 .first()
             )
+            if conversation is not None and conversation.project_id != request.project_id:
+                yield HarnessEvent.error_event(
+                    "CONVERSATION_PROJECT_MISMATCH: Conversation project_id does not match request project_id",
+                    code="CONVERSATION_PROJECT_MISMATCH",
+                    conversation_id=request.conversation_id,
+                )
+                return
         if not conversation:
             conversation = Conversation(project_id=request.project_id)
             db.add(conversation)

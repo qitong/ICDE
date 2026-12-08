@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Response
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Response
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -50,6 +50,14 @@ async def stream_harness_turn(
     adapter: ICDEHarnessAdapter = Depends(get_harness_adapter),
 ) -> StreamingResponse:
     """Stream standardized `HarnessEvent` SSE chunks for an agent turn."""
+    from app.routers.chat import validate_chat_project_scope
+
+    validate_chat_project_scope(
+        db,
+        conversation_id=request.conversation_id,
+        project_id=request.project_id,
+        mentions=request.mentions,
+    )
 
     async def generate():
         try:
@@ -77,6 +85,14 @@ async def run_harness_turn(
     adapter: ICDEHarnessAdapter = Depends(get_harness_adapter),
 ) -> HarnessTurnResult:
     """Run an agent turn synchronously and return all collected `HarnessEvent` items."""
+    from app.routers.chat import validate_chat_project_scope
+
+    validate_chat_project_scope(
+        db,
+        conversation_id=request.conversation_id,
+        project_id=request.project_id,
+        mentions=request.mentions,
+    )
     return await adapter.run_turn(request, db)
 
 
@@ -110,10 +126,13 @@ async def resolve_approval_checkpoint(
 @router.post("/mcp")
 async def handle_mcp_jsonrpc(
     payload: Dict[str, Any] = Body(...),
+    project_id: Optional[str] = Query(None),
+    x_icde_project_id: Optional[str] = Header(None, alias="X-ICDE-Project-ID"),
     db: Session = Depends(get_db),
 ) -> Optional[Dict[str, Any]]:
     """Expose `icde-mcp` over HTTP JSON-RPC 2.0 for remote OpenCode servers."""
-    mcp_server = ICDEMCPServer.from_session(db)
+    bound_project_id = project_id if project_id is not None else x_icde_project_id
+    mcp_server = ICDEMCPServer.from_session(db, project_id=bound_project_id)
     result = mcp_server.handle_rpc(payload)
     if result is None:
         return Response(status_code=204)  # type: ignore[return-value]

@@ -278,7 +278,7 @@ def _create_raw_csv_dataset(
     return dataset
 
 
-def _upsert_syn_scripts(db: Session) -> Dict[str, Script]:
+def _upsert_syn_scripts(db: Session, project_id: Optional[str] = None) -> Dict[str, Script]:
     script_specs = [
         {
             "name": "syn_fas_population_filter",
@@ -463,7 +463,12 @@ def transform(df: pd.DataFrame) -> pd.DataFrame:
 
     persisted: Dict[str, Script] = {}
     for spec in script_specs:
-        existing = db.query(Script).filter(Script.name == spec["name"]).first()
+        q = db.query(Script).filter(Script.name == spec["name"])
+        if project_id is not None:
+            q = q.filter(Script.project_id == project_id)
+        else:
+            q = q.filter(Script.project_id.is_(None))
+        existing = q.first()
         if existing:
             existing.display_name = spec["display_name"]
             existing.description = spec["description"]
@@ -480,6 +485,7 @@ def transform(df: pd.DataFrame) -> pd.DataFrame:
         else:
             script_obj = Script(
                 id=str(uuid.uuid4()),
+                project_id=project_id,
                 name=spec["name"],
                 display_name=spec["display_name"],
                 description=spec["description"],
@@ -626,7 +632,7 @@ def seed_synthetic_trial_data(
             created_at=t_v2,
         )
 
-        scripts_by_name = _upsert_syn_scripts(session)
+        scripts_by_name = _upsert_syn_scripts(session, project_id=project.id)
         session.commit()
         session.refresh(syn_adsl_v2)
 

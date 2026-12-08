@@ -161,7 +161,8 @@ projects = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 datasets = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
 scripts = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))
 
-if not any(p.get("name") == "SYN-ONCO-2026" for p in projects):
+syn_proj = next((p for p in projects if p.get("name") == "SYN-ONCO-2026"), None)
+if not syn_proj:
     raise SystemExit("SYN-ONCO-2026 project missing")
 
 adsl_v2 = next((d for d in datasets if d.get("name") == "SYN_ADSL_v2"), None)
@@ -172,10 +173,10 @@ fas_script = next((s for s in scripts if s.get("name") == "syn_fas_population_fi
 if not fas_script:
     raise SystemExit("syn_fas_population_filter script missing")
 
-print(adsl_v2["id"], adsl_v2["files"][0]["id"], fas_script["id"], len(datasets))
+print(syn_proj["id"], adsl_v2["id"], adsl_v2["files"][0]["id"], fas_script["id"], len(datasets))
 PY
 
-read -r adsl_v2_id adsl_v2_file_id fas_script_id baseline_ds_count < "$TMP_DIR/ids.txt"
+read -r syn_project_id adsl_v2_id adsl_v2_file_id fas_script_id baseline_ds_count < "$TMP_DIR/ids.txt"
 
 preview_code="$(auth_curl -o "$TMP_DIR/adsl_preview.json" -w "%{http_code}" "${BASE_URL}/api/datasets/${adsl_v2_id}/files/${adsl_v2_file_id}/preview")"
 if [[ "$preview_code" != "200" ]]; then
@@ -240,15 +241,15 @@ echo "[PASS] 6/9 Derived ${smoke_name}, verified CSV preview + lineage (200), an
 for idx in 1 2 3 4 5; do
   mal_script_name="syn_smoke_malicious_${idx}_$(date +%s)"
   if [[ "$idx" == "1" ]]; then
-    mal_payload="{\"name\":\"${mal_script_name}\",\"display_name\":\"Smoke Escape 1\",\"description\":\"Negative check import os\",\"code\":\"import os\\ndef transform(df):\\n    os.system('id')\\n    return df\\n\"}"
+    mal_payload="{\"project_id\":\"${syn_project_id}\",\"name\":\"${mal_script_name}\",\"display_name\":\"Smoke Escape 1\",\"description\":\"Negative check import os\",\"code\":\"import os\\ndef transform(df):\\n    os.system('id')\\n    return df\\n\"}"
   elif [[ "$idx" == "2" ]]; then
-    mal_payload="{\"name\":\"${mal_script_name}\",\"display_name\":\"Smoke Escape 2\",\"description\":\"Negative check ctypeslib\",\"code\":\"from numpy.ctypeslib import ctypes\\ndef transform(df):\\n    ctypes.CDLL(None).system(b'id')\\n    return df\\n\"}"
+    mal_payload="{\"project_id\":\"${syn_project_id}\",\"name\":\"${mal_script_name}\",\"display_name\":\"Smoke Escape 2\",\"description\":\"Negative check ctypeslib\",\"code\":\"from numpy.ctypeslib import ctypes\\ndef transform(df):\\n    ctypes.CDLL(None).system(b'id')\\n    return df\\n\"}"
   elif [[ "$idx" == "3" ]]; then
-    mal_payload="{\"name\":\"${mal_script_name}\",\"display_name\":\"Smoke Escape 3\",\"description\":\"Negative check pandas read_csv\",\"code\":\"import pandas as pd\\ndef transform(df):\\n    return pd.read_csv('/etc/passwd')\\n\"}"
+    mal_payload="{\"project_id\":\"${syn_project_id}\",\"name\":\"${mal_script_name}\",\"display_name\":\"Smoke Escape 3\",\"description\":\"Negative check pandas read_csv\",\"code\":\"import pandas as pd\\ndef transform(df):\\n    return pd.read_csv('/etc/passwd')\\n\"}"
   elif [[ "$idx" == "4" ]]; then
-    mal_payload="{\"name\":\"${mal_script_name}\",\"display_name\":\"Smoke Escape 4\",\"description\":\"Negative check np._core gadget\",\"code\":\"import numpy as np\\ndef transform(df):\\n    s = np._core.numeric.sys\\n    return df\\n\"}"
+    mal_payload="{\"project_id\":\"${syn_project_id}\",\"name\":\"${mal_script_name}\",\"display_name\":\"Smoke Escape 4\",\"description\":\"Negative check np._core gadget\",\"code\":\"import numpy as np\\ndef transform(df):\\n    s = np._core.numeric.sys\\n    return df\\n\"}"
   else
-    mal_payload="{\"name\":\"${mal_script_name}\",\"display_name\":\"Smoke Escape 5\",\"description\":\"Negative check __reduce__ cell gadget\",\"code\":\"class CellObj:\\n    def __reduce__(self):\\n        return (str, ('x',))\\ndef transform(df):\\n    out = df.copy()\\n    out['OBJ'] = [CellObj()] * len(out)\\n    return out\\n\"}"
+    mal_payload="{\"project_id\":\"${syn_project_id}\",\"name\":\"${mal_script_name}\",\"display_name\":\"Smoke Escape 5\",\"description\":\"Negative check __reduce__ cell gadget\",\"code\":\"class CellObj:\\n    def __reduce__(self):\\n        return (str, ('x',))\\ndef transform(df):\\n    out = df.copy()\\n    out['OBJ'] = [CellObj()] * len(out)\\n    return out\\n\"}"
   fi
 
   mal_create_code="$(auth_curl -o "$TMP_DIR/mal_script.json" -w "%{http_code}" -X POST \

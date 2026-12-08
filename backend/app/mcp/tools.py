@@ -26,6 +26,12 @@ from app.services.script_executor import ScriptExecutor
 EventSink = Callable[[HarnessEvent], None]
 
 
+class CrossProjectToolAccessError(PermissionError):
+    """Raised when an `icde-mcp` tool attempts to access or mutate an asset outside its bound `project_id`."""
+
+    code = "CROSS_PROJECT_TOOL_ACCESS_DENIED"
+
+
 TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "name": "icde_list_datasets",
@@ -57,6 +63,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "UUID of the dataset to inspect.",
                 },
+                "project_id": {
+                    "type": "string",
+                    "description": "Optional project UUID scope guard.",
+                },
             },
             "required": ["dataset_id"],
             "additionalProperties": False,
@@ -71,6 +81,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "query": {
                     "type": "string",
                     "description": "Optional search keyword matching name, display_name, description, or keywords.",
+                },
+                "project_id": {
+                    "type": "string",
+                    "description": "Optional project UUID to scope scripts.",
                 },
             },
             "additionalProperties": False,
@@ -99,6 +113,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "output_description": {"type": "string"},
                 "script_id": {"type": "string", "description": "Optional existing script ID to update."},
                 "created_from_prompt": {"type": "string"},
+                "project_id": {"type": "string", "description": "Optional project UUID scope."},
             },
             "required": ["name", "display_name", "description", "code"],
             "additionalProperties": False,
@@ -117,6 +132,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "source_dataset_id": {"type": "string", "description": "Source dataset UUID."},
                 "script_id": {"type": "string", "description": "Transformation script UUID."},
                 "output_name": {"type": "string", "description": "Name of the new derived dataset."},
+                "project_id": {"type": "string", "description": "Optional project UUID scope guard."},
             },
             "required": ["source_dataset_id", "script_id", "output_name"],
             "additionalProperties": False,
@@ -162,6 +178,7 @@ class ICDEMCPTools:
         upload_dir: Optional[Path] = None,
         event_sink: Optional[EventSink] = None,
         conversation_id: Optional[str] = None,
+        project_id: Optional[str] = None,
     ) -> None:
         self.db = db
         env_upload = os.environ.get("ICDE_UPLOAD_DIR")
@@ -174,7 +191,22 @@ class ICDEMCPTools:
         self.approval_store = ApprovalStore(db)
         self._event_sink = event_sink
         self.conversation_id = conversation_id
+        env_project_id = (os.environ.get("ICDE_PROJECT_ID") or "").strip()
+        self.project_id: Optional[str] = (
+            project_id if project_id is not None else (env_project_id or None)
+        )
         self.emitted_events: List[HarnessEvent] = []
+
+    def _resolve_scope_project_id(self, requested_project_id: Optional[str] = None) -> Optional[str]:
+        """Return effective `project_id`, failing closed if caller attempts cross-project override."""
+        if self.project_id is not None:
+            if requested_project_id is not None and requested_project_id != self.project_id:
+                raise CrossProjectToolAccessError(
+                    f"CROSS_PROJECT_TOOL_ACCESS_DENIED: MCP tool session is bound to project "
+                    f"'{self.project_id}'; access to project '{requested_project_id}' is denied."
+                )
+            return self.project_id
+        return requested_project_id
 
     def _emit(self, event: HarnessEvent) -> Dict[str, Any]:
         self.emitted_events.append(event)
@@ -186,9 +218,10 @@ class ICDEMCPTools:
 
     def icde_list_datasets(self, project_id: Optional[str] = None) -> Dict[str, Any]:
         """List datasets, versions, types (`RAW`/`DERIVED`), and row/column counts."""
+        scope_project_id = self._resolve_scope_project_id(project_id)
         query = self.db.query(Dataset)
-        if project_id:
-            query = query.filter(Dataset.project_id == project_id)
+        if scope_project_id is not None:
+            query = query.filter(Dataset.project_id == scope_project_id)
 
         datasets = query.order_by(Dataset.created_at.desc()).all()
         items: List[Dict[str, Any]] = []
@@ -229,11 +262,21 @@ class ICDEMCPTools:
 
     # ============== Tool 2: icde_inspect_dataset ==============
 
-    def icde_inspect_dataset(self, dataset_id: str) -> Dict[str, Any]:
+    def icde_inspect_dataset(
+        self,
+        dataset_id: str,
+        project_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Return column metadata and lineage summary without mutating dataset files."""
+        scope_project_id = self._resolve_scope_project_id(project_id)
         dataset = self.db.query(Dataset).filter(Dataset.id == dataset_id).first()
         if not dataset:
             raise ValueError(f"Dataset not found: {dataset_id}")
+        if scope_project_id is not None and dataset.project_id != scope_project_id:
+            raise CrossProjectToolAccessError(
+                f"CROSS_PROJECT_TOOL_ACCESS_DENIED: Dataset '{dataset_id}' does not belong "
+                f"to bound project '{scope_project_id}'."
+            )
 
         raw_snapshot = (
             self.guard.snapshot_raw_files([dataset.id])
@@ -383,9 +426,16 @@ class ICDEMCPTools:
 
     # ============== Tool 3: icde_list_scripts ==============
 
-    def icde_list_scripts(self, query: Optional[str] = None) -> Dict[str, Any]:
-        """List or search transformation/analysis scripts."""
+    def icde_list_scripts(
+        self,
+        query: Optional[str] = None,
+        project_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """List or search transformation/analysis scripts within bound `project_id`."""
+        scope_project_id = self._resolve_scope_project_id(project_id)
         q = self.db.query(Script)
+        if scope_project_id is not None:
+            q = q.filter(Script.project_id == scope_project_id)
         if query and query.strip():
             term = f"%{query.strip()}%"
             q = q.filter(
@@ -409,6 +459,7 @@ class ICDEMCPTools:
             items.append(
                 {
                     "id": sc.id,
+                    "project_id": sc.project_id,
                     "name": sc.name,
                     "display_name": sc.display_name,
                     "description": sc.description,
@@ -439,8 +490,10 @@ class ICDEMCPTools:
         output_description: Optional[str] = None,
         script_id: Optional[str] = None,
         created_from_prompt: Optional[str] = None,
+        project_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Create or update a script in SQLite and emit `script_saved`."""
+        """Create or update a script in SQLite within bound `project_id` and emit `script_saved`."""
+        scope_project_id = self._resolve_scope_project_id(project_id)
         if language.lower() == "python":
             executor = ScriptExecutor()
             is_valid, syntax_err = executor.validate_syntax(code)
@@ -454,8 +507,23 @@ class ICDEMCPTools:
             existing = self.db.query(Script).filter(Script.id == script_id).first()
             if not existing:
                 raise ValueError(f"Script not found for update: {script_id}")
+            if scope_project_id is not None and existing.project_id != scope_project_id:
+                raise CrossProjectToolAccessError(
+                    f"CROSS_PROJECT_TOOL_ACCESS_DENIED: Script '{script_id}' does not belong "
+                    f"to bound project '{scope_project_id}'."
+                )
+        elif scope_project_id is not None:
+            existing = (
+                self.db.query(Script)
+                .filter(Script.project_id == scope_project_id, Script.name == name)
+                .first()
+            )
         else:
-            existing = self.db.query(Script).filter(Script.name == name).first()
+            existing = (
+                self.db.query(Script)
+                .filter(Script.project_id.is_(None), Script.name == name)
+                .first()
+            )
 
         action_kind = "updated" if existing else "created"
         if existing:
@@ -474,6 +542,7 @@ class ICDEMCPTools:
             script = existing
         else:
             script = Script(
+                project_id=scope_project_id,
                 name=name,
                 display_name=display_name,
                 description=description,
@@ -528,12 +597,14 @@ class ICDEMCPTools:
         source_dataset_id: str,
         script_id: str,
         output_name: str,
+        project_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Derive a `DERIVED` dataset from `source_dataset_id` + `script_id`, enforcing
-        `WorkspaceGuard` RAW immutability and atomic `Dataset` + `DatasetFile` +
-        `DatasetLineage` persistence.
+        bound `project_id` scope, `WorkspaceGuard` RAW immutability, and atomic
+        `Dataset` + `DatasetFile` + `DatasetLineage` persistence.
         """
+        scope_project_id = self._resolve_scope_project_id(project_id)
         if not output_name or not output_name.strip():
             raise ValueError("output_name must not be empty")
         if "/" in output_name or "\\" in output_name or ".." in output_name:
@@ -544,12 +615,31 @@ class ICDEMCPTools:
         source = self.db.query(Dataset).filter(Dataset.id == source_dataset_id).first()
         if not source:
             raise ValueError(f"Source dataset not found: {source_dataset_id}")
-        if not source.files:
-            raise ValueError(f"Source dataset '{source.name}' ({source.id}) has no files")
+        if scope_project_id is not None and source.project_id != scope_project_id:
+            raise CrossProjectToolAccessError(
+                f"CROSS_PROJECT_TOOL_ACCESS_DENIED: Source dataset '{source_dataset_id}' "
+                f"does not belong to bound project '{scope_project_id}'."
+            )
 
         script = self.db.query(Script).filter(Script.id == script_id).first()
         if not script:
             raise ValueError(f"Script not found: {script_id}")
+        if scope_project_id is not None and script.project_id != scope_project_id:
+            raise CrossProjectToolAccessError(
+                f"CROSS_PROJECT_TOOL_ACCESS_DENIED: Script '{script_id}' "
+                f"does not belong to bound project '{scope_project_id}'."
+            )
+        if (
+            source.project_id is not None
+            and script.project_id is not None
+            and source.project_id != script.project_id
+        ):
+            raise CrossProjectToolAccessError(
+                "CROSS_PROJECT_TOOL_ACCESS_DENIED: Source dataset and script belong to different projects."
+            )
+
+        if not source.files:
+            raise ValueError(f"Source dataset '{source.name}' ({source.id}) has no files")
 
         source_file = source.files[0]
         input_path = Path(source_file.file_path).resolve()
