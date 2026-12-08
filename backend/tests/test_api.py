@@ -70,7 +70,7 @@ class TestScriptAPI:
             }
         )
 
-        assert response.status_code == 400
+        assert response.status_code == 409
         assert "already exists" in response.json()["detail"].lower()
 
     def test_list_scripts(self, client):
