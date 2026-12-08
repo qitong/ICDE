@@ -75,6 +75,141 @@ export interface TwoStepDeleteOutcome<T> {
   errorMessage: string | null;
 }
 
+export interface ScopedOperationHandle {
+  readonly epoch: number;
+  readonly projectId: string | null;
+  readonly controller: AbortController;
+  readonly signal: AbortSignal;
+  isCurrent: () => boolean;
+  abort: () => void;
+  release: () => void;
+}
+
+export function isAbortError(error: unknown): boolean {
+  if (!error) return false;
+  if (typeof DOMException !== 'undefined' && error instanceof DOMException) {
+    return error.name === 'AbortError';
+  }
+  if (error instanceof Error) {
+    return error.name === 'AbortError' || error.message === 'The operation was aborted.';
+  }
+  return false;
+}
+
+/**
+ * Monotonic project-epoch and `AbortController` registry guarding all project-scoped async flows
+ * (`switchProject`, `loadDatasets`, `loadScripts`, `loadProjectTree`, `loadConversations`,
+ * `restoreConversation`, `sendMessage` SSE streaming, `viewFile`, `viewDatasetMetadata`, and
+ * `ChatInput` `@`-mentionables).
+ *
+ * Whenever the active project switches or is deleted, `advanceEpoch(nextProjectId)` increments
+ * `epoch` and aborts EVERY in-flight `AbortController` so late responses or late SSE chunks from
+ * Project A can NEVER overwrite Project B's workspace state.
+ */
+export class ProjectEpochCoordinator {
+  private epoch = 0;
+  private activeProjectId: string | null;
+  private readonly keyedControllers = new Map<string, AbortController>();
+  private readonly transientControllers = new Set<AbortController>();
+
+  constructor(initialProjectId: string | null = null) {
+    this.activeProjectId = initialProjectId;
+  }
+
+  get currentEpoch(): number {
+    return this.epoch;
+  }
+
+  get currentProjectId(): string | null {
+    return this.activeProjectId;
+  }
+
+  syncProjectId(projectId: string | null): void {
+    if (this.activeProjectId !== projectId) {
+      this.advanceEpoch(projectId);
+    }
+  }
+
+  advanceEpoch(nextProjectId: string | null): number {
+    this.epoch += 1;
+    this.activeProjectId = nextProjectId;
+    this.abortAll();
+    return this.epoch;
+  }
+
+  advanceAndBeginSwitch(nextProjectId: string | null): ScopedOperationHandle {
+    this.advanceEpoch(nextProjectId);
+    return this.beginOperation('switchProject', nextProjectId);
+  }
+
+  abortKeys(keys: string[]): void {
+    for (const key of keys) {
+      const existing = this.keyedControllers.get(key);
+      if (existing) {
+        this.keyedControllers.delete(key);
+        existing.abort();
+      }
+    }
+  }
+
+  abortAll(): void {
+    const keyed = Array.from(this.keyedControllers.values());
+    this.keyedControllers.clear();
+    for (const controller of keyed) {
+      controller.abort();
+    }
+
+    const transient = Array.from(this.transientControllers.values());
+    this.transientControllers.clear();
+    for (const controller of transient) {
+      controller.abort();
+    }
+  }
+
+  beginOperation(key?: string, expectedProjectId?: string | null): ScopedOperationHandle {
+    const capturedEpoch = this.epoch;
+    const capturedProjectId =
+      expectedProjectId !== undefined ? expectedProjectId : this.activeProjectId;
+    const controller = new AbortController();
+
+    if (key) {
+      const previous = this.keyedControllers.get(key);
+      if (previous) {
+        previous.abort();
+      }
+      this.keyedControllers.set(key, controller);
+    } else {
+      this.transientControllers.add(controller);
+    }
+
+    const release = () => {
+      if (key) {
+        if (this.keyedControllers.get(key) === controller) {
+          this.keyedControllers.delete(key);
+        }
+      } else {
+        this.transientControllers.delete(controller);
+      }
+    };
+
+    return {
+      epoch: capturedEpoch,
+      projectId: capturedProjectId,
+      controller,
+      signal: controller.signal,
+      isCurrent: () =>
+        !controller.signal.aborted &&
+        this.epoch === capturedEpoch &&
+        this.activeProjectId === capturedProjectId,
+      abort: () => {
+        release();
+        controller.abort();
+      },
+      release,
+    };
+  }
+}
+
 /**
  * Pure 2-step confirmation deletion executor shared by project and conversation deletion flows:
  * - `decision === 'cancel'`: fires ZERO network calls and returns `items` verbatim.

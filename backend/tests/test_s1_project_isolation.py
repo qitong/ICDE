@@ -41,12 +41,17 @@ from app.database import get_db, init_db
 from app.harness.workspace_guard import WorkspaceGuard
 from app.main import app
 from app.mcp.icde_mcp_server import ICDEMCPServer
-from app.mcp.tools import CrossProjectToolAccessError, ICDEMCPTools
+from app.mcp.tools import (
+    CrossProjectToolAccessError,
+    ICDEMCPTools,
+    ProjectScopeRequiredError,
+)
 from app.models.chat import ChatMessage, Conversation
-from app.models.dataset import Dataset, DatasetFile, DatasetType
+from app.models.dataset import Dataset, DatasetFile, DatasetLineage, DatasetType
 from app.models.project import Project
 from app.models.script import Script
 from app.services.deletion_coordinator import reconcile_staged_deletions
+from app.services.file_parser import FileParser
 from app.services.llm_providers import LLMResponse, OpenAIProvider
 from app.services.llm_service import LLMService
 
@@ -107,7 +112,7 @@ def _upload_syn_csv_dataset(
     name: str,
     filename: str,
     csv_text: str,
-    project_id: str | None,
+    project_id: str,
     study_name: str = "SYN-STUDY",
     version_name: str = "v1.0",
 ) -> Dict:
@@ -115,23 +120,108 @@ def _upload_syn_csv_dataset(
         "name": name,
         "study_name": study_name,
         "version_name": version_name,
+        "project_id": project_id,
     }
-    if project_id is not None:
-        payload["project_id"] = project_id
 
     create_resp = client.post("/api/datasets", json=payload)
     assert create_resp.status_code == 201, create_resp.text
     ds = create_resp.json()
 
     upload_resp = client.post(
-        f"/api/datasets/{ds['id']}/files",
+        f"/api/datasets/{ds['id']}/files?project_id={project_id}",
         files={"files": (filename, io.BytesIO(csv_text.encode("utf-8")), "text/csv")},
     )
     assert upload_resp.status_code == 200, upload_resp.text
 
-    detail_resp = client.get(f"/api/datasets/{ds['id']}")
+    detail_resp = client.get(f"/api/datasets/{ds['id']}?project_id={project_id}")
     assert detail_resp.status_code == 200
     return detail_resp.json()
+
+
+def _seed_legacy_unassigned_dataset(
+    db: Session,
+    upload_dir: Path,
+    *,
+    name: str,
+    filename: str,
+    csv_text: str,
+    study_name: str = "SYN-LEGACY",
+    version_name: str = "v1.0",
+    parent_dataset_id: str | None = None,
+    source_dataset_id: str | None = None,
+) -> Dataset:
+    """Insert a pre-S1 legacy `project_id IS NULL` dataset directly into SQLite + isolated upload_dir."""
+    import uuid
+
+    ds_id = str(uuid.uuid4())
+    ds_dir = upload_dir / ds_id
+    ds_dir.mkdir(parents=True, exist_ok=True)
+    file_id = str(uuid.uuid4())
+    csv_path = ds_dir / f"{file_id}.csv"
+    csv_path.write_text(csv_text, encoding="utf-8")
+    rows, cols, _, col_info = FileParser.parse_file(csv_path)
+
+    ds = Dataset(
+        id=ds_id,
+        name=name,
+        folder_path=str(ds_dir),
+        file_count=1,
+        total_size=csv_path.stat().st_size,
+        row_count=rows,
+        column_count=cols,
+        type=DatasetType.DERIVED if source_dataset_id else DatasetType.RAW,
+        parent_dataset_id=parent_dataset_id,
+        source_dataset_id=source_dataset_id,
+        patient_id_column="SUBJID",
+        project_id=None,
+        study_name=study_name,
+        version_name=version_name,
+    )
+    db.add(ds)
+    db.flush()
+
+    ds_file = DatasetFile(
+        id=file_id,
+        dataset_id=ds_id,
+        file_name=csv_path.name,
+        original_name=filename,
+        file_path=str(csv_path),
+        file_type="csv",
+        file_size=csv_path.stat().st_size,
+        row_count=rows,
+        column_count=cols,
+        column_info=col_info,
+        parse_status="parsed",
+    )
+    db.add(ds_file)
+    db.commit()
+    if ds.type == DatasetType.RAW:
+        WorkspaceGuard(db, workspace_root=upload_dir).lock_raw_dataset_files(ds.id)
+    db.refresh(ds)
+    return ds
+
+
+def _seed_legacy_unassigned_script(
+    db: Session,
+    *,
+    name: str,
+    display_name: str = "Legacy Unassigned Script",
+    description: str = "Pre-S1 unassigned script",
+    code: str = "def transform(df): return df.copy()\n",
+) -> Script:
+    """Insert a pre-S1 legacy `project_id IS NULL` script directly into SQLite."""
+    sc = Script(
+        project_id=None,
+        name=name,
+        display_name=display_name,
+        description=description,
+        code=code,
+        language="python",
+    )
+    db.add(sc)
+    db.commit()
+    db.refresh(sc)
+    return sc
 
 
 # ==============================================================================
@@ -252,26 +342,23 @@ class TestF03PositiveFlow:
         )
         assert sc_bp_clean_resp.status_code == 201
 
-        # 4. Create legacy unassigned (`project_id IS NULL`) dataset & script
-        ds_legacy = _upload_syn_csv_dataset(
-            s1_client,
+        # 4. Seed pre-S1 legacy unassigned (`project_id IS NULL`) dataset & script
+        ds_legacy_row = _seed_legacy_unassigned_dataset(
+            test_db,
+            upload_dir,
             name="SYN_ADSL_LEGACY_UNASSIGNED",
             filename="SYN_ADSL_LEGACY.csv",
             csv_text=_generate_syn_adsl_bp_csv(),
-            project_id=None,
             study_name="SYN-LEGACY",
         )
-        sc_legacy_resp = s1_client.post(
-            "/api/scripts",
-            json={
-                "name": "syn_legacy_helper",
-                "display_name": "Legacy Unassigned Script",
-                "description": "Pre-S1 unassigned script",
-                "code": "def transform(df): return df.copy()\n",
-            },
+        ds_legacy = {"id": ds_legacy_row.id, "name": ds_legacy_row.name}
+        sc_legacy_row = _seed_legacy_unassigned_script(
+            test_db,
+            name="syn_legacy_helper",
+            display_name="Legacy Unassigned Script",
+            description="Pre-S1 unassigned script",
         )
-        assert sc_legacy_resp.status_code == 201
-        sc_legacy_id = sc_legacy_resp.json()["id"]
+        sc_legacy_id = sc_legacy_row.id
 
         # 5. Verify strict project isolation across datasets, scripts, mentionables (zero cross-project or NULL mixing!)
         nsclc_datasets = s1_client.get(f"/api/datasets?project_id={nsclc_id}").json()
@@ -443,6 +530,7 @@ class TestF03NegativeIsolationAndMigration:
     def test_f03_neg_1_api_cross_project_lineage_nonexistent_project_and_script_guards(
         self,
         s1_client: TestClient,
+        test_db: Session,
         isolate_upload_and_secret_paths: dict,
     ):
         upload_dir: Path = isolate_upload_and_secret_paths["upload_dir"]
@@ -474,16 +562,16 @@ class TestF03NegativeIsolationAndMigration:
             csv_text=_generate_syn_adsl_bp_csv(),
             project_id=htn_id,
         )
-        ds_unassigned = _upload_syn_csv_dataset(
-            s1_client,
+        ds_unassigned = _seed_legacy_unassigned_dataset(
+            test_db,
+            upload_dir,
             name="SYN_ADSL_UNASSIGNED",
             filename="SYN_UNASSIGNED.csv",
             csv_text=_generate_syn_adsl_bp_csv(),
-            project_id=None,
         )
 
         cross_ver = s1_client.put(
-            f"/api/datasets/{ds_htn['id']}/relationship",
+            f"/api/datasets/{ds_htn['id']}/relationship?project_id={htn_id}",
             json={
                 "relationship_type": "version",
                 "parent_dataset_id": ds_nsclc["id"],
@@ -494,7 +582,7 @@ class TestF03NegativeIsolationAndMigration:
         assert "CROSS_PROJECT_LINK_FORBIDDEN" in cross_ver.json()["detail"]
 
         cross_der = s1_client.put(
-            f"/api/datasets/{ds_htn['id']}/relationship",
+            f"/api/datasets/{ds_htn['id']}/relationship?project_id={htn_id}",
             json={
                 "relationship_type": "derived",
                 "source_dataset_id": ds_nsclc["id"],
@@ -505,7 +593,7 @@ class TestF03NegativeIsolationAndMigration:
         assert "CROSS_PROJECT_LINK_FORBIDDEN" in cross_der.json()["detail"]
 
         unassigned_cross = s1_client.put(
-            f"/api/datasets/{ds_unassigned['id']}/relationship",
+            f"/api/datasets/{ds_unassigned.id}/relationship?project_id={nsclc_id}",
             json={
                 "relationship_type": "version",
                 "parent_dataset_id": ds_nsclc["id"],
@@ -558,7 +646,7 @@ class TestF03NegativeIsolationAndMigration:
             ),
             (
                 "POST",
-                f"/api/datasets/{ds_htn['id']}/derive",
+                f"/api/datasets/{ds_htn['id']}/derive?project_id={htn_id}",
                 {
                     "json": {
                         "script_id": sc_nsclc["id"],
@@ -601,12 +689,12 @@ class TestF03NegativeIsolationAndMigration:
             csv_text=_generate_syn_adsl_bp_csv(),
             project_id=htn_id,
         )
-        _upload_syn_csv_dataset(
-            s1_client,
+        _seed_legacy_unassigned_dataset(
+            test_db,
+            upload_dir,
             name="SYN_UNASSIGNED_DS",
             filename="SYN_UNASSIGNED.csv",
             csv_text=_generate_syn_adsl_bp_csv(),
-            project_id=None,
         )
 
         sc_nsclc = s1_client.post(
@@ -629,14 +717,11 @@ class TestF03NegativeIsolationAndMigration:
                 "code": "def transform(df): return df.copy()\n",
             },
         ).json()
-        s1_client.post(
-            "/api/scripts",
-            json={
-                "name": "syn_null_script",
-                "display_name": "Unassigned Script",
-                "description": "NULL project script",
-                "code": "def transform(df): return df.copy()\n",
-            },
+        _seed_legacy_unassigned_script(
+            test_db,
+            name="syn_null_script",
+            display_name="Unassigned Script",
+            description="NULL project script",
         )
 
         # 1. Direct Python `ICDEMCPTools` bound to `SYN-PROJ-HTN`
@@ -1046,7 +1131,7 @@ class TestF03FaultInjectionDeletion:
         endpoint = (
             f"/api/projects/{ctx['project_id']}"
             if target_kind == "project"
-            else f"/api/datasets/{ctx['ds1_id']}"
+            else f"/api/datasets/{ctx['ds1_id']}?project_id={ctx['project_id']}"
         )
         resp = s1_client.delete(endpoint)
         assert resp.status_code in (409, 500)
@@ -1088,7 +1173,7 @@ class TestF03FaultInjectionDeletion:
         endpoint = (
             f"/api/projects/{ctx['project_id']}"
             if target_kind == "project"
-            else f"/api/datasets/{ctx['ds1_id']}"
+            else f"/api/datasets/{ctx['ds1_id']}?project_id={ctx['project_id']}"
         )
         resp = s1_client.delete(endpoint)
         assert resp.status_code in (500, 503)
@@ -1133,7 +1218,7 @@ class TestF03FaultInjectionDeletion:
         endpoint = (
             f"/api/projects/{ctx['project_id']}"
             if target_kind == "project"
-            else f"/api/datasets/{ctx['ds1_id']}"
+            else f"/api/datasets/{ctx['ds1_id']}?project_id={ctx['project_id']}"
         )
         resp = s1_client.delete(endpoint)
         assert resp.status_code == 500
@@ -1276,7 +1361,11 @@ class TestF03FaultInjectionDeletion:
             encoding="utf-8",
         )
 
+        real_os_replace = os.replace
+
         def blocked_replace(_src, _dst):
+            if str(_dst).endswith("manifest.json"):
+                return real_os_replace(_src, _dst)
             raise PermissionError("Simulated persistent EACCES during uncommitted restore")
 
         monkeypatch.setattr("app.services.deletion_coordinator.os.replace", blocked_replace)
@@ -1337,7 +1426,7 @@ class TestF03FaultInjectionDeletion:
         endpoint = (
             f"/api/projects/{ctx['project_id']}"
             if target_kind == "project"
-            else f"/api/datasets/{ctx['ds1_id']}"
+            else f"/api/datasets/{ctx['ds1_id']}?project_id={ctx['project_id']}"
         )
         resp = s1_client.delete(endpoint)
         assert resp.status_code == 409
@@ -1351,7 +1440,571 @@ class TestF03FaultInjectionDeletion:
         assert test_db.query(Project).filter(Project.id == ctx["project_id"]).count() == 1
         assert test_db.query(Dataset).filter(Dataset.project_id == ctx["project_id"]).count() == 2
 
-    def test_real_backend_uploads_directory_has_zero_test_residue(self):
-        real_uploads = BASE_DIR / "uploads"
-        residue = [p.name for p in real_uploads.iterdir() if p.name != ".gitkeep"]
-        assert residue == [], f"Unexpected residue in backend/uploads: {residue}"
+
+# ==============================================================================
+# 4. Codex Review Regressions (P1-1..P1-5 + P2-1)
+# ==============================================================================
+
+
+class TestCodexReviewP1AndP2Regressions:
+    """Dedicated synthetic regression tests for P1-1, P1-2, P1-3, P1-4, P1-5, and P2-1."""
+
+    def test_p1_1_omitted_project_scope_fails_closed_across_api_chat_harness_mcp_and_llm_context(
+        self,
+        s1_client: TestClient,
+        test_db: Session,
+        isolate_upload_and_secret_paths: dict,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        upload_dir: Path = isolate_upload_and_secret_paths["upload_dir"]
+        monkeypatch.delenv("ICDE_PROJECT_ID", raising=False)
+
+        proj_a_id = s1_client.post("/api/projects", json={"name": "SYN-PROJ-A"}).json()["id"]
+        proj_b_id = s1_client.post("/api/projects", json={"name": "SYN-PROJ-B"}).json()["id"]
+
+        ds_a = _upload_syn_csv_dataset(
+            s1_client,
+            name="SYN_ADSL_A",
+            filename="SYN_ADSL_A.csv",
+            csv_text=_generate_syn_adsl_lung_csv(),
+            project_id=proj_a_id,
+        )
+        sc_a = s1_client.post(
+            "/api/scripts",
+            json={
+                "project_id": proj_a_id,
+                "name": "syn_sc_a",
+                "display_name": "SYN Script A",
+                "description": "Scoped to Project A",
+                "code": "def transform(df): return df.copy()\n",
+            },
+        ).json()
+        ds_null = _seed_legacy_unassigned_dataset(
+            test_db,
+            upload_dir,
+            name="SYN_ADSL_NULL",
+            filename="SYN_ADSL_NULL.csv",
+            csv_text=_generate_syn_adsl_bp_csv(),
+        )
+        sc_null = _seed_legacy_unassigned_script(test_db, name="syn_sc_null")
+
+        conv_a = Conversation(title="SYN Conv A", project_id=proj_a_id)
+        test_db.add(conv_a)
+        test_db.commit()
+        test_db.add(
+            ChatMessage(
+                conversation_id=conv_a.id,
+                role="user",
+                content="Confidential synthetic NSCLC prompt",
+            )
+        )
+        test_db.commit()
+
+        # 1. All project-scoped HTTP endpoints reject omitted project_id with PROJECT_SCOPE_REQUIRED
+        unscoped_requests = [
+            ("GET", "/api/datasets", {}),
+            ("POST", "/api/datasets", {"json": {"name": "SYN_UNSCOPED_DS"}}),
+            ("GET", f"/api/datasets/{ds_a['id']}", {}),
+            ("DELETE", f"/api/datasets/{ds_a['id']}", {}),
+            ("GET", f"/api/datasets/{ds_a['id']}/lineage", {}),
+            ("GET", "/api/scripts", {}),
+            ("GET", "/api/scripts/search?q=syn", {}),
+            (
+                "POST",
+                "/api/scripts",
+                {
+                    "json": {
+                        "name": "syn_unscoped_sc",
+                        "display_name": "Unscoped",
+                        "description": "Must fail closed",
+                        "code": "def transform(df): return df",
+                    }
+                },
+            ),
+            ("GET", f"/api/scripts/{sc_a['id']}", {}),
+            ("DELETE", f"/api/scripts/{sc_a['id']}", {}),
+            ("GET", "/api/chat/conversations", {}),
+            ("GET", f"/api/chat/conversations/{conv_a.id}", {}),
+            ("DELETE", f"/api/chat/conversations/{conv_a.id}", {}),
+            ("GET", "/api/chat/mentionables", {}),
+            (
+                "POST",
+                "/api/chat/stream",
+                {"json": {"message": "Unscoped stream", "provider": "openai", "mode": "chat"}},
+            ),
+            (
+                "POST",
+                "/api/chat/message",
+                {"json": {"message": "Unscoped message", "provider": "openai"}},
+            ),
+            (
+                "POST",
+                "/api/harness/mcp",
+                {
+                    "json": {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "icde_list_datasets", "arguments": {}},
+                    }
+                },
+            ),
+        ]
+
+        for method, url, kwargs in unscoped_requests:
+            resp = getattr(s1_client, method.lower())(url, **kwargs)
+            assert resp.status_code in (400, 422), f"{method} {url} -> {resp.status_code}: {resp.text}"
+            assert "PROJECT_SCOPE_REQUIRED" in resp.json()["detail"], (
+                f"Expected PROJECT_SCOPE_REQUIRED on {method} {url}, got {resp.text}"
+            )
+
+        # Verify Dataset A, Script A, and Conversation A were NOT deleted or mutated
+        assert s1_client.get(f"/api/datasets/{ds_a['id']}?project_id={proj_a_id}").status_code == 200
+        assert s1_client.get(f"/api/scripts/{sc_a['id']}?project_id={proj_a_id}").status_code == 200
+        assert (
+            s1_client.get(f"/api/chat/conversations/{conv_a.id}?project_id={proj_a_id}").status_code
+            == 200
+        )
+
+        # Explicit unassigned_only=true remains accessible ONLY for legacy NULL pool
+        unassigned_ds = s1_client.get("/api/datasets?unassigned_only=true").json()
+        unassigned_sc = s1_client.get("/api/scripts?unassigned_only=true").json()
+        assert [d["id"] for d in unassigned_ds] == [ds_null.id]
+        assert [s["id"] for s in unassigned_sc] == [sc_null.id]
+
+        # 2. Direct & JSON-RPC icde-mcp tools reject omitted project_id with PROJECT_SCOPE_REQUIRED
+        unbound_tools = ICDEMCPTools(test_db, upload_dir=upload_dir, project_id=None)
+        with pytest.raises(ProjectScopeRequiredError, match="PROJECT_SCOPE_REQUIRED"):
+            unbound_tools.icde_list_datasets()
+        with pytest.raises(ProjectScopeRequiredError, match="PROJECT_SCOPE_REQUIRED"):
+            unbound_tools.icde_list_scripts()
+        with pytest.raises(ProjectScopeRequiredError, match="PROJECT_SCOPE_REQUIRED"):
+            unbound_tools.icde_inspect_dataset(ds_a["id"])
+
+        unbound_rpc = ICDEMCPServer.from_session(
+            test_db, upload_dir=upload_dir, project_id=None
+        ).handle_rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 77,
+                "method": "tools/call",
+                "params": {"name": "icde_list_datasets", "arguments": {}},
+            }
+        )
+        assert unbound_rpc is not None
+        assert unbound_rpc["result"]["isError"] is True
+        assert unbound_rpc["result"]["structuredContent"]["code"] == "PROJECT_SCOPE_REQUIRED"
+
+        # 3. LLMService.build_context rejects omitted project_id and excludes NULL / cross-project assets
+        llm_svc = LLMService(test_db)
+        with pytest.raises(ValueError, match="PROJECT_SCOPE_REQUIRED"):
+            llm_svc.build_context(project_id=None)
+
+        ctx_b = llm_svc.build_context(project_id=proj_b_id)
+        assert ctx_b.available_datasets == []
+        assert ctx_b.available_scripts == []
+
+    def test_p1_2_manual_assignment_downstream_guard_and_strict_project_filtered_lineage(
+        self,
+        s1_client: TestClient,
+        test_db: Session,
+        isolate_upload_and_secret_paths: dict,
+    ):
+        upload_dir: Path = isolate_upload_and_secret_paths["upload_dir"]
+
+        proj_a_id = s1_client.post("/api/projects", json={"name": "SYN-PROJ-LINEAGE-A"}).json()["id"]
+        proj_b_id = s1_client.post("/api/projects", json={"name": "SYN-PROJ-LINEAGE-B"}).json()["id"]
+
+        # 1. Seed legacy unassigned parent + legacy unassigned derived child
+        legacy_parent = _seed_legacy_unassigned_dataset(
+            test_db,
+            upload_dir,
+            name="SYN_LEGACY_PARENT",
+            filename="SYN_LEGACY_PARENT.csv",
+            csv_text=_generate_syn_adsl_lung_csv(),
+        )
+        legacy_child = _seed_legacy_unassigned_dataset(
+            test_db,
+            upload_dir,
+            name="SYN_LEGACY_CHILD",
+            filename="SYN_LEGACY_CHILD.csv",
+            csv_text=_generate_syn_adsl_bp_csv(),
+            source_dataset_id=legacy_parent.id,
+        )
+        test_db.add(
+            DatasetLineage(
+                id="syn-lin-legacy-1",
+                parent_id=legacy_parent.id,
+                child_id=legacy_child.id,
+                relationship="DERIVED_FROM",
+            )
+        )
+        test_db.commit()
+
+        # Partial assignment of parent alone MUST fail closed (422) listing blocking downstream child ID
+        partial_parent = s1_client.post(
+            f"/api/datasets/{legacy_parent.id}/assign-project",
+            json={"project_id": proj_b_id},
+        )
+        assert partial_parent.status_code == 422
+        assert "CROSS_PROJECT_LINK_FORBIDDEN" in partial_parent.json()["detail"]
+        assert "LINKED_DATASETS_SCOPE_MISMATCH" in partial_parent.json()["detail"]
+        assert legacy_child.id in partial_parent.json()["detail"]
+
+        # Partial assignment of child alone MUST also fail closed (422) listing blocking upstream parent ID
+        partial_child = s1_client.post(
+            f"/api/datasets/{legacy_child.id}/assign-project",
+            json={"project_id": proj_b_id},
+        )
+        assert partial_child.status_code == 422
+        assert legacy_parent.id in partial_child.json()["detail"]
+
+        # Confirm zero silent mutation occurred
+        test_db.expire_all()
+        assert test_db.query(Dataset).filter(Dataset.id == legacy_parent.id).first().project_id is None
+        assert test_db.query(Dataset).filter(Dataset.id == legacy_child.id).first().project_id is None
+
+        # Explicit full-component assignment (naming linked dataset IDs explicitly) succeeds cleanly
+        explicit_assign = s1_client.post(
+            f"/api/datasets/{legacy_parent.id}/assign-project",
+            json={
+                "project_id": proj_b_id,
+                "explicit_linked_dataset_ids": [legacy_child.id],
+            },
+        )
+        assert explicit_assign.status_code == 200
+        test_db.expire_all()
+        assert (
+            test_db.query(Dataset).filter(Dataset.id == legacy_parent.id).first().project_id
+            == proj_b_id
+        )
+        assert (
+            test_db.query(Dataset).filter(Dataset.id == legacy_child.id).first().project_id
+            == proj_b_id
+        )
+
+        # 2. Plant stray cross-project & NULL lineage rows directly in SQLite and verify zero leakage
+        ds_a_stray = _upload_syn_csv_dataset(
+            s1_client,
+            name="SYN_SECRET_PROJ_A_ANCESTOR",
+            filename="SYN_SECRET_A.csv",
+            csv_text=_generate_syn_adsl_lung_csv(),
+            project_id=proj_a_id,
+        )
+        ds_null_stray = _seed_legacy_unassigned_dataset(
+            test_db,
+            upload_dir,
+            name="SYN_SECRET_NULL_DESCENDANT",
+            filename="SYN_SECRET_NULL.csv",
+            csv_text=_generate_syn_adsl_bp_csv(),
+            source_dataset_id=legacy_parent.id,
+        )
+        parent_row = test_db.query(Dataset).filter(Dataset.id == legacy_parent.id).first()
+        parent_row.parent_dataset_id = ds_a_stray["id"]
+        test_db.add_all(
+            [
+                DatasetLineage(
+                    id="syn-lin-stray-up",
+                    parent_id=ds_a_stray["id"],
+                    child_id=legacy_parent.id,
+                    relationship="VERSION_OF",
+                ),
+                DatasetLineage(
+                    id="syn-lin-stray-down",
+                    parent_id=legacy_parent.id,
+                    child_id=ds_null_stray.id,
+                    relationship="DERIVED_FROM",
+                ),
+            ]
+        )
+        test_db.commit()
+
+        # MCP `icde_inspect_dataset` bound to Project B returns ONLY same-project child, ZERO cross-project/NULL
+        tools_b = ICDEMCPTools(test_db, upload_dir=upload_dir, project_id=proj_b_id)
+        inspected = tools_b.icde_inspect_dataset(legacy_parent.id)
+        assert inspected["lineage"]["ancestors"] == []
+        assert [d["id"] for d in inspected["lineage"]["descendants"]] == [legacy_child.id]
+
+        # REST `GET /api/datasets/{id}/lineage` bound to Project B also returns ZERO cross-project/NULL
+        api_lineage = s1_client.get(
+            f"/api/datasets/{legacy_parent.id}/lineage?project_id={proj_b_id}"
+        )
+        assert api_lineage.status_code == 200
+        assert api_lineage.json()["ancestors"] == []
+        assert [d["id"] for d in api_lineage.json()["descendants"]] == [legacy_child.id]
+
+    @pytest.mark.parametrize("target_kind", ["project", "dataset"])
+    def test_p1_3_and_p2_1_atomic_manifest_writes_dir_fsync_propagation_and_presnapshot_cleanup(
+        self,
+        s1_client: TestClient,
+        test_db: Session,
+        isolate_upload_and_secret_paths: dict,
+        monkeypatch: pytest.MonkeyPatch,
+        target_kind: str,
+    ):
+        import errno
+
+        upload_dir: Path = isolate_upload_and_secret_paths["upload_dir"]
+        ctx = TestF03FaultInjectionDeletion._seed_fault_project(s1_client, test_db)
+        endpoint = (
+            f"/api/projects/{ctx['project_id']}"
+            if target_kind == "project"
+            else f"/api/datasets/{ctx['ds1_id']}?project_id={ctx['project_id']}"
+        )
+
+        # --- Sub-case P2-1: Read/hash error during snapshot leaves ZERO `.deleting/<op_id>/` directory ---
+        def failing_sha256(_path):
+            raise OSError(errno.EIO, "Simulated RAW file read error during pre-staging snapshot")
+
+        with monkeypatch.context() as mp:
+            mp.setattr("app.services.deletion_coordinator.WorkspaceGuard.compute_sha256", failing_sha256)
+            snap_resp = s1_client.delete(endpoint)
+            assert snap_resp.status_code == 500
+            assert snap_resp.json()["code"] == "STAGING_IO_ERROR"
+            assert not (upload_dir / ".deleting").exists()
+
+        # --- Sub-case P1-3a: Verify atomic temp-file manifest replacement + pre-commit directory fsync failure ---
+        observed_tmp_manifest_replaces: List[str] = []
+        real_replace = os.replace
+        real_fsync = os.fsync
+        dir_fsync_calls = {"count": 0}
+
+        def tracking_replace(src, dst):
+            if "manifest.json.tmp." in str(src) and str(dst).endswith("manifest.json"):
+                observed_tmp_manifest_replaces.append(str(src))
+            return real_replace(src, dst)
+
+        def failing_precommit_dir_fsync(fd: int):
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode):
+                dir_fsync_calls["count"] += 1
+                # Fail on the 3rd directory fsync (during Phase 1/2 before SQLite commit)
+                if dir_fsync_calls["count"] == 3:
+                    raise OSError(errno.EIO, "Simulated directory fsync failure prior to DB commit")
+            return real_fsync(fd)
+
+        with monkeypatch.context() as mp:
+            mp.setattr("app.services.deletion_coordinator.os.replace", tracking_replace)
+            mp.setattr("app.services.deletion_coordinator.os.fsync", failing_precommit_dir_fsync)
+            fsync_resp = s1_client.delete(endpoint)
+            assert fsync_resp.status_code == 500
+            assert fsync_resp.status_code != 204
+            assert fsync_resp.json()["code"] in ("STAGING_IO_ERROR", "MANIFEST_FSYNC_ERROR")
+
+        assert len(observed_tmp_manifest_replaces) >= 1
+        # Rollback restored original directories, locks, hashes, and SQLite rows
+        assert ctx["d1_path"].is_dir() and ctx["d2_path"].is_dir()
+        assert WorkspaceGuard.compute_sha256(ctx["f1_path"]) == ctx["f1_sha"]
+        assert WorkspaceGuard.compute_sha256(ctx["f2_path"]) == ctx["f2_sha"]
+        assert not (upload_dir / ".deleting").exists()
+        assert test_db.query(Project).filter(Project.id == ctx["project_id"]).count() == 1
+        assert test_db.query(Dataset).filter(Dataset.project_id == ctx["project_id"]).count() == 2
+
+        # --- Sub-case P1-3b: Post-commit directory fsync failure MUST NOT return HTTP 204 ---
+        post_commit_state = {"purging_seen": False}
+        real_write_manifest = __import__(
+            "app.services.deletion_coordinator", fromlist=["_write_and_fsync_manifest"]
+        )._write_and_fsync_manifest
+
+        def spy_write_manifest(mpath, mdata):
+            if mdata.get("state") == "purging":
+                post_commit_state["purging_seen"] = True
+            return real_write_manifest(mpath, mdata)
+
+        def failing_postcommit_dir_fsync(fd: int):
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode) and post_commit_state["purging_seen"]:
+                raise OSError(errno.EIO, "Simulated post-commit directory fsync failure")
+            return real_fsync(fd)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                "app.services.deletion_coordinator._write_and_fsync_manifest",
+                spy_write_manifest,
+            )
+            mp.setattr("app.services.deletion_coordinator.os.fsync", failing_postcommit_dir_fsync)
+            post_resp = s1_client.delete(endpoint)
+            assert post_resp.status_code == 500
+            assert post_resp.status_code != 204
+            assert post_resp.json()["code"] == "POST_COMMIT_PURGE_FAILED"
+
+    def test_p1_4_reconcile_prevalidates_all_staged_hashes_before_any_reverse_move(
+        self,
+        s1_client: TestClient,
+        test_db: Session,
+        isolate_upload_and_secret_paths: dict,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        upload_dir: Path = isolate_upload_and_secret_paths["upload_dir"]
+        ctx = TestF03FaultInjectionDeletion._seed_fault_project(s1_client, test_db)
+
+        op_id = "syn-op-p1-4-hash-tamper"
+        op_dir = upload_dir / ".deleting" / op_id
+        op_dir.mkdir(parents=True)
+
+        staged_d1 = op_dir / ctx["ds1_id"]
+        staged_d2 = op_dir / ctx["ds2_id"]
+
+        # Move both RAW directories into `.deleting/<op_id>/` (simulating crash before Phase 2 DB commit)
+        os.chmod(ctx["d1_path"], 0o755)
+        os.replace(ctx["d1_path"], staged_d1)
+        os.chmod(staged_d1, 0o555)
+
+        os.chmod(ctx["d2_path"], 0o755)
+        os.replace(ctx["d2_path"], staged_d2)
+        os.chmod(staged_d2, 0o555)
+
+        # Corrupt 1 byte inside staged_d2's RAW CSV while leaving staged_d1 untampered
+        tampered_file = staged_d2 / ctx["f2_path"].name
+        os.chmod(staged_d2, 0o755)
+        os.chmod(tampered_file, 0o644)
+        tampered_bytes = tampered_file.read_bytes() + b"#SYN-TAMPERED\n"
+        tampered_file.write_bytes(tampered_bytes)
+        os.chmod(tampered_file, 0o444)
+        os.chmod(staged_d2, 0o555)
+        tampered_sha = WorkspaceGuard.compute_sha256(tampered_file)
+        assert tampered_sha != ctx["f2_sha"]
+
+        manifest_path = op_dir / "manifest.json"
+        manifest_path.write_text(
+            json.dumps(
+                {
+                    "op_id": op_id,
+                    "scope": "project",
+                    "target_id": ctx["project_id"],
+                    "state": "db_committing",
+                    "created_at": "2026-12-08T00:00:00+00:00",
+                    "entries": [
+                        {
+                            "dataset_id": ctx["ds1_id"],
+                            "is_raw": True,
+                            "folder_existed": True,
+                            "original_path": str(ctx["d1_path"]),
+                            "staged_path": str(staged_d1),
+                            "dir_mode": 0o555,
+                            "subdir_modes": {},
+                            "raw_file_hashes": {
+                                ctx["f1_path"].name: {
+                                    "sha256": ctx["f1_sha"],
+                                    "size": (staged_d1 / ctx["f1_path"].name).stat().st_size,
+                                    "mode": 0o444,
+                                }
+                            },
+                        },
+                        {
+                            "dataset_id": ctx["ds2_id"],
+                            "is_raw": True,
+                            "folder_existed": True,
+                            "original_path": str(ctx["d2_path"]),
+                            "staged_path": str(staged_d2),
+                            "dir_mode": 0o555,
+                            "subdir_modes": {},
+                            "raw_file_hashes": {
+                                ctx["f2_path"].name: {
+                                    "sha256": ctx["f2_sha"],
+                                    "size": len(tampered_bytes),
+                                    "mode": 0o444,
+                                }
+                            },
+                        },
+                    ],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+        caplog.set_level(logging.ERROR)
+        report = reconcile_staged_deletions(test_db, upload_dir=upload_dir)
+
+        assert report["restored"] == []
+        assert report["purged"] == []
+        assert len(report["quarantined"]) == 1
+        assert report["quarantined"][0]["op_id"] == op_id
+        assert report["quarantined"][0]["state"] == "quarantined_alert"
+        assert "RAW_HASH_MISMATCH" in report["quarantined"][0]["reason"]
+        assert "QUARANTINED_ALERT" in caplog.text
+
+        # Crucial P1-4 invariant: ZERO reverse moves occurred — neither d1 nor tampered d2 moved to original_path!
+        assert not ctx["d1_path"].exists()
+        assert not ctx["d2_path"].exists()
+        assert staged_d1.is_dir()
+        assert staged_d2.is_dir()
+        assert WorkspaceGuard.compute_sha256(staged_d1 / ctx["f1_path"].name) == ctx["f1_sha"]
+        assert WorkspaceGuard.compute_sha256(tampered_file) == tampered_sha
+        persisted = json.loads(manifest_path.read_text(encoding="utf-8"))
+        assert persisted["state"] == "quarantined_alert"
+        assert "RAW_HASH_MISMATCH" in persisted["quarantine_reason"]
+
+        WorkspaceGuard.unlock_for_deletion(staged_d1)
+        WorkspaceGuard.unlock_for_deletion(staged_d2)
+
+    @pytest.mark.parametrize("attack_mode", ["folder_symlink", "inner_symlink", "outside_upload_dir"])
+    def test_p1_5_rejects_symlinks_and_unconfined_folder_paths_preserving_external_sentinel(
+        self,
+        s1_client: TestClient,
+        test_db: Session,
+        isolate_upload_and_secret_paths: dict,
+        attack_mode: str,
+    ):
+        upload_dir: Path = isolate_upload_and_secret_paths["upload_dir"]
+        external_dir = upload_dir.parent / f"syn_external_protected_{attack_mode}"
+        external_dir.mkdir(parents=True, exist_ok=True)
+        sentinel_file = external_dir / "SYN_SENTINEL_DO_NOT_TOUCH.csv"
+        sentinel_file.write_text("SUBJID,ARM\nSYN-EXT-0001,PLACEBO\n", encoding="utf-8")
+        sentinel_sha = WorkspaceGuard.compute_sha256(sentinel_file)
+
+        proj = s1_client.post(
+            "/api/projects",
+            json={"name": f"SYN-PROJ-SYMLINK-{attack_mode}"},
+        ).json()
+        proj_id = proj["id"]
+
+        ds = _upload_syn_csv_dataset(
+            s1_client,
+            name="SYN_SYMLINK_TARGET",
+            filename="SYN_TARGET.csv",
+            csv_text=_generate_syn_adsl_bp_csv(),
+            project_id=proj_id,
+        )
+        ds_row = test_db.query(Dataset).filter(Dataset.id == ds["id"]).first()
+        legit_dir = Path(ds_row.folder_path)
+        WorkspaceGuard.unlock_for_deletion(legit_dir)
+
+        if attack_mode == "folder_symlink":
+            shutil.rmtree(legit_dir)
+            os.symlink(str(external_dir), str(legit_dir))
+            expected_code = "SYMLINK_PATH_FORBIDDEN"
+        elif attack_mode == "inner_symlink":
+            os.symlink(str(external_dir), str(legit_dir / "nested_escape_link"))
+            expected_code = "SYMLINK_PATH_FORBIDDEN"
+        else:
+            ds_row.folder_path = str(external_dir)
+            test_db.commit()
+            expected_code = "UNCONFINED_FOLDER_PATH_FORBIDDEN"
+
+        # 1. Single-dataset DELETE fails closed (409, never 204)
+        del_ds = s1_client.delete(f"/api/datasets/{ds['id']}?project_id={proj_id}")
+        assert del_ds.status_code == 409
+        assert del_ds.status_code != 204
+        assert del_ds.json()["code"] == expected_code
+
+        # 2. Project DELETE ALSO fails closed (409, never 204)
+        del_proj = s1_client.delete(f"/api/projects/{proj_id}")
+        assert del_proj.status_code == 409
+        assert del_proj.status_code != 204
+        assert del_proj.json()["code"] == expected_code
+
+        # External directory & sentinel file are 100% untouched byte-for-byte, zero `.deleting` residue, DB preserved
+        assert external_dir.is_dir()
+        assert sentinel_file.is_file()
+        assert WorkspaceGuard.compute_sha256(sentinel_file) == sentinel_sha
+        assert not (upload_dir / ".deleting").exists()
+        assert test_db.query(Project).filter(Project.id == proj_id).count() == 1
+        assert test_db.query(Dataset).filter(Dataset.id == ds["id"]).count() == 1
+
+
+def test_real_backend_uploads_directory_has_zero_test_residue():
+    real_uploads = BASE_DIR / "uploads"
+    residue = [p.name for p in real_uploads.iterdir() if p.name != ".gitkeep"]
+    assert residue == [], f"Unexpected residue in backend/uploads: {residue}"

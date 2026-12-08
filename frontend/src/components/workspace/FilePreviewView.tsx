@@ -22,12 +22,16 @@ export function FilePreviewView() {
   const rowsPerPage = 50;
 
   const handleReparse = async () => {
-    if (!selectedFilePreview) return;
+    if (!selectedFilePreview || !state.currentProjectId) return;
 
     setIsReparsing(true);
     try {
       // Re-parse the file on the backend
-      await api.reparseFile(selectedFilePreview.datasetId, selectedFilePreview.fileId);
+      await api.reparseFile(
+        selectedFilePreview.datasetId,
+        selectedFilePreview.fileId,
+        state.currentProjectId
+      );
       // Reload the file preview
       await viewFile(
         selectedFilePreview.datasetId,

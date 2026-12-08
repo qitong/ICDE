@@ -225,6 +225,7 @@ class TestMultiTurnConversation:
 
             response, conv_id, msg_id = await llm_service.chat(
                 message="Hello!",
+                project_id="syn-proj-chat-01",
                 provider_name="openai",
             )
 
@@ -261,12 +262,14 @@ class TestMultiTurnConversation:
 
             _, conv_id, _ = await llm_service.chat(
                 message="What is Python?",
+                project_id="syn-proj-chat-01",
                 provider_name="openai",
             )
 
             _, conv_id2, _ = await llm_service.chat(
                 message="Tell me more about it.",
                 conversation_id=conv_id,
+                project_id="syn-proj-chat-01",
                 provider_name="openai",
             )
 
@@ -287,6 +290,7 @@ class TestMultiTurnConversation:
 
             _, conv_id, _ = await llm_service.chat(
                 message="This is a test message for title generation",
+                project_id="syn-proj-chat-01",
                 provider_name="openai",
             )
 
@@ -329,12 +333,14 @@ class TestProviderSwitching:
 
             _, conv_id, _ = await llm_service.chat(
                 message="Hello from OpenAI",
+                project_id="syn-proj-chat-01",
                 provider_name="openai",
             )
 
             _, conv_id2, _ = await llm_service.chat(
                 message="Now using Claude",
                 conversation_id=conv_id,
+                project_id="syn-proj-chat-01",
                 provider_name="claude",
             )
 
@@ -414,13 +420,15 @@ class TestConversationPersistence:
         assert messages[0].content == "Test message"
 
     def test_list_conversations(self, llm_service):
-        """Test listing all conversations."""
+        """Test listing conversations strictly within a project."""
         for i in range(3):
-            conv = Conversation(title=f"Conv {i}")
+            conv = Conversation(title=f"Conv {i}", project_id="syn-proj-chat-list")
             llm_service.db.add(conv)
         llm_service.db.commit()
 
-        conversations = llm_service.list_conversations(limit=10)
+        conversations = llm_service.list_conversations(
+            project_id="syn-proj-chat-list", limit=10
+        )
         assert len(conversations) == 3
 
     def test_delete_conversation(self, llm_service):
@@ -490,6 +498,7 @@ class TestStreamingChat:
             collected_chunks = []
             async for chunk, conv_id, msg_id in llm_service.stream_chat(
                 message="Say hello",
+                project_id="syn-proj-chat-stream",
                 provider_name="openai",
             ):
                 collected_chunks.append(chunk)

@@ -2,27 +2,38 @@
 Unified 3-Phase Crash-Safe DeletionCoordinator for projects and single datasets.
 
 Protocol (`DELETE /api/projects/{id}` and `DELETE /api/datasets/{id}`):
-1. Pre-Check: Verify every existing target dataset directory shares `st_dev` with
-   `<UPLOAD_DIR>/.deleting/` so directory staging is a true same-filesystem atomic rename.
-2. Phase 1 (`state="staging"`): Snapshot all `RAW` file SHA-256 digests and POSIX modes,
-   persist and `fsync` `<UPLOAD_DIR>/.deleting/<op_id>/manifest.json` + op directory,
-   and atomically move target directories into `.deleting/<op_id>/<dataset_id>` via `os.replace`
-   without unlocking `0o444` `RAW` files. On any staging `PermissionError` / `OSError`,
-   immediately reverse-move staged directories back to `original_path`, re-enforce `0o444/0o555`
-   locks, verify SHA-256 digests, and perform ZERO SQLite deletions.
-3. Phase 2 (`state="db_committing"`): Persist manifest state + `fsync`, delete SQLite records,
-   and call `db.commit()`. On any `db.commit()` exception, call `db.rollback()`, reverse-move
-   all staged directories back to `original_path`, re-enforce `0o444/0o555`, verify `RAW`
-   SHA-256 against `manifest.json`, or preserve `.deleting/<op_id>/` with
-   `state="quarantined_alert"` if recovery fails.
-4. Phase 3 (`state="purging"`): Persist manifest state + `fsync`, unlock staged directories via
-   `WorkspaceGuard.unlock_for_deletion`, physically purge via `shutil.rmtree`, and clean up
-   `manifest.json` + `.deleting/<op_id>/`. Returns HTTP 204 ONLY when all 3 phases succeed.
-5. Crash Reconciliation (`reconcile_staged_deletions`): Scans `<UPLOAD_DIR>/.deleting/*/manifest.json`
-   on startup or on-demand; completes physical purge if DB rows were committed, or restores
-   staged directories with `0o444/0o555` + SHA-256 verification if uncommitted, preserving
-   tombstone + `manifest.json` (`state="quarantined_alert"`) on path collision, hash mismatch,
-   or persistent permission/I/O failure.
+1. Pre-Check & Snapshot (prior to creating `.deleting/<op_id>/`):
+   - Strictly confine every target `folder_path` inside `UPLOAD_DIR` (never equal to `UPLOAD_DIR`,
+     never inside `.deleting/`, never outside `UPLOAD_DIR`) by walking path components with `lstat`
+     without following symlinks, and reject any symlink component or symlink inside the dataset tree.
+   - Verify every existing target dataset directory shares `st_dev` with `UPLOAD_DIR` / `.deleting/`.
+   - Snapshot all `RAW` file SHA-256 digests and POSIX modes BEFORE creating `.deleting/<op_id>/`
+     so a read/hash error never leaves an orphan manifestless staging directory.
+2. Phase 1 (`state="staging"`):
+   - Create `<UPLOAD_DIR>/.deleting/<op_id>/`, atomically persist `manifest.json` via sibling temp
+     file + `fsync(tmp_fd)` + `os.replace` + `fsync(dir_fd)`, and atomically move target directories
+     into `.deleting/<op_id>/<dataset_id>` via `os.replace` (re-validating no-symlink + confinement
+     immediately before `os.replace`) without unlocking `0o444` `RAW` files.
+   - Propagate all file and directory `fsync` `OSError`s (never swallow durability failures).
+3. Phase 2 (`state="db_committing"`):
+   - Atomically persist manifest state + `fsync`, delete SQLite records, and call `db.commit()`.
+   - On any `db.commit()` exception, call `db.rollback()`, prevalidate all staged hashes & paths
+     before any reverse move, restore staged directories with `0o444/0o555` + SHA-256 verification,
+     or preserve `.deleting/<op_id>/` with `state="quarantined_alert"` if prevalidation/recovery fails.
+4. Phase 3 (`state="purging"`):
+   - Atomically persist manifest state + `fsync`, revalidate staged path confinement & no-symlinks,
+     unlock staged directories via `WorkspaceGuard.unlock_for_deletion`, physically purge via
+     `shutil.rmtree`, remove `manifest.json` + `.deleting/<op_id>/`, and `fsync` parent directory.
+   - Returns HTTP 204 ONLY when all 3 phases and durability `fsync`s succeed.
+5. Crash Reconciliation (`reconcile_staged_deletions`):
+   - Scans `<UPLOAD_DIR>/.deleting/*/manifest.json` on startup or on-demand.
+   - Completes physical purge if DB rows were committed.
+   - If uncommitted, prevalidates EVERY entry (staged tree exists with zero symlinks, `original_path`
+     is confined in `UPLOAD_DIR` with zero symlinks and does not exist, and EVERY staged `RAW` file
+     SHA-256 matches `manifest.json`) BEFORE performing ANY reverse `os.replace`. On any prevalidation
+     or restore failure, performs ZERO reverse moves (or halts safely), leaves staged bytes and
+     `manifest.json` intact in `.deleting/<op_id>/`, atomically marks `state="quarantined_alert"`,
+     and emits an explicit `QUARANTINED_ALERT` log.
 """
 
 from __future__ import annotations
@@ -35,7 +46,7 @@ import stat
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from fastapi.responses import JSONResponse
 from sqlalchemy import or_
@@ -101,42 +112,307 @@ def _utc_now_iso() -> str:
 
 
 def _fsync_directory(dir_path: Path) -> None:
-    """Flush directory metadata entry changes to disk on POSIX filesystems."""
-    try:
-        dir_fd = os.open(str(dir_path), os.O_RDONLY)
-    except OSError:
-        return
+    """Flush directory metadata entry changes to disk on POSIX filesystems (never swallows OSError)."""
+    dir_fd = os.open(str(dir_path), os.O_RDONLY)
     try:
         os.fsync(dir_fd)
-    except OSError:
-        # Some virtual/tmp filesystems do not support fsync on directory FDs
-        pass
     finally:
         os.close(dir_fd)
 
 
 def _write_and_fsync_manifest(manifest_path: Path, manifest: Dict[str, Any]) -> None:
-    """Persist `manifest.json` with `flush` + `os.fsync` and `fsync` parent directory."""
+    """
+    Atomically persist `manifest.json` by writing a sibling temp file, `fsync(tmp_fd)`,
+    `os.replace(tmp_path, manifest_path)`, and `fsync(parent_dir_fd)`.
+    Propagates any file or directory `OSError`.
+    """
     manifest["updated_at"] = _utc_now_iso()
-    serialized = json.dumps(manifest, indent=2, ensure_ascii=False)
-    with open(manifest_path, "w", encoding="utf-8") as handle:
-        handle.write(serialized)
-        handle.flush()
-        os.fsync(handle.fileno())
-    _fsync_directory(manifest_path.parent)
+    serialized = json.dumps(manifest, indent=2, ensure_ascii=False).encode("utf-8")
+    parent_dir = manifest_path.parent
+    tmp_path = parent_dir / f"{manifest_path.name}.tmp.{uuid.uuid4().hex}"
+
+    tmp_fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    closed = False
+    try:
+        view = memoryview(serialized)
+        offset = 0
+        while offset < len(view):
+            written = os.write(tmp_fd, view[offset:])
+            if written <= 0:
+                raise OSError("Short write while writing temporary deletion manifest")
+            offset += written
+        os.fsync(tmp_fd)
+        os.close(tmp_fd)
+        closed = True
+        os.replace(str(tmp_path), str(manifest_path))
+    except Exception:
+        if not closed:
+            try:
+                os.close(tmp_fd)
+            except OSError:
+                pass
+        try:
+            if os.path.lexists(str(tmp_path)):
+                os.unlink(str(tmp_path))
+        except OSError:
+            pass
+        raise
+
+    _fsync_directory(parent_dir)
+
+
+def _cleanup_manifest_temp_files(op_dir: Path) -> None:
+    """Remove any leftover `manifest.json.tmp.*` sibling files inside `op_dir`."""
+    try:
+        if not op_dir.exists() or not op_dir.is_dir():
+            return
+        for child in op_dir.iterdir():
+            if child.name.startswith("manifest.json.tmp."):
+                try:
+                    os.unlink(str(child))
+                except OSError:
+                    pass
+    except OSError:
+        pass
 
 
 def _try_cleanup_empty_deleting_root(staging_parent: Path) -> None:
     """Remove `<UPLOAD_DIR>/.deleting` if completely empty so clean deletes leave zero residue."""
     try:
-        if staging_parent.exists() and staging_parent.is_dir() and not any(staging_parent.iterdir()):
+        if (
+            os.path.lexists(str(staging_parent))
+            and not os.path.islink(str(staging_parent))
+            and staging_parent.is_dir()
+            and not any(staging_parent.iterdir())
+        ):
             os.rmdir(staging_parent)
     except OSError:
         pass
 
 
-def _snapshot_dataset_entry(dataset: Dataset, op_dir: Path, upload_root: Path) -> Dict[str, Any]:
-    """Capture original path, target staged path, POSIX modes, and RAW file SHA-256 digests."""
+def _resolve_upload_root(upload_dir: Union[str, Path]) -> Tuple[str, Path]:
+    """
+    Validate that `upload_dir` itself is not a symlink and return `(raw_upload_abs, upload_real)`.
+    System ancestor symlinks ABOVE `upload_dir` (e.g., macOS `/var` -> `/private/var`) are resolved
+    in `upload_real`, while symlinks AT or BELOW `upload_dir` are strictly forbidden.
+    """
+    raw_upload_abs = os.path.abspath(os.path.expanduser(os.fspath(upload_dir)))
+    if os.path.islink(raw_upload_abs):
+        raise DeletionError(
+            status_code=409,
+            code="SYMLINK_PATH_FORBIDDEN",
+            detail=f"SYMLINK_PATH_FORBIDDEN: UPLOAD_DIR '{raw_upload_abs}' must not be a symlink.",
+        )
+    upload_real = Path(os.path.realpath(raw_upload_abs))
+    return raw_upload_abs, upload_real
+
+
+def _assert_no_symlinks_in_tree(dir_path: Path) -> None:
+    """
+    Walk `dir_path` recursively using `lstat` / `os.scandir(..., follow_symlinks=False)`
+    and reject ANY symlink (root, subdirectory, file, or broken symlink).
+    """
+    root_st = os.lstat(str(dir_path))
+    if stat.S_ISLNK(root_st.st_mode):
+        raise DeletionError(
+            status_code=409,
+            code="SYMLINK_PATH_FORBIDDEN",
+            detail=f"SYMLINK_PATH_FORBIDDEN: Dataset directory '{dir_path}' is a symlink.",
+        )
+    if not stat.S_ISDIR(root_st.st_mode):
+        raise DeletionError(
+            status_code=409,
+            code="INVALID_DATASET_DIRECTORY",
+            detail=f"INVALID_DATASET_DIRECTORY: Expected directory at '{dir_path}'.",
+        )
+
+    stack: List[Path] = [dir_path]
+    while stack:
+        current = stack.pop()
+        with os.scandir(str(current)) as it:
+            for entry in it:
+                entry_st = entry.stat(follow_symlinks=False)
+                if stat.S_ISLNK(entry_st.st_mode):
+                    raise DeletionError(
+                        status_code=409,
+                        code="SYMLINK_PATH_FORBIDDEN",
+                        detail=(
+                            f"SYMLINK_PATH_FORBIDDEN: Symlink '{entry.path}' detected inside "
+                            f"dataset directory '{dir_path}'."
+                        ),
+                    )
+                if stat.S_ISDIR(entry_st.st_mode):
+                    stack.append(Path(entry.path))
+
+
+def _validate_confined_dataset_path(
+    raw_folder_str: str,
+    raw_upload_abs: str,
+    upload_real: Path,
+    *,
+    allow_in_deleting: bool = False,
+    require_exists: bool = False,
+) -> Tuple[Path, bool]:
+    """
+    Strictly confine `raw_folder_str` inside `UPLOAD_DIR` without following symlinks:
+    - Rejects relative paths, `..` traversal segments, paths equal to `UPLOAD_DIR`,
+      paths outside `UPLOAD_DIR`, and (unless `allow_in_deleting=True`) paths inside `.deleting`.
+    - Walks every path component from `upload_real` down to the leaf with `os.lstat`,
+      rejecting ANY symlink component (`SYMLINK_PATH_FORBIDDEN`).
+    - When the target exists on disk, recursively verifies zero symlinks exist inside the tree.
+    """
+    stripped = (raw_folder_str or "").strip()
+    if not stripped:
+        raise DeletionError(
+            status_code=409,
+            code="UNCONFINED_FOLDER_PATH_FORBIDDEN",
+            detail="UNCONFINED_FOLDER_PATH_FORBIDDEN: Empty dataset folder_path cannot be staged.",
+        )
+
+    expanded = os.path.expanduser(stripped)
+    raw_parts = Path(expanded).parts
+    if ".." in raw_parts:
+        raise DeletionError(
+            status_code=409,
+            code="UNCONFINED_FOLDER_PATH_FORBIDDEN",
+            detail=(
+                f"UNCONFINED_FOLDER_PATH_FORBIDDEN: Parent traversal '..' is forbidden in "
+                f"dataset path '{raw_folder_str}'."
+            ),
+        )
+    if not os.path.isabs(expanded):
+        raise DeletionError(
+            status_code=409,
+            code="UNCONFINED_FOLDER_PATH_FORBIDDEN",
+            detail=(
+                f"UNCONFINED_FOLDER_PATH_FORBIDDEN: Relative dataset path '{raw_folder_str}' "
+                f"is forbidden."
+            ),
+        )
+
+    trimmed = expanded.rstrip("/\\") or expanded
+    upload_real_str = str(upload_real).rstrip("/\\") or str(upload_real)
+    raw_upload_trimmed = raw_upload_abs.rstrip("/\\") or raw_upload_abs
+
+    if trimmed in (raw_upload_trimmed, upload_real_str):
+        raise DeletionError(
+            status_code=409,
+            code="UNCONFINED_FOLDER_PATH_FORBIDDEN",
+            detail=(
+                f"UNCONFINED_FOLDER_PATH_FORBIDDEN: Dataset folder_path '{raw_folder_str}' "
+                f"must not equal UPLOAD_DIR '{upload_real}'."
+            ),
+        )
+
+    rel_str: Optional[str] = None
+    if trimmed.startswith(raw_upload_trimmed + os.sep):
+        rel_str = trimmed[len(raw_upload_trimmed) + len(os.sep):]
+    elif trimmed.startswith(upload_real_str + os.sep):
+        rel_str = trimmed[len(upload_real_str) + len(os.sep):]
+
+    if not rel_str:
+        raise DeletionError(
+            status_code=409,
+            code="UNCONFINED_FOLDER_PATH_FORBIDDEN",
+            detail=(
+                f"UNCONFINED_FOLDER_PATH_FORBIDDEN: Dataset path '{raw_folder_str}' is outside "
+                f"UPLOAD_DIR '{upload_real}'."
+            ),
+        )
+
+    rel_parts = [part for part in Path(rel_str).parts if part not in ("", ".")]
+    if not rel_parts or any(part == ".." for part in rel_parts):
+        raise DeletionError(
+            status_code=409,
+            code="UNCONFINED_FOLDER_PATH_FORBIDDEN",
+            detail=(
+                f"UNCONFINED_FOLDER_PATH_FORBIDDEN: Invalid relative path segments in "
+                f"'{raw_folder_str}'."
+            ),
+        )
+
+    if not allow_in_deleting and rel_parts[0] == ".deleting":
+        raise DeletionError(
+            status_code=409,
+            code="UNCONFINED_FOLDER_PATH_FORBIDDEN",
+            detail=(
+                f"UNCONFINED_FOLDER_PATH_FORBIDDEN: Dataset folder_path '{raw_folder_str}' "
+                f"must not point inside '.deleting'."
+            ),
+        )
+    if allow_in_deleting and rel_parts[0] != ".deleting":
+        raise DeletionError(
+            status_code=409,
+            code="UNCONFINED_FOLDER_PATH_FORBIDDEN",
+            detail=(
+                f"UNCONFINED_FOLDER_PATH_FORBIDDEN: Staged path '{raw_folder_str}' "
+                f"must reside inside '.deleting'."
+            ),
+        )
+
+    cur = upload_real
+    exists_on_disk = True
+    for part in rel_parts:
+        cur = cur / part
+        if not exists_on_disk:
+            continue
+        try:
+            st = os.lstat(str(cur))
+        except FileNotFoundError as exc:
+            if require_exists:
+                raise DeletionError(
+                    status_code=409,
+                    code="MISSING_STAGED_DATA",
+                    detail=f"MISSING_STAGED_DATA: Expected directory missing at '{cur}'.",
+                ) from exc
+            exists_on_disk = False
+            continue
+
+        if stat.S_ISLNK(st.st_mode):
+            raise DeletionError(
+                status_code=409,
+                code="SYMLINK_PATH_FORBIDDEN",
+                detail=(
+                    f"SYMLINK_PATH_FORBIDDEN: Symlink component '{cur}' is forbidden in "
+                    f"deletion target '{raw_folder_str}'."
+                ),
+            )
+        if not stat.S_ISDIR(st.st_mode):
+            raise DeletionError(
+                status_code=409,
+                code="INVALID_DATASET_DIRECTORY",
+                detail=(
+                    f"INVALID_DATASET_DIRECTORY: Non-directory component '{cur}' in "
+                    f"deletion target '{raw_folder_str}'."
+                ),
+            )
+
+    if exists_on_disk:
+        _assert_no_symlinks_in_tree(cur)
+        resolved_leaf = Path(os.path.realpath(str(cur)))
+        if resolved_leaf == upload_real or upload_real not in resolved_leaf.parents:
+            raise DeletionError(
+                status_code=409,
+                code="UNCONFINED_FOLDER_PATH_FORBIDDEN",
+                detail=(
+                    f"UNCONFINED_FOLDER_PATH_FORBIDDEN: Resolved path '{resolved_leaf}' escapes "
+                    f"UPLOAD_DIR '{upload_real}'."
+                ),
+            )
+
+    return cur, exists_on_disk
+
+
+def _snapshot_dataset_entry(
+    dataset: Dataset,
+    planned_op_dir: Path,
+    raw_upload_abs: str,
+    upload_real: Path,
+) -> Dict[str, Any]:
+    """
+    Validate confinement + no-symlinks and capture original path, planned staged path,
+    POSIX modes, and RAW file SHA-256 digests BEFORE `.deleting/<op_id>/` is created.
+    """
     is_raw = dataset.type == DatasetType.RAW
     raw_folder_str = (dataset.folder_path or "").strip()
     folder_existed = False
@@ -147,36 +423,49 @@ def _snapshot_dataset_entry(dataset: Dataset, op_dir: Path, upload_root: Path) -
     raw_file_hashes: Dict[str, Dict[str, Any]] = {}
 
     if raw_folder_str:
-        resolved_orig = Path(raw_folder_str).expanduser().resolve(strict=False)
-        # Never stage the shared upload_root itself
-        if resolved_orig != upload_root:
-            original_path_str = str(resolved_orig)
-            if resolved_orig.exists() and resolved_orig.is_dir():
-                folder_existed = True
-                staged_path_str = str((op_dir / dataset.id).resolve(strict=False))
-                dir_mode = stat.S_IMODE(resolved_orig.stat().st_mode)
+        confined_orig, exists_on_disk = _validate_confined_dataset_path(
+            raw_folder_str,
+            raw_upload_abs,
+            upload_real,
+            allow_in_deleting=False,
+            require_exists=False,
+        )
+        original_path_str = str(confined_orig)
+        if exists_on_disk:
+            folder_existed = True
+            staged_path_str = str(planned_op_dir / dataset.id)
+            orig_lstat = os.lstat(str(confined_orig))
+            dir_mode = stat.S_IMODE(orig_lstat.st_mode)
 
-                for root_str, subdirs, files in os.walk(resolved_orig, topdown=True):
-                    root_path = Path(root_str)
-                    for dname in subdirs:
-                        dpath = root_path / dname
-                        if dpath.is_dir() and not dpath.is_symlink():
-                            rel_dir = dpath.relative_to(resolved_orig).as_posix()
-                            subdir_modes[rel_dir] = stat.S_IMODE(dpath.stat().st_mode)
-                    for fname in files:
-                        fpath = root_path / fname
-                        if not fpath.is_file() or fpath.is_symlink():
-                            continue
-                        rel_file = fpath.relative_to(resolved_orig).as_posix()
-                        rel_parts = Path(rel_file).parts
-                        in_raw_subdir = len(rel_parts) > 1 and rel_parts[0].lower() == "raw"
-                        if is_raw or in_raw_subdir:
-                            fstat = fpath.stat()
-                            raw_file_hashes[rel_file] = {
-                                "sha256": WorkspaceGuard.compute_sha256(fpath),
-                                "size": fstat.st_size,
-                                "mode": stat.S_IMODE(fstat.st_mode),
-                            }
+            stack: List[Path] = [confined_orig]
+            while stack:
+                cur_dir = stack.pop()
+                with os.scandir(str(cur_dir)) as it:
+                    for entry in it:
+                        entry_st = entry.stat(follow_symlinks=False)
+                        if stat.S_ISLNK(entry_st.st_mode):
+                            raise DeletionError(
+                                status_code=409,
+                                code="SYMLINK_PATH_FORBIDDEN",
+                                detail=(
+                                    f"SYMLINK_PATH_FORBIDDEN: Symlink '{entry.path}' forbidden "
+                                    f"inside dataset '{dataset.id}'."
+                                ),
+                            )
+                        entry_path = Path(entry.path)
+                        rel_posix = entry_path.relative_to(confined_orig).as_posix()
+                        if stat.S_ISDIR(entry_st.st_mode):
+                            subdir_modes[rel_posix] = stat.S_IMODE(entry_st.st_mode)
+                            stack.append(entry_path)
+                        elif stat.S_ISREG(entry_st.st_mode):
+                            rel_parts = Path(rel_posix).parts
+                            in_raw_subdir = len(rel_parts) > 1 and rel_parts[0].lower() == "raw"
+                            if is_raw or in_raw_subdir:
+                                raw_file_hashes[rel_posix] = {
+                                    "sha256": WorkspaceGuard.compute_sha256(entry_path),
+                                    "size": entry_st.st_size,
+                                    "mode": stat.S_IMODE(entry_st.st_mode),
+                                }
 
     return {
         "dataset_id": dataset.id,
@@ -191,46 +480,207 @@ def _snapshot_dataset_entry(dataset: Dataset, op_dir: Path, upload_root: Path) -
     }
 
 
-def _atomic_move_directory(src_dir: Path, dst_dir: Path, target_dir_mode: int) -> None:
+def _atomic_move_directory(
+    src_dir: Path,
+    dst_dir: Path,
+    target_dir_mode: int,
+    *,
+    raw_upload_abs: str,
+    upload_real: Path,
+    src_in_deleting: bool,
+    dst_in_deleting: bool,
+) -> None:
     """
-    Atomically move `src_dir` to `dst_dir` on the same filesystem via `os.replace`.
+    Revalidate confinement + no-symlinks on `src_dir` and `dst_dir` immediately prior to
+    `os.replace`, then atomically move `src_dir` to `dst_dir` on the same filesystem.
 
     POSIX cross-parent `rename(2)` of a directory updates `dir/..` and therefore requires
     owner write permission (`S_IWUSR`) on the moved directory itself, while keeping all
     inner `0o444` RAW files and `0o555` subdirectories untouched.
     """
-    current_mode = stat.S_IMODE(src_dir.stat().st_mode)
+    validated_src, _ = _validate_confined_dataset_path(
+        str(src_dir),
+        raw_upload_abs,
+        upload_real,
+        allow_in_deleting=src_in_deleting,
+        require_exists=True,
+    )
+    validated_dst, dst_exists = _validate_confined_dataset_path(
+        str(dst_dir),
+        raw_upload_abs,
+        upload_real,
+        allow_in_deleting=dst_in_deleting,
+        require_exists=False,
+    )
+    if dst_exists or os.path.lexists(str(validated_dst)):
+        raise FileExistsError(f"Destination path '{validated_dst}' already exists")
+
+    src_lstat = os.lstat(str(validated_src))
+    current_mode = stat.S_IMODE(src_lstat.st_mode)
     temporarily_unlocked = False
     if not (current_mode & stat.S_IWUSR):
-        os.chmod(src_dir, current_mode | stat.S_IWUSR)
+        os.chmod(str(validated_src), current_mode | stat.S_IWUSR)
         temporarily_unlocked = True
 
     try:
-        os.replace(str(src_dir), str(dst_dir))
+        # Final lstat check right before rename syscall to narrow TOCTOU window
+        if stat.S_ISLNK(os.lstat(str(validated_src)).st_mode):
+            raise DeletionError(
+                status_code=409,
+                code="SYMLINK_PATH_FORBIDDEN",
+                detail=f"SYMLINK_PATH_FORBIDDEN: '{validated_src}' became a symlink before os.replace.",
+            )
+        if os.path.lexists(str(validated_dst)):
+            raise FileExistsError(f"Destination path '{validated_dst}' already exists")
+        os.replace(str(validated_src), str(validated_dst))
     except Exception:
-        if temporarily_unlocked and src_dir.exists():
+        if temporarily_unlocked and os.path.lexists(str(validated_src)) and not os.path.islink(str(validated_src)):
             try:
-                os.chmod(src_dir, current_mode)
+                os.chmod(str(validated_src), current_mode)
             except OSError:
                 pass
         raise
 
-    os.chmod(dst_dir, target_dir_mode)
+    os.chmod(str(validated_dst), target_dir_mode)
+
+
+def _collect_regular_relative_files(folder_path: Path) -> Set[str]:
+    """Collect relative POSIX paths of all regular files inside `folder_path` (verifying zero symlinks)."""
+    _assert_no_symlinks_in_tree(folder_path)
+    rel_files: Set[str] = set()
+    stack: List[Path] = [folder_path]
+    while stack:
+        cur = stack.pop()
+        with os.scandir(str(cur)) as it:
+            for entry in it:
+                st = entry.stat(follow_symlinks=False)
+                if stat.S_ISLNK(st.st_mode):
+                    raise DeletionError(
+                        status_code=409,
+                        code="SYMLINK_PATH_FORBIDDEN",
+                        detail=f"SYMLINK_PATH_FORBIDDEN: Symlink '{entry.path}' inside '{folder_path}'.",
+                    )
+                p = Path(entry.path)
+                if stat.S_ISDIR(st.st_mode):
+                    stack.append(p)
+                elif stat.S_ISREG(st.st_mode):
+                    rel_files.add(p.relative_to(folder_path).as_posix())
+    return rel_files
+
+
+def _prevalidate_entries_before_restore(
+    entries: List[Dict[str, Any]],
+    *,
+    raw_upload_abs: str,
+    upload_real: Path,
+    require_all_in_staging: bool,
+) -> None:
+    """
+    Prevalidate EVERY manifest entry BEFORE performing ANY reverse `os.replace`:
+    1. `original_path` is strictly confined inside `UPLOAD_DIR` (outside `.deleting`) with zero symlinks.
+    2. `staged_path` is strictly confined inside `<UPLOAD_DIR>/.deleting/<op_id>/` with zero symlinks.
+    3. No collision (`staged_path` and `original_path` cannot both exist); when `require_all_in_staging=True`,
+       `staged_path` MUST exist and `original_path` MUST NOT exist.
+    4. Active directory subtree has zero symlinks, EVERY recorded `RAW` file SHA-256 matches
+       `manifest.json` byte-for-byte, and `RAW` datasets contain zero unexpected extra files.
+    """
+    for entry in entries:
+        if not entry.get("folder_existed"):
+            continue
+        orig_str = str(entry.get("original_path") or "").strip()
+        staged_str = str(entry.get("staged_path") or "").strip()
+        if not orig_str or not staged_str:
+            raise ValueError(
+                f"INVALID_MANIFEST_ENTRY: Missing original_path or staged_path for dataset "
+                f"'{entry.get('dataset_id')}'"
+            )
+
+        orig_path, orig_dir_exists = _validate_confined_dataset_path(
+            orig_str,
+            raw_upload_abs,
+            upload_real,
+            allow_in_deleting=False,
+            require_exists=False,
+        )
+        staged_path, staged_dir_exists = _validate_confined_dataset_path(
+            staged_str,
+            raw_upload_abs,
+            upload_real,
+            allow_in_deleting=True,
+            require_exists=False,
+        )
+
+        orig_lexists = orig_dir_exists or os.path.lexists(str(orig_path))
+        staged_lexists = staged_dir_exists or os.path.lexists(str(staged_path))
+
+        if staged_lexists and orig_lexists:
+            raise FileExistsError(
+                f"ORIGINAL_PATH_COLLISION: Original path '{orig_path}' already exists while "
+                f"staged copy '{staged_path}' is present"
+            )
+        if not staged_lexists and not orig_lexists:
+            raise FileNotFoundError(
+                f"MISSING_STAGED_DATA: Neither staged path '{staged_path}' nor original path "
+                f"'{orig_path}' exists"
+            )
+        if require_all_in_staging and not staged_lexists:
+            raise FileNotFoundError(
+                f"MISSING_STAGED_DATA: Expected staged directory '{staged_path}' is missing"
+            )
+
+        active_dir = staged_path if staged_lexists else orig_path
+        actual_rel_files = _collect_regular_relative_files(active_dir)
+
+        raw_file_hashes: Dict[str, Dict[str, Any]] = entry.get("raw_file_hashes") or {}
+        for rel_file, meta in raw_file_hashes.items():
+            rel_p = Path(rel_file)
+            if rel_p.is_absolute() or ".." in rel_p.parts:
+                raise ValueError(f"INVALID_MANIFEST_RELPATH: Unsafe relative path '{rel_file}'")
+            fpath = active_dir / rel_file
+            try:
+                fst = os.lstat(str(fpath))
+            except FileNotFoundError as exc:
+                raise FileNotFoundError(
+                    f"MISSING_RAW_FILE: Recorded RAW file '{fpath}' is missing in '{active_dir}'"
+                ) from exc
+            if stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode):
+                raise ValueError(
+                    f"INVALID_RAW_FILE_TYPE: Recorded RAW file '{fpath}' is not a regular file"
+                )
+            expected_sha = str(meta.get("sha256") or "")
+            actual_sha = WorkspaceGuard.compute_sha256(fpath)
+            if not expected_sha or actual_sha != expected_sha:
+                raise ValueError(
+                    f"RAW_HASH_MISMATCH: Staged RAW file '{fpath}' SHA-256 mismatch "
+                    f"(expected {expected_sha}, got {actual_sha})"
+                )
+
+        if bool(entry.get("is_raw", False)):
+            expected_rel_files = set(raw_file_hashes.keys())
+            if actual_rel_files != expected_rel_files:
+                extra = sorted(actual_rel_files - expected_rel_files)
+                missing = sorted(expected_rel_files - actual_rel_files)
+                raise ValueError(
+                    f"RAW_INVENTORY_MISMATCH: Staged RAW inventory mismatch in '{active_dir}' "
+                    f"(extra={extra}, missing={missing})"
+                )
 
 
 def _enforce_locks_and_verify_raw_hashes(folder_path: Path, entry: Dict[str, Any]) -> None:
     """
     Re-apply `0o444` RAW file modes and `0o555` RAW directory modes on `folder_path`
-    and verify every recorded RAW file's SHA-256 matches `manifest.json` byte-for-byte.
+    (verifying zero symlinks) and verify every recorded RAW file's SHA-256 matches `manifest.json`.
     """
+    _assert_no_symlinks_in_tree(folder_path)
     is_raw = bool(entry.get("is_raw", False))
     raw_file_hashes: Dict[str, Dict[str, Any]] = entry.get("raw_file_hashes") or {}
     subdir_modes: Dict[str, int] = entry.get("subdir_modes") or {}
 
     for rel_file, meta in raw_file_hashes.items():
         fpath = folder_path / rel_file
-        if not fpath.exists() or not fpath.is_file():
-            raise OSError(f"RAW file missing during recovery verification: {fpath}")
+        fst = os.lstat(str(fpath))
+        if stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode):
+            raise OSError(f"RAW file missing or non-regular during recovery verification: {fpath}")
         expected_sha = meta["sha256"]
         actual_sha = WorkspaceGuard.compute_sha256(fpath)
         if actual_sha != expected_sha:
@@ -240,17 +690,21 @@ def _enforce_locks_and_verify_raw_hashes(folder_path: Path, entry: Dict[str, Any
         target_fmode = int(meta.get("mode") or RAW_FILE_LOCK_MODE)
         if is_raw:
             target_fmode = RAW_FILE_LOCK_MODE
-        os.chmod(fpath, target_fmode)
+        os.chmod(str(fpath), target_fmode)
 
     # Lock subdirectories bottom-up before locking top-level directory
     for rel_dir in sorted(subdir_modes.keys(), key=lambda p: len(Path(p).parts), reverse=True):
         dpath = folder_path / rel_dir
-        if dpath.exists() and dpath.is_dir() and not dpath.is_symlink():
-            dmode = RAW_DIR_LOCK_MODE if is_raw else int(subdir_modes[rel_dir])
-            os.chmod(dpath, dmode)
+        if os.path.lexists(str(dpath)):
+            dst = os.lstat(str(dpath))
+            if stat.S_ISLNK(dst.st_mode):
+                raise OSError(f"Symlink detected in subdirectory during lock restore: {dpath}")
+            if stat.S_ISDIR(dst.st_mode):
+                dmode = RAW_DIR_LOCK_MODE if is_raw else int(subdir_modes[rel_dir])
+                os.chmod(str(dpath), dmode)
 
     top_mode = RAW_DIR_LOCK_MODE if is_raw else int(entry.get("dir_mode", 0o755))
-    os.chmod(folder_path, top_mode)
+    os.chmod(str(folder_path), top_mode)
 
 
 def _mark_manifest_quarantined(
@@ -258,7 +712,7 @@ def _mark_manifest_quarantined(
     manifest: Dict[str, Any],
     reason: str,
 ) -> None:
-    """Preserve `.deleting/<op_id>/` tombstone and mark `manifest.json` as `quarantined_alert`."""
+    """Preserve `.deleting/<op_id>/` tombstone and atomically mark `manifest.json` as `quarantined_alert`."""
     manifest["state"] = "quarantined_alert"
     manifest["quarantine_reason"] = reason
     try:
@@ -287,8 +741,9 @@ class DeletionCoordinator:
 
     def __init__(self, db: Session, upload_dir: Optional[Union[str, Path]] = None) -> None:
         self.db = db
-        resolved_dir = Path(upload_dir) if upload_dir is not None else Path(app_config.UPLOAD_DIR)
-        self.upload_dir = resolved_dir.resolve(strict=False)
+        target_dir = Path(upload_dir) if upload_dir is not None else Path(app_config.UPLOAD_DIR)
+        self._configured_upload_dir = target_dir
+        self.upload_dir = Path(os.path.abspath(os.path.expanduser(os.fspath(target_dir))))
 
     def delete_dataset(self, dataset: Dataset) -> Dict[str, Any]:
         """Execute 3-phase crash-safe deletion for a single `Dataset`."""
@@ -314,10 +769,18 @@ class DeletionCoordinator:
             project=project,
         )
 
-    def _verify_same_filesystem(self, datasets: List[Dataset]) -> None:
-        """Verify `os.stat(src).st_dev == os.stat(staging_probe).st_dev` before any mutation."""
+    def _verify_same_filesystem_and_confinement(
+        self,
+        datasets: List[Dataset],
+    ) -> Tuple[str, Path]:
+        """
+        Verify `UPLOAD_DIR` is not a symlink, confine all dataset `folder_path`s inside `UPLOAD_DIR`
+        with zero symlinks, and verify `os.stat(src).st_dev == os.stat(staging_probe).st_dev`
+        BEFORE creating `.deleting/<op_id>/` or mutating SQLite.
+        """
+        raw_upload_abs, upload_real = _resolve_upload_root(self._configured_upload_dir)
         try:
-            self.upload_dir.mkdir(parents=True, exist_ok=True)
+            upload_real.mkdir(parents=True, exist_ok=True)
         except PermissionError as exc:
             raise DeletionError(
                 status_code=409,
@@ -331,27 +794,46 @@ class DeletionCoordinator:
                 detail=f"STAGING_IO_ERROR: Upload directory unavailable: {exc}",
             ) from exc
 
-        staging_parent = self.upload_dir / ".deleting"
-        staging_probe = staging_parent if staging_parent.exists() else self.upload_dir
+        staging_parent = upload_real / ".deleting"
+        if os.path.lexists(str(staging_parent)):
+            if os.path.islink(str(staging_parent)):
+                raise DeletionError(
+                    status_code=409,
+                    code="SYMLINK_PATH_FORBIDDEN",
+                    detail=f"SYMLINK_PATH_FORBIDDEN: Staging root '{staging_parent}' is a symlink.",
+                )
+            staging_probe = staging_parent
+        else:
+            staging_probe = upload_real
+
         staging_dev = os.stat(staging_probe).st_dev
 
         for ds in datasets:
-            if not ds.folder_path:
+            raw_folder = (ds.folder_path or "").strip()
+            if not raw_folder:
                 continue
-            src_dir = Path(ds.folder_path).expanduser().resolve(strict=False)
-            if src_dir == self.upload_dir or not src_dir.exists():
+            confined_src, exists_on_disk = _validate_confined_dataset_path(
+                raw_folder,
+                raw_upload_abs,
+                upload_real,
+                allow_in_deleting=False,
+                require_exists=False,
+            )
+            if not exists_on_disk:
                 continue
-            src_dev = os.stat(src_dir).st_dev
+            src_dev = os.stat(confined_src).st_dev
             if src_dev != staging_dev:
                 raise DeletionError(
                     status_code=409,
                     code="CROSS_DEVICE_STAGING_FORBIDDEN",
                     detail=(
-                        f"CROSS_DEVICE_STAGING_FORBIDDEN: Dataset '{ds.id}' folder '{src_dir}' "
+                        f"CROSS_DEVICE_STAGING_FORBIDDEN: Dataset '{ds.id}' folder '{confined_src}' "
                         f"(st_dev={src_dev}) is on a different filesystem than staging root "
                         f"'{staging_probe}' (st_dev={staging_dev})."
                     ),
                 )
+
+        return raw_upload_abs, upload_real
 
     def _rollback_staged_entries(
         self,
@@ -359,42 +841,61 @@ class DeletionCoordinator:
         manifest_path: Path,
         manifest: Dict[str, Any],
         staging_parent: Path,
+        *,
+        raw_upload_abs: str,
+        upload_real: Path,
+        require_all_in_staging: bool,
     ) -> Optional[str]:
         """
-        Reverse-move staged directories back to `original_path`, re-enforce `0o444/0o555`
-        locks, and verify RAW SHA-256 digests.
-        Returns `None` on clean restore, or `"quarantined_alert"` if recovery failed.
+        Prevalidate ALL entries first (hashes, confinement, no-symlinks, no collisions), then
+        reverse-move staged directories back to `original_path`, re-enforce `0o444/0o555` locks,
+        and verify RAW SHA-256 digests.
+        Returns `None` on clean restore, or `"quarantined_alert"` if prevalidation/recovery failed.
         """
         op_dir = manifest_path.parent
         try:
+            _prevalidate_entries_before_restore(
+                entries,
+                raw_upload_abs=raw_upload_abs,
+                upload_real=upload_real,
+                require_all_in_staging=require_all_in_staging,
+            )
+
             for entry in reversed(entries):
                 if not entry.get("folder_existed"):
                     continue
                 orig_path = Path(entry["original_path"])
                 staged_path = Path(entry["staged_path"])
 
-                if staged_path.exists():
-                    if orig_path.exists():
-                        raise FileExistsError(
-                            f"Original path '{orig_path}' already occupied while restoring '{staged_path}'"
-                        )
+                if os.path.lexists(str(staged_path)):
                     _atomic_move_directory(
                         staged_path,
                         orig_path,
-                        int(entry.get("dir_mode", RAW_DIR_LOCK_MODE if entry.get("is_raw") else 0o755)),
+                        int(
+                            entry.get(
+                                "dir_mode",
+                                RAW_DIR_LOCK_MODE if entry.get("is_raw") else 0o755,
+                            )
+                        ),
+                        raw_upload_abs=raw_upload_abs,
+                        upload_real=upload_real,
+                        src_in_deleting=True,
+                        dst_in_deleting=False,
                     )
 
-                if not orig_path.exists():
+                if not os.path.lexists(str(orig_path)):
                     raise FileNotFoundError(
                         f"Neither staged path '{staged_path}' nor original path '{orig_path}' exists"
                     )
                 _enforce_locks_and_verify_raw_hashes(orig_path, entry)
 
-            _fsync_directory(self.upload_dir)
-            if manifest_path.exists():
+            _fsync_directory(upload_real)
+            _cleanup_manifest_temp_files(op_dir)
+            if os.path.lexists(str(manifest_path)):
                 manifest_path.unlink()
-            if op_dir.exists():
+            if os.path.lexists(str(op_dir)):
                 os.rmdir(op_dir)
+            _fsync_directory(staging_parent)
             _try_cleanup_empty_deleting_root(staging_parent)
             return None
         except Exception as rollback_exc:
@@ -423,7 +924,6 @@ class DeletionCoordinator:
             self.db.query(DatasetLineage).filter(
                 or_(DatasetLineage.parent_id == ds_id, DatasetLineage.child_id == ds_id)
             ).delete(synchronize_session="fetch")
-            # `Dataset.files` has `cascade="all, delete-orphan"`, so `db.delete(dataset)` deletes files cleanly
             self.db.delete(dataset)
             return
 
@@ -490,13 +990,37 @@ class DeletionCoordinator:
         datasets: List[Dataset],
         project: Optional[Project],
     ) -> Dict[str, Any]:
-        # Pre-check same filesystem before creating `.deleting/<op_id>/` or touching DB
-        self._verify_same_filesystem(datasets)
+        # Pre-check confinement, symlinks, and same filesystem BEFORE creating `.deleting/<op_id>/`
+        raw_upload_abs, upload_real = self._verify_same_filesystem_and_confinement(datasets)
+        self.upload_dir = upload_real
 
         op_id = str(uuid.uuid4())
-        staging_parent = self.upload_dir / ".deleting"
+        staging_parent = upload_real / ".deleting"
         op_dir = staging_parent / op_id
         manifest_path = op_dir / "manifest.json"
+
+        # P2-1: Compute all RAW SHA-256 digests and POSIX mode snapshots BEFORE creating `.deleting/<op_id>/`
+        try:
+            entries = [
+                _snapshot_dataset_entry(ds, op_dir, raw_upload_abs, upload_real)
+                for ds in datasets
+            ]
+        except DeletionError:
+            raise
+        except PermissionError as exc:
+            raise DeletionError(
+                status_code=409,
+                code="STAGING_PERMISSION_ERROR",
+                detail=f"STAGING_PERMISSION_ERROR: Cannot snapshot dataset files for {scope} '{target_id}': {exc}",
+                op_id=op_id,
+            ) from exc
+        except OSError as exc:
+            raise DeletionError(
+                status_code=500,
+                code="STAGING_IO_ERROR",
+                detail=f"STAGING_IO_ERROR: Cannot snapshot dataset files for {scope} '{target_id}': {exc}",
+                op_id=op_id,
+            ) from exc
 
         try:
             staging_parent.mkdir(parents=True, exist_ok=True)
@@ -516,8 +1040,6 @@ class DeletionCoordinator:
                 op_id=op_id,
             ) from exc
 
-        # Phase 1: Snapshot RAW SHA-256 digests, write + fsync manifest.json, and stage atomically
-        entries = [_snapshot_dataset_entry(ds, op_dir, self.upload_dir) for ds in datasets]
         manifest: Dict[str, Any] = {
             "op_id": op_id,
             "scope": scope,
@@ -528,23 +1050,81 @@ class DeletionCoordinator:
             "entries": entries,
         }
 
+        # Persist initial manifest + fsync BEFORE moving any dataset folder;
+        # if initial manifest write/fsync fails, remove empty op_dir so zero orphan directory remains.
         try:
             _write_and_fsync_manifest(manifest_path, manifest)
             _fsync_directory(staging_parent)
+        except OSError as init_manifest_exc:
+            _cleanup_manifest_temp_files(op_dir)
+            try:
+                if os.path.lexists(str(manifest_path)):
+                    manifest_path.unlink()
+            except OSError:
+                pass
+            try:
+                if os.path.lexists(str(op_dir)):
+                    os.rmdir(op_dir)
+            except OSError:
+                pass
+            _try_cleanup_empty_deleting_root(staging_parent)
+            raise DeletionError(
+                status_code=500,
+                code="MANIFEST_FSYNC_ERROR",
+                detail=(
+                    f"MANIFEST_FSYNC_ERROR: Could not persist initial deletion manifest for "
+                    f"{scope} '{target_id}': {init_manifest_exc}"
+                ),
+                op_id=op_id,
+                reconciliation_status="aborted_before_staging",
+            ) from init_manifest_exc
 
+        # Phase 1: Atomically stage dataset directories via `os.replace`
+        try:
             for entry in entries:
                 if not entry["folder_existed"]:
                     continue
                 orig_dir = Path(entry["original_path"])
                 staged_dir = Path(entry["staged_path"])
                 lock_mode = RAW_DIR_LOCK_MODE if entry["is_raw"] else int(entry["dir_mode"])
-                _atomic_move_directory(orig_dir, staged_dir, lock_mode)
+                _atomic_move_directory(
+                    orig_dir,
+                    staged_dir,
+                    lock_mode,
+                    raw_upload_abs=raw_upload_abs,
+                    upload_real=upload_real,
+                    src_in_deleting=False,
+                    dst_in_deleting=True,
+                )
 
             _fsync_directory(op_dir)
-            _fsync_directory(self.upload_dir)
+            _fsync_directory(upload_real)
+        except DeletionError as stage_del_exc:
+            reconcile_state = self._rollback_staged_entries(
+                entries,
+                manifest_path,
+                manifest,
+                staging_parent,
+                raw_upload_abs=raw_upload_abs,
+                upload_real=upload_real,
+                require_all_in_staging=False,
+            )
+            raise DeletionError(
+                status_code=stage_del_exc.status_code,
+                code=stage_del_exc.code,
+                detail=stage_del_exc.detail,
+                op_id=op_id,
+                reconciliation_status=reconcile_state or "rolled_back",
+            ) from stage_del_exc
         except OSError as stage_exc:
             reconcile_state = self._rollback_staged_entries(
-                entries, manifest_path, manifest, staging_parent
+                entries,
+                manifest_path,
+                manifest,
+                staging_parent,
+                raw_upload_abs=raw_upload_abs,
+                upload_real=upload_real,
+                require_all_in_staging=False,
             )
             status_code = 409 if isinstance(stage_exc, PermissionError) else 500
             err_code = (
@@ -566,7 +1146,13 @@ class DeletionCoordinator:
             _write_and_fsync_manifest(manifest_path, manifest)
         except OSError as manifest_exc:
             reconcile_state = self._rollback_staged_entries(
-                entries, manifest_path, manifest, staging_parent
+                entries,
+                manifest_path,
+                manifest,
+                staging_parent,
+                raw_upload_abs=raw_upload_abs,
+                upload_real=upload_real,
+                require_all_in_staging=True,
             )
             raise DeletionError(
                 status_code=500,
@@ -587,7 +1173,13 @@ class DeletionCoordinator:
         except Exception as db_exc:
             self.db.rollback()
             reconcile_state = self._rollback_staged_entries(
-                entries, manifest_path, manifest, staging_parent
+                entries,
+                manifest_path,
+                manifest,
+                staging_parent,
+                raw_upload_abs=raw_upload_abs,
+                upload_real=upload_real,
+                require_all_in_staging=True,
             )
             status_code = 503 if isinstance(db_exc, OperationalError) else 500
             raise DeletionError(
@@ -607,26 +1199,36 @@ class DeletionCoordinator:
             _write_and_fsync_manifest(manifest_path, manifest)
 
             for entry in entries:
-                staged_str = entry.get("staged_path") or ""
+                staged_str = (entry.get("staged_path") or "").strip()
                 if not staged_str:
                     continue
-                staged_dir = Path(staged_str)
-                if staged_dir.exists():
+                staged_dir, staged_exists = _validate_confined_dataset_path(
+                    staged_str,
+                    raw_upload_abs,
+                    upload_real,
+                    allow_in_deleting=True,
+                    require_exists=False,
+                )
+                if staged_exists:
                     WorkspaceGuard.unlock_for_deletion(staged_dir)
                     shutil.rmtree(staged_dir)
 
-            if manifest_path.exists():
+            _cleanup_manifest_temp_files(op_dir)
+            if os.path.lexists(str(manifest_path)):
                 manifest_path.unlink()
-            if op_dir.exists():
+            if os.path.lexists(str(op_dir)):
                 os.rmdir(op_dir)
+            _fsync_directory(staging_parent)
             _try_cleanup_empty_deleting_root(staging_parent)
+            _fsync_directory(upload_real)
         except Exception as purge_exc:
             manifest["state"] = "purge_pending"
             manifest["last_error"] = f"{type(purge_exc).__name__}: {purge_exc}"
-            try:
-                _write_and_fsync_manifest(manifest_path, manifest)
-            except OSError:
-                pass
+            if os.path.lexists(str(op_dir)):
+                try:
+                    _write_and_fsync_manifest(manifest_path, manifest)
+                except OSError:
+                    pass
             logger.error(
                 "POST_COMMIT_PURGE_FAILED [op_id=%s scope=%s target_id=%s]: %s",
                 op_id,
@@ -639,7 +1241,7 @@ class DeletionCoordinator:
                 code="POST_COMMIT_PURGE_FAILED",
                 detail=(
                     f"POST_COMMIT_PURGE_FAILED: SQLite records deleted for {scope} '{target_id}', "
-                    f"but staged purge failed (op_id={op_id}): {purge_exc}"
+                    f"but staged purge or directory fsync failed (op_id={op_id}): {purge_exc}"
                 ),
                 op_id=op_id,
                 reconciliation_status="purge_pending",
@@ -689,19 +1291,18 @@ def reconcile_staged_deletions(
 ) -> Dict[str, Any]:
     """
     Reconcile all `<UPLOAD_DIR>/.deleting/<op_id>/manifest.json` tombstones:
-    - If DB target/datasets are gone (Phase 2 committed): idempotently unlock + `rmtree`
-      staged directories and remove manifest/op dir; quarantine on persistent I/O error.
-    - If DB target/datasets still exist (crashed before Phase 2 commit): restore staged
-      directories to `original_path`, re-enforce `0o444/0o555`, and verify RAW SHA-256
-      against `manifest.json`. On ANY path collision, hash mismatch, or permission/I/O
-      error, preserve `.deleting/<op_id>/` and `manifest.json` untouched with
-      `state="quarantined_alert"` and emit an explicit alert.
+    - If DB target/datasets are gone (Phase 2 committed): validate confinement & no-symlinks,
+      idempotently unlock + `rmtree` staged directories, remove manifest/op dir, and `fsync`;
+      quarantine on persistent I/O or validation error.
+    - If DB target/datasets still exist (crashed before Phase 2 commit): prevalidate EVERY entry
+      (confinement, zero symlinks, no `original_path` collision, and byte-for-byte `RAW` SHA-256
+      match inside `staged_path`) BEFORE performing ANY reverse `os.replace`. On ANY prevalidation
+      or restore failure, perform ZERO reverse moves (leaving staged bytes and `manifest.json`
+      intact in `.deleting/<op_id>/`), atomically mark `state="quarantined_alert"`, and emit an
+      explicit `QUARANTINED_ALERT` log.
     """
-    resolved_upload = (
-        Path(upload_dir).resolve(strict=False)
-        if upload_dir is not None
-        else Path(app_config.UPLOAD_DIR).resolve(strict=False)
-    )
+    target_upload = Path(upload_dir) if upload_dir is not None else Path(app_config.UPLOAD_DIR)
+    raw_upload_abs, resolved_upload = _resolve_upload_root(target_upload)
     staging_parent = resolved_upload / ".deleting"
 
     report: Dict[str, Any] = {
@@ -710,15 +1311,44 @@ def reconcile_staged_deletions(
         "quarantined": [],
     }
 
-    if not staging_parent.exists() or not staging_parent.is_dir():
+    if not os.path.lexists(str(staging_parent)):
+        return report
+    if os.path.islink(str(staging_parent)) or not staging_parent.is_dir():
+        reason = f"INVALID_STAGING_ROOT: '{staging_parent}' is a symlink or not a directory"
+        logger.error("QUARANTINED_ALERT [staging_root=%s]: %s", staging_parent, reason)
+        report["quarantined"].append(
+            {
+                "op_id": ".deleting",
+                "scope": None,
+                "target_id": None,
+                "state": "quarantined_alert",
+                "reason": reason,
+                "tombstone_dir": str(staging_parent),
+            }
+        )
         return report
 
     for op_dir in sorted(staging_parent.iterdir(), key=lambda p: p.name):
+        if os.path.islink(str(op_dir)):
+            reason = f"SYMLINK_TOMBSTONE: Tombstone entry '{op_dir}' is a symlink"
+            logger.error("QUARANTINED_ALERT [op_dir=%s]: %s", op_dir, reason)
+            report["quarantined"].append(
+                {
+                    "op_id": op_dir.name,
+                    "scope": None,
+                    "target_id": None,
+                    "state": "quarantined_alert",
+                    "reason": reason,
+                    "tombstone_dir": str(op_dir),
+                }
+            )
+            continue
         if not op_dir.is_dir():
             continue
+
         manifest_path = op_dir / "manifest.json"
-        if not manifest_path.is_file():
-            reason = f"MISSING_MANIFEST: Tombstone directory '{op_dir}' has no manifest.json"
+        if os.path.islink(str(manifest_path)) or not manifest_path.is_file():
+            reason = f"MISSING_MANIFEST: Tombstone directory '{op_dir}' has no regular manifest.json"
             logger.error("QUARANTINED_ALERT [op_dir=%s]: %s", op_dir, reason)
             report["quarantined"].append(
                 {
@@ -754,8 +1384,6 @@ def reconcile_staged_deletions(
         target_id = manifest.get("target_id")
         entries: List[Dict[str, Any]] = manifest.get("entries") or []
 
-        # Respect already-quarantined tombstones unless operator resolves them; wait —
-        # if already quarantined_alert, keep untouched and surface in report!
         if manifest.get("state") == "quarantined_alert":
             reason = str(manifest.get("quarantine_reason") or "Previously quarantined tombstone")
             logger.warning(
@@ -778,19 +1406,27 @@ def reconcile_staged_deletions(
         committed_in_db = _is_deletion_committed_in_db(db, manifest)
 
         if committed_in_db:
-            # DB rows were committed before crash -> complete physical purge
+            # DB rows were committed before crash -> revalidate confinement + no-symlinks, then purge
             try:
                 for entry in entries:
-                    staged_str = entry.get("staged_path") or ""
+                    staged_str = (entry.get("staged_path") or "").strip()
                     if not staged_str:
                         continue
-                    staged_dir = Path(staged_str)
-                    if staged_dir.exists():
+                    staged_dir, staged_exists = _validate_confined_dataset_path(
+                        staged_str,
+                        raw_upload_abs,
+                        resolved_upload,
+                        allow_in_deleting=True,
+                        require_exists=False,
+                    )
+                    if staged_exists:
                         WorkspaceGuard.unlock_for_deletion(staged_dir)
                         shutil.rmtree(staged_dir)
 
+                _cleanup_manifest_temp_files(op_dir)
                 manifest_path.unlink()
                 os.rmdir(op_dir)
+                _fsync_directory(staging_parent)
                 report["purged"].append(op_id)
             except Exception as purge_exc:
                 reason = f"PURGE_RECOVERY_FAILED: {type(purge_exc).__name__}: {purge_exc}"
@@ -806,51 +1442,38 @@ def reconcile_staged_deletions(
                     }
                 )
         else:
-            # DB rows still exist -> pre-validate collisions/missing dirs BEFORE moving anything
-            collision_or_missing_reason: Optional[str] = None
-            for entry in entries:
-                if not entry.get("folder_existed"):
-                    continue
-                orig_path = Path(entry["original_path"])
-                staged_path = Path(entry["staged_path"])
-                orig_exists = orig_path.exists()
-                staged_exists = staged_path.exists()
-
-                if staged_exists and orig_exists:
-                    collision_or_missing_reason = (
-                        f"ORIGINAL_PATH_COLLISION: Original path '{orig_path}' already exists "
-                        f"while staged copy '{staged_path}' is present"
-                    )
-                    break
-                if not staged_exists and not orig_exists:
-                    collision_or_missing_reason = (
-                        f"MISSING_STAGED_DATA: Neither staged path '{staged_path}' nor original "
-                        f"path '{orig_path}' exists"
-                    )
-                    break
-
-            if collision_or_missing_reason is not None:
-                _mark_manifest_quarantined(manifest_path, manifest, collision_or_missing_reason)
+            # P1-4: Prevalidate EVERY entry (confinement, zero symlinks, no collision, and EVERY
+            # staged RAW file SHA-256) BEFORE executing ANY reverse `os.replace`!
+            try:
+                _prevalidate_entries_before_restore(
+                    entries,
+                    raw_upload_abs=raw_upload_abs,
+                    upload_real=resolved_upload,
+                    require_all_in_staging=False,
+                )
+            except Exception as precheck_exc:
+                reason = f"PREVALIDATION_FAILED: {type(precheck_exc).__name__}: {precheck_exc}"
+                _mark_manifest_quarantined(manifest_path, manifest, reason)
                 report["quarantined"].append(
                     {
                         "op_id": op_id,
                         "scope": scope,
                         "target_id": target_id,
                         "state": "quarantined_alert",
-                        "reason": collision_or_missing_reason,
+                        "reason": reason,
                         "manifest_path": str(manifest_path),
                     }
                 )
                 continue
 
-            # Safe to attempt restore + RAW lock re-application + SHA-256 verification
+            # Prevalidation passed for ALL entries -> safe to restore + lock + verify hashes
             try:
                 for entry in reversed(entries):
                     if not entry.get("folder_existed"):
                         continue
                     orig_path = Path(entry["original_path"])
                     staged_path = Path(entry["staged_path"])
-                    if staged_path.exists():
+                    if os.path.lexists(str(staged_path)):
                         _atomic_move_directory(
                             staged_path,
                             orig_path,
@@ -860,12 +1483,18 @@ def reconcile_staged_deletions(
                                     RAW_DIR_LOCK_MODE if entry.get("is_raw") else 0o755,
                                 )
                             ),
+                            raw_upload_abs=raw_upload_abs,
+                            upload_real=resolved_upload,
+                            src_in_deleting=True,
+                            dst_in_deleting=False,
                         )
                     _enforce_locks_and_verify_raw_hashes(orig_path, entry)
 
                 _fsync_directory(resolved_upload)
+                _cleanup_manifest_temp_files(op_dir)
                 manifest_path.unlink()
                 os.rmdir(op_dir)
+                _fsync_directory(staging_parent)
                 report["restored"].append(op_id)
             except Exception as restore_exc:
                 reason = f"RESTORE_RECOVERY_FAILED: {type(restore_exc).__name__}: {restore_exc}"

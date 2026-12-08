@@ -3,10 +3,8 @@ import type { ReactNode } from 'react';
 import type {
   AppState,
   AppAction,
-  Message,
   TabType,
   MentionRef,
-  ToolCallStatus,
   Script,
   ScriptCreate,
 } from '../types';
@@ -15,10 +13,18 @@ import {
   appReducer,
   createInitialAppState,
   DEFAULT_SIDEBAR_WIDTH,
-  mapApiChatMessagesToUiMessages,
+  isAbortError,
   MAX_SIDEBAR_WIDTH,
   MIN_SIDEBAR_WIDTH,
+  ProjectEpochCoordinator,
 } from '../utils/workspaceState';
+import type { ScopedOperationHandle } from '../utils/workspaceState';
+import {
+  runLoadConversationsFlow,
+  runRestoreConversationFlow,
+  runSendMessageStreamFlow,
+  runSwitchProjectFlow,
+} from '../utils/workspaceAsyncFlows';
 
 const STORAGE_KEYS = {
   CURRENT_PROJECT_ID: 'icde_current_project_id',
@@ -56,6 +62,11 @@ const initialState: AppState = createInitialAppState({
 interface AppContextValue {
   state: AppState;
   dispatch: React.Dispatch<AppAction>;
+  projectEpochCoordinator: ProjectEpochCoordinator;
+  beginScopedOperation: (
+    key?: string,
+    expectedProjectId?: string | null
+  ) => ScopedOperationHandle;
   selectFile: (id: string) => void;
   toggleFolder: (id: string) => void;
   setSidebarSearchQuery: (query: string) => void;
@@ -99,7 +110,15 @@ const AppContext = createContext<AppContextValue | null>(null);
 
 export function AppProvider({ children }: { children: ReactNode }) {
   const [state, dispatch] = useReducer(appReducer, initialState);
-  const projectSwitchSeqRef = useRef(0);
+  const projectEpochRef = useRef(
+    new ProjectEpochCoordinator(initialState.currentProjectId)
+  );
+
+  const beginScopedOperation = useCallback(
+    (key?: string, expectedProjectId?: string | null): ScopedOperationHandle =>
+      projectEpochRef.current.beginOperation(key, expectedProjectId),
+    []
+  );
 
   const selectFile = (id: string) => {
     dispatch({ type: 'SELECT_FILE', payload: id });
@@ -132,8 +151,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
   };
 
   const loadUnassignedAssets = useCallback(async () => {
+    const op = projectEpochRef.current.beginOperation(
+      'unassignedAssets',
+      projectEpochRef.current.currentProjectId
+    );
     try {
-      const unassigned = await api.listUnassignedAssets();
+      const unassigned = await api.listUnassignedAssets(op.signal);
+      if (!op.isCurrent()) return;
       dispatch({
         type: 'SET_UNASSIGNED_ASSETS',
         payload: {
@@ -142,7 +166,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
         },
       });
     } catch (error) {
+      if (!op.isCurrent() || isAbortError(error)) return;
       console.error('Failed to load unassigned legacy assets:', error);
+    } finally {
+      op.release();
     }
   }, []);
 
@@ -151,14 +178,25 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const targetProjectId =
         projectIdOverride !== undefined ? projectIdOverride : state.currentProjectId;
       if (!targetProjectId) {
-        dispatch({ type: 'SET_DATASETS', payload: [] });
+        if (projectEpochRef.current.currentProjectId === null) {
+          dispatch({ type: 'SET_DATASETS', payload: [] });
+        }
+        return;
+      }
+      const op = projectEpochRef.current.beginOperation('datasets', targetProjectId);
+      if (!op.isCurrent()) {
+        op.release();
         return;
       }
       try {
-        const datasets = await api.listDatasets({ projectId: targetProjectId });
+        const datasets = await api.listDatasets({ projectId: targetProjectId }, op.signal);
+        if (!op.isCurrent()) return;
         dispatch({ type: 'SET_DATASETS', payload: datasets });
       } catch (error) {
+        if (!op.isCurrent() || isAbortError(error)) return;
         console.error('Failed to load datasets:', error);
+      } finally {
+        op.release();
       }
     },
     [state.currentProjectId]
@@ -169,14 +207,25 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const targetProjectId =
         projectIdOverride !== undefined ? projectIdOverride : state.currentProjectId;
       if (!targetProjectId) {
-        dispatch({ type: 'SET_SCRIPTS', payload: [] });
+        if (projectEpochRef.current.currentProjectId === null) {
+          dispatch({ type: 'SET_SCRIPTS', payload: [] });
+        }
+        return;
+      }
+      const op = projectEpochRef.current.beginOperation('scripts', targetProjectId);
+      if (!op.isCurrent()) {
+        op.release();
         return;
       }
       try {
-        const scripts = await api.listScripts({ projectId: targetProjectId });
+        const scripts = await api.listScripts({ projectId: targetProjectId }, op.signal);
+        if (!op.isCurrent()) return;
         dispatch({ type: 'SET_SCRIPTS', payload: scripts });
       } catch (error) {
+        if (!op.isCurrent() || isAbortError(error)) return;
         console.error('Failed to load scripts:', error);
+      } finally {
+        op.release();
       }
     },
     [state.currentProjectId]
@@ -187,14 +236,25 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const targetProjectId =
         projectIdOverride !== undefined ? projectIdOverride : state.currentProjectId;
       if (!targetProjectId) {
-        dispatch({ type: 'SET_PROJECT_TREE', payload: null });
+        if (projectEpochRef.current.currentProjectId === null) {
+          dispatch({ type: 'SET_PROJECT_TREE', payload: null });
+        }
+        return;
+      }
+      const op = projectEpochRef.current.beginOperation('projectTree', targetProjectId);
+      if (!op.isCurrent()) {
+        op.release();
         return;
       }
       try {
-        const tree = await api.getProjectTree(targetProjectId);
+        const tree = await api.getProjectTree(targetProjectId, op.signal);
+        if (!op.isCurrent()) return;
         dispatch({ type: 'SET_PROJECT_TREE', payload: tree });
       } catch (error) {
+        if (!op.isCurrent() || isAbortError(error)) return;
         console.error('Failed to load project tree:', error);
+      } finally {
+        op.release();
       }
     },
     [state.currentProjectId]
@@ -204,19 +264,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
     async (projectIdOverride?: string | null) => {
       const targetProjectId =
         projectIdOverride !== undefined ? projectIdOverride : state.currentProjectId;
-      if (!targetProjectId) {
-        dispatch({ type: 'SET_CONVERSATIONS', payload: [] });
-        return;
-      }
-      dispatch({ type: 'SET_CONVERSATIONS_LOADING', payload: true });
-      try {
-        const list = await api.listConversations(targetProjectId);
-        dispatch({ type: 'SET_CONVERSATIONS', payload: list });
-      } catch (error) {
-        console.error('Failed to load conversations:', error);
-      } finally {
-        dispatch({ type: 'SET_CONVERSATIONS_LOADING', payload: false });
-      }
+      await runLoadConversationsFlow({
+        targetProjectId,
+        coordinator: projectEpochRef.current,
+        dispatch,
+        api,
+      });
     },
     [state.currentProjectId]
   );
@@ -227,16 +280,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
       dispatch({ type: 'SET_PROJECTS', payload: projects });
       return projects;
     } catch (error) {
+      if (isAbortError(error)) return [];
       console.error('Failed to refresh projects list:', error);
       return [];
     }
   }, []);
 
   const refreshDatasets = useCallback(async () => {
+    const targetProjectId = state.currentProjectId;
     await Promise.all([
-      loadDatasets(state.currentProjectId),
-      loadScripts(state.currentProjectId),
-      loadProjectTree(state.currentProjectId),
+      loadDatasets(targetProjectId),
+      loadScripts(targetProjectId),
+      loadProjectTree(targetProjectId),
       loadUnassignedAssets(),
       refreshProjectsListOnly(),
     ]);
@@ -249,63 +304,25 @@ export function AppProvider({ children }: { children: ReactNode }) {
     state.currentProjectId,
   ]);
 
-  const switchProject = useCallback(
-    async (projectId: string | null) => {
-      const seq = ++projectSwitchSeqRef.current;
-      dispatch({ type: 'RESET_PROJECT_WORKSPACE', payload: projectId });
-
-      try {
-        if (projectId) {
-          localStorage.setItem(STORAGE_KEYS.CURRENT_PROJECT_ID, projectId);
-        } else {
-          localStorage.removeItem(STORAGE_KEYS.CURRENT_PROJECT_ID);
+  const switchProject = useCallback(async (projectId: string | null) => {
+    await runSwitchProjectFlow({
+      projectId,
+      coordinator: projectEpochRef.current,
+      dispatch,
+      api,
+      persistProjectId: (nextId) => {
+        try {
+          if (nextId) {
+            localStorage.setItem(STORAGE_KEYS.CURRENT_PROJECT_ID, nextId);
+          } else {
+            localStorage.removeItem(STORAGE_KEYS.CURRENT_PROJECT_ID);
+          }
+        } catch {
+          // Ignore storage errors
         }
-      } catch {
-        // Ignore storage errors
-      }
-
-      if (!projectId) {
-        await loadUnassignedAssets();
-        return;
-      }
-
-      const [datasetsRes, scriptsRes, treeRes, convsRes, unassignedRes] =
-        await Promise.allSettled([
-          api.listDatasets({ projectId }),
-          api.listScripts({ projectId }),
-          api.getProjectTree(projectId),
-          api.listConversations(projectId),
-          api.listUnassignedAssets(),
-        ]);
-
-      if (projectSwitchSeqRef.current !== seq) {
-        return;
-      }
-
-      if (datasetsRes.status === 'fulfilled') {
-        dispatch({ type: 'SET_DATASETS', payload: datasetsRes.value });
-      }
-      if (scriptsRes.status === 'fulfilled') {
-        dispatch({ type: 'SET_SCRIPTS', payload: scriptsRes.value });
-      }
-      if (treeRes.status === 'fulfilled') {
-        dispatch({ type: 'SET_PROJECT_TREE', payload: treeRes.value });
-      }
-      if (convsRes.status === 'fulfilled') {
-        dispatch({ type: 'SET_CONVERSATIONS', payload: convsRes.value });
-      }
-      if (unassignedRes.status === 'fulfilled') {
-        dispatch({
-          type: 'SET_UNASSIGNED_ASSETS',
-          payload: {
-            datasets: unassignedRes.value.datasets,
-            scripts: unassignedRes.value.scripts,
-          },
-        });
-      }
-    },
-    [loadUnassignedAssets]
-  );
+      },
+    });
+  }, []);
 
   const loadProjects = useCallback(async () => {
     try {
@@ -333,11 +350,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const updated = await api.updateProject(projectId, { name: newName.trim() });
       const nextProjects = state.projects.map((p) => (p.id === projectId ? updated : p));
       dispatch({ type: 'SET_PROJECTS', payload: nextProjects });
-      if (state.currentProjectId === projectId) {
+      if (projectEpochRef.current.currentProjectId === projectId) {
         await loadProjectTree(projectId);
       }
     },
-    [state.projects, state.currentProjectId, loadProjectTree]
+    [state.projects, loadProjectTree]
   );
 
   const deleteProjectWorkspace = useCallback(
@@ -345,8 +362,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
       // Throws ApiError on non-204 (e.g. 409/500/503/quarantined); caller displays error banner without state loss
       await api.deleteProject(projectId);
 
+      const deletingActiveProject =
+        state.currentProjectId === projectId ||
+        projectEpochRef.current.currentProjectId === projectId;
+
+      if (deletingActiveProject) {
+        // Immediately increment epoch & abort all in-flight operations for the deleted project
+        projectEpochRef.current.advanceEpoch(null);
+      }
+
       const remainingProjects = await refreshProjectsListOnly();
-      if (state.currentProjectId === projectId) {
+      if (deletingActiveProject) {
         const nextProject = remainingProjects.length > 0 ? remainingProjects[0].id : null;
         await switchProject(nextProject);
       }
@@ -388,17 +414,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const restoreConversation = useCallback(
     async (conversationId: string) => {
-      const detail = await api.getConversation(
+      await runRestoreConversationFlow({
         conversationId,
-        state.currentProjectId || undefined
-      );
-      const restoredMessages = mapApiChatMessagesToUiMessages(detail.messages);
-      dispatch({
-        type: 'RESTORE_CONVERSATION',
-        payload: {
-          conversationId: detail.id,
-          messages: restoredMessages,
-        },
+        activeProjectId: state.currentProjectId,
+        coordinator: projectEpochRef.current,
+        dispatch,
+        api,
       });
     },
     [state.currentProjectId]
@@ -406,12 +427,23 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const deleteConversationHistory = useCallback(
     async (conversationId: string) => {
-      await api.deleteConversation(conversationId, state.currentProjectId || undefined);
+      const activeProjectId = state.currentProjectId;
+      if (!activeProjectId) {
+        throw new Error('请先选择课题项目后再删除历史会话');
+      }
+      const capturedEpoch = projectEpochRef.current.currentEpoch;
+      await api.deleteConversation(conversationId, activeProjectId);
+      if (
+        projectEpochRef.current.currentEpoch !== capturedEpoch ||
+        projectEpochRef.current.currentProjectId !== activeProjectId
+      ) {
+        return;
+      }
       if (state.currentConversationId === conversationId) {
         dispatch({ type: 'CLEAR_MESSAGES' });
       }
       await Promise.all([
-        loadConversations(state.currentProjectId),
+        loadConversations(activeProjectId),
         refreshProjectsListOnly(),
       ]);
     },
@@ -425,159 +457,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const sendMessage = useCallback(
     async (content: string, mentions: MentionRef[] = []) => {
-      const activeProjectId = state.currentProjectId;
-      const userMessage: Message = {
-        id: Date.now().toString(),
-        role: 'user',
+      await runSendMessageStreamFlow({
         content,
-        timestamp: new Date(),
-        status: 'complete',
-      };
-      dispatch({ type: 'ADD_MESSAGE', payload: userMessage });
-      dispatch({ type: 'SET_PROCESSING', payload: true });
-
-      const assistantMessage: Message = {
-        id: (Date.now() + 1).toString(),
-        role: 'assistant',
-        content: '',
-        timestamp: new Date(),
-        status: 'pending',
-      };
-      dispatch({ type: 'ADD_MESSAGE', payload: assistantMessage });
-
-      try {
-        const stream = streamChatMessage({
-          message: content,
-          mentions,
-          conversation_id: state.currentConversationId || undefined,
-          provider: state.currentProvider,
-          project_id: activeProjectId || undefined,
-          stream: true,
-          mode: 'harness',
-        });
-
-        let resolvedConversationId = state.currentConversationId;
-
-        for await (const chunk of stream) {
-          if (chunk.conversation_id && !resolvedConversationId) {
-            resolvedConversationId = chunk.conversation_id;
-            dispatch({ type: 'SET_CONVERSATION_ID', payload: chunk.conversation_id });
-          }
-
-          if (
-            (chunk.type === 'content' || chunk.type === 'text_delta') &&
-            (chunk.content || chunk.delta)
-          ) {
-            dispatch({
-              type: 'UPDATE_LAST_MESSAGE',
-              payload: { content: (chunk.content ?? chunk.delta) || '' },
-            });
-          } else if (chunk.type === 'tool_call' && chunk.call_id && chunk.tool_name) {
-            const normStatus: ToolCallStatus =
-              chunk.status === 'completed'
-                ? 'completed'
-                : chunk.status === 'error'
-                ? 'error'
-                : 'started';
-            dispatch({
-              type: 'UPSERT_LAST_MESSAGE_TOOL_CALL',
-              payload: {
-                call_id: chunk.call_id,
-                tool_name: chunk.tool_name,
-                status: normStatus,
-                summary: chunk.summary || `${chunk.tool_name} (${normStatus})`,
-                arguments: chunk.arguments,
-                output: chunk.output,
-                duration_ms: chunk.duration_ms,
-              },
-            });
-          } else if (chunk.type === 'approval_required' && chunk.approval_id) {
-            dispatch({
-              type: 'UPSERT_LAST_MESSAGE_APPROVAL',
-              payload: {
-                approval_id: chunk.approval_id,
-                action: chunk.action || 'clinical_confirmation',
-                title: chunk.title || 'Confirmation Required',
-                summary: chunk.summary || '',
-                options:
-                  chunk.options && chunk.options.length > 0
-                    ? chunk.options
-                    : ['Approve', 'Reject'],
-                status: 'pending',
-              },
-            });
-          } else if (chunk.type === 'workspace_event') {
-            if (
-              chunk.event_name === 'dataset_derived' ||
-              chunk.event_name === 'lineage_updated' ||
-              chunk.event_name === 'canvas_updated'
-            ) {
-              if (activeProjectId) {
-                void api.listDatasets({ projectId: activeProjectId }).then((datasets) => {
-                  dispatch({ type: 'SET_DATASETS', payload: datasets });
-                });
-                void api.getProjectTree(activeProjectId).then((tree) => {
-                  dispatch({ type: 'SET_PROJECT_TREE', payload: tree });
-                });
-              }
-              const lineageTarget = state.selectedDatasetId || chunk.dataset_id;
-              if (lineageTarget) {
-                void api
-                  .getDatasetLineage(lineageTarget, activeProjectId || undefined)
-                  .then((meta) => {
-                    if (!state.selectedDatasetId || state.selectedDatasetId === lineageTarget) {
-                      dispatch({ type: 'SET_METADATA_DATA', payload: meta });
-                    }
-                  });
-              }
-            }
-            if (chunk.event_name === 'script_saved' || chunk.event_name === 'canvas_updated') {
-              if (activeProjectId) {
-                void api.listScripts({ projectId: activeProjectId }).then((scripts) => {
-                  dispatch({ type: 'SET_SCRIPTS', payload: scripts });
-                });
-              }
-            }
-          } else if (chunk.type === 'done') {
-            if (chunk.conversation_id && !resolvedConversationId) {
-              resolvedConversationId = chunk.conversation_id;
-              dispatch({ type: 'SET_CONVERSATION_ID', payload: chunk.conversation_id });
-            }
-            dispatch({ type: 'COMPLETE_LAST_MESSAGE' });
-          } else if (chunk.type === 'error') {
-            throw new Error(chunk.error || 'Streaming error');
-          }
-        }
-
-        dispatch({ type: 'COMPLETE_LAST_MESSAGE' });
-        dispatch({ type: 'SET_PROCESSING', payload: false });
-
-        if (activeProjectId) {
-          void loadConversations(activeProjectId);
+        mentions,
+        activeProjectId: state.currentProjectId,
+        currentConversationId: state.currentConversationId,
+        currentProvider: state.currentProvider,
+        selectedDatasetId: state.selectedDatasetId,
+        coordinator: projectEpochRef.current,
+        dispatch,
+        api,
+        streamChat: streamChatMessage,
+        onTurnSettled: (projectId) => {
+          void loadConversations(projectId);
           void refreshProjectsListOnly();
-        }
-      } catch (error) {
-        console.error('Chat error:', error);
-        const errorMessage =
-          error instanceof Error ? error.message : 'An unexpected API error occurred';
-
-        dispatch({
-          type: 'UPDATE_LAST_MESSAGE',
-          payload: {
-            content:
-              `Unable to complete AI assistant request: ${errorMessage}.\n\n` +
-              `Zero-Mock Policy: ICDE never fabricates clinical trial statistics when the LLM service is unavailable. ` +
-              `Please configure a valid LLM API key in Settings (gear icon above) or execute deterministic Python transformation scripts directly in the Scripts workspace.`,
-          },
-        });
-        dispatch({ type: 'COMPLETE_LAST_MESSAGE' });
-        dispatch({ type: 'SET_PROCESSING', payload: false });
-
-        if (activeProjectId) {
-          void loadConversations(activeProjectId);
-          void refreshProjectsListOnly();
-        }
-      }
+        },
+      });
     },
     [
       state.currentConversationId,
@@ -595,10 +490,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
       decision: 'approved' | 'rejected',
       selectedOption?: string
     ) => {
+      const capturedEpoch = projectEpochRef.current.currentEpoch;
       const updated = await api.resolveHarnessApproval(approvalId, {
         decision,
         selected_option: selectedOption,
       });
+      if (projectEpochRef.current.currentEpoch !== capturedEpoch) {
+        return;
+      }
       dispatch({
         type: 'UPDATE_APPROVAL_STATUS',
         payload: {
@@ -612,6 +511,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   const clearChat = () => {
+    projectEpochRef.current.abortKeys(['chatStream', 'restoreConversation']);
+    dispatch({ type: 'SET_PROCESSING', payload: false });
     dispatch({ type: 'CLEAR_MESSAGES' });
   };
 
@@ -628,6 +529,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
   };
 
   const viewDatasetMetadata = async (datasetId: string) => {
+    const activeProjectId = state.currentProjectId;
+    if (!activeProjectId) return;
+
+    const op = projectEpochRef.current.beginOperation('metadata', activeProjectId);
+    if (!op.isCurrent()) {
+      op.release();
+      return;
+    }
+
     dispatch({ type: 'SET_SELECTED_SCRIPT', payload: null });
     dispatch({ type: 'SET_SELECTED_DATASET', payload: datasetId });
     dispatch({ type: 'SET_METADATA_LOADING', payload: true });
@@ -636,14 +546,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
     try {
       const metadataData = await api.getDatasetLineage(
         datasetId,
-        state.currentProjectId || undefined
+        activeProjectId,
+        op.signal
       );
+      if (!op.isCurrent()) return;
       dispatch({ type: 'SET_METADATA_DATA', payload: metadataData });
     } catch (error) {
+      if (!op.isCurrent() || isAbortError(error)) return;
       console.error('Failed to load metadata:', error);
       dispatch({ type: 'SET_METADATA_DATA', payload: null });
     } finally {
-      dispatch({ type: 'SET_METADATA_LOADING', payload: false });
+      if (op.isCurrent()) {
+        dispatch({ type: 'SET_METADATA_LOADING', payload: false });
+      }
+      op.release();
     }
   };
 
@@ -656,11 +572,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
   };
 
   const updateScript = async (scriptId: string, data: Partial<ScriptCreate>) => {
-    const updatedScript = await api.updateScript(
-      scriptId,
-      data,
-      state.currentProjectId || undefined
-    );
+    const activeProjectId = state.currentProjectId;
+    if (!activeProjectId) {
+      throw new Error('请先选择课题项目后再更新脚本');
+    }
+    const capturedEpoch = projectEpochRef.current.currentEpoch;
+    const updatedScript = await api.updateScript(scriptId, data, activeProjectId);
+    if (
+      projectEpochRef.current.currentEpoch !== capturedEpoch ||
+      projectEpochRef.current.currentProjectId !== activeProjectId
+    ) {
+      return;
+    }
     const updatedScripts = state.scripts.map((s) =>
       s.id === scriptId ? updatedScript : s
     );
@@ -668,12 +591,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
   };
 
   const createScript = async (data: ScriptCreate) => {
+    const targetProjectId = data.project_id ?? state.currentProjectId ?? undefined;
+    if (!targetProjectId) {
+      throw new Error('请先选择课题项目后再创建脚本');
+    }
+    const capturedEpoch = projectEpochRef.current.currentEpoch;
     const scopedPayload: ScriptCreate = {
       ...data,
-      project_id: data.project_id ?? (state.currentProjectId || undefined),
+      project_id: targetProjectId,
     };
     const newScript = await api.createScript(scopedPayload);
-    if (!state.currentProjectId || newScript.project_id === state.currentProjectId) {
+    if (
+      projectEpochRef.current.currentEpoch === capturedEpoch &&
+      projectEpochRef.current.currentProjectId === targetProjectId &&
+      newScript.project_id === targetProjectId
+    ) {
       dispatch({ type: 'SET_SCRIPTS', payload: [newScript, ...state.scripts] });
     }
     void refreshProjectsListOnly();
@@ -681,7 +613,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
   };
 
   const deleteScript = async (scriptId: string) => {
-    await api.deleteScript(scriptId, state.currentProjectId || undefined);
+    const activeProjectId = state.currentProjectId;
+    if (!activeProjectId) {
+      throw new Error('请先选择课题项目后再删除脚本');
+    }
+    const capturedEpoch = projectEpochRef.current.currentEpoch;
+    await api.deleteScript(scriptId, activeProjectId);
+    if (
+      projectEpochRef.current.currentEpoch !== capturedEpoch ||
+      projectEpochRef.current.currentProjectId !== activeProjectId
+    ) {
+      return;
+    }
     const updatedScripts = state.scripts.filter((s) => s.id !== scriptId);
     dispatch({ type: 'SET_SCRIPTS', payload: updatedScripts });
     if (state.selectedScriptId === scriptId) {
@@ -696,6 +639,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
     fileName: string,
     fileType: string
   ) => {
+    const activeProjectId = state.currentProjectId;
+    if (!activeProjectId) return;
+
+    const op = projectEpochRef.current.beginOperation('filePreview', activeProjectId);
+    if (!op.isCurrent()) {
+      op.release();
+      return;
+    }
+
     dispatch({ type: 'SET_SELECTED_SCRIPT', payload: null });
     dispatch({
       type: 'SET_SELECTED_FILE_PREVIEW',
@@ -705,34 +657,55 @@ export function AppProvider({ children }: { children: ReactNode }) {
     dispatch({ type: 'SET_FILE_PREVIEW_LOADING', payload: true });
     dispatch({ type: 'SET_ACTIVE_TAB', payload: 'content' });
 
-    const scopeProjectId = state.currentProjectId || undefined;
     try {
       const tabularTypes = ['xlsx', 'xls', 'csv'];
       if (tabularTypes.includes(fileType.toLowerCase())) {
-        const previewData = await api.getFilePreview(datasetId, fileId, scopeProjectId);
+        const previewData = await api.getFilePreview(
+          datasetId,
+          fileId,
+          activeProjectId,
+          op.signal
+        );
+        if (!op.isCurrent()) return;
         dispatch({ type: 'SET_FILE_PREVIEW_DATA', payload: previewData });
       } else {
         dispatch({ type: 'SET_FILE_PREVIEW_DATA', payload: null });
       }
     } catch (error) {
+      if (!op.isCurrent() || isAbortError(error)) return;
       console.error('Failed to load file preview:', error);
       dispatch({ type: 'SET_FILE_PREVIEW_DATA', payload: null });
     } finally {
-      dispatch({ type: 'SET_FILE_PREVIEW_LOADING', payload: false });
+      if (op.isCurrent()) {
+        dispatch({ type: 'SET_FILE_PREVIEW_LOADING', payload: false });
+      }
     }
 
     try {
-      const metadataData = await api.getDatasetLineage(datasetId, scopeProjectId);
+      if (!op.isCurrent()) return;
+      const metadataData = await api.getDatasetLineage(
+        datasetId,
+        activeProjectId,
+        op.signal
+      );
+      if (!op.isCurrent()) return;
       dispatch({ type: 'SET_METADATA_DATA', payload: metadataData });
     } catch (error) {
+      if (!op.isCurrent() || isAbortError(error)) return;
       console.error('Failed to load metadata:', error);
       dispatch({ type: 'SET_METADATA_DATA', payload: null });
+    } finally {
+      op.release();
     }
   };
 
-  // Bootstrap projects & isolated active project workspace on mount
+  // Bootstrap projects & isolated active project workspace on mount, and abort all on unmount
   useEffect(() => {
+    const coordinator = projectEpochRef.current;
     void loadProjects();
+    return () => {
+      coordinator.abortAll();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -741,6 +714,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       value={{
         state,
         dispatch,
+        projectEpochCoordinator: projectEpochRef.current,
+        beginScopedOperation,
         selectFile,
         toggleFolder,
         setSidebarSearchQuery,

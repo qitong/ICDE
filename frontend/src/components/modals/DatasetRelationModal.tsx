@@ -79,10 +79,17 @@ export function DatasetRelationModal({
         request.description = description;
       }
 
+      const scopeProjectId = dataset.project_id;
+      if (!scopeProjectId) {
+        setError('Please assign this legacy dataset to a project before configuring relationships');
+        setIsSubmitting(false);
+        return;
+      }
+
       await api.setDatasetRelationship(
         dataset.id,
         request,
-        dataset.project_id || undefined
+        scopeProjectId
       );
       onComplete();
       onClose();

@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext';
 import { api } from '../../services/api';
+import { runTwoStepConversationDeleteDecision } from '../../utils/workspaceAsyncFlows';
 import type { HarnessStatus } from '../../types';
 
 export function ChatPanel() {
@@ -66,15 +67,30 @@ export function ChatPanel() {
     }
   };
 
+  const handleCancelDeleteConversation = async (convId: string) => {
+    const outcome = await runTwoStepConversationDeleteDecision({
+      conversations: state.conversations,
+      targetConversationId: convId,
+      decision: 'cancel',
+      deleteConversationHistory,
+    });
+    setConfirmDeleteConvId(outcome.confirmTargetId);
+    setHistoryError(outcome.historyError);
+  };
+
   const handleConfirmDeleteConversation = async (convId: string) => {
     if (busyConvId) return;
     setHistoryError(null);
     setBusyConvId(convId);
     try {
-      await deleteConversationHistory(convId);
-      setConfirmDeleteConvId(null);
-    } catch (err) {
-      setHistoryError(err instanceof Error ? err.message : '删除历史会话失败');
+      const outcome = await runTwoStepConversationDeleteDecision({
+        conversations: state.conversations,
+        targetConversationId: convId,
+        decision: 'confirm',
+        deleteConversationHistory,
+      });
+      setConfirmDeleteConvId(outcome.confirmTargetId);
+      setHistoryError(outcome.historyError);
     } finally {
       setBusyConvId(null);
     }
@@ -267,8 +283,7 @@ export function ChatPanel() {
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              // Cancel: strictly zero API calls and zero state changes
-                              setConfirmDeleteConvId(null);
+                              void handleCancelDeleteConversation(conv.id);
                             }}
                             disabled={busyConvId === conv.id}
                             className="px-2 py-0.5 rounded border border-border bg-white text-foreground hover:bg-surface"

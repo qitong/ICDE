@@ -587,6 +587,15 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
         """
         Execute an agent turn and yield standardized `HarnessEvent` chunks.
         """
+        normalized_project_id = (request.project_id or "").strip()
+        if not normalized_project_id:
+            yield HarnessEvent.error_event(
+                "PROJECT_SCOPE_REQUIRED: Explicit project_id is required for harness turns",
+                code="PROJECT_SCOPE_REQUIRED",
+                conversation_id=request.conversation_id,
+            )
+            return
+
         await self._prune_leases()
         guard = WorkspaceGuard(db, workspace_root=self._upload_dir or UPLOAD_DIR)
         approval_store = ApprovalStore(db)
@@ -603,7 +612,7 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                 .filter(Conversation.id == request.conversation_id)
                 .first()
             )
-            if conversation is not None and conversation.project_id != request.project_id:
+            if conversation is not None and conversation.project_id != normalized_project_id:
                 yield HarnessEvent.error_event(
                     "CONVERSATION_PROJECT_MISMATCH: Conversation project_id does not match request project_id",
                     code="CONVERSATION_PROJECT_MISMATCH",
@@ -611,7 +620,7 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                 )
                 return
         if not conversation:
-            conversation = Conversation(project_id=request.project_id)
+            conversation = Conversation(project_id=normalized_project_id)
             db.add(conversation)
             db.commit()
             db.refresh(conversation)

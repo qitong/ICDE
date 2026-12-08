@@ -361,7 +361,7 @@ class WorkspaceGuard:
         dataset = target
         if dataset.folder_path:
             folder = Path(dataset.folder_path).expanduser()
-            if folder.exists() and folder.is_dir():
+            if folder.exists() and folder.is_dir() and not folder.is_symlink():
                 os.chmod(folder, dir_rw_mode)
                 unlocked.append(folder)
                 for root_str, subdirs, files in os.walk(folder, topdown=True):

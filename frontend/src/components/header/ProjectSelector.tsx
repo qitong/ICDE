@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext';
 import { api, ApiError } from '../../services/api';
+import { runTwoStepProjectDeleteDecision } from '../../utils/workspaceAsyncFlows';
 import type { Project } from '../../types';
 
 export function ProjectSelector() {
@@ -134,10 +135,18 @@ export function ProjectSelector() {
     setConfirmDeleteProject(project);
   };
 
-  // Cancel 2-step delete: strictly ZERO API calls and ZERO workspace state mutations
-  const cancelConfirmDelete = (e: React.MouseEvent) => {
+  // Cancel 2-step delete: routed through `runTwoStepProjectDeleteDecision` -> ZERO API calls & ZERO state mutations
+  const cancelConfirmDelete = async (e: React.MouseEvent) => {
     e.stopPropagation();
-    setConfirmDeleteProject(null);
+    if (!confirmDeleteProject) return;
+    const outcome = await runTwoStepProjectDeleteDecision({
+      projects: state.projects,
+      targetProject: confirmDeleteProject,
+      decision: 'cancel',
+      deleteProjectWorkspace,
+    });
+    setConfirmDeleteProject(outcome.confirmTarget);
+    setActionError(outcome.actionError);
   };
 
   const confirmDelete = async (e: React.MouseEvent) => {
@@ -147,22 +156,31 @@ export function ProjectSelector() {
     setIsLoading(true);
     setActionError(null);
     try {
-      await deleteProjectWorkspace(confirmDeleteProject.id);
-      setConfirmDeleteProject(null);
-    } catch (error) {
-      if (error instanceof ApiError) {
-        const extraMeta = [
-          error.opId ? `op_id=${error.opId}` : null,
-          error.reconciliationStatus ? `status=${error.reconciliationStatus}` : null,
-        ]
-          .filter(Boolean)
-          .join(', ');
-        setActionError(
-          `删除未完成 (HTTP ${error.status}${extraMeta ? ` · ${extraMeta}` : ''}): ${error.message}`
-        );
-      } else {
-        setActionError(error instanceof Error ? error.message : '删除课题项目失败');
-      }
+      const outcome = await runTwoStepProjectDeleteDecision({
+        projects: state.projects,
+        targetProject: confirmDeleteProject,
+        decision: 'confirm',
+        deleteProjectWorkspace: async (projectId) => {
+          try {
+            await deleteProjectWorkspace(projectId);
+          } catch (error) {
+            if (error instanceof ApiError) {
+              const extraMeta = [
+                error.opId ? `op_id=${error.opId}` : null,
+                error.reconciliationStatus ? `status=${error.reconciliationStatus}` : null,
+              ]
+                .filter(Boolean)
+                .join(', ');
+              throw new Error(
+                `删除未完成 (HTTP ${error.status}${extraMeta ? ` · ${extraMeta}` : ''}): ${error.message}`
+              );
+            }
+            throw error;
+          }
+        },
+      });
+      setConfirmDeleteProject(outcome.confirmTarget);
+      setActionError(outcome.actionError);
     } finally {
       setIsLoading(false);
     }

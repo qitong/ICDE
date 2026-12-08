@@ -16,6 +16,7 @@
     "src/types/index.ts",
     "src/utils/treeFilter.ts",
     "src/utils/workspaceState.ts",
+    "src/utils/workspaceAsyncFlows.ts",
     "src/utils/__tests__/**/*.test.ts"
   ]
 }

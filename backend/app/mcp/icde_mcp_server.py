@@ -21,7 +21,13 @@ from typing import Any, Callable, Dict, IO, List, Optional
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
-from .tools import CrossProjectToolAccessError, EventSink, ICDEMCPTools, TOOL_DEFINITIONS
+from .tools import (
+    CrossProjectToolAccessError,
+    EventSink,
+    ICDEMCPTools,
+    ProjectScopeRequiredError,
+    TOOL_DEFINITIONS,
+)
 
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
@@ -206,7 +212,9 @@ class ICDEMCPServer:
                     "error": str(exc),
                     "error_type": type(exc).__name__,
                 }
-                if isinstance(exc, CrossProjectToolAccessError) or "CROSS_PROJECT_TOOL_ACCESS_DENIED" in str(exc):
+                if isinstance(exc, ProjectScopeRequiredError) or "PROJECT_SCOPE_REQUIRED" in str(exc):
+                    error_payload["code"] = "PROJECT_SCOPE_REQUIRED"
+                elif isinstance(exc, CrossProjectToolAccessError) or "CROSS_PROJECT_TOOL_ACCESS_DENIED" in str(exc):
                     error_payload["code"] = "CROSS_PROJECT_TOOL_ACCESS_DENIED"
                 return {
                     "jsonrpc": "2.0",

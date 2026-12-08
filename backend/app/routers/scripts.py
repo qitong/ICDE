@@ -54,15 +54,26 @@ def _serialize_json_field(value) -> Optional[str]:
     return json.dumps(value, ensure_ascii=False)
 
 
+def _require_project_scope(project_id: Optional[str]) -> str:
+    normalized = (project_id or "").strip()
+    if not normalized:
+        raise HTTPException(
+            status_code=422,
+            detail="PROJECT_SCOPE_REQUIRED: Explicit project_id is required for project-scoped script operations",
+        )
+    return normalized
+
+
 def _get_scoped_script(
     db: Session,
     script_id: str,
     project_id: Optional[str] = None,
 ) -> Script:
+    required_project_id = _require_project_scope(project_id)
     script = db.query(Script).filter(Script.id == script_id).first()
     if not script:
         raise HTTPException(status_code=404, detail="Script not found")
-    if project_id is not None and script.project_id != project_id:
+    if script.project_id != required_project_id:
         raise HTTPException(
             status_code=422,
             detail="CROSS_PROJECT_SCRIPT_ACCESS_DENIED: Script does not belong to requested project_id",
@@ -75,28 +86,19 @@ async def create_script(
     script_data: ScriptCreate,
     db: Session = Depends(get_db),
 ):
-    """Create a new script with per-project name uniqueness."""
-    if script_data.project_id is not None:
-        project = db.query(Project).filter(Project.id == script_data.project_id).first()
-        if not project:
-            raise HTTPException(status_code=404, detail="Project not found")
-        existing = (
-            db.query(Script)
-            .filter(
-                Script.project_id == script_data.project_id,
-                Script.name == script_data.name,
-            )
-            .first()
+    """Create a new script requiring explicit `project_id` and per-project name uniqueness."""
+    required_project_id = _require_project_scope(script_data.project_id)
+    project = db.query(Project).filter(Project.id == required_project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    existing = (
+        db.query(Script)
+        .filter(
+            Script.project_id == required_project_id,
+            Script.name == script_data.name,
         )
-    else:
-        existing = (
-            db.query(Script)
-            .filter(
-                Script.project_id.is_(None),
-                Script.name == script_data.name,
-            )
-            .first()
-        )
+        .first()
+    )
 
     if existing:
         raise HTTPException(
@@ -105,7 +107,7 @@ async def create_script(
         )
 
     script = Script(
-        project_id=script_data.project_id,
+        project_id=required_project_id,
         name=script_data.name,
         display_name=script_data.display_name,
         description=script_data.description,
@@ -144,10 +146,11 @@ async def list_scripts(
     db: Session = Depends(get_db),
 ):
     """
-    List scripts with optional `project_id` workspace isolation or `unassigned_only=true`.
-    When `project_id` is passed, strictly returns `Script.project_id == project_id` (never NULL).
+    List scripts with mandatory `project_id` workspace isolation or explicit `unassigned_only=true`.
+    Omitting both fails closed with `HTTP 422 PROJECT_SCOPE_REQUIRED`.
     """
-    if unassigned_only and project_id is not None:
+    normalized_pid = (project_id or "").strip() or None
+    if unassigned_only and normalized_pid is not None:
         raise HTTPException(
             status_code=422,
             detail="Cannot specify both project_id and unassigned_only=true",
@@ -156,8 +159,9 @@ async def list_scripts(
     query = db.query(Script)
     if unassigned_only:
         query = query.filter(Script.project_id.is_(None))
-    elif project_id is not None:
-        query = query.filter(Script.project_id == project_id)
+    else:
+        required_pid = _require_project_scope(normalized_pid)
+        query = query.filter(Script.project_id == required_pid)
 
     scripts = query.order_by(Script.usage_count.desc()).all()
     return [ScriptResponse.from_orm(s) for s in scripts]
@@ -170,8 +174,9 @@ async def search_scripts(
     unassigned_only: bool = Query(False),
     db: Session = Depends(get_db),
 ):
-    """Search scripts by name, description, or keywords within project scope."""
-    if unassigned_only and project_id is not None:
+    """Search scripts by name, description, or keywords within mandatory project scope."""
+    normalized_pid = (project_id or "").strip() or None
+    if unassigned_only and normalized_pid is not None:
         raise HTTPException(
             status_code=422,
             detail="Cannot specify both project_id and unassigned_only=true",
@@ -188,8 +193,9 @@ async def search_scripts(
     )
     if unassigned_only:
         query = query.filter(Script.project_id.is_(None))
-    elif project_id is not None:
-        query = query.filter(Script.project_id == project_id)
+    else:
+        required_pid = _require_project_scope(normalized_pid)
+        query = query.filter(Script.project_id == required_pid)
 
     scripts = query.order_by(Script.usage_count.desc()).all()
     return [ScriptResponse.from_orm(s) for s in scripts]
@@ -272,14 +278,21 @@ async def run_script_on_dataset(
     Rejects cross-project execution (`HTTP 422`, `CROSS_PROJECT_SCRIPT_ACCESS_DENIED`)
     with zero derived output created.
     """
-    guard_project_id = project_id if project_id is not None else run_request.project_id
+    q_norm = (project_id or "").strip() or None
+    b_norm = (run_request.project_id or "").strip() or None
+    if q_norm is not None and b_norm is not None and q_norm != b_norm:
+        raise HTTPException(
+            status_code=422,
+            detail="CROSS_PROJECT_SCRIPT_ACCESS_DENIED: Conflicting project_id in query and request body",
+        )
+    guard_project_id = _require_project_scope(q_norm if q_norm is not None else b_norm)
     script = _get_scoped_script(db, script_id, project_id=guard_project_id)
 
     source = db.query(Dataset).filter(Dataset.id == run_request.source_dataset_id).first()
     if not source:
         raise HTTPException(status_code=404, detail="Source dataset not found")
 
-    if guard_project_id is not None and source.project_id != guard_project_id:
+    if source.project_id != guard_project_id:
         raise HTTPException(
             status_code=422,
             detail="CROSS_PROJECT_SCRIPT_ACCESS_DENIED: Source dataset does not belong to requested project_id",

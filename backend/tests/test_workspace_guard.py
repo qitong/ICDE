@@ -319,8 +319,8 @@ class TestOpenCodeConfigBuilder:
         builder = OpenCodeConfigBuilder(test_db, upload_dir=test_upload_dir)
 
         with pytest.raises(ValueError, match="API key not configured"):
-            builder.build(provider_name="openai")
+            builder.build(provider_name="openai", project_id="syn-proj-guard-1")
 
         llm_service.update_setting(provider="claude", api_key="sk-ant-test", enabled=False)
         with pytest.raises(ValueError, match="disabled"):
-            builder.build(provider_name="claude")
+            builder.build(provider_name="claude", project_id="syn-proj-guard-1")

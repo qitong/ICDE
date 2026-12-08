@@ -3,13 +3,32 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 
-import type { Dataset, Project, Script } from '../../types';
+import type {
+  AppAction,
+  AppState,
+  Conversation,
+  Dataset,
+  MentionableItem,
+  Project,
+  Script,
+  StreamChunk,
+} from '../../types';
 import { partitionAssetsByProject } from '../treeFilter';
+import {
+  runFetchMentionablesFlow,
+  runLoadConversationsFlow,
+  runRestoreConversationFlow,
+  runSendMessageStreamFlow,
+  runSwitchProjectFlow,
+  runTwoStepConversationDeleteDecision,
+  runTwoStepProjectDeleteDecision,
+} from '../workspaceAsyncFlows';
 import {
   appReducer,
   createInitialAppState,
   executeTwoStepDelete,
   mapApiChatMessagesToUiMessages,
+  ProjectEpochCoordinator,
 } from '../workspaceState';
 
 describe('S1 Workspace Isolation, Project Switch Reset, 2-Step Cancel Safety & Zero Mock Files', () => {
@@ -237,5 +256,327 @@ describe('S1 Workspace Isolation, Project Switch Reset, 2-Step Cancel Safety & Z
       okOutcome.nextItems.map((p) => p.id),
       ['syn-proj-nsclc']
     );
+  });
+
+  it('aborts and drops stale in-flight restoreConversation, loadConversations, SSE stream chunks, and @mentionables on Project A -> B switch', async () => {
+    let state: AppState = createInitialAppState({ persistedProjectId: 'syn-proj-nsclc' });
+    const dispatch = (action: AppAction) => {
+      state = appReducer(state, action);
+    };
+    const coordinator = new ProjectEpochCoordinator('syn-proj-nsclc');
+
+    // Deferred resolvers simulating slow Project A responses that resolve AFTER switching to Project B
+    let resolveRestoreA!: () => void;
+    let restoreASignal!: AbortSignal;
+    const restoreAPromise = runRestoreConversationFlow({
+      conversationId: 'conv-syn-nsclc-stale',
+      activeProjectId: 'syn-proj-nsclc',
+      coordinator,
+      dispatch,
+      api: {
+        getConversation: (_convId, _projId, signal) => {
+          restoreASignal = signal!;
+          return new Promise((resolve) => {
+            resolveRestoreA = () =>
+              resolve({
+                id: 'conv-syn-nsclc-stale',
+                title: 'Stale NSCLC Conversation',
+                project_id: 'syn-proj-nsclc',
+                created_at: '2026-12-08T01:00:00Z',
+                updated_at: '2026-12-08T01:05:00Z',
+                message_count: 1,
+                messages: [
+                  {
+                    id: 'msg-stale-a',
+                    conversation_id: 'conv-syn-nsclc-stale',
+                    role: 'assistant',
+                    content: 'STALE NSCLC RESTORE PAYLOAD',
+                    status: 'success',
+                    created_at: '2026-12-08T01:00:01Z',
+                  },
+                ],
+              });
+          });
+        },
+      },
+    });
+
+    let resolveLoadConvsA!: () => void;
+    let loadConvsASignal!: AbortSignal;
+    const loadConvsAPromise = runLoadConversationsFlow({
+      targetProjectId: 'syn-proj-nsclc',
+      coordinator,
+      dispatch,
+      api: {
+        listConversations: (_projId, _limit, signal) => {
+          loadConvsASignal = signal!;
+          return new Promise((resolve) => {
+            resolveLoadConvsA = () =>
+              resolve([
+                {
+                  id: 'conv-syn-nsclc-stale',
+                  title: 'Stale NSCLC Conversation',
+                  project_id: 'syn-proj-nsclc',
+                  created_at: '2026-12-08T01:00:00Z',
+                  updated_at: '2026-12-08T01:05:00Z',
+                  message_count: 2,
+                },
+              ]);
+          });
+        },
+      },
+    });
+
+    // In-flight SSE stream in Project A: emits chunk 1 before switch, then attempts chunk 2 + workspace_event AFTER switch
+    let releaseSecondChunkA!: () => void;
+    let firstChunkDelivered!: () => void;
+    const firstChunkGate = new Promise<void>((r) => {
+      firstChunkDelivered = r;
+    });
+    let streamASignal!: AbortSignal;
+    const streamAPromise = runSendMessageStreamFlow({
+      content: 'Analyze SYN_ADSL_LUNG cohort',
+      activeProjectId: 'syn-proj-nsclc',
+      currentConversationId: null,
+      currentProvider: 'openai',
+      selectedDatasetId: null,
+      coordinator,
+      dispatch,
+      api: {
+        listDatasets: async () => [
+          { id: 'ds-stale-nsclc', name: 'SYN_ADSL_LUNG', project_id: 'syn-proj-nsclc' } as Dataset,
+        ],
+        getProjectTree: async () => ({
+          project_id: 'syn-proj-nsclc',
+          project_name: 'SYN-PROJ-NSCLC',
+          studies: [],
+        }),
+        getDatasetLineage: async () => ({
+          dataset: { id: 'ds-stale-nsclc', name: 'SYN_ADSL_LUNG', type: 'RAW' },
+          ancestors: [],
+          descendants: [],
+        }),
+        listScripts: async () => [
+          { id: 'sc-stale-nsclc', name: 'syn_lung_fas', project_id: 'syn-proj-nsclc' } as Script,
+        ],
+      },
+      streamChat: async function* (_req, signal) {
+        streamASignal = signal!;
+        yield {
+          type: 'content',
+          content: 'NSCLC chunk 1 before switch',
+          conversation_id: 'conv-stream-nsclc',
+        } satisfies StreamChunk;
+        firstChunkDelivered();
+
+        await new Promise<void>((resolve) => {
+          releaseSecondChunkA = resolve;
+        });
+
+        // Even if an uncooperative transport yields late chunks after abort, the epoch guard must drop them
+        yield {
+          type: 'content',
+          content: ' — STALE NSCLC CHUNK 2 AFTER SWITCH',
+          conversation_id: 'conv-stream-nsclc',
+        } satisfies StreamChunk;
+        yield {
+          type: 'workspace_event',
+          event_name: 'dataset_derived',
+          dataset_id: 'ds-stale-nsclc',
+        } satisfies StreamChunk;
+      },
+    });
+
+    await firstChunkGate;
+    assert.equal(state.currentConversationId, 'conv-stream-nsclc');
+    assert.equal(state.isProcessing, true);
+
+    // In-flight @mentionables fetch in Project A
+    let resolveMentionablesA!: () => void;
+    let mentionablesASignal!: AbortSignal;
+    let mentionableItems: MentionableItem[] = [];
+    let mentionLoading = false;
+    const mentionablesA = runFetchMentionablesFlow({
+      activeProjectId: 'syn-proj-nsclc',
+      query: 'SYN',
+      coordinator,
+      fetchMentionables: (_projId, _query, signal) => {
+        mentionablesASignal = signal!;
+        return new Promise((resolve) => {
+          resolveMentionablesA = () =>
+            resolve({
+              datasets: [
+                {
+                  id: 'ds-stale-nsclc',
+                  name: 'SYN_ADSL_LUNG',
+                  path: '@SYN_ADSL_LUNG',
+                  study_name: 'SYN-NSCLC',
+                  version_name: 'v1',
+                  row_count: 30,
+                  column_count: 8,
+                },
+              ],
+              files: [],
+              scripts: [],
+            });
+        });
+      },
+      onLoading: (loading) => {
+        mentionLoading = loading;
+      },
+      onResolved: (items) => {
+        mentionableItems = items;
+      },
+    });
+
+    // Switch active project from Project A (SYN-PROJ-NSCLC) -> Project B (SYN-PROJ-HTN)
+    const epochBeforeSwitch = coordinator.currentEpoch;
+    await runSwitchProjectFlow({
+      projectId: 'syn-proj-htn',
+      coordinator,
+      dispatch,
+      api: {
+        listDatasets: async () => [
+          { id: 'ds-htn-bp', name: 'SYN_ADSL_BP', project_id: 'syn-proj-htn' } as Dataset,
+        ],
+        listScripts: async () => [
+          { id: 'sc-htn-bp', name: 'syn_bp_clean', project_id: 'syn-proj-htn' } as Script,
+        ],
+        getProjectTree: async () => ({
+          project_id: 'syn-proj-htn',
+          project_name: 'SYN-PROJ-HTN',
+          studies: [],
+        }),
+        listConversations: async () => [
+          {
+            id: 'conv-syn-htn-01',
+            title: 'HTN BP Summary',
+            project_id: 'syn-proj-htn',
+            created_at: '2026-12-08T02:00:00Z',
+            updated_at: '2026-12-08T02:05:00Z',
+            message_count: 2,
+          },
+        ],
+        listUnassignedAssets: async () => ({
+          dataset_count: 0,
+          script_count: 0,
+          datasets: [],
+          scripts: [],
+        }),
+      },
+    });
+
+    // Epoch incremented and EVERY in-flight Project A AbortSignal was aborted synchronously
+    assert.ok(coordinator.currentEpoch > epochBeforeSwitch);
+    assert.equal(restoreASignal.aborted, true);
+    assert.equal(loadConvsASignal.aborted, true);
+    assert.equal(streamASignal.aborted, true);
+    assert.equal(mentionablesASignal.aborted, true);
+
+    // Clear mentionLoading as ChatInput's project-switch effect does, then release ALL late Project A responses
+    mentionLoading = false;
+    resolveRestoreA();
+    resolveLoadConvsA();
+    releaseSecondChunkA();
+    resolveMentionablesA();
+
+    await Promise.all([
+      restoreAPromise,
+      loadConvsAPromise,
+      streamAPromise,
+      mentionablesA.promise,
+    ]);
+
+    // Verify ZERO stale Project A mutations leaked into Project B workspace state or @mentionables
+    assert.equal(state.currentProjectId, 'syn-proj-htn');
+    assert.equal(state.currentConversationId, null);
+    assert.equal(state.isProcessing, false);
+    assert.equal(state.messages.length, 1);
+    assert.equal(state.messages[0].role, 'system');
+    assert.ok(!state.messages.some((m) => m.content.includes('NSCLC')));
+    assert.deepEqual(
+      state.datasets.map((d) => d.id),
+      ['ds-htn-bp']
+    );
+    assert.deepEqual(
+      state.scripts.map((s) => s.id),
+      ['sc-htn-bp']
+    );
+    assert.deepEqual(
+      state.conversations.map((c) => c.id),
+      ['conv-syn-htn-01']
+    );
+    assert.deepEqual(mentionableItems, []);
+    assert.equal(mentionLoading, false);
+  });
+
+  it('exercises ProjectSelector and ChatPanel 2-step delete decision flows (0 API calls on cancel, error preservation on non-204)', async () => {
+    const targetProject: Project = {
+      id: 'syn-proj-htn',
+      name: 'SYN-PROJ-HTN',
+      description: null,
+      dataset_count: 1,
+      script_count: 1,
+      conversation_count: 1,
+      created_at: '2026-12-08T00:00:00Z',
+      updated_at: '2026-12-08T00:00:00Z',
+    };
+    const projects: Project[] = [targetProject];
+    const conversations: Conversation[] = [
+      {
+        id: 'conv-syn-htn-01',
+        title: 'HTN Session 1',
+        project_id: 'syn-proj-htn',
+        created_at: '2026-12-08T00:00:00Z',
+        updated_at: '2026-12-08T00:00:00Z',
+        message_count: 2,
+      },
+    ];
+
+    let projectDeleteApiCalls = 0;
+    let convDeleteApiCalls = 0;
+
+    // 1. ProjectSelector Cancel -> 0 API calls, dialog closes, no error
+    const projCancel = await runTwoStepProjectDeleteDecision({
+      projects,
+      targetProject,
+      decision: 'cancel',
+      deleteProjectWorkspace: async () => {
+        projectDeleteApiCalls += 1;
+      },
+    });
+    assert.equal(projectDeleteApiCalls, 0);
+    assert.equal(projCancel.executed, false);
+    assert.equal(projCancel.confirmTarget, null);
+    assert.equal(projCancel.actionError, null);
+
+    // 2. ChatPanel Conversation Cancel -> 0 API calls, confirm closes, no error
+    const convCancel = await runTwoStepConversationDeleteDecision({
+      conversations,
+      targetConversationId: 'conv-syn-htn-01',
+      decision: 'cancel',
+      deleteConversationHistory: async () => {
+        convDeleteApiCalls += 1;
+      },
+    });
+    assert.equal(convDeleteApiCalls, 0);
+    assert.equal(convCancel.executed, false);
+    assert.equal(convCancel.confirmTargetId, null);
+    assert.equal(convCancel.historyError, null);
+
+    // 3. ProjectSelector Confirm with non-204 error -> keeps confirm target open and surfaces error banner
+    const projFail = await runTwoStepProjectDeleteDecision({
+      projects,
+      targetProject,
+      decision: 'confirm',
+      deleteProjectWorkspace: async () => {
+        projectDeleteApiCalls += 1;
+        throw new Error('删除未完成 (HTTP 500 · op_id=syn-op-42, status=quarantined_alert): MANIFEST_FSYNC_ERROR');
+      },
+    });
+    assert.equal(projectDeleteApiCalls, 1);
+    assert.equal(projFail.executed, false);
+    assert.strictEqual(projFail.confirmTarget, targetProject);
+    assert.ok(projFail.actionError?.includes('MANIFEST_FSYNC_ERROR'));
   });
 });

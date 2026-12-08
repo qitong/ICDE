@@ -104,7 +104,8 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
       // Upload files
       const uploadedFiles = await api.uploadFiles(
         dataset.id,
-        files.map((f) => f.file)
+        files.map((f) => f.file),
+        state.currentProjectId
       );
       setUploadProgress(70);
 

@@ -116,12 +116,13 @@ def _build_mock_opencode_http_transport(
     upload_dir: Path,
     dataset_id: str,
     recorded_requests: List[Dict[str, Any]],
+    project_id: str,
 ) -> HttpOpenCodeTransport:
     """
     Create an `HttpOpenCodeTransport` wired to an `httpx.MockTransport` that simulates
     `opencode serve` REST + SSE endpoints and invokes the real `ICDEMCPServer` tools!
     """
-    mcp_server = ICDEMCPServer.from_session(db, upload_dir=upload_dir)
+    mcp_server = ICDEMCPServer.from_session(db, upload_dir=upload_dir, project_id=project_id)
 
     async def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -372,6 +373,7 @@ class TestOpenCodeAdapterMultiProvider:
             harness_fixture["upload_dir"],
             harness_fixture["dataset"].id,
             recorded,
+            project_id=harness_fixture["project"].id,
         )
         adapter = OpenCodeHarnessAdapter(
             transport=transport,
@@ -438,7 +440,11 @@ class TestHarnessFastAPIEndToEnd:
             # Stream returns structured diagnostic error event instead of crashing
             stream_resp = client.post(
                 "/api/harness/stream",
-                json={"message": "Inspect ADSL", "provider": "openai"},
+                json={
+                    "message": "Inspect ADSL",
+                    "provider": "openai",
+                    "project_id": harness_fixture["project"].id,
+                },
             )
             assert stream_resp.status_code == 200
             sse_events = _parse_sse_events(stream_resp.text)
@@ -454,6 +460,7 @@ class TestHarnessFastAPIEndToEnd:
             harness_fixture["upload_dir"],
             harness_fixture["dataset"].id,
             recorded,
+            project_id=harness_fixture["project"].id,
         )
         adapter = OpenCodeHarnessAdapter(
             transport=transport,
@@ -547,6 +554,7 @@ class TestHarnessFastAPIEndToEnd:
                 json={
                     "message": "Run follow-up check on @STUDY-R1/ADSL",
                     "provider": "openai",
+                    "project_id": harness_fixture["project"].id,
                     "mode": "harness",
                 },
             )
@@ -558,6 +566,7 @@ class TestHarnessFastAPIEndToEnd:
             # 5. Verify HTTP MCP endpoint (`/api/harness/mcp`)
             mcp_http_resp = client.post(
                 "/api/harness/mcp",
+                headers={"X-ICDE-Project-ID": harness_fixture["project"].id},
                 json={"jsonrpc": "2.0", "id": 99, "method": "tools/list"},
             )
             assert mcp_http_resp.status_code == 200
@@ -577,12 +586,19 @@ class TestHarnessFastAPIEndToEnd:
         app.dependency_overrides[get_db] = lambda: test_db
         try:
             client = TestClient(app)
-            ds_resp = client.post("/api/datasets", json={"name": "Locked_RAW_Study"})
+            proj_id = client.post(
+                "/api/projects",
+                json={"name": "SYN-PROJ-LOCKED-RAW"},
+            ).json()["id"]
+            ds_resp = client.post(
+                "/api/datasets",
+                json={"name": "Locked_RAW_Study", "project_id": proj_id},
+            )
             assert ds_resp.status_code == 201
             ds_id = ds_resp.json()["id"]
 
             upload_resp = client.post(
-                f"/api/datasets/{ds_id}/files",
+                f"/api/datasets/{ds_id}/files?project_id={proj_id}",
                 files={"files": ("adsl.csv", io.BytesIO(sample_csv_content.encode()), "text/csv")},
             )
             assert upload_resp.status_code == 200
@@ -597,7 +613,7 @@ class TestHarnessFastAPIEndToEnd:
                 with pytest.raises(PermissionError):
                     file_path.unlink()
 
-            del_resp = client.delete(f"/api/datasets/{ds_id}")
+            del_resp = client.delete(f"/api/datasets/{ds_id}?project_id={proj_id}")
             assert del_resp.status_code == 204
             assert not folder_path.exists()
         finally:

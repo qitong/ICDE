@@ -1,0 +1,630 @@
+import type {
+  AppAction,
+  ChatRequest,
+  Conversation,
+  ConversationWithMessages,
+  Dataset,
+  DatasetLineage,
+  MentionableItem,
+  MentionablesResponse,
+  MentionRef,
+  Message,
+  Project,
+  ProjectTree,
+  Script,
+  StreamChunk,
+  ToolCallStatus,
+  UnassignedAssets,
+} from '../types';
+import {
+  executeTwoStepDelete,
+  isAbortError,
+  mapApiChatMessagesToUiMessages,
+  ProjectEpochCoordinator,
+} from './workspaceState';
+
+export interface ScopedWorkspaceApi {
+  listProjects: (signal?: AbortSignal) => Promise<Project[]>;
+  deleteProject: (id: string) => Promise<void>;
+  listUnassignedAssets: (signal?: AbortSignal) => Promise<UnassignedAssets>;
+  listDatasets: (
+    options: { projectId?: string; unassignedOnly?: boolean },
+    signal?: AbortSignal
+  ) => Promise<Dataset[]>;
+  listScripts: (
+    options: { projectId?: string; unassignedOnly?: boolean },
+    signal?: AbortSignal
+  ) => Promise<Script[]>;
+  getProjectTree: (projectId: string, signal?: AbortSignal) => Promise<ProjectTree>;
+  getDatasetLineage: (
+    datasetId: string,
+    projectId: string,
+    signal?: AbortSignal
+  ) => Promise<DatasetLineage>;
+  listConversations: (
+    projectId: string,
+    limit?: number,
+    signal?: AbortSignal
+  ) => Promise<Conversation[]>;
+  getConversation: (
+    conversationId: string,
+    projectId: string,
+    signal?: AbortSignal
+  ) => Promise<ConversationWithMessages>;
+  deleteConversation: (conversationId: string, projectId: string) => Promise<void>;
+}
+
+export type StreamChatFn = (
+  request: ChatRequest,
+  signal?: AbortSignal
+) => AsyncIterable<StreamChunk>;
+
+export type FetchMentionablesFn = (
+  projectId: string,
+  query?: string,
+  signal?: AbortSignal
+) => Promise<MentionablesResponse>;
+
+export async function runSwitchProjectFlow(params: {
+  projectId: string | null;
+  coordinator: ProjectEpochCoordinator;
+  dispatch: (action: AppAction) => void;
+  api: Pick<
+    ScopedWorkspaceApi,
+    | 'listDatasets'
+    | 'listScripts'
+    | 'getProjectTree'
+    | 'listConversations'
+    | 'listUnassignedAssets'
+  >;
+  persistProjectId?: (projectId: string | null) => void;
+}): Promise<void> {
+  const { projectId, coordinator, dispatch, api, persistProjectId } = params;
+  const op = coordinator.advanceAndBeginSwitch(projectId);
+  dispatch({ type: 'RESET_PROJECT_WORKSPACE', payload: projectId });
+  persistProjectId?.(projectId);
+
+  try {
+    if (!projectId) {
+      const unassigned = await api.listUnassignedAssets(op.signal);
+      if (!op.isCurrent()) return;
+      dispatch({
+        type: 'SET_UNASSIGNED_ASSETS',
+        payload: {
+          datasets: unassigned.datasets,
+          scripts: unassigned.scripts,
+        },
+      });
+      return;
+    }
+
+    const [datasetsRes, scriptsRes, treeRes, convsRes, unassignedRes] =
+      await Promise.allSettled([
+        api.listDatasets({ projectId }, op.signal),
+        api.listScripts({ projectId }, op.signal),
+        api.getProjectTree(projectId, op.signal),
+        api.listConversations(projectId, 50, op.signal),
+        api.listUnassignedAssets(op.signal),
+      ]);
+
+    if (!op.isCurrent()) {
+      return;
+    }
+
+    if (datasetsRes.status === 'fulfilled') {
+      dispatch({ type: 'SET_DATASETS', payload: datasetsRes.value });
+    }
+    if (scriptsRes.status === 'fulfilled') {
+      dispatch({ type: 'SET_SCRIPTS', payload: scriptsRes.value });
+    }
+    if (treeRes.status === 'fulfilled') {
+      dispatch({ type: 'SET_PROJECT_TREE', payload: treeRes.value });
+    }
+    if (convsRes.status === 'fulfilled') {
+      dispatch({ type: 'SET_CONVERSATIONS', payload: convsRes.value });
+    }
+    if (unassignedRes.status === 'fulfilled') {
+      dispatch({
+        type: 'SET_UNASSIGNED_ASSETS',
+        payload: {
+          datasets: unassignedRes.value.datasets,
+          scripts: unassignedRes.value.scripts,
+        },
+      });
+    }
+  } catch (error) {
+    if (!op.isCurrent() || isAbortError(error)) return;
+    console.error('Failed to switch project workspace:', error);
+  } finally {
+    op.release();
+  }
+}
+
+export async function runLoadConversationsFlow(params: {
+  targetProjectId: string | null;
+  coordinator: ProjectEpochCoordinator;
+  dispatch: (action: AppAction) => void;
+  api: Pick<ScopedWorkspaceApi, 'listConversations'>;
+}): Promise<void> {
+  const { targetProjectId, coordinator, dispatch, api } = params;
+  if (!targetProjectId) {
+    if (coordinator.currentProjectId === null) {
+      dispatch({ type: 'SET_CONVERSATIONS', payload: [] });
+    }
+    return;
+  }
+
+  const op = coordinator.beginOperation('conversations', targetProjectId);
+  if (!op.isCurrent()) {
+    op.release();
+    return;
+  }
+
+  dispatch({ type: 'SET_CONVERSATIONS_LOADING', payload: true });
+  try {
+    const list = await api.listConversations(targetProjectId, 50, op.signal);
+    if (!op.isCurrent()) return;
+    dispatch({ type: 'SET_CONVERSATIONS', payload: list });
+  } catch (error) {
+    if (!op.isCurrent() || isAbortError(error)) return;
+    console.error('Failed to load conversations:', error);
+  } finally {
+    if (op.isCurrent()) {
+      dispatch({ type: 'SET_CONVERSATIONS_LOADING', payload: false });
+    }
+    op.release();
+  }
+}
+
+export async function runRestoreConversationFlow(params: {
+  conversationId: string;
+  activeProjectId: string | null;
+  coordinator: ProjectEpochCoordinator;
+  dispatch: (action: AppAction) => void;
+  api: Pick<ScopedWorkspaceApi, 'getConversation'>;
+}): Promise<void> {
+  const { conversationId, activeProjectId, coordinator, dispatch, api } = params;
+  if (!activeProjectId) {
+    throw new Error('请先选择课题项目后再恢复历史会话');
+  }
+
+  const op = coordinator.beginOperation('restoreConversation', activeProjectId);
+  if (!op.isCurrent()) {
+    op.release();
+    return;
+  }
+
+  try {
+    const detail = await api.getConversation(
+      conversationId,
+      activeProjectId,
+      op.signal
+    );
+    if (!op.isCurrent()) return;
+    const restoredMessages = mapApiChatMessagesToUiMessages(detail.messages);
+    dispatch({
+      type: 'RESTORE_CONVERSATION',
+      payload: {
+        conversationId: detail.id,
+        messages: restoredMessages,
+      },
+    });
+  } catch (error) {
+    if (!op.isCurrent() || isAbortError(error)) {
+      return;
+    }
+    throw error;
+  } finally {
+    op.release();
+  }
+}
+
+export async function runSendMessageStreamFlow(params: {
+  content: string;
+  mentions?: MentionRef[];
+  activeProjectId: string | null;
+  currentConversationId: string | null;
+  currentProvider: string;
+  selectedDatasetId: string | null;
+  coordinator: ProjectEpochCoordinator;
+  dispatch: (action: AppAction) => void;
+  api: Pick<
+    ScopedWorkspaceApi,
+    'listDatasets' | 'getProjectTree' | 'getDatasetLineage' | 'listScripts'
+  >;
+  streamChat: StreamChatFn;
+  onTurnSettled?: (projectId: string) => void;
+}): Promise<void> {
+  const {
+    content,
+    mentions = [],
+    activeProjectId,
+    currentConversationId,
+    currentProvider,
+    selectedDatasetId,
+    coordinator,
+    dispatch,
+    api,
+    streamChat,
+    onTurnSettled,
+  } = params;
+
+  if (!activeProjectId) {
+    const systemNotice: Message = {
+      id: Date.now().toString(),
+      role: 'assistant',
+      content: '请先在顶栏选择或创建一个课题项目空间（Project）后再发起分析对话。',
+      timestamp: new Date(),
+      status: 'error',
+    };
+    dispatch({ type: 'ADD_MESSAGE', payload: systemNotice });
+    return;
+  }
+
+  const op = coordinator.beginOperation('chatStream', activeProjectId);
+  if (!op.isCurrent()) {
+    op.release();
+    return;
+  }
+
+  const userMessage: Message = {
+    id: Date.now().toString(),
+    role: 'user',
+    content,
+    timestamp: new Date(),
+    status: 'complete',
+  };
+  dispatch({ type: 'ADD_MESSAGE', payload: userMessage });
+  dispatch({ type: 'SET_PROCESSING', payload: true });
+
+  const assistantMessage: Message = {
+    id: (Date.now() + 1).toString(),
+    role: 'assistant',
+    content: '',
+    timestamp: new Date(),
+    status: 'pending',
+  };
+  dispatch({ type: 'ADD_MESSAGE', payload: assistantMessage });
+
+  try {
+    const stream = streamChat(
+      {
+        message: content,
+        mentions,
+        conversation_id: currentConversationId || undefined,
+        provider: currentProvider,
+        project_id: activeProjectId,
+        stream: true,
+        mode: 'harness',
+      },
+      op.signal
+    );
+
+    let resolvedConversationId = currentConversationId;
+
+    for await (const chunk of stream) {
+      if (!op.isCurrent()) {
+        return;
+      }
+
+      if (chunk.conversation_id && !resolvedConversationId) {
+        resolvedConversationId = chunk.conversation_id;
+        dispatch({ type: 'SET_CONVERSATION_ID', payload: chunk.conversation_id });
+      }
+
+      if (
+        (chunk.type === 'content' || chunk.type === 'text_delta') &&
+        (chunk.content || chunk.delta)
+      ) {
+        dispatch({
+          type: 'UPDATE_LAST_MESSAGE',
+          payload: { content: (chunk.content ?? chunk.delta) || '' },
+        });
+      } else if (chunk.type === 'tool_call' && chunk.call_id && chunk.tool_name) {
+        const normStatus: ToolCallStatus =
+          chunk.status === 'completed'
+            ? 'completed'
+            : chunk.status === 'error'
+            ? 'error'
+            : 'started';
+        dispatch({
+          type: 'UPSERT_LAST_MESSAGE_TOOL_CALL',
+          payload: {
+            call_id: chunk.call_id,
+            tool_name: chunk.tool_name,
+            status: normStatus,
+            summary: chunk.summary || `${chunk.tool_name} (${normStatus})`,
+            arguments: chunk.arguments,
+            output: chunk.output,
+            duration_ms: chunk.duration_ms,
+          },
+        });
+      } else if (chunk.type === 'approval_required' && chunk.approval_id) {
+        dispatch({
+          type: 'UPSERT_LAST_MESSAGE_APPROVAL',
+          payload: {
+            approval_id: chunk.approval_id,
+            action: chunk.action || 'clinical_confirmation',
+            title: chunk.title || 'Confirmation Required',
+            summary: chunk.summary || '',
+            options:
+              chunk.options && chunk.options.length > 0
+                ? chunk.options
+                : ['Approve', 'Reject'],
+            status: 'pending',
+          },
+        });
+      } else if (chunk.type === 'workspace_event') {
+        if (
+          chunk.event_name === 'dataset_derived' ||
+          chunk.event_name === 'lineage_updated' ||
+          chunk.event_name === 'canvas_updated'
+        ) {
+          const dsSubOp = coordinator.beginOperation(undefined, activeProjectId);
+          void api
+            .listDatasets({ projectId: activeProjectId }, dsSubOp.signal)
+            .then((datasets) => {
+              if (dsSubOp.isCurrent()) {
+                dispatch({ type: 'SET_DATASETS', payload: datasets });
+              }
+            })
+            .catch(() => {})
+            .finally(() => dsSubOp.release());
+
+          const treeSubOp = coordinator.beginOperation(undefined, activeProjectId);
+          void api
+            .getProjectTree(activeProjectId, treeSubOp.signal)
+            .then((tree) => {
+              if (treeSubOp.isCurrent()) {
+                dispatch({ type: 'SET_PROJECT_TREE', payload: tree });
+              }
+            })
+            .catch(() => {})
+            .finally(() => treeSubOp.release());
+
+          const lineageTarget = selectedDatasetId || chunk.dataset_id;
+          if (lineageTarget) {
+            const linSubOp = coordinator.beginOperation(undefined, activeProjectId);
+            void api
+              .getDatasetLineage(lineageTarget, activeProjectId, linSubOp.signal)
+              .then((meta) => {
+                if (
+                  linSubOp.isCurrent() &&
+                  (!selectedDatasetId || selectedDatasetId === lineageTarget)
+                ) {
+                  dispatch({ type: 'SET_METADATA_DATA', payload: meta });
+                }
+              })
+              .catch(() => {})
+              .finally(() => linSubOp.release());
+          }
+        }
+        if (chunk.event_name === 'script_saved' || chunk.event_name === 'canvas_updated') {
+          const scSubOp = coordinator.beginOperation(undefined, activeProjectId);
+          void api
+            .listScripts({ projectId: activeProjectId }, scSubOp.signal)
+            .then((scripts) => {
+              if (scSubOp.isCurrent()) {
+                dispatch({ type: 'SET_SCRIPTS', payload: scripts });
+              }
+            })
+            .catch(() => {})
+            .finally(() => scSubOp.release());
+        }
+      } else if (chunk.type === 'done') {
+        if (chunk.conversation_id && !resolvedConversationId) {
+          resolvedConversationId = chunk.conversation_id;
+          dispatch({ type: 'SET_CONVERSATION_ID', payload: chunk.conversation_id });
+        }
+        dispatch({ type: 'COMPLETE_LAST_MESSAGE' });
+      } else if (chunk.type === 'error') {
+        throw new Error(chunk.error || 'Streaming error');
+      }
+    }
+
+    if (!op.isCurrent()) {
+      return;
+    }
+
+    dispatch({ type: 'COMPLETE_LAST_MESSAGE' });
+    dispatch({ type: 'SET_PROCESSING', payload: false });
+    onTurnSettled?.(activeProjectId);
+  } catch (error) {
+    if (!op.isCurrent() || isAbortError(error)) {
+      return;
+    }
+    const errorMessage =
+      error instanceof Error ? error.message : 'An unexpected API error occurred';
+
+    dispatch({
+      type: 'UPDATE_LAST_MESSAGE',
+      payload: {
+        content:
+          `Unable to complete AI assistant request: ${errorMessage}.\n\n` +
+          `Zero-Mock Policy: ICDE never fabricates clinical trial statistics when the LLM service is unavailable. ` +
+          `Please configure a valid LLM API key in Settings (gear icon above) or execute deterministic Python transformation scripts directly in the Scripts workspace.`,
+      },
+    });
+    dispatch({ type: 'COMPLETE_LAST_MESSAGE' });
+    dispatch({ type: 'SET_PROCESSING', payload: false });
+    onTurnSettled?.(activeProjectId);
+  } finally {
+    op.release();
+  }
+}
+
+export function flattenMentionablesResponse(
+  result: MentionablesResponse
+): MentionableItem[] {
+  return [
+    ...result.datasets.map((d) => ({
+      type: 'dataset' as const,
+      id: d.id,
+      name: d.name,
+      path: d.path,
+      metadata: {
+        row_count: d.row_count,
+        column_count: d.column_count,
+        study_name: d.study_name,
+        version_name: d.version_name,
+      },
+    })),
+    ...result.files.map((f) => ({
+      type: 'file' as const,
+      id: f.id,
+      name: f.name,
+      path: f.path,
+      metadata: {
+        row_count: f.row_count,
+        column_count: f.column_count,
+        file_type: f.file_type,
+      },
+    })),
+    ...result.scripts.map((s) => ({
+      type: 'script' as const,
+      id: s.id,
+      name: s.display_name || s.name,
+      path: s.path,
+      metadata: {
+        description: s.description,
+        language: s.language,
+      },
+    })),
+  ];
+}
+
+export function runFetchMentionablesFlow(params: {
+  activeProjectId: string;
+  query: string;
+  coordinator: ProjectEpochCoordinator;
+  fetchMentionables: FetchMentionablesFn;
+  onLoading: (loading: boolean) => void;
+  onResolved: (items: MentionableItem[]) => void;
+  onError?: (error: unknown) => void;
+}): { promise: Promise<void>; abort: () => void } {
+  const {
+    activeProjectId,
+    query,
+    coordinator,
+    fetchMentionables,
+    onLoading,
+    onResolved,
+    onError,
+  } = params;
+
+  const op = coordinator.beginOperation('mentionables', activeProjectId);
+
+  const promise = (async () => {
+    if (!op.isCurrent()) {
+      op.release();
+      return;
+    }
+    onLoading(true);
+    try {
+      const result = await fetchMentionables(activeProjectId, query, op.signal);
+      if (!op.isCurrent()) return;
+      onResolved(flattenMentionablesResponse(result));
+    } catch (error) {
+      if (!op.isCurrent() || isAbortError(error)) return;
+      onError?.(error);
+      onResolved([]);
+    } finally {
+      if (op.isCurrent()) {
+        onLoading(false);
+      }
+      op.release();
+    }
+  })();
+
+  return {
+    promise,
+    abort: () => op.abort(),
+  };
+}
+
+export async function runTwoStepProjectDeleteDecision(params: {
+  projects: Project[];
+  targetProject: Project;
+  decision: 'cancel' | 'confirm';
+  deleteProjectWorkspace: (projectId: string) => Promise<void>;
+}): Promise<{
+  executed: boolean;
+  confirmTarget: Project | null;
+  actionError: string | null;
+}> {
+  const { projects, targetProject, decision, deleteProjectWorkspace } = params;
+  const outcome = await executeTwoStepDelete(
+    projects,
+    targetProject.id,
+    decision,
+    deleteProjectWorkspace
+  );
+
+  if (decision === 'cancel') {
+    return {
+      executed: false,
+      confirmTarget: null,
+      actionError: null,
+    };
+  }
+
+  if (!outcome.executed) {
+    return {
+      executed: false,
+      confirmTarget: targetProject,
+      actionError: outcome.errorMessage,
+    };
+  }
+
+  return {
+    executed: true,
+    confirmTarget: null,
+    actionError: null,
+  };
+}
+
+export async function runTwoStepConversationDeleteDecision(params: {
+  conversations: Conversation[];
+  targetConversationId: string;
+  decision: 'cancel' | 'confirm';
+  deleteConversationHistory: (conversationId: string) => Promise<void>;
+}): Promise<{
+  executed: boolean;
+  confirmTargetId: string | null;
+  historyError: string | null;
+}> {
+  const {
+    conversations,
+    targetConversationId,
+    decision,
+    deleteConversationHistory,
+  } = params;
+  const outcome = await executeTwoStepDelete(
+    conversations,
+    targetConversationId,
+    decision,
+    deleteConversationHistory
+  );
+
+  if (decision === 'cancel') {
+    return {
+      executed: false,
+      confirmTargetId: null,
+      historyError: null,
+    };
+  }
+
+  if (!outcome.executed) {
+    return {
+      executed: false,
+      confirmTargetId: targetConversationId,
+      historyError: outcome.errorMessage,
+    };
+  }
+
+  return {
+    executed: true,
+    confirmTargetId: null,
+    historyError: null,
+  };
+}

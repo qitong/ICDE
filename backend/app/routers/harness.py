@@ -130,8 +130,26 @@ async def handle_mcp_jsonrpc(
     x_icde_project_id: Optional[str] = Header(None, alias="X-ICDE-Project-ID"),
     db: Session = Depends(get_db),
 ) -> Optional[Dict[str, Any]]:
-    """Expose `icde-mcp` over HTTP JSON-RPC 2.0 for remote OpenCode servers."""
-    bound_project_id = project_id if project_id is not None else x_icde_project_id
+    """Expose `icde-mcp` over HTTP JSON-RPC 2.0, requiring explicit `project_id` scope."""
+    q_norm = (project_id or "").strip() or None
+    h_norm = (x_icde_project_id or "").strip() or None
+    if q_norm is not None and h_norm is not None and q_norm != h_norm:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "CROSS_PROJECT_TOOL_ACCESS_DENIED: Conflicting project_id query parameter "
+                "and X-ICDE-Project-ID header"
+            ),
+        )
+    bound_project_id = q_norm if q_norm is not None else h_norm
+    if bound_project_id is None:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "PROJECT_SCOPE_REQUIRED: Explicit project_id query parameter or "
+                "X-ICDE-Project-ID header is required for /api/harness/mcp"
+            ),
+        )
     mcp_server = ICDEMCPServer.from_session(db, project_id=bound_project_id)
     result = mcp_server.handle_rpc(payload)
     if result is None:

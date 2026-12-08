@@ -189,7 +189,7 @@ class TestTrialAuthMiddleware:
         assert trial_client.get("/api/projects", headers=bearer_headers).status_code == 200
         mcp_resp = trial_client.post(
             "/api/harness/mcp",
-            headers=bearer_headers,
+            headers={**bearer_headers, "X-ICDE-Project-ID": "syn-proj-trial-auth"},
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
         )
         assert mcp_resp.status_code == 200
@@ -206,7 +206,7 @@ class TestTrialAuthMiddleware:
             "POST",
             "/api/chat/stream",
             auth=("icde-trial", "sse-pass-12345"),
-            json={"message": "Summarize cohort", "mode": "chat"},
+            json={"message": "Summarize cohort", "mode": "chat", "project_id": "syn-proj-trial-sse"},
         ) as response:
             assert response.status_code == 200
             assert "text/event-stream" in response.headers.get("content-type", "")
@@ -831,15 +831,24 @@ def transform(df: pd.DataFrame) -> pd.DataFrame:
     def test_derive_endpoint_persists_dataset_file_and_preview_works(
         self, trial_client: TestClient, sample_csv_content: str
     ):
+        proj_id = trial_client.post(
+            "/api/projects",
+            json={"name": "SYN-PROJ-TRIAL-DERIVE"},
+        ).json()["id"]
+
         create_ds = trial_client.post(
             "/api/datasets",
-            json={"name": "SYN_SOURCE_COHORT", "study_name": "SYN-ONCO-2026"},
+            json={
+                "name": "SYN_SOURCE_COHORT",
+                "study_name": "SYN-ONCO-2026",
+                "project_id": proj_id,
+            },
         )
         assert create_ds.status_code == 201
         source_id = create_ds.json()["id"]
 
         upload_resp = trial_client.post(
-            f"/api/datasets/{source_id}/files",
+            f"/api/datasets/{source_id}/files?project_id={proj_id}",
             files={"files": ("syn_source.csv", io.BytesIO(sample_csv_content.encode("utf-8")), "text/csv")},
         )
         assert upload_resp.status_code == 200
@@ -847,6 +856,7 @@ def transform(df: pd.DataFrame) -> pd.DataFrame:
         script_resp = trial_client.post(
             "/api/scripts",
             json={
+                "project_id": proj_id,
                 "name": "syn_filter_fas",
                 "display_name": "SYN Filter FAS",
                 "description": "Filter RANDFL == Y and PPROTFL != Y",
@@ -861,8 +871,8 @@ def transform(df: pd.DataFrame) -> pd.DataFrame:
         script_id = script_resp.json()["id"]
 
         derive_resp = trial_client.post(
-            f"/api/datasets/{source_id}/derive",
-            json={"script_id": script_id, "output_name": "SYN_DERIVED_FAS"},
+            f"/api/datasets/{source_id}/derive?project_id={proj_id}",
+            json={"script_id": script_id, "output_name": "SYN_DERIVED_FAS", "project_id": proj_id},
         )
         assert derive_resp.status_code == 201
         derived_data = derive_resp.json()
@@ -875,14 +885,14 @@ def transform(df: pd.DataFrame) -> pd.DataFrame:
         assert file_entry["row_count"] == 3
 
         preview_resp = trial_client.get(
-            f"/api/datasets/{derived_id}/files/{file_entry['id']}/preview"
+            f"/api/datasets/{derived_id}/files/{file_entry['id']}/preview?project_id={proj_id}"
         )
         assert preview_resp.status_code == 200
         preview_json = preview_resp.json()
         assert preview_json["row_count"] == 3
         assert len(preview_json["sample_rows"]) == 3
 
-        lineage_resp = trial_client.get(f"/api/datasets/{derived_id}/lineage")
+        lineage_resp = trial_client.get(f"/api/datasets/{derived_id}/lineage?project_id={proj_id}")
         assert lineage_resp.status_code == 200
         assert any(a["id"] == source_id for a in lineage_resp.json()["ancestors"])
 
@@ -931,6 +941,7 @@ class TestZeroMockAndTrialOpenCodeGuard:
                 "message": "Analyze demographic baseline, adverse events, and primary efficacy endpoint",
                 "provider": "openai",
                 "mode": "chat",
+                "project_id": "syn-proj-zero-mock",
             },
         ) as resp:
             assert resp.status_code == 200
@@ -977,7 +988,8 @@ class TestZeroMockAndTrialOpenCodeGuard:
         assert "ICDE_TRIAL_MODE" in (status.diagnostic or "")
 
         turn_result = await adapter.run_turn(
-            HarnessTurnRequest(message="Run trial check"), test_db
+            HarnessTurnRequest(message="Run trial check", project_id="syn-proj-trial-guard"),
+            test_db,
         )
         assert any(
             ev.type == "error" and ev.code == "OPENCODE_UNAVAILABLE"

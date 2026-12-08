@@ -165,6 +165,7 @@ class DeriveDatasetRequest(BaseModel):
     """Schema for deriving a dataset with a script."""
     script_id: str
     output_name: str = Field(..., min_length=1, max_length=255)
+    project_id: Optional[str] = None
 
 
 class RunScriptRequest(BaseModel):

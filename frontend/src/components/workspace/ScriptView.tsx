@@ -302,19 +302,24 @@ export function ScriptView() {
       );
       setOutput(stepsLog.join('\n'));
 
+      const activeProjectId = state.currentProjectId;
+      if (!activeProjectId) {
+        throw new Error('Please select an active project workspace before executing scripts');
+      }
+
       const derived = await api.deriveDataset(
         effectiveSourceDataset.id,
         {
           script_id: selectedScript.id,
           output_name: targetOutputName,
         },
-        state.currentProjectId || undefined
+        activeProjectId
       );
 
       const hydratedDerived =
         derived.files && derived.files.length > 0
           ? derived
-          : await api.getDataset(derived.id, state.currentProjectId || undefined);
+          : await api.getDataset(derived.id, activeProjectId);
 
       await refreshDatasets();
       setLastDerivedDataset(hydratedDerived);

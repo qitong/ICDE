@@ -34,28 +34,39 @@ def get_llm_service(db: Session = Depends(get_db)) -> LLMService:
     return LLMService(db)
 
 
+def _require_project_scope(project_id: Optional[str]) -> str:
+    normalized = (project_id or "").strip()
+    if not normalized:
+        raise HTTPException(
+            status_code=422,
+            detail="PROJECT_SCOPE_REQUIRED: Explicit project_id is required for project-scoped chat operations",
+        )
+    return normalized
+
+
 def validate_chat_project_scope(
     db: Session,
     *,
     conversation_id: Optional[str],
     project_id: Optional[str],
     mentions: Optional[List[MentionRef]] = None,
-) -> None:
+) -> str:
     """
     Fail closed BEFORE streaming or persisting any chat message if:
+    0. `project_id` is omitted or blank (`HTTP 422 PROJECT_SCOPE_REQUIRED`),
     1. `conversation_id` belongs to a different `project_id` (or does not exist under `project_id`), OR
     2. Any explicitly `@`-mentioned dataset, file, or script belongs to a different `project_id`.
     """
-    conv: Optional[Conversation] = None
+    required_project_id = _require_project_scope(project_id)
+
     if conversation_id:
         conv = db.query(Conversation).filter(Conversation.id == conversation_id).first()
         if conv is None:
-            if project_id is not None:
-                raise HTTPException(
-                    status_code=404,
-                    detail="CONVERSATION_PROJECT_MISMATCH: Conversation not found in active project",
-                )
-        elif conv.project_id != project_id:
+            raise HTTPException(
+                status_code=404,
+                detail="CONVERSATION_PROJECT_MISMATCH: Conversation not found in active project",
+            )
+        if conv.project_id != required_project_id:
             raise HTTPException(
                 status_code=422,
                 detail=(
@@ -64,14 +75,13 @@ def validate_chat_project_scope(
                 ),
             )
 
-    effective_project_id = project_id if project_id is not None else (conv.project_id if conv else None)
-    if effective_project_id is None or not mentions:
-        return
+    if not mentions:
+        return required_project_id
 
     for mention in mentions:
         if mention.type == "dataset":
             ds = db.query(Dataset).filter(Dataset.id == mention.id).first()
-            if not ds or ds.project_id != effective_project_id:
+            if not ds or ds.project_id != required_project_id:
                 raise HTTPException(
                     status_code=422,
                     detail=(
@@ -88,7 +98,7 @@ def validate_chat_project_scope(
                     .filter(DatasetFile.id == file_id, DatasetFile.dataset_id == ds_id)
                     .first()
                 )
-                if not ds or not ds_file or ds.project_id != effective_project_id:
+                if not ds or not ds_file or ds.project_id != required_project_id:
                     raise HTTPException(
                         status_code=422,
                         detail=(
@@ -99,7 +109,7 @@ def validate_chat_project_scope(
             else:
                 ds_file = db.query(DatasetFile).filter(DatasetFile.id == mention.id).first()
                 ds = ds_file.dataset if ds_file else None
-                if not ds or ds.project_id != effective_project_id:
+                if not ds or ds.project_id != required_project_id:
                     raise HTTPException(
                         status_code=422,
                         detail=(
@@ -109,7 +119,7 @@ def validate_chat_project_scope(
                     )
         elif mention.type == "script":
             script = db.query(Script).filter(Script.id == mention.id).first()
-            if not script or script.project_id != effective_project_id:
+            if not script or script.project_id != required_project_id:
                 raise HTTPException(
                     status_code=422,
                     detail=(
@@ -117,6 +127,8 @@ def validate_chat_project_scope(
                         "requested project_id"
                     ),
                 )
+
+    return required_project_id
 
 
 # ============== Chat Endpoints ==============
@@ -128,7 +140,7 @@ async def send_message(
     llm_service: LLMService = Depends(get_llm_service),
 ):
     """Send a message and get a non-streaming response."""
-    validate_chat_project_scope(
+    required_project_id = validate_chat_project_scope(
         db,
         conversation_id=request.conversation_id,
         project_id=request.project_id,
@@ -139,7 +151,7 @@ async def send_message(
         response, conversation_id, message_id = await llm_service.chat(
             message=request.message,
             conversation_id=request.conversation_id,
-            project_id=request.project_id,
+            project_id=required_project_id,
             mentions=request.mentions,
             provider_name=request.provider,
         )
@@ -178,7 +190,7 @@ async def stream_message(
     Send a message and get a streaming SSE response.
     Validates `project_id` ownership of `conversation_id` and `mentions` BEFORE streaming.
     """
-    validate_chat_project_scope(
+    required_project_id = validate_chat_project_scope(
         db,
         conversation_id=request.conversation_id,
         project_id=request.project_id,
@@ -193,7 +205,7 @@ async def stream_message(
                 mentions=request.mentions,
                 conversation_id=request.conversation_id,
                 provider=request.provider,
-                project_id=request.project_id,
+                project_id=required_project_id,
             )
 
             async def generate_harness():
@@ -215,7 +227,7 @@ async def stream_message(
             async for chunk, conversation_id, message_id in llm_service.stream_chat(
                 message=request.message,
                 conversation_id=request.conversation_id,
-                project_id=request.project_id,
+                project_id=required_project_id,
                 mentions=request.mentions,
                 provider_name=request.provider,
             ):
@@ -256,8 +268,9 @@ async def list_conversations(
     limit: int = Query(50, ge=1, le=100),
     llm_service: LLMService = Depends(get_llm_service),
 ):
-    """List recent conversations scoped strictly to `project_id` when supplied."""
-    conversations = llm_service.list_conversations(project_id=project_id, limit=limit)
+    """List recent conversations scoped strictly to mandatory `project_id`."""
+    required_project_id = _require_project_scope(project_id)
+    conversations = llm_service.list_conversations(project_id=required_project_id, limit=limit)
 
     return [
         ConversationResponse(
@@ -278,12 +291,13 @@ async def get_conversation(
     project_id: Optional[str] = Query(None),
     llm_service: LLMService = Depends(get_llm_service),
 ):
-    """Get a conversation with all its messages, failing closed on `project_id` mismatch."""
+    """Get a conversation with all its messages, requiring explicit `project_id` and failing closed on mismatch."""
+    required_project_id = _require_project_scope(project_id)
     conversation = llm_service.get_conversation(conversation_id)
     if not conversation:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
-    if project_id is not None and conversation.project_id != project_id:
+    if conversation.project_id != required_project_id:
         raise HTTPException(
             status_code=404,
             detail="CONVERSATION_PROJECT_MISMATCH: Conversation does not belong to requested project_id",
@@ -308,12 +322,13 @@ async def delete_conversation(
     project_id: Optional[str] = Query(None),
     llm_service: LLMService = Depends(get_llm_service),
 ):
-    """Delete a conversation, failing closed on `project_id` mismatch with zero deletion."""
+    """Delete a conversation, requiring explicit `project_id` and failing closed on mismatch with zero deletion."""
+    required_project_id = _require_project_scope(project_id)
     conversation = llm_service.get_conversation(conversation_id)
     if not conversation:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
-    if project_id is not None and conversation.project_id != project_id:
+    if conversation.project_id != required_project_id:
         raise HTTPException(
             status_code=404,
             detail="CONVERSATION_PROJECT_MISMATCH: Conversation does not belong to requested project_id",
@@ -334,18 +349,17 @@ async def get_mentionable_items(
 ):
     """
     Get items that can be mentioned with `@` in chat.
-    When `project_id` is passed, strictly returns datasets, files, and scripts where
+    Requires explicit `project_id` and strictly returns datasets, files, and scripts where
     `project_id == <passed>` (ZERO items from other projects or `NULL`).
     """
+    required_project_id = _require_project_scope(project_id)
     result = {
         "datasets": [],
         "files": [],
         "scripts": [],
     }
 
-    dataset_query = db.query(Dataset)
-    if project_id is not None:
-        dataset_query = dataset_query.filter(Dataset.project_id == project_id)
+    dataset_query = db.query(Dataset).filter(Dataset.project_id == required_project_id)
     if query:
         dataset_query = dataset_query.filter(Dataset.name.ilike(f"%{query}%"))
 
@@ -382,9 +396,7 @@ async def get_mentionable_items(
                 "file_type": file.file_type,
             })
 
-    script_query = db.query(Script)
-    if project_id is not None:
-        script_query = script_query.filter(Script.project_id == project_id)
+    script_query = db.query(Script).filter(Script.project_id == required_project_id)
     if query:
         script_query = script_query.filter(
             (Script.name.ilike(f"%{query}%")) |
