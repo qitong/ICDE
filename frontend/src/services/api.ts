@@ -365,7 +365,7 @@ export const api = {
   },
 
   // Scripts
-  async createScript(script: ScriptCreate): Promise<Script> {
+  async createScript(script: ScriptCreate, signal?: AbortSignal): Promise<Script> {
     const scopedId = requireClientProjectScope(script.project_id, 'createScript');
     const response = await fetch(`${API_BASE_URL}/api/scripts`, {
       method: 'POST',
@@ -373,6 +373,7 @@ export const api = {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ ...script, project_id: scopedId }),
+      signal,
     });
     return handleResponse<Script>(response);
   },

@@ -16,14 +16,18 @@ import type {
 } from '../../types';
 import { partitionAssetsByProject } from '../treeFilter';
 import {
+  abortAndInvalidateScriptFileRead,
   runDatasetUploadFlow,
   runFetchMentionablesFlow,
   runLoadConversationsFlow,
   runRestoreConversationFlow,
+  runScriptCreateSubmitFlow,
   runSendMessageStreamFlow,
   runSwitchProjectFlow,
   runTwoStepConversationDeleteDecision,
   runTwoStepProjectDeleteDecision,
+  startGuardedScriptFileRead,
+  type ScriptFileReaderLike,
   type UploadFileDraft,
 } from '../workspaceAsyncFlows';
 import {
@@ -740,5 +744,223 @@ describe('S1 Workspace Isolation, Project Switch Reset, 2-Step Cancel Safety & Z
       state.datasets.map((d) => d.id),
       ['ds-htn-bp']
     );
+  });
+
+  it('aborts ScriptCreateModal FileReader and submit on project switch so late Project A onload never overwrites reopened Project B fields (R3-P1-1)', async () => {
+    let state: AppState = {
+      ...createInitialAppState(),
+      currentProjectId: 'syn-proj-nsclc',
+    };
+    const dispatch = (action: AppAction) => {
+      state = appReducer(state, action);
+    };
+    const coordinator = new ProjectEpochCoordinator('syn-proj-nsclc');
+
+    // Simulate persistent ScriptCreateModal mounted in FileTree
+    type FakeFile = { name: string };
+    const activeReaderRef: { current: ScriptFileReaderLike<FakeFile> | null } = {
+      current: null,
+    };
+    const readSeqRef = { current: 0 };
+    const isOpenRef = { current: true };
+    const currentProjectIdRef: { current: string | null } = { current: 'syn-proj-nsclc' };
+
+    let modalCode = '"""Default template."""\ndef main(df):\n    return df\n';
+    let modalDescription = '';
+    let modalError: string | null = null;
+
+    class FakeDeferredFileReader implements ScriptFileReaderLike<FakeFile> {
+      result: unknown = null;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      aborted = false;
+      readTarget: FakeFile | null = null;
+
+      abort(): void {
+        this.aborted = true;
+      }
+
+      readAsText(file: FakeFile): void {
+        this.readTarget = file;
+      }
+    }
+
+    const readers: FakeDeferredFileReader[] = [];
+
+    // 1. In Project A (`syn-proj-nsclc`), researcher drops `syn_nsclc_secret.py` into ScriptCreateModal
+    startGuardedScriptFileRead({
+      file: { name: 'syn_nsclc_secret.py' },
+      refs: {
+        activeReaderRef,
+        readSeqRef,
+        isOpenRef,
+        currentProjectIdRef,
+      },
+      getProjectEpoch: () => coordinator.currentEpoch,
+      createReader: () => {
+        const r = new FakeDeferredFileReader();
+        readers.push(r);
+        return r;
+      },
+      onLoaded: ({ code, extractedDescription }) => {
+        modalCode = code;
+        if (extractedDescription !== null) {
+          modalDescription = extractedDescription;
+        }
+      },
+      onError: (msg) => {
+        modalError = msg;
+      },
+    });
+
+    assert.equal(readers.length, 1);
+    const readerProjectA = readers[0];
+    assert.equal(readerProjectA.aborted, false);
+    // Capture Project A's onload callback reference to simulate a late browser delivery even post-abort
+    const capturedOnloadA = readerProjectA.onload;
+    const capturedOnerrorA = readerProjectA.onerror;
+    assert.ok(capturedOnloadA);
+
+    // Also start an in-flight `runScriptCreateSubmitFlow` in Project A before switching projects
+    let submitSignalA!: AbortSignal;
+    let resolveSubmitA!: (script: Script) => void;
+    let isCreating = false;
+    let viewedScriptId: string | null = null;
+
+    const submitPromiseA = runScriptCreateSubmitFlow({
+      activeProjectId: 'syn-proj-nsclc',
+      scriptData: {
+        name: 'syn_nsclc_fas',
+        display_name: 'SYN NSCLC FAS',
+        description: 'Project A script',
+        code: 'def main(df): return df',
+        language: 'python',
+        created_by: 'user',
+      },
+      coordinator,
+      createScript: (_data, signal) => {
+        submitSignalA = signal!;
+        return new Promise<Script>((resolve) => {
+          resolveSubmitA = resolve;
+        });
+      },
+      onSubmitting: (submitting) => {
+        isCreating = submitting;
+      },
+      onError: (err) => {
+        modalError = err;
+      },
+      onCreated: (newScript) => {
+        viewedScriptId = newScript.id;
+      },
+    });
+
+    assert.equal(isCreating, true);
+    assert.equal(submitSignalA.aborted, false);
+
+    // 2. Researcher switches active project to Project B (`syn-proj-htn`)
+    await runSwitchProjectFlow({
+      projectId: 'syn-proj-htn',
+      coordinator,
+      dispatch,
+      api: {
+        listDatasets: async () => [],
+        listScripts: async () => [],
+        getProjectTree: async () => ({
+          project_id: 'syn-proj-htn',
+          project_name: 'SYN-PROJ-HTN',
+          studies: [],
+        }),
+        listConversations: async () => [],
+        listUnassignedAssets: async () => ({
+          dataset_count: 0,
+          script_count: 0,
+          datasets: [],
+          scripts: [],
+        }),
+      },
+    });
+
+    // Simulate ScriptCreateModal's project-switch effect: closes modal, aborts FileReader + submit, resets fields
+    currentProjectIdRef.current = state.currentProjectId;
+    isOpenRef.current = false;
+    abortAndInvalidateScriptFileRead({
+      activeReaderRef,
+      readSeqRef,
+      isOpenRef,
+      currentProjectIdRef,
+    });
+    isCreating = false;
+
+    assert.equal(readerProjectA.aborted, true);
+    assert.equal(submitSignalA.aborted, true);
+    assert.equal(activeReaderRef.current, null);
+
+    // 3. Researcher reopens ScriptCreateModal in Project B (`syn-proj-htn`) and types Project B code & description
+    isOpenRef.current = true;
+    abortAndInvalidateScriptFileRead({
+      activeReaderRef,
+      readSeqRef,
+      isOpenRef,
+      currentProjectIdRef,
+    });
+    modalCode = 'def clean_syn_htn_bp(df):\n    return df[df["SBP"] < 180]\n';
+    modalDescription = 'SYN-PROJ-HTN systolic BP filter';
+    modalError = null;
+
+    // 4. Late Project A FileReader.onload, FileReader.onerror, and createScript submit all fire AFTER Project B reopen!
+    readerProjectA.result =
+      '"""SYN-PROJ-NSCLC CONFIDENTIAL DOCSTRING"""\ndef leak_nsclc_cohort(df):\n    return df\n';
+    capturedOnloadA!();
+    capturedOnerrorA!();
+
+    resolveSubmitA({
+      id: 'sc-nsclc-late',
+      name: 'syn_nsclc_fas',
+      project_id: 'syn-proj-nsclc',
+    } as Script);
+    const submitOutcomeA = await submitPromiseA;
+
+    // Verify ZERO overwrite of Project B's `code`, `description`, `error`, or `viewedScriptId`!
+    assert.equal(submitOutcomeA.committed, false);
+    assert.equal(viewedScriptId, null);
+    assert.equal(
+      modalCode,
+      'def clean_syn_htn_bp(df):\n    return df[df["SBP"] < 180]\n'
+    );
+    assert.equal(modalDescription, 'SYN-PROJ-HTN systolic BP filter');
+    assert.equal(modalError, null);
+
+    // 5. Positive sanity check: a fresh FileReader started inside Project B succeeds cleanly
+    startGuardedScriptFileRead({
+      file: { name: 'syn_htn_clean.py' },
+      refs: {
+        activeReaderRef,
+        readSeqRef,
+        isOpenRef,
+        currentProjectIdRef,
+      },
+      getProjectEpoch: () => coordinator.currentEpoch,
+      createReader: () => {
+        const r = new FakeDeferredFileReader();
+        readers.push(r);
+        return r;
+      },
+      onLoaded: ({ code, extractedDescription }) => {
+        modalCode = code;
+        if (extractedDescription !== null) {
+          modalDescription = extractedDescription;
+        }
+      },
+    });
+    assert.equal(readers.length, 2);
+    readers[1].result =
+      '"""SYN-HTN-01 Validated BP Script"""\ndef transform(df):\n    return df\n';
+    readers[1].onload!();
+    assert.equal(
+      modalCode,
+      '"""SYN-HTN-01 Validated BP Script"""\ndef transform(df):\n    return df\n'
+    );
+    assert.equal(modalDescription, 'SYN-HTN-01 Validated BP Script');
   });
 });

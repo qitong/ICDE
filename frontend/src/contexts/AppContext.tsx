@@ -101,7 +101,7 @@ interface AppContextValue {
   loadScripts: (projectIdOverride?: string | null) => Promise<void>;
   viewScript: (scriptId: string) => void;
   updateScript: (scriptId: string, data: Partial<ScriptCreate>) => Promise<void>;
-  createScript: (data: ScriptCreate) => Promise<Script>;
+  createScript: (data: ScriptCreate, signal?: AbortSignal) => Promise<Script>;
   deleteScript: (scriptId: string) => Promise<void>;
   viewFile: (datasetId: string, fileId: string, fileName: string, fileType: string) => Promise<void>;
 }
@@ -613,7 +613,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     dispatch({ type: 'SET_SCRIPTS', payload: updatedScripts });
   };
 
-  const createScript = async (data: ScriptCreate) => {
+  const createScript = async (data: ScriptCreate, signal?: AbortSignal) => {
     const targetProjectId = data.project_id ?? state.currentProjectId ?? undefined;
     if (!targetProjectId) {
       throw new Error('请先选择课题项目后再创建脚本');
@@ -623,7 +623,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       ...data,
       project_id: targetProjectId,
     };
-    const newScript = await api.createScript(scopedPayload);
+    const newScript = await api.createScript(scopedPayload, signal);
     if (
       projectEpochRef.current.currentEpoch === capturedEpoch &&
       projectEpochRef.current.currentProjectId === targetProjectId &&

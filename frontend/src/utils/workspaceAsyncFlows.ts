@@ -15,6 +15,7 @@ import type {
   Project,
   ProjectTree,
   Script,
+  ScriptCreate,
   StreamChunk,
   ToolCallStatus,
   UnassignedAssets,
@@ -808,6 +809,187 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
     onStep('input');
     return { committed: false };
   } finally {
+    op.release();
+  }
+}
+
+export interface ScriptFileReaderLike<TFile = never, TEvent = void> {
+  result: unknown;
+  onload: ((ev: TEvent) => unknown) | null;
+  onerror: ((ev: TEvent) => unknown) | null;
+  abort: () => void;
+  readAsText: (file: TFile) => void;
+}
+
+export interface MutableRefBox<T> {
+  current: T;
+}
+
+export interface ScriptFileReadGuardRefs<TFile = never, TEvent = void> {
+  activeReaderRef: MutableRefBox<ScriptFileReaderLike<TFile, TEvent> | null>;
+  readSeqRef: MutableRefBox<number>;
+  isOpenRef: MutableRefBox<boolean>;
+  currentProjectIdRef: MutableRefBox<string | null>;
+}
+
+/**
+ * Abort any in-flight `FileReader` in `ScriptCreateModal` and increment `readSeqRef`
+ * so any late `onload` / `onerror` callback from a closed modal, previous project,
+ * or superseded file selection is guaranteed to be dropped.
+ */
+export function abortAndInvalidateScriptFileRead<TFile = never, TEvent = void>(
+  refs: ScriptFileReadGuardRefs<TFile, TEvent>
+): number {
+  refs.readSeqRef.current += 1;
+  const active = refs.activeReaderRef.current;
+  refs.activeReaderRef.current = null;
+  if (active) {
+    try {
+      active.abort();
+    } catch {
+      // Ignore abort errors on already-completed FileReader instances
+    }
+  }
+  return refs.readSeqRef.current;
+}
+
+export function extractScriptDocstringFirstLine(content: string): string | null {
+  const docstringMatch = content.match(/^[\s\S]*?['"]{3}([\s\S]*?)['"]{3}/);
+  if (!docstringMatch) {
+    return null;
+  }
+  return docstringMatch[1].trim().split('\n')[0] ?? null;
+}
+
+/**
+ * Start a project-epoch-, read-sequence-, and modal-open-guarded `FileReader.readAsText`
+ * operation for `ScriptCreateModal`.
+ */
+export function startGuardedScriptFileRead<TFile, TEvent = void>(params: {
+  file: TFile;
+  refs: ScriptFileReadGuardRefs<TFile, TEvent>;
+  getProjectEpoch: () => number;
+  getCoordinatorProjectId?: () => string | null;
+  createReader: () => ScriptFileReaderLike<TFile, TEvent>;
+  onLoaded: (result: { code: string; extractedDescription: string | null }) => void;
+  onError?: (message: string) => void;
+}): { seq: number; epoch: number; projectId: string | null } {
+  const {
+    file,
+    refs,
+    getProjectEpoch,
+    getCoordinatorProjectId,
+    createReader,
+    onLoaded,
+    onError,
+  } = params;
+  const seq = abortAndInvalidateScriptFileRead(refs);
+  const capturedEpoch = getProjectEpoch();
+  const capturedProjectId = refs.currentProjectIdRef.current;
+
+  const isCurrentAndValid = (): boolean =>
+    refs.isOpenRef.current === true &&
+    refs.readSeqRef.current === seq &&
+    getProjectEpoch() === capturedEpoch &&
+    refs.currentProjectIdRef.current === capturedProjectId &&
+    (!getCoordinatorProjectId || getCoordinatorProjectId() === capturedProjectId);
+
+  const reader = createReader();
+  refs.activeReaderRef.current = reader;
+
+  reader.onload = () => {
+    if (refs.activeReaderRef.current === reader) {
+      refs.activeReaderRef.current = null;
+    }
+    if (!isCurrentAndValid()) {
+      return;
+    }
+    const content = reader.result;
+    if (typeof content !== 'string') {
+      return;
+    }
+    onLoaded({
+      code: content,
+      extractedDescription: extractScriptDocstringFirstLine(content),
+    });
+  };
+
+  reader.onerror = () => {
+    if (refs.activeReaderRef.current === reader) {
+      refs.activeReaderRef.current = null;
+    }
+    if (!isCurrentAndValid()) {
+      return;
+    }
+    onError?.('Failed to read script file');
+  };
+
+  reader.readAsText(file);
+  return { seq, epoch: capturedEpoch, projectId: capturedProjectId };
+}
+
+/**
+ * Epoch- and AbortController-guarded async submit flow for `ScriptCreateModal`.
+ */
+export async function runScriptCreateSubmitFlow(params: {
+  activeProjectId: string | null;
+  scriptData: Omit<ScriptCreate, 'project_id'>;
+  coordinator: ProjectEpochCoordinator;
+  createScript: (data: ScriptCreate, signal?: AbortSignal) => Promise<Script>;
+  onSubmitting: (submitting: boolean) => void;
+  onError: (error: string | null) => void;
+  onCreated: (newScript: Script) => void;
+}): Promise<{ committed: boolean }> {
+  const {
+    activeProjectId,
+    scriptData,
+    coordinator,
+    createScript,
+    onSubmitting,
+    onError,
+    onCreated,
+  } = params;
+
+  if (!activeProjectId) {
+    onError('请先选择课题项目后再创建脚本');
+    return { committed: false };
+  }
+
+  const op = coordinator.beginOperation('scriptCreate', activeProjectId);
+  if (!op.isCurrent()) {
+    op.release();
+    return { committed: false };
+  }
+
+  onError(null);
+  onSubmitting(true);
+
+  try {
+    const newScript = await createScript(
+      {
+        ...scriptData,
+        project_id: activeProjectId,
+      },
+      op.signal
+    );
+    if (
+      !op.isCurrent() ||
+      (newScript.project_id && newScript.project_id !== activeProjectId)
+    ) {
+      return { committed: false };
+    }
+    onCreated(newScript);
+    return { committed: true };
+  } catch (err) {
+    if (!op.isCurrent() || isAbortError(err)) {
+      return { committed: false };
+    }
+    onError(err instanceof Error ? err.message : 'Failed to create script');
+    return { committed: false };
+  } finally {
+    if (op.isCurrent()) {
+      onSubmitting(false);
+    }
     op.release();
   }
 }
