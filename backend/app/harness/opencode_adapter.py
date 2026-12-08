@@ -35,7 +35,11 @@ from app.config import DATABASE_URL, UPLOAD_DIR
 from app.mcp.tools import TOOL_DEFINITIONS
 from app.models.chat import ChatMessage, Conversation, LLMSetting
 
-from .approval_store import ApprovalStore
+from .approval_store import (
+    ApprovalProjectScopeRequiredError,
+    ApprovalStore,
+    CrossProjectApprovalAccessError,
+)
 from .events import ApprovalCheckpoint, HarnessEvent
 from .opencode_config import OpenCodeConfigBuilder, OpenCodeRuntimeBundle
 from .protocol import (
@@ -721,6 +725,7 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
             ):
                 for translated in self._translate_raw_event(
                     raw_event,
+                    project_id=normalized_project_id,
                     conversation_id=conversation.id,
                     message_id=assistant_msg.id,
                     session_id=session_id,
@@ -822,8 +827,8 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                 message_id = ev.message_id
             if ev.type in ("content", "text_delta") and ev.content:
                 text_chunks.append(ev.content)
-            elif ev.type == "approval_required" and ev.approval_id:
-                cp = approval_store.get(ev.approval_id)
+            elif ev.type == "approval_required" and ev.approval_id and (request.project_id or "").strip():
+                cp = approval_store.get(ev.approval_id, project_id=request.project_id)
                 if cp:
                     pending_approvals.append(cp)
 
@@ -847,14 +852,30 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
         approval_id: str,
         decision: ApprovalDecisionRequest,
         db: Session,
+        *,
+        project_id: Optional[str] = None,
     ) -> ApprovalCheckpoint:
-        """Resolve a pending `ApprovalCheckpoint` and forward to OpenCode permissions API if linked."""
+        """Resolve a pending `ApprovalCheckpoint` within mandatory `project_id` and forward to OpenCode if linked."""
+        p_norm = (project_id or "").strip() or None
+        d_norm = (decision.project_id or "").strip() or None
+        if p_norm is not None and d_norm is not None and p_norm != d_norm:
+            raise CrossProjectApprovalAccessError(
+                "CROSS_PROJECT_APPROVAL_ACCESS_DENIED (CONVERSATION_PROJECT_MISMATCH): "
+                "Conflicting project_id in request parameters and decision payload"
+            )
+        effective_pid = p_norm if p_norm is not None else d_norm
+        if effective_pid is None:
+            raise ApprovalProjectScopeRequiredError(
+                "PROJECT_SCOPE_REQUIRED: Explicit project_id is required to resolve approval checkpoints"
+            )
+
         store = ApprovalStore(db)
         checkpoint = store.resolve(
             approval_id,
             decision=decision.decision,
             selected_option=decision.selected_option,
             comment=decision.comment,
+            project_id=effective_pid,
         )
 
         if checkpoint.session_id and checkpoint.permission_id:
@@ -912,6 +933,7 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
         self,
         raw_event: Dict[str, Any],
         *,
+        project_id: str,
         conversation_id: str,
         message_id: str,
         session_id: str,
@@ -1003,7 +1025,11 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
         if ev_type == "approval_required":
             appr_id = raw_event.get("approval_id")
             perm_id_opt = raw_event.get("permission_id")
-            existing_cp = approval_store.get(str(appr_id)) if appr_id else None
+            existing_cp = (
+                approval_store.get(str(appr_id), project_id=project_id)
+                if appr_id
+                else None
+            )
             if existing_cp is None:
                 existing_cp = approval_store.create(
                     approval_id=str(appr_id) if appr_id else None,
@@ -1011,6 +1037,7 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                     title=str(raw_event.get("title") or "Confirmation Required"),
                     summary=str(raw_event.get("summary") or ""),
                     options=raw_event.get("options") or ["Approve", "Reject"],
+                    project_id=project_id,
                     conversation_id=conversation_id,
                     session_id=session_id,
                     permission_id=str(perm_id_opt) if perm_id_opt else None,
@@ -1132,6 +1159,7 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                 title=perm_title,
                 summary=summary,
                 options=["Approve", "Always Allow", "Reject"],
+                project_id=project_id,
                 conversation_id=conversation_id,
                 session_id=session_id,
                 permission_id=perm_id,

@@ -1,10 +1,11 @@
-import React, { useState, useRef, useCallback } from 'react';
+import React, { useState, useRef, useCallback, useEffect } from 'react';
 import { X, Upload, FileSpreadsheet, AlertCircle, CheckCircle2, Loader2, FolderOpen } from 'lucide-react';
 import { api } from '../../services/api';
 import { TablePreview } from './TablePreview';
 import { DatasetRelationModal } from '../modals';
 import { useApp } from '../../contexts/AppContext';
-import type { Dataset, DatasetFile, ColumnInfo } from '../../types';
+import { runDatasetUploadFlow, type UploadFileDraft } from '../../utils/workspaceAsyncFlows';
+import type { Dataset } from '../../types';
 
 interface UploadModalProps {
   isOpen: boolean;
@@ -12,16 +13,12 @@ interface UploadModalProps {
   onUploadComplete: () => void;
 }
 
-interface FileWithPreview {
-  file: File;
-  uploaded?: DatasetFile;
-  columns?: ColumnInfo[];
-}
+type FileWithPreview = UploadFileDraft<File>;
 
 type UploadStep = 'input' | 'uploading' | 'preview';
 
 export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalProps) {
-  const { state } = useApp();
+  const { state, projectEpochCoordinator } = useApp();
   const [step, setStep] = useState<UploadStep>('input');
   const [datasetName, setDatasetName] = useState('');
   const [description, setDescription] = useState('');
@@ -34,6 +31,35 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
 
   const allowedExtensions = ['.csv', '.xlsx', '.xls'];
   const activeProject = state.projects.find((p) => p.id === state.currentProjectId);
+
+  const resetLocalModalState = useCallback(() => {
+    setStep('input');
+    setDatasetName('');
+    setDescription('');
+    setFiles([]);
+    setError(null);
+    setUploadProgress(0);
+    setCreatedDataset(null);
+    setShowRelationModal(false);
+  }, []);
+
+  // Immediately abort in-flight upload and purge local modal state on project switch or modal close
+  const prevProjectIdRef = useRef<string | null>(state.currentProjectId);
+  useEffect(() => {
+    if (prevProjectIdRef.current !== state.currentProjectId) {
+      prevProjectIdRef.current = state.currentProjectId;
+      projectEpochCoordinator.abortKeys(['datasetUpload']);
+      resetLocalModalState();
+      if (isOpen) {
+        onClose();
+      }
+      return;
+    }
+    if (!isOpen) {
+      projectEpochCoordinator.abortKeys(['datasetUpload']);
+      resetLocalModalState();
+    }
+  }, [state.currentProjectId, isOpen, onClose, projectEpochCoordinator, resetLocalModalState]);
 
   const handleFileSelect = useCallback((selectedFiles: FileList | null) => {
     if (!selectedFiles) return;
@@ -82,94 +108,50 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
   };
 
   const handleUpload = async () => {
-    if (!state.currentProjectId) {
-      setError('请先在顶栏选择或新建一个课题项目后再上传数据集');
-      return;
-    }
-    if (!datasetName.trim() || files.length === 0) return;
-
-    setStep('uploading');
-    setError(null);
-    setUploadProgress(0);
-
-    try {
-      // Create dataset strictly attributed to currentProjectId
-      const dataset = await api.createDataset({
-        name: datasetName.trim(),
-        description: description.trim() || undefined,
-        project_id: state.currentProjectId,
-      });
-      setUploadProgress(20);
-
-      // Upload files
-      const uploadedFiles = await api.uploadFiles(
-        dataset.id,
-        files.map((f) => f.file),
-        state.currentProjectId
-      );
-      setUploadProgress(70);
-
-      // Get previews for each file
-      const updatedFiles: FileWithPreview[] = [];
-      for (let i = 0; i < uploadedFiles.length; i++) {
-        const uploadedFile = uploadedFiles[i];
-        let columns: ColumnInfo[] = [];
-
-        if (uploadedFile.parse_status === 'parsed') {
-          try {
-            const preview = await api.getFilePreview(
-              dataset.id,
-              uploadedFile.id,
-              state.currentProjectId
-            );
-            columns = preview.columns;
-          } catch {
-            // Ignore preview errors
-          }
-        }
-
-        updatedFiles.push({
-          file: files[i].file,
-          uploaded: uploadedFile,
-          columns,
-        });
-
-        setUploadProgress(70 + ((i + 1) / uploadedFiles.length) * 30);
-      }
-
-      // Refresh dataset to get updated info
-      const refreshedDataset = await api.getDataset(dataset.id, state.currentProjectId);
-      setCreatedDataset(refreshedDataset);
-      setFiles(updatedFiles);
-      setStep('preview');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Upload failed');
-      setStep('input');
-    }
+    await runDatasetUploadFlow({
+      activeProjectId: state.currentProjectId,
+      datasetName,
+      description,
+      files,
+      coordinator: projectEpochCoordinator,
+      api,
+      onStep: setStep,
+      onProgress: setUploadProgress,
+      onError: setError,
+      onPreviewReady: ({ dataset, files: updatedFiles }) => {
+        setCreatedDataset(dataset);
+        setFiles(updatedFiles);
+      },
+    });
   };
 
   const handleClose = () => {
-    if (step === 'preview') {
+    projectEpochCoordinator.abortKeys(['datasetUpload']);
+    if (
+      step === 'preview' &&
+      createdDataset &&
+      createdDataset.project_id === state.currentProjectId
+    ) {
       onUploadComplete();
     }
-    setStep('input');
-    setDatasetName('');
-    setDescription('');
-    setFiles([]);
-    setError(null);
-    setCreatedDataset(null);
-    setShowRelationModal(false);
+    resetLocalModalState();
     onClose();
   };
 
   const handleSetRelationship = () => {
+    if (!createdDataset || createdDataset.project_id !== state.currentProjectId) {
+      return;
+    }
     setShowRelationModal(true);
   };
 
   const handleRelationComplete = () => {
     setShowRelationModal(false);
-    onUploadComplete();
-    handleClose();
+    if (createdDataset && createdDataset.project_id === state.currentProjectId) {
+      onUploadComplete();
+    }
+    resetLocalModalState();
+    onClose();
   };
 
   if (!isOpen) return null;

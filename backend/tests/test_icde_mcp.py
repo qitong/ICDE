@@ -310,8 +310,9 @@ class TestICDEMCPToolsDirect:
         assert captured[0].approval_id == appr_id
 
         store = ApprovalStore(mcp_env["db"])
-        stored = store.get(appr_id)
+        stored = store.get(appr_id, project_id=mcp_env["project"].id)
         assert stored is not None
+        assert stored.project_id == mcp_env["project"].id
         assert stored.title == "Confirm FAS Inclusion/Exclusion Criteria"
 
 

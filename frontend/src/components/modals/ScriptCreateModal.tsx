@@ -40,7 +40,7 @@ if __name__ == "__main__":
 `;
 
 export function ScriptCreateModal({ isOpen, onClose, initialFolder = '' }: ScriptCreateModalProps) {
-  const { createScript, viewScript, state } = useApp();
+  const { createScript, viewScript, state, projectEpochCoordinator } = useApp();
 
   const [mode, setMode] = useState<CreateMode>('new');
   const [name, setName] = useState('');
@@ -68,6 +68,17 @@ export function ScriptCreateModal({ isOpen, onClose, initialFolder = '' }: Scrip
         .filter(Boolean)
     )
   );
+
+  // Close modal immediately if active project switches while modal is open
+  const prevProjectIdRef = useRef<string | null>(state.currentProjectId);
+  useEffect(() => {
+    if (prevProjectIdRef.current !== state.currentProjectId) {
+      prevProjectIdRef.current = state.currentProjectId;
+      if (isOpen) {
+        onClose();
+      }
+    }
+  }, [state.currentProjectId, isOpen, onClose]);
 
   // Reset form when modal closes/opens
   useEffect(() => {
@@ -174,6 +185,8 @@ export function ScriptCreateModal({ isOpen, onClose, initialFolder = '' }: Scrip
     setIsCreating(true);
 
     try {
+      const targetProjectId = state.currentProjectId;
+      const capturedEpoch = projectEpochCoordinator.currentEpoch;
       const scriptData: ScriptCreate = {
         name: fullName,
         display_name: displayName,
@@ -181,12 +194,17 @@ export function ScriptCreateModal({ isOpen, onClose, initialFolder = '' }: Scrip
         code,
         language,
         created_by: 'user',
-        project_id: state.currentProjectId || undefined,
+        project_id: targetProjectId || undefined,
       };
 
       const newScript = await createScript(scriptData);
-      viewScript(newScript.id);
-      onClose();
+      if (
+        projectEpochCoordinator.currentEpoch === capturedEpoch &&
+        projectEpochCoordinator.currentProjectId === targetProjectId
+      ) {
+        viewScript(newScript.id);
+        onClose();
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create script');
     } finally {

@@ -907,12 +907,13 @@ class ICDEMCPTools:
         project_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Create a tracked PI approval checkpoint within bound `project_id` and emit `approval_required`."""
-        self._resolve_scope_project_id(project_id)
+        scope_project_id = self._resolve_scope_project_id(project_id)
         checkpoint = self.approval_store.create(
             action=action,
             title=title,
             summary=summary,
             options=options,
+            project_id=scope_project_id,
             conversation_id=self.conversation_id,
         )
         ev_approval = self._emit(

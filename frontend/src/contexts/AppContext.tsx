@@ -490,24 +490,46 @@ export function AppProvider({ children }: { children: ReactNode }) {
       decision: 'approved' | 'rejected',
       selectedOption?: string
     ) => {
-      const capturedEpoch = projectEpochRef.current.currentEpoch;
-      const updated = await api.resolveHarnessApproval(approvalId, {
-        decision,
-        selected_option: selectedOption,
-      });
-      if (projectEpochRef.current.currentEpoch !== capturedEpoch) {
+      const activeProjectId = state.currentProjectId;
+      if (!activeProjectId) {
+        throw new Error('请先选择课题项目后再处理审批检查点');
+      }
+      const op = projectEpochRef.current.beginOperation(undefined, activeProjectId);
+      if (!op.isCurrent()) {
+        op.release();
         return;
       }
-      dispatch({
-        type: 'UPDATE_APPROVAL_STATUS',
-        payload: {
-          approval_id: approvalId,
-          status: updated.status,
-          selected_option: updated.selected_option,
-        },
-      });
+      try {
+        const updated = await api.resolveHarnessApproval(
+          approvalId,
+          {
+            decision,
+            selected_option: selectedOption,
+          },
+          activeProjectId,
+          op.signal
+        );
+        if (!op.isCurrent()) {
+          return;
+        }
+        dispatch({
+          type: 'UPDATE_APPROVAL_STATUS',
+          payload: {
+            approval_id: approvalId,
+            status: updated.status,
+            selected_option: updated.selected_option,
+          },
+        });
+      } catch (error) {
+        if (!op.isCurrent() || isAbortError(error)) {
+          return;
+        }
+        throw error;
+      } finally {
+        op.release();
+      }
     },
-    []
+    [state.currentProjectId]
   );
 
   const clearChat = () => {
@@ -525,6 +547,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   };
 
   const closeUploadModal = () => {
+    projectEpochRef.current.abortKeys(['datasetUpload']);
     dispatch({ type: 'SET_UPLOAD_MODAL_OPEN', payload: false });
   };
 

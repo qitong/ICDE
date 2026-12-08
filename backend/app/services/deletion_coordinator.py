@@ -44,16 +44,18 @@ import os
 import shutil
 import stat
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from fastapi.responses import JSONResponse
-from sqlalchemy import or_
+from sqlalchemy import inspect as sa_inspect, or_
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 import app.config as app_config
+from app.harness.approval_store import HarnessApprovalRecord
 from app.harness.workspace_guard import WorkspaceGuard
 from app.models.chat import ChatMessage, Conversation
 from app.models.dataset import Dataset, DatasetFile, DatasetLineage, DatasetType
@@ -73,6 +75,19 @@ RAW_DIR_LOCK_MODE = (
 )  # 0o555
 
 
+class ManifestDurabilityError(OSError):
+    """Raised when `manifest.json` or its parent directory cannot be durably `fsync`ed."""
+
+
+@dataclass(frozen=True)
+class RollbackOutcome:
+    """Result of rolling back staged directories after a pre-commit failure."""
+
+    status: str
+    manifest_persisted: Optional[bool] = None
+    durability_error: Optional[str] = None
+
+
 class DeletionError(Exception):
     """Structured error raised when any phase of 3-phase deletion fails closed."""
 
@@ -84,6 +99,8 @@ class DeletionError(Exception):
         detail: str,
         op_id: Optional[str] = None,
         reconciliation_status: Optional[str] = None,
+        manifest_persisted: Optional[bool] = None,
+        durability_error: Optional[str] = None,
     ) -> None:
         super().__init__(detail)
         self.status_code = status_code
@@ -91,6 +108,8 @@ class DeletionError(Exception):
         self.detail = detail
         self.op_id = op_id
         self.reconciliation_status = reconciliation_status
+        self.manifest_persisted = manifest_persisted
+        self.durability_error = durability_error
 
     def to_payload(self) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
@@ -101,6 +120,10 @@ class DeletionError(Exception):
             payload["op_id"] = self.op_id
         if self.reconciliation_status is not None:
             payload["reconciliation_status"] = self.reconciliation_status
+        if self.manifest_persisted is not None:
+            payload["manifest_persisted"] = self.manifest_persisted
+        if self.durability_error is not None:
+            payload["durability_error"] = self.durability_error
         return payload
 
     def to_json_response(self) -> JSONResponse:
@@ -251,12 +274,16 @@ def _validate_confined_dataset_path(
     upload_real: Path,
     *,
     allow_in_deleting: bool = False,
+    expected_op_id: Optional[str] = None,
     require_exists: bool = False,
 ) -> Tuple[Path, bool]:
     """
     Strictly confine `raw_folder_str` inside `UPLOAD_DIR` without following symlinks:
     - Rejects relative paths, `..` traversal segments, paths equal to `UPLOAD_DIR`,
       paths outside `UPLOAD_DIR`, and (unless `allow_in_deleting=True`) paths inside `.deleting`.
+    - When `allow_in_deleting=True`, requires `expected_op_id` and enforces that `raw_folder_str`
+      is a strict descendant inside `<UPLOAD_DIR>/.deleting/<expected_op_id>/<child...>`
+      (NEVER `.deleting` itself, NEVER `<op_id>` itself, and NEVER any sibling `<other_op_id>`).
     - Walks every path component from `upload_real` down to the leaf with `os.lstat`,
       rejecting ANY symlink component (`SYMLINK_PATH_FORBIDDEN`).
     - When the target exists on disk, recursively verifies zero symlinks exist inside the tree.
@@ -340,15 +367,32 @@ def _validate_confined_dataset_path(
                 f"must not point inside '.deleting'."
             ),
         )
-    if allow_in_deleting and rel_parts[0] != ".deleting":
-        raise DeletionError(
-            status_code=409,
-            code="UNCONFINED_FOLDER_PATH_FORBIDDEN",
-            detail=(
-                f"UNCONFINED_FOLDER_PATH_FORBIDDEN: Staged path '{raw_folder_str}' "
-                f"must reside inside '.deleting'."
-            ),
-        )
+    if allow_in_deleting:
+        op_id_clean = (expected_op_id or "").strip()
+        if (
+            not op_id_clean
+            or "/" in op_id_clean
+            or "\\" in op_id_clean
+            or op_id_clean in (".", "..")
+        ):
+            raise DeletionError(
+                status_code=409,
+                code="UNCONFINED_STAGED_PATH_FORBIDDEN",
+                detail=(
+                    f"UNCONFINED_STAGED_PATH_FORBIDDEN: Valid expected_op_id is required to "
+                    f"validate staged_path '{raw_folder_str}'."
+                ),
+            )
+        if len(rel_parts) < 3 or rel_parts[0] != ".deleting" or rel_parts[1] != op_id_clean:
+            raise DeletionError(
+                status_code=409,
+                code="UNCONFINED_STAGED_PATH_FORBIDDEN",
+                detail=(
+                    f"UNCONFINED_STAGED_PATH_FORBIDDEN: Staged path '{raw_folder_str}' must be "
+                    f"strictly confined inside '{upload_real / '.deleting' / op_id_clean}/<entry>' "
+                    f"(never '.deleting', op_dir itself, or a sibling operation directory)."
+                ),
+            )
 
     cur = upload_real
     exists_on_disk = True
@@ -399,6 +443,22 @@ def _validate_confined_dataset_path(
                     f"UPLOAD_DIR '{upload_real}'."
                 ),
             )
+        if allow_in_deleting:
+            expected_op_dir_real = Path(
+                os.path.realpath(str(upload_real / ".deleting" / (expected_op_id or "").strip()))
+            )
+            if (
+                resolved_leaf == expected_op_dir_real
+                or expected_op_dir_real not in resolved_leaf.parents
+            ):
+                raise DeletionError(
+                    status_code=409,
+                    code="UNCONFINED_STAGED_PATH_FORBIDDEN",
+                    detail=(
+                        f"UNCONFINED_STAGED_PATH_FORBIDDEN: Resolved staged path '{resolved_leaf}' "
+                        f"escapes operation directory '{expected_op_dir_real}'."
+                    ),
+                )
 
     return cur, exists_on_disk
 
@@ -489,6 +549,7 @@ def _atomic_move_directory(
     upload_real: Path,
     src_in_deleting: bool,
     dst_in_deleting: bool,
+    expected_op_id: str,
 ) -> None:
     """
     Revalidate confinement + no-symlinks on `src_dir` and `dst_dir` immediately prior to
@@ -503,6 +564,7 @@ def _atomic_move_directory(
         raw_upload_abs,
         upload_real,
         allow_in_deleting=src_in_deleting,
+        expected_op_id=expected_op_id if src_in_deleting else None,
         require_exists=True,
     )
     validated_dst, dst_exists = _validate_confined_dataset_path(
@@ -510,6 +572,7 @@ def _atomic_move_directory(
         raw_upload_abs,
         upload_real,
         allow_in_deleting=dst_in_deleting,
+        expected_op_id=expected_op_id if dst_in_deleting else None,
         require_exists=False,
     )
     if dst_exists or os.path.lexists(str(validated_dst)):
@@ -573,42 +636,54 @@ def _prevalidate_entries_before_restore(
     *,
     raw_upload_abs: str,
     upload_real: Path,
+    expected_op_id: str,
     require_all_in_staging: bool,
 ) -> None:
     """
     Prevalidate EVERY manifest entry BEFORE performing ANY reverse `os.replace`:
     1. `original_path` is strictly confined inside `UPLOAD_DIR` (outside `.deleting`) with zero symlinks.
-    2. `staged_path` is strictly confined inside `<UPLOAD_DIR>/.deleting/<op_id>/` with zero symlinks.
+    2. `staged_path` is strictly confined inside `<UPLOAD_DIR>/.deleting/<expected_op_id>/` with zero symlinks.
     3. No collision (`staged_path` and `original_path` cannot both exist); when `require_all_in_staging=True`,
        `staged_path` MUST exist and `original_path` MUST NOT exist.
     4. Active directory subtree has zero symlinks, EVERY recorded `RAW` file SHA-256 matches
        `manifest.json` byte-for-byte, and `RAW` datasets contain zero unexpected extra files.
     """
     for entry in entries:
-        if not entry.get("folder_existed"):
-            continue
         orig_str = str(entry.get("original_path") or "").strip()
         staged_str = str(entry.get("staged_path") or "").strip()
-        if not orig_str or not staged_str:
+        folder_existed = bool(entry.get("folder_existed"))
+
+        if orig_str:
+            orig_path, orig_dir_exists = _validate_confined_dataset_path(
+                orig_str,
+                raw_upload_abs,
+                upload_real,
+                allow_in_deleting=False,
+                require_exists=False,
+            )
+        else:
+            orig_path, orig_dir_exists = None, False
+
+        if staged_str:
+            staged_path, staged_dir_exists = _validate_confined_dataset_path(
+                staged_str,
+                raw_upload_abs,
+                upload_real,
+                allow_in_deleting=True,
+                expected_op_id=expected_op_id,
+                require_exists=False,
+            )
+        else:
+            staged_path, staged_dir_exists = None, False
+
+        if not folder_existed:
+            continue
+
+        if orig_path is None or staged_path is None:
             raise ValueError(
                 f"INVALID_MANIFEST_ENTRY: Missing original_path or staged_path for dataset "
                 f"'{entry.get('dataset_id')}'"
             )
-
-        orig_path, orig_dir_exists = _validate_confined_dataset_path(
-            orig_str,
-            raw_upload_abs,
-            upload_real,
-            allow_in_deleting=False,
-            require_exists=False,
-        )
-        staged_path, staged_dir_exists = _validate_confined_dataset_path(
-            staged_str,
-            raw_upload_abs,
-            upload_real,
-            allow_in_deleting=True,
-            require_exists=False,
-        )
 
         orig_lexists = orig_dir_exists or os.path.lexists(str(orig_path))
         staged_lexists = staged_dir_exists or os.path.lexists(str(staged_path))
@@ -711,21 +786,38 @@ def _mark_manifest_quarantined(
     manifest_path: Path,
     manifest: Dict[str, Any],
     reason: str,
-) -> None:
-    """Preserve `.deleting/<op_id>/` tombstone and atomically mark `manifest.json` as `quarantined_alert`."""
+    *,
+    raise_on_durability_error: bool = False,
+) -> Tuple[bool, Optional[str]]:
+    """
+    Preserve `.deleting/<op_id>/` tombstone and atomically persist `state="quarantined_alert"`.
+
+    Never silently swallows `fsync` / write `OSError`s: logs `CRITICAL_DURABILITY_ALERT`,
+    returns `(False, durability_error)` (or raises `ManifestDurabilityError` when
+    `raise_on_durability_error=True`) so callers never falsely claim durable quarantine.
+    """
     manifest["state"] = "quarantined_alert"
     manifest["quarantine_reason"] = reason
     try:
         _write_and_fsync_manifest(manifest_path, manifest)
     except OSError as write_exc:
-        logger.error(
-            "QUARANTINED_ALERT [op_id=%s]: Failed updating manifest '%s' (%s); original reason: %s",
+        dur_err = f"{type(write_exc).__name__}: {write_exc}"
+        logger.critical(
+            "CRITICAL_DURABILITY_ALERT [op_id=%s scope=%s target_id=%s]: "
+            "Failed durably persisting quarantined_alert manifest '%s' (%s); original reason: %s",
             manifest.get("op_id"),
+            manifest.get("scope"),
+            manifest.get("target_id"),
             manifest_path,
-            write_exc,
+            dur_err,
             reason,
         )
-        return
+        if raise_on_durability_error:
+            raise ManifestDurabilityError(
+                f"Failed to durably persist quarantined_alert manifest '{manifest_path}': {dur_err}"
+            ) from write_exc
+        return False, dur_err
+
     logger.error(
         "QUARANTINED_ALERT [op_id=%s scope=%s target_id=%s]: %s (tombstone preserved at %s)",
         manifest.get("op_id"),
@@ -734,6 +826,7 @@ def _mark_manifest_quarantined(
         reason,
         manifest_path.parent,
     )
+    return True, None
 
 
 class DeletionCoordinator:
@@ -844,13 +937,15 @@ class DeletionCoordinator:
         *,
         raw_upload_abs: str,
         upload_real: Path,
+        expected_op_id: str,
         require_all_in_staging: bool,
-    ) -> Optional[str]:
+    ) -> RollbackOutcome:
         """
         Prevalidate ALL entries first (hashes, confinement, no-symlinks, no collisions), then
         reverse-move staged directories back to `original_path`, re-enforce `0o444/0o555` locks,
         and verify RAW SHA-256 digests.
-        Returns `None` on clean restore, or `"quarantined_alert"` if prevalidation/recovery failed.
+        Returns `RollbackOutcome` distinguishing clean restore, durable quarantine, and
+        unpersisted quarantine durability failure.
         """
         op_dir = manifest_path.parent
         try:
@@ -858,6 +953,7 @@ class DeletionCoordinator:
                 entries,
                 raw_upload_abs=raw_upload_abs,
                 upload_real=upload_real,
+                expected_op_id=expected_op_id,
                 require_all_in_staging=require_all_in_staging,
             )
 
@@ -881,6 +977,7 @@ class DeletionCoordinator:
                         upload_real=upload_real,
                         src_in_deleting=True,
                         dst_in_deleting=False,
+                        expected_op_id=expected_op_id,
                     )
 
                 if not os.path.lexists(str(orig_path)):
@@ -897,11 +994,21 @@ class DeletionCoordinator:
                 os.rmdir(op_dir)
             _fsync_directory(staging_parent)
             _try_cleanup_empty_deleting_root(staging_parent)
-            return None
+            return RollbackOutcome(status="rolled_back")
         except Exception as rollback_exc:
             reason = f"{type(rollback_exc).__name__}: {rollback_exc}"
-            _mark_manifest_quarantined(manifest_path, manifest, reason)
-            return "quarantined_alert"
+            persisted, dur_err = _mark_manifest_quarantined(manifest_path, manifest, reason)
+            if not persisted:
+                return RollbackOutcome(
+                    status="quarantine_durability_failed",
+                    manifest_persisted=False,
+                    durability_error=dur_err,
+                )
+            return RollbackOutcome(
+                status="quarantined_alert",
+                manifest_persisted=True,
+                durability_error=None,
+            )
 
     def _delete_sqlite_records(
         self,
@@ -976,6 +1083,15 @@ class DeletionCoordinator:
                 synchronize_session="fetch"
             )
             self.db.query(Conversation).filter(Conversation.project_id == target_id).delete(
+                synchronize_session="fetch"
+            )
+
+        bind = self.db.get_bind()
+        if sa_inspect(bind).has_table(HarnessApprovalRecord.__tablename__):
+            approval_filters = [HarnessApprovalRecord.project_id == target_id]
+            if conv_ids:
+                approval_filters.append(HarnessApprovalRecord.conversation_id.in_(conv_ids))
+            self.db.query(HarnessApprovalRecord).filter(or_(*approval_filters)).delete(
                 synchronize_session="fetch"
             )
 
@@ -1095,37 +1211,67 @@ class DeletionCoordinator:
                     upload_real=upload_real,
                     src_in_deleting=False,
                     dst_in_deleting=True,
+                    expected_op_id=op_id,
                 )
 
             _fsync_directory(op_dir)
             _fsync_directory(upload_real)
         except DeletionError as stage_del_exc:
-            reconcile_state = self._rollback_staged_entries(
+            rb = self._rollback_staged_entries(
                 entries,
                 manifest_path,
                 manifest,
                 staging_parent,
                 raw_upload_abs=raw_upload_abs,
                 upload_real=upload_real,
+                expected_op_id=op_id,
                 require_all_in_staging=False,
             )
+            if rb.manifest_persisted is False:
+                raise DeletionError(
+                    status_code=500,
+                    code="MANIFEST_DURABILITY_FAILURE",
+                    detail=(
+                        f"MANIFEST_DURABILITY_FAILURE: Staging failed ({stage_del_exc.detail}) "
+                        f"AND persisting quarantined_alert manifest failed ({rb.durability_error})"
+                    ),
+                    op_id=op_id,
+                    reconciliation_status=rb.status,
+                    manifest_persisted=False,
+                    durability_error=rb.durability_error,
+                ) from stage_del_exc
             raise DeletionError(
                 status_code=stage_del_exc.status_code,
                 code=stage_del_exc.code,
                 detail=stage_del_exc.detail,
                 op_id=op_id,
-                reconciliation_status=reconcile_state or "rolled_back",
+                reconciliation_status=rb.status,
+                manifest_persisted=rb.manifest_persisted,
             ) from stage_del_exc
         except OSError as stage_exc:
-            reconcile_state = self._rollback_staged_entries(
+            rb = self._rollback_staged_entries(
                 entries,
                 manifest_path,
                 manifest,
                 staging_parent,
                 raw_upload_abs=raw_upload_abs,
                 upload_real=upload_real,
+                expected_op_id=op_id,
                 require_all_in_staging=False,
             )
+            if rb.manifest_persisted is False:
+                raise DeletionError(
+                    status_code=500,
+                    code="MANIFEST_DURABILITY_FAILURE",
+                    detail=(
+                        f"MANIFEST_DURABILITY_FAILURE: Staging failed ({stage_exc}) "
+                        f"AND persisting quarantined_alert manifest failed ({rb.durability_error})"
+                    ),
+                    op_id=op_id,
+                    reconciliation_status=rb.status,
+                    manifest_persisted=False,
+                    durability_error=rb.durability_error,
+                ) from stage_exc
             status_code = 409 if isinstance(stage_exc, PermissionError) else 500
             err_code = (
                 "STAGING_PERMISSION_ERROR"
@@ -1137,7 +1283,8 @@ class DeletionCoordinator:
                 code=err_code,
                 detail=f"{err_code}: Failed staging directories for {scope} '{target_id}': {stage_exc}",
                 op_id=op_id,
-                reconciliation_status=reconcile_state or "rolled_back",
+                reconciliation_status=rb.status,
+                manifest_persisted=rb.manifest_persisted,
             ) from stage_exc
 
         # Phase 2: Persist `state="db_committing"` + fsync, delete SQLite rows, and commit
@@ -1145,21 +1292,37 @@ class DeletionCoordinator:
             manifest["state"] = "db_committing"
             _write_and_fsync_manifest(manifest_path, manifest)
         except OSError as manifest_exc:
-            reconcile_state = self._rollback_staged_entries(
+            rb = self._rollback_staged_entries(
                 entries,
                 manifest_path,
                 manifest,
                 staging_parent,
                 raw_upload_abs=raw_upload_abs,
                 upload_real=upload_real,
+                expected_op_id=op_id,
                 require_all_in_staging=True,
             )
+            if rb.manifest_persisted is False:
+                raise DeletionError(
+                    status_code=500,
+                    code="MANIFEST_DURABILITY_FAILURE",
+                    detail=(
+                        f"MANIFEST_DURABILITY_FAILURE: Could not persist db_committing manifest "
+                        f"({manifest_exc}) AND persisting quarantined_alert manifest failed "
+                        f"({rb.durability_error})"
+                    ),
+                    op_id=op_id,
+                    reconciliation_status=rb.status,
+                    manifest_persisted=False,
+                    durability_error=rb.durability_error,
+                ) from manifest_exc
             raise DeletionError(
                 status_code=500,
                 code="MANIFEST_FSYNC_ERROR",
                 detail=f"MANIFEST_FSYNC_ERROR: Could not persist db_committing manifest: {manifest_exc}",
                 op_id=op_id,
-                reconciliation_status=reconcile_state or "rolled_back",
+                reconciliation_status=rb.status,
+                manifest_persisted=rb.manifest_persisted,
             ) from manifest_exc
 
         try:
@@ -1172,16 +1335,31 @@ class DeletionCoordinator:
             self.db.commit()
         except Exception as db_exc:
             self.db.rollback()
-            reconcile_state = self._rollback_staged_entries(
+            rb = self._rollback_staged_entries(
                 entries,
                 manifest_path,
                 manifest,
                 staging_parent,
                 raw_upload_abs=raw_upload_abs,
                 upload_real=upload_real,
+                expected_op_id=op_id,
                 require_all_in_staging=True,
             )
+            if rb.manifest_persisted is False:
+                raise DeletionError(
+                    status_code=500,
+                    code="MANIFEST_DURABILITY_FAILURE",
+                    detail=(
+                        f"MANIFEST_DURABILITY_FAILURE: SQLite commit failed ({db_exc}) "
+                        f"AND persisting quarantined_alert manifest failed ({rb.durability_error})"
+                    ),
+                    op_id=op_id,
+                    reconciliation_status=rb.status,
+                    manifest_persisted=False,
+                    durability_error=rb.durability_error,
+                ) from db_exc
             status_code = 503 if isinstance(db_exc, OperationalError) else 500
+            rec_status = "restored" if rb.status == "rolled_back" else rb.status
             raise DeletionError(
                 status_code=status_code,
                 code="DB_COMMIT_FAILED",
@@ -1190,7 +1368,8 @@ class DeletionCoordinator:
                     f"{type(db_exc).__name__}: {db_exc}"
                 ),
                 op_id=op_id,
-                reconciliation_status=reconcile_state or "restored",
+                reconciliation_status=rec_status,
+                manifest_persisted=rb.manifest_persisted,
             ) from db_exc
 
         # Phase 3: Post-commit physical purge of staged directories
@@ -1198,6 +1377,7 @@ class DeletionCoordinator:
             manifest["state"] = "purging"
             _write_and_fsync_manifest(manifest_path, manifest)
 
+            validated_purge_dirs: List[Path] = []
             for entry in entries:
                 staged_str = (entry.get("staged_path") or "").strip()
                 if not staged_str:
@@ -1207,11 +1387,15 @@ class DeletionCoordinator:
                     raw_upload_abs,
                     upload_real,
                     allow_in_deleting=True,
+                    expected_op_id=op_id,
                     require_exists=False,
                 )
                 if staged_exists:
-                    WorkspaceGuard.unlock_for_deletion(staged_dir)
-                    shutil.rmtree(staged_dir)
+                    validated_purge_dirs.append(staged_dir)
+
+            for staged_dir in validated_purge_dirs:
+                WorkspaceGuard.unlock_for_deletion(staged_dir)
+                shutil.rmtree(staged_dir)
 
             _cleanup_manifest_temp_files(op_dir)
             if os.path.lexists(str(manifest_path)):
@@ -1222,13 +1406,61 @@ class DeletionCoordinator:
             _try_cleanup_empty_deleting_root(staging_parent)
             _fsync_directory(upload_real)
         except Exception as purge_exc:
+            purge_err_str = f"{type(purge_exc).__name__}: {purge_exc}"
             manifest["state"] = "purge_pending"
-            manifest["last_error"] = f"{type(purge_exc).__name__}: {purge_exc}"
-            if os.path.lexists(str(op_dir)):
-                try:
-                    _write_and_fsync_manifest(manifest_path, manifest)
-                except OSError:
-                    pass
+            manifest["last_error"] = purge_err_str
+
+            if not os.path.lexists(str(op_dir)):
+                logger.critical(
+                    "CRITICAL_DURABILITY_ALERT [op_id=%s scope=%s target_id=%s]: "
+                    "Post-commit directory fsync failed after tombstone unlink: %s",
+                    op_id,
+                    scope,
+                    target_id,
+                    purge_err_str,
+                )
+                raise DeletionError(
+                    status_code=500,
+                    code="POST_COMMIT_DURABILITY_FAILURE",
+                    detail=(
+                        f"POST_COMMIT_DURABILITY_FAILURE: SQLite records deleted for {scope} "
+                        f"'{target_id}', but post-commit directory fsync failed after tombstone "
+                        f"unlink (op_id={op_id}): {purge_err_str}"
+                    ),
+                    op_id=op_id,
+                    reconciliation_status="post_commit_fsync_failed",
+                    manifest_persisted=False,
+                    durability_error=purge_err_str,
+                ) from purge_exc
+
+            try:
+                _write_and_fsync_manifest(manifest_path, manifest)
+            except OSError as dur_exc:
+                dur_err_str = f"{type(dur_exc).__name__}: {dur_exc}"
+                logger.critical(
+                    "CRITICAL_DURABILITY_ALERT [op_id=%s scope=%s target_id=%s]: "
+                    "Failed durably persisting purge_pending manifest '%s' (%s) after purge error (%s)",
+                    op_id,
+                    scope,
+                    target_id,
+                    manifest_path,
+                    dur_err_str,
+                    purge_err_str,
+                )
+                raise DeletionError(
+                    status_code=500,
+                    code="POST_COMMIT_DURABILITY_FAILURE",
+                    detail=(
+                        f"POST_COMMIT_DURABILITY_FAILURE: SQLite records deleted for {scope} "
+                        f"'{target_id}', staged purge failed ({purge_err_str}), AND persisting "
+                        f"purge_pending manifest failed ({dur_err_str})"
+                    ),
+                    op_id=op_id,
+                    reconciliation_status="purge_pending_durability_failed",
+                    manifest_persisted=False,
+                    durability_error=dur_err_str,
+                ) from dur_exc
+
             logger.error(
                 "POST_COMMIT_PURGE_FAILED [op_id=%s scope=%s target_id=%s]: %s",
                 op_id,
@@ -1241,10 +1473,12 @@ class DeletionCoordinator:
                 code="POST_COMMIT_PURGE_FAILED",
                 detail=(
                     f"POST_COMMIT_PURGE_FAILED: SQLite records deleted for {scope} '{target_id}', "
-                    f"but staged purge or directory fsync failed (op_id={op_id}): {purge_exc}"
+                    f"but staged purge failed (op_id={op_id}): {purge_exc}"
                 ),
                 op_id=op_id,
                 reconciliation_status="purge_pending",
+                manifest_persisted=True,
+                durability_error=None,
             ) from purge_exc
 
         return {
@@ -1288,18 +1522,15 @@ def _is_deletion_committed_in_db(db: Session, manifest: Dict[str, Any]) -> bool:
 def reconcile_staged_deletions(
     db: Session,
     upload_dir: Optional[Union[str, Path]] = None,
+    *,
+    raise_on_durability_error: bool = False,
 ) -> Dict[str, Any]:
     """
     Reconcile all `<UPLOAD_DIR>/.deleting/<op_id>/manifest.json` tombstones:
-    - If DB target/datasets are gone (Phase 2 committed): validate confinement & no-symlinks,
-      idempotently unlock + `rmtree` staged directories, remove manifest/op dir, and `fsync`;
-      quarantine on persistent I/O or validation error.
-    - If DB target/datasets still exist (crashed before Phase 2 commit): prevalidate EVERY entry
-      (confinement, zero symlinks, no `original_path` collision, and byte-for-byte `RAW` SHA-256
-      match inside `staged_path`) BEFORE performing ANY reverse `os.replace`. On ANY prevalidation
-      or restore failure, perform ZERO reverse moves (leaving staged bytes and `manifest.json`
-      intact in `.deleting/<op_id>/`), atomically mark `state="quarantined_alert"`, and emit an
-      explicit `QUARANTINED_ALERT` log.
+    - Strictly confines every `staged_path` inside THAT tombstone's exact `<UPLOAD_DIR>/.deleting/<op_id>/`
+      subdirectory (never `.deleting`, `<op_id>` itself, or any sibling tombstone).
+    - Never silently swallows manifest write / directory `fsync` errors: surfaces `manifest_persisted`
+      and `durability_error` (and raises `ManifestDurabilityError` if `raise_on_durability_error=True`).
     """
     target_upload = Path(upload_dir) if upload_dir is not None else Path(app_config.UPLOAD_DIR)
     raw_upload_abs, resolved_upload = _resolve_upload_root(target_upload)
@@ -1309,7 +1540,45 @@ def reconcile_staged_deletions(
         "purged": [],
         "restored": [],
         "quarantined": [],
+        "durability_errors": [],
     }
+
+    def _quarantine_tombstone(
+        *,
+        op_id_val: str,
+        scope_val: Any,
+        target_id_val: Any,
+        mpath: Path,
+        mdata: Dict[str, Any],
+        reason_str: str,
+    ) -> None:
+        persisted, dur_err = _mark_manifest_quarantined(
+            mpath,
+            mdata,
+            reason_str,
+            raise_on_durability_error=raise_on_durability_error,
+        )
+        state_val = "quarantined_alert" if persisted else "quarantine_durability_failed"
+        item: Dict[str, Any] = {
+            "op_id": op_id_val,
+            "scope": scope_val,
+            "target_id": target_id_val,
+            "state": state_val,
+            "reason": reason_str,
+            "manifest_path": str(mpath),
+            "manifest_persisted": persisted,
+            "durability_error": dur_err,
+        }
+        report["quarantined"].append(item)
+        if not persisted and dur_err:
+            report["durability_errors"].append(
+                {
+                    "op_id": op_id_val,
+                    "manifest_path": str(mpath),
+                    "reason": reason_str,
+                    "durability_error": dur_err,
+                }
+            )
 
     if not os.path.lexists(str(staging_parent)):
         return report
@@ -1379,10 +1648,31 @@ def reconcile_staged_deletions(
             )
             continue
 
-        op_id = str(manifest.get("op_id") or op_dir.name)
+        raw_manifest_op_id = manifest.get("op_id")
         scope = manifest.get("scope")
         target_id = manifest.get("target_id")
         entries: List[Dict[str, Any]] = manifest.get("entries") or []
+
+        if (
+            raw_manifest_op_id is not None
+            and str(raw_manifest_op_id).strip()
+            and str(raw_manifest_op_id).strip() != op_dir.name
+        ):
+            reason = (
+                f"MANIFEST_OP_ID_MISMATCH: Manifest op_id '{raw_manifest_op_id}' does not match "
+                f"tombstone directory '{op_dir.name}'"
+            )
+            _quarantine_tombstone(
+                op_id_val=op_dir.name,
+                scope_val=scope,
+                target_id_val=target_id,
+                mpath=manifest_path,
+                mdata=manifest,
+                reason_str=reason,
+            )
+            continue
+
+        op_id = op_dir.name
 
         if manifest.get("state") == "quarantined_alert":
             reason = str(manifest.get("quarantine_reason") or "Previously quarantined tombstone")
@@ -1399,6 +1689,8 @@ def reconcile_staged_deletions(
                     "state": "quarantined_alert",
                     "reason": reason,
                     "manifest_path": str(manifest_path),
+                    "manifest_persisted": True,
+                    "durability_error": None,
                 }
             )
             continue
@@ -1406,22 +1698,33 @@ def reconcile_staged_deletions(
         committed_in_db = _is_deletion_committed_in_db(db, manifest)
 
         if committed_in_db:
-            # DB rows were committed before crash -> revalidate confinement + no-symlinks, then purge
+            # R2-P1-3: Prevalidate EVERY entry's strict confinement inside `op_dir` + no-symlinks
+            # BEFORE unlocking or executing `shutil.rmtree` on ANY entry!
             try:
+                validated_purge_dirs: List[Path] = []
                 for entry in entries:
                     staged_str = (entry.get("staged_path") or "").strip()
                     if not staged_str:
+                        if entry.get("folder_existed"):
+                            raise ValueError(
+                                f"INVALID_MANIFEST_ENTRY: Missing staged_path for dataset "
+                                f"'{entry.get('dataset_id')}'"
+                            )
                         continue
                     staged_dir, staged_exists = _validate_confined_dataset_path(
                         staged_str,
                         raw_upload_abs,
                         resolved_upload,
                         allow_in_deleting=True,
+                        expected_op_id=op_dir.name,
                         require_exists=False,
                     )
                     if staged_exists:
-                        WorkspaceGuard.unlock_for_deletion(staged_dir)
-                        shutil.rmtree(staged_dir)
+                        validated_purge_dirs.append(staged_dir)
+
+                for staged_dir in validated_purge_dirs:
+                    WorkspaceGuard.unlock_for_deletion(staged_dir)
+                    shutil.rmtree(staged_dir)
 
                 _cleanup_manifest_temp_files(op_dir)
                 manifest_path.unlink()
@@ -1430,39 +1733,34 @@ def reconcile_staged_deletions(
                 report["purged"].append(op_id)
             except Exception as purge_exc:
                 reason = f"PURGE_RECOVERY_FAILED: {type(purge_exc).__name__}: {purge_exc}"
-                _mark_manifest_quarantined(manifest_path, manifest, reason)
-                report["quarantined"].append(
-                    {
-                        "op_id": op_id,
-                        "scope": scope,
-                        "target_id": target_id,
-                        "state": "quarantined_alert",
-                        "reason": reason,
-                        "manifest_path": str(manifest_path),
-                    }
+                _quarantine_tombstone(
+                    op_id_val=op_id,
+                    scope_val=scope,
+                    target_id_val=target_id,
+                    mpath=manifest_path,
+                    mdata=manifest,
+                    reason_str=reason,
                 )
         else:
-            # P1-4: Prevalidate EVERY entry (confinement, zero symlinks, no collision, and EVERY
-            # staged RAW file SHA-256) BEFORE executing ANY reverse `os.replace`!
+            # P1-4 & R2-P1-3: Prevalidate EVERY entry (strict `op_dir` confinement, zero symlinks,
+            # no collision, and EVERY staged RAW file SHA-256) BEFORE executing ANY reverse `os.replace`!
             try:
                 _prevalidate_entries_before_restore(
                     entries,
                     raw_upload_abs=raw_upload_abs,
                     upload_real=resolved_upload,
+                    expected_op_id=op_dir.name,
                     require_all_in_staging=False,
                 )
             except Exception as precheck_exc:
                 reason = f"PREVALIDATION_FAILED: {type(precheck_exc).__name__}: {precheck_exc}"
-                _mark_manifest_quarantined(manifest_path, manifest, reason)
-                report["quarantined"].append(
-                    {
-                        "op_id": op_id,
-                        "scope": scope,
-                        "target_id": target_id,
-                        "state": "quarantined_alert",
-                        "reason": reason,
-                        "manifest_path": str(manifest_path),
-                    }
+                _quarantine_tombstone(
+                    op_id_val=op_id,
+                    scope_val=scope,
+                    target_id_val=target_id,
+                    mpath=manifest_path,
+                    mdata=manifest,
+                    reason_str=reason,
                 )
                 continue
 
@@ -1487,6 +1785,7 @@ def reconcile_staged_deletions(
                             upload_real=resolved_upload,
                             src_in_deleting=True,
                             dst_in_deleting=False,
+                            expected_op_id=op_dir.name,
                         )
                     _enforce_locks_and_verify_raw_hashes(orig_path, entry)
 
@@ -1498,16 +1797,13 @@ def reconcile_staged_deletions(
                 report["restored"].append(op_id)
             except Exception as restore_exc:
                 reason = f"RESTORE_RECOVERY_FAILED: {type(restore_exc).__name__}: {restore_exc}"
-                _mark_manifest_quarantined(manifest_path, manifest, reason)
-                report["quarantined"].append(
-                    {
-                        "op_id": op_id,
-                        "scope": scope,
-                        "target_id": target_id,
-                        "state": "quarantined_alert",
-                        "reason": reason,
-                        "manifest_path": str(manifest_path),
-                    }
+                _quarantine_tombstone(
+                    op_id_val=op_id,
+                    scope_val=scope,
+                    target_id_val=target_id,
+                    mpath=manifest_path,
+                    mdata=manifest,
+                    reason_str=reason,
                 )
 
     _try_cleanup_empty_deleting_root(staging_parent)

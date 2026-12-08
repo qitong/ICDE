@@ -7,11 +7,33 @@ import uuid
 from datetime import datetime, timezone
 from typing import List, Optional
 
-from sqlalchemy import Column, String, Text
+from sqlalchemy import Column, String, Text, text
 from sqlalchemy.orm import Session
 
 from app.models.base import Base
+from app.models.chat import Conversation
 from .events import ApprovalCheckpoint, ApprovalStatus, utc_now_iso
+
+
+class ApprovalProjectScopeRequiredError(PermissionError):
+    """Raised when reading or resolving an approval checkpoint without an explicit `project_id`."""
+
+    code = "PROJECT_SCOPE_REQUIRED"
+
+
+class CrossProjectApprovalAccessError(PermissionError):
+    """Raised when an approval checkpoint does not belong to the requested `project_id`."""
+
+    code = "CROSS_PROJECT_APPROVAL_ACCESS_DENIED"
+
+
+def _require_approval_project_scope(project_id: Optional[str]) -> str:
+    normalized = (project_id or "").strip()
+    if not normalized:
+        raise ApprovalProjectScopeRequiredError(
+            "PROJECT_SCOPE_REQUIRED: Explicit project_id is required for harness approval operations"
+        )
+    return normalized
 
 
 class HarnessApprovalRecord(Base):
@@ -20,6 +42,7 @@ class HarnessApprovalRecord(Base):
     __tablename__ = "harness_approvals"
 
     approval_id = Column(String(64), primary_key=True)
+    project_id = Column(String(36), nullable=True, index=True)
     action = Column(String(120), nullable=False)
     title = Column(String(255), nullable=False)
     summary = Column(Text, nullable=False)
@@ -35,7 +58,7 @@ class HarnessApprovalRecord(Base):
 
 
 class ApprovalStore:
-    """CRUD helper for `ApprovalCheckpoint` records with automatic table creation."""
+    """CRUD helper for `ApprovalCheckpoint` records with automatic table & column migration."""
 
     def __init__(self, db: Session) -> None:
         self.db = db
@@ -44,9 +67,40 @@ class ApprovalStore:
     def _ensure_table(self) -> None:
         bind = self.db.get_bind()
         HarnessApprovalRecord.__table__.create(bind=bind, checkfirst=True)
+        if bind.dialect.name == "sqlite":
+            with bind.begin() as conn:
+                cols = [
+                    row[1]
+                    for row in conn.execute(
+                        text("PRAGMA table_info('harness_approvals')")
+                    ).fetchall()
+                ]
+                if "project_id" not in cols:
+                    conn.execute(
+                        text("ALTER TABLE harness_approvals ADD COLUMN project_id VARCHAR(36)")
+                    )
+                conn.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_harness_approvals_project_id "
+                        "ON harness_approvals (project_id)"
+                    )
+                )
 
-    @staticmethod
-    def _to_checkpoint(row: HarnessApprovalRecord) -> ApprovalCheckpoint:
+    def _resolve_owning_project_id(self, row: HarnessApprovalRecord) -> Optional[str]:
+        direct_pid = (row.project_id or "").strip()
+        if direct_pid:
+            return direct_pid
+        if row.conversation_id:
+            conv = (
+                self.db.query(Conversation)
+                .filter(Conversation.id == row.conversation_id)
+                .first()
+            )
+            if conv and (conv.project_id or "").strip():
+                return conv.project_id.strip()
+        return None
+
+    def _to_checkpoint(self, row: HarnessApprovalRecord) -> ApprovalCheckpoint:
         try:
             options = json.loads(row.options_json) if row.options_json else ["Approve", "Reject"]
         except json.JSONDecodeError:
@@ -58,6 +112,7 @@ class ApprovalStore:
 
         return ApprovalCheckpoint(
             approval_id=row.approval_id,
+            project_id=self._resolve_owning_project_id(row),
             action=row.action,
             title=row.title,
             summary=row.summary,
@@ -80,18 +135,34 @@ class ApprovalStore:
         summary: str,
         options: Optional[List[str]] = None,
         approval_id: Optional[str] = None,
+        project_id: Optional[str] = None,
         conversation_id: Optional[str] = None,
         session_id: Optional[str] = None,
         permission_id: Optional[str] = None,
     ) -> ApprovalCheckpoint:
-        """Persist a new `pending` approval checkpoint."""
-        normalized_options = [str(opt) for opt in (options or ["Approve", "Reject"]) if str(opt).strip()]
+        """Persist a new `pending` approval checkpoint bound to its owning `project_id`."""
+        normalized_options = [
+            str(opt) for opt in (options or ["Approve", "Reject"]) if str(opt).strip()
+        ]
         if not normalized_options:
             normalized_options = ["Approve", "Reject"]
+
+        resolved_pid = (project_id or "").strip() or None
+        if resolved_pid is None and conversation_id:
+            conv = (
+                self.db.query(Conversation)
+                .filter(Conversation.id == conversation_id)
+                .first()
+            )
+            if conv and (conv.project_id or "").strip():
+                resolved_pid = conv.project_id.strip()
+
+        required_pid = _require_approval_project_scope(resolved_pid)
 
         created_at = utc_now_iso()
         record = HarnessApprovalRecord(
             approval_id=approval_id or f"appr_{uuid.uuid4().hex[:12]}",
+            project_id=required_pid,
             action=action,
             title=title,
             summary=summary,
@@ -107,14 +178,33 @@ class ApprovalStore:
         self.db.refresh(record)
         return self._to_checkpoint(record)
 
-    def get(self, approval_id: str) -> Optional[ApprovalCheckpoint]:
-        """Fetch an approval checkpoint by ID."""
+    def get(
+        self,
+        approval_id: str,
+        *,
+        project_id: Optional[str] = None,
+    ) -> Optional[ApprovalCheckpoint]:
+        """
+        Fetch an approval checkpoint by ID within mandatory `project_id` scope.
+        Fails closed if `project_id` is omitted (`PROJECT_SCOPE_REQUIRED`) or does not match
+        the checkpoint's owning project (`CROSS_PROJECT_APPROVAL_ACCESS_DENIED`).
+        """
+        required_pid = _require_approval_project_scope(project_id)
         row = (
             self.db.query(HarnessApprovalRecord)
             .filter(HarnessApprovalRecord.approval_id == approval_id)
             .first()
         )
-        return self._to_checkpoint(row) if row else None
+        if not row:
+            return None
+
+        owning_pid = self._resolve_owning_project_id(row)
+        if owning_pid != required_pid:
+            raise CrossProjectApprovalAccessError(
+                "CROSS_PROJECT_APPROVAL_ACCESS_DENIED (CONVERSATION_PROJECT_MISMATCH): "
+                "Approval checkpoint does not belong to requested project_id"
+            )
+        return self._to_checkpoint(row)
 
     def resolve(
         self,
@@ -123,8 +213,13 @@ class ApprovalStore:
         decision: ApprovalStatus,
         selected_option: Optional[str] = None,
         comment: Optional[str] = None,
+        project_id: Optional[str] = None,
     ) -> ApprovalCheckpoint:
-        """Resolve an existing checkpoint as `approved` or `rejected`."""
+        """
+        Resolve an existing checkpoint as `approved` or `rejected` within mandatory `project_id`.
+        Fails closed with zero state mutation if `project_id` is omitted or mismatched.
+        """
+        required_pid = _require_approval_project_scope(project_id)
         row = (
             self.db.query(HarnessApprovalRecord)
             .filter(HarnessApprovalRecord.approval_id == approval_id)
@@ -133,6 +228,15 @@ class ApprovalStore:
         if not row:
             raise KeyError(f"Approval checkpoint not found: {approval_id}")
 
+        owning_pid = self._resolve_owning_project_id(row)
+        if owning_pid != required_pid:
+            raise CrossProjectApprovalAccessError(
+                "CROSS_PROJECT_APPROVAL_ACCESS_DENIED (CONVERSATION_PROJECT_MISMATCH): "
+                "Approval checkpoint does not belong to requested project_id"
+            )
+
+        if row.project_id is None:
+            row.project_id = required_pid
         row.status = decision
         if selected_option is not None:
             row.selected_option = selected_option

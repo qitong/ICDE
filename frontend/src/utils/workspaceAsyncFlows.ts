@@ -1,10 +1,13 @@
 import type {
   AppAction,
   ChatRequest,
+  ColumnInfo,
   Conversation,
   ConversationWithMessages,
   Dataset,
+  DatasetFile,
   DatasetLineage,
+  FilePreview,
   MentionableItem,
   MentionablesResponse,
   MentionRef,
@@ -627,4 +630,184 @@ export async function runTwoStepConversationDeleteDecision(params: {
     confirmTargetId: null,
     historyError: null,
   };
+}
+
+export interface UploadFileDraft<TFile = unknown> {
+  file: TFile;
+  uploaded?: DatasetFile;
+  columns?: ColumnInfo[];
+}
+
+export interface DatasetUploadApi<TFile = unknown> {
+  createDataset: (
+    options: {
+      name: string;
+      description?: string;
+      project_id: string;
+    },
+    signal?: AbortSignal
+  ) => Promise<Dataset>;
+  uploadFiles: (
+    datasetId: string,
+    files: TFile[],
+    projectId: string,
+    signal?: AbortSignal
+  ) => Promise<DatasetFile[]>;
+  getFilePreview: (
+    datasetId: string,
+    fileId: string,
+    projectId: string,
+    signal?: AbortSignal
+  ) => Promise<FilePreview>;
+  getDataset: (
+    id: string,
+    projectId: string,
+    signal?: AbortSignal
+  ) => Promise<Dataset>;
+}
+
+/**
+ * Epoch- and AbortController-guarded dataset upload flow for UploadModal.
+ * Guarantees that switching or deleting the active project mid-upload aborts all
+ * in-flight requests and prevents stale Project A previews/datasets from ever
+ * mutating UploadModal or DatasetRelationModal state in Project B.
+ */
+export async function runDatasetUploadFlow<TFile = unknown>(params: {
+  activeProjectId: string | null;
+  datasetName: string;
+  description: string;
+  files: UploadFileDraft<TFile>[];
+  coordinator: ProjectEpochCoordinator;
+  api: DatasetUploadApi<TFile>;
+  onStep: (step: 'input' | 'uploading' | 'preview') => void;
+  onProgress: (progress: number) => void;
+  onError: (error: string | null) => void;
+  onPreviewReady: (result: {
+    dataset: Dataset;
+    files: UploadFileDraft<TFile>[];
+  }) => void;
+}): Promise<{ committed: boolean }> {
+  const {
+    activeProjectId,
+    datasetName,
+    description,
+    files,
+    coordinator,
+    api,
+    onStep,
+    onProgress,
+    onError,
+    onPreviewReady,
+  } = params;
+
+  if (!activeProjectId) {
+    onError('请先在顶栏选择或新建一个课题项目后再上传数据集');
+    return { committed: false };
+  }
+
+  const trimmedName = datasetName.trim();
+  if (!trimmedName || files.length === 0) {
+    return { committed: false };
+  }
+
+  const op = coordinator.beginOperation('datasetUpload', activeProjectId);
+  if (!op.isCurrent()) {
+    op.release();
+    return { committed: false };
+  }
+
+  onStep('uploading');
+  onError(null);
+  onProgress(0);
+
+  try {
+    const dataset = await api.createDataset(
+      {
+        name: trimmedName,
+        description: description.trim() || undefined,
+        project_id: activeProjectId,
+      },
+      op.signal
+    );
+    if (!op.isCurrent()) {
+      return { committed: false };
+    }
+    onProgress(20);
+
+    const uploadedFiles = await api.uploadFiles(
+      dataset.id,
+      files.map((f) => f.file),
+      activeProjectId,
+      op.signal
+    );
+    if (!op.isCurrent()) {
+      return { committed: false };
+    }
+    onProgress(70);
+
+    const updatedFiles: UploadFileDraft<TFile>[] = [];
+    for (let i = 0; i < uploadedFiles.length; i++) {
+      if (!op.isCurrent()) {
+        return { committed: false };
+      }
+      const uploadedFile = uploadedFiles[i];
+      let columns: ColumnInfo[] = [];
+
+      if (uploadedFile.parse_status === 'parsed') {
+        try {
+          const preview = await api.getFilePreview(
+            dataset.id,
+            uploadedFile.id,
+            activeProjectId,
+            op.signal
+          );
+          if (!op.isCurrent()) {
+            return { committed: false };
+          }
+          columns = preview.columns;
+        } catch (previewErr) {
+          if (!op.isCurrent() || isAbortError(previewErr)) {
+            return { committed: false };
+          }
+          // Ignore non-abort preview parse fallback errors
+        }
+      }
+
+      updatedFiles.push({
+        file: files[i].file,
+        uploaded: uploadedFile,
+        columns,
+      });
+
+      onProgress(70 + ((i + 1) / uploadedFiles.length) * 30);
+    }
+
+    const refreshedDataset = await api.getDataset(
+      dataset.id,
+      activeProjectId,
+      op.signal
+    );
+    if (
+      !op.isCurrent() ||
+      (refreshedDataset.project_id && refreshedDataset.project_id !== activeProjectId)
+    ) {
+      return { committed: false };
+    }
+
+    onPreviewReady({
+      dataset: refreshedDataset,
+      files: updatedFiles,
+    });
+    onStep('preview');
+    return { committed: true };
+  } catch (err) {
+    if (!op.isCurrent() || isAbortError(err)) {
+      return { committed: false };
+    }
+    onError(err instanceof Error ? err.message : 'Upload failed');
+    onStep('input');
+    return { committed: false };
+  } finally {
+    op.release();
+  }
 }

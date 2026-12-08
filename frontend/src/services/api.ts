@@ -169,7 +169,7 @@ export const api = {
   },
 
   // Datasets
-  async createDataset(options: CreateDatasetOptions): Promise<Dataset> {
+  async createDataset(options: CreateDatasetOptions, signal?: AbortSignal): Promise<Dataset> {
     const scopedId = requireClientProjectScope(options.project_id, 'createDataset');
     const response = await fetch(`${API_BASE_URL}/api/datasets`, {
       method: 'POST',
@@ -177,6 +177,7 @@ export const api = {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ ...options, project_id: scopedId }),
+      signal,
     });
     return handleResponse<Dataset>(response);
   },
@@ -247,7 +248,12 @@ export const api = {
   },
 
   // Files
-  async uploadFiles(datasetId: string, files: File[], projectId: string): Promise<DatasetFile[]> {
+  async uploadFiles(
+    datasetId: string,
+    files: File[],
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<DatasetFile[]> {
     const scopedId = requireClientProjectScope(projectId, 'uploadFiles');
     const formData = new FormData();
     files.forEach((file) => {
@@ -259,6 +265,7 @@ export const api = {
       {
         method: 'POST',
         body: formData,
+        signal,
       }
     );
     return handleResponse<DatasetFile[]>(response);
@@ -531,16 +538,20 @@ export const api = {
       decision: 'approved' | 'rejected';
       selected_option?: string;
       comment?: string;
-    }
+    },
+    projectId: string,
+    signal?: AbortSignal
   ): Promise<ApprovalItem> {
+    const scopedId = requireClientProjectScope(projectId, 'resolveHarnessApproval');
     const response = await fetch(
-      `${API_BASE_URL}/api/harness/approvals/${encodeURIComponent(approvalId)}`,
+      `${API_BASE_URL}/api/harness/approvals/${encodeURIComponent(approvalId)}?project_id=${encodeURIComponent(scopedId)}`,
       {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ ...payload, project_id: scopedId }),
+        signal,
       }
     );
     return handleResponse<ApprovalItem>(response);

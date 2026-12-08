@@ -8,6 +8,7 @@ import type {
   AppState,
   Conversation,
   Dataset,
+  DatasetFile,
   MentionableItem,
   Project,
   Script,
@@ -15,6 +16,7 @@ import type {
 } from '../../types';
 import { partitionAssetsByProject } from '../treeFilter';
 import {
+  runDatasetUploadFlow,
   runFetchMentionablesFlow,
   runLoadConversationsFlow,
   runRestoreConversationFlow,
@@ -22,6 +24,7 @@ import {
   runSwitchProjectFlow,
   runTwoStepConversationDeleteDecision,
   runTwoStepProjectDeleteDecision,
+  type UploadFileDraft,
 } from '../workspaceAsyncFlows';
 import {
   appReducer,
@@ -578,5 +581,164 @@ describe('S1 Workspace Isolation, Project Switch Reset, 2-Step Cancel Safety & Z
     assert.equal(projFail.executed, false);
     assert.strictEqual(projFail.confirmTarget, targetProject);
     assert.ok(projFail.actionError?.includes('MANIFEST_FSYNC_ERROR'));
+  });
+
+  it('closes UploadModal, aborts in-flight Project A upload, and drops stale Project A preview when switching to Project B (R2-P1-4)', async () => {
+    let state: AppState = {
+      ...createInitialAppState(),
+      currentProjectId: 'syn-proj-nsclc',
+      uploadModalOpen: true,
+      datasets: [
+        { id: 'ds-nsclc-existing', name: 'SYN_ADSL_LUNG', project_id: 'syn-proj-nsclc' } as Dataset,
+      ],
+    };
+    const dispatch = (action: AppAction) => {
+      state = appReducer(state, action);
+    };
+    const coordinator = new ProjectEpochCoordinator('syn-proj-nsclc');
+
+    // Track UploadModal UI state callbacks
+    let modalStep: 'input' | 'uploading' | 'preview' = 'input';
+    let modalProgress = 0;
+    let modalError: string | null = null;
+    let previewDataset: Dataset | null = null;
+    let previewFiles: UploadFileDraft<{ name: string }>[] = [];
+
+    let createDatasetSignal!: AbortSignal;
+    let uploadFilesSignal!: AbortSignal;
+    let resolveUploadFilesA!: (files: DatasetFile[]) => void;
+
+    const uploadPromise = runDatasetUploadFlow<{ name: string }>({
+      activeProjectId: state.currentProjectId,
+      datasetName: 'SYN_NSCLC_INFLIGHT_UPLOAD',
+      description: 'In-flight synthetic NSCLC upload started before project switch',
+      files: [{ file: { name: 'SYN_ADSL_LUNG_V2.csv' } }],
+      coordinator,
+      api: {
+        createDataset: async (opts, signal) => {
+          createDatasetSignal = signal!;
+          return {
+            id: 'ds-nsclc-inflight',
+            name: opts.name,
+            project_id: opts.project_id,
+          } as Dataset;
+        },
+        uploadFiles: (_datasetId, _files, _projectId, signal) => {
+          uploadFilesSignal = signal!;
+          return new Promise<DatasetFile[]>((resolve) => {
+            resolveUploadFilesA = resolve;
+          });
+        },
+        getFilePreview: async () => ({
+          file_id: 'f-nsclc-inflight',
+          file_name: 'SYN_ADSL_LUNG_V2.csv',
+          row_count: 30,
+          column_count: 2,
+          columns: [
+            {
+              name: 'SUBJID',
+              data_type: 'text',
+              non_null_count: 30,
+              unique_count: 30,
+              sample_values: ['SYN-SUBJ-0001'],
+            },
+          ],
+          sample_rows: [{ SUBJID: 'SYN-SUBJ-0001' }],
+        }),
+        getDataset: async () =>
+          ({
+            id: 'ds-nsclc-inflight',
+            name: 'SYN_NSCLC_INFLIGHT_UPLOAD',
+            project_id: 'syn-proj-nsclc',
+          }) as Dataset,
+      },
+      onStep: (s) => {
+        modalStep = s;
+      },
+      onProgress: (p) => {
+        modalProgress = p;
+      },
+      onError: (e) => {
+        modalError = e;
+      },
+      onPreviewReady: ({ dataset, files }) => {
+        previewDataset = dataset;
+        previewFiles = files;
+      },
+    });
+
+    // Yield microtask so `createDataset` resolves and `uploadFiles` is now awaiting in flight
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(modalStep, 'uploading');
+    assert.equal(modalProgress, 20);
+    assert.equal(createDatasetSignal.aborted, false);
+    assert.equal(uploadFilesSignal.aborted, false);
+
+    // Researcher switches active project from Project A (`syn-proj-nsclc`) to Project B (`syn-proj-htn`)
+    await runSwitchProjectFlow({
+      projectId: 'syn-proj-htn',
+      coordinator,
+      dispatch,
+      api: {
+        listDatasets: async () => [
+          { id: 'ds-htn-bp', name: 'SYN_ADSL_BP', project_id: 'syn-proj-htn' } as Dataset,
+        ],
+        listScripts: async () => [],
+        getProjectTree: async () => ({
+          project_id: 'syn-proj-htn',
+          project_name: 'SYN-PROJ-HTN',
+          studies: [],
+        }),
+        listConversations: async () => [],
+        listUnassignedAssets: async () => ({
+          dataset_count: 0,
+          script_count: 0,
+          datasets: [],
+          scripts: [],
+        }),
+      },
+    });
+
+    // 1. `RESET_PROJECT_WORKSPACE` closed `uploadModalOpen` immediately (`false`)
+    assert.equal(state.currentProjectId, 'syn-proj-htn');
+    assert.equal(state.uploadModalOpen, false);
+
+    // 2. In-flight Project A upload AbortSignal was aborted synchronously on project switch
+    assert.equal(uploadFilesSignal.aborted, true);
+
+    // Simulate UploadModal's project-switch `useEffect` resetting local modal state
+    modalStep = 'input';
+    modalProgress = 0;
+
+    // 3. Late Project A upload response resolves AFTER switch to Project B
+    resolveUploadFilesA([
+      {
+        id: 'f-nsclc-inflight',
+        file_name: 'SYN_ADSL_LUNG_V2.csv',
+        original_name: 'SYN_ADSL_LUNG_V2.csv',
+        file_type: 'csv',
+        file_size: 1024,
+        row_count: 30,
+        column_count: 2,
+        parse_status: 'parsed',
+        parse_error: null,
+        created_at: '2026-12-08T03:00:00Z',
+      },
+    ]);
+
+    const outcome = await uploadPromise;
+    assert.equal(outcome.committed, false);
+
+    // 4. ZERO Project A preview/dataset/step/error mutations leaked into Project B!
+    assert.equal(previewDataset, null);
+    assert.deepEqual(previewFiles, []);
+    assert.equal(modalStep, 'input');
+    assert.equal(modalProgress, 0);
+    assert.equal(modalError, null);
+    assert.deepEqual(
+      state.datasets.map((d) => d.id),
+      ['ds-htn-bp']
+    );
   });
 });

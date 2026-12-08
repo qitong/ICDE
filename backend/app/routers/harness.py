@@ -10,7 +10,11 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.harness.approval_store import ApprovalStore
+from app.harness.approval_store import (
+    ApprovalProjectScopeRequiredError,
+    ApprovalStore,
+    CrossProjectApprovalAccessError,
+)
 from app.harness.events import ApprovalCheckpoint, HarnessEvent
 from app.harness.opencode_adapter import OpenCodeHarnessAdapter
 from app.harness.protocol import (
@@ -96,14 +100,61 @@ async def run_harness_turn(
     return await adapter.run_turn(request, db)
 
 
+def _resolve_approval_route_project_scope(
+    *,
+    query_project_id: Optional[str] = None,
+    header_project_id: Optional[str] = None,
+    body_project_id: Optional[str] = None,
+) -> str:
+    candidates = [
+        (src, val.strip())
+        for src, val in (
+            ("query", query_project_id),
+            ("header", header_project_id),
+            ("body", body_project_id),
+        )
+        if val is not None and val.strip()
+    ]
+    if not candidates:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "PROJECT_SCOPE_REQUIRED: Explicit project_id (query, X-ICDE-Project-ID header, "
+                "or request body) is required for /api/harness/approvals/*"
+            ),
+        )
+    unique_values = {val for _, val in candidates}
+    if len(unique_values) > 1:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "CROSS_PROJECT_APPROVAL_ACCESS_DENIED (CONVERSATION_PROJECT_MISMATCH): "
+                "Conflicting project_id values across query, header, and body"
+            ),
+        )
+    return candidates[0][1]
+
+
 @router.get("/approvals/{approval_id}", response_model=ApprovalCheckpoint)
 async def get_approval_checkpoint(
     approval_id: str,
+    project_id: Optional[str] = Query(None),
+    x_icde_project_id: Optional[str] = Header(None, alias="X-ICDE-Project-ID"),
     db: Session = Depends(get_db),
 ) -> ApprovalCheckpoint:
-    """Retrieve a tracked clinical approval checkpoint by ID."""
+    """Retrieve a tracked clinical approval checkpoint by ID within mandatory `project_id` scope."""
+    required_pid = _resolve_approval_route_project_scope(
+        query_project_id=project_id,
+        header_project_id=x_icde_project_id,
+    )
     store = ApprovalStore(db)
-    checkpoint = store.get(approval_id)
+    try:
+        checkpoint = store.get(approval_id, project_id=required_pid)
+    except ApprovalProjectScopeRequiredError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except CrossProjectApprovalAccessError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     if not checkpoint:
         raise HTTPException(status_code=404, detail=f"Approval checkpoint not found: {approval_id}")
     return checkpoint
@@ -113,12 +164,28 @@ async def get_approval_checkpoint(
 async def resolve_approval_checkpoint(
     approval_id: str,
     decision: ApprovalDecisionRequest,
+    project_id: Optional[str] = Query(None),
+    x_icde_project_id: Optional[str] = Header(None, alias="X-ICDE-Project-ID"),
     db: Session = Depends(get_db),
     adapter: ICDEHarnessAdapter = Depends(get_harness_adapter),
 ) -> ApprovalCheckpoint:
-    """Approve, reject, or select an option on a pending `approval_required` checkpoint."""
+    """Approve, reject, or select an option on a pending checkpoint within mandatory `project_id` scope."""
+    required_pid = _resolve_approval_route_project_scope(
+        query_project_id=project_id,
+        header_project_id=x_icde_project_id,
+        body_project_id=decision.project_id,
+    )
     try:
-        return await adapter.resolve_approval(approval_id, decision, db)
+        return await adapter.resolve_approval(
+            approval_id,
+            decision,
+            db,
+            project_id=required_pid,
+        )
+    except ApprovalProjectScopeRequiredError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except CrossProjectApprovalAccessError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 

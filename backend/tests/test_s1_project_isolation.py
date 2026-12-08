@@ -1826,7 +1826,8 @@ class TestCodexReviewP1AndP2Regressions:
             post_resp = s1_client.delete(endpoint)
             assert post_resp.status_code == 500
             assert post_resp.status_code != 204
-            assert post_resp.json()["code"] == "POST_COMMIT_PURGE_FAILED"
+            assert post_resp.json()["code"] == "POST_COMMIT_DURABILITY_FAILURE"
+            assert post_resp.json()["manifest_persisted"] is False
 
     def test_p1_4_reconcile_prevalidates_all_staged_hashes_before_any_reverse_move(
         self,
@@ -2002,6 +2003,563 @@ class TestCodexReviewP1AndP2Regressions:
         assert not (upload_dir / ".deleting").exists()
         assert test_db.query(Project).filter(Project.id == proj_id).count() == 1
         assert test_db.query(Dataset).filter(Dataset.id == ds["id"]).count() == 1
+
+
+class TestCodexRound2Regressions:
+    """
+    Dedicated regression suite for Codex Round 2 review blockers (`R2-P1-1` .. `R2-P1-3`):
+    - R2-P1-1: Harness approval endpoints (`GET/POST /api/harness/approvals/{id}`),
+      `OpenCodeHarnessAdapter.resolve_approval`, and `HarnessApprovalStore` require explicit
+      `project_id` and block cross-project inspection/resolution with zero disclosure, zero DB
+      mutation, and zero OpenCode permission forwarding (including legacy conversation-linked rows
+      and idempotent pre-R2 `harness_approvals` schema migration).
+    - R2-P1-2: `manifest.json` + directory `fsync` durability errors are never swallowed during
+      quarantine transitions (`_mark_manifest_quarantined` in rollback & `reconcile_staged_deletions`)
+      or post-commit `purge_pending` transitions.
+    - R2-P1-3: `staged_path` is strictly confined inside `<UPLOAD_DIR>/.deleting/<op_id>/<leaf>`
+      (`expected_op_id == op_dir.name`), protecting `.deleting/` root and sibling quarantined
+      tombstones against tampered manifests.
+    """
+
+    def test_r2_p1_1_harness_approvals_require_project_scope_and_block_cross_project_read_or_resolve(
+        self,
+        s1_client: TestClient,
+        test_db: Session,
+        isolate_upload_and_secret_paths: dict,
+        tmp_path: Path,
+    ):
+        from app.harness.approval_store import (
+            ApprovalProjectScopeRequiredError,
+            ApprovalStore,
+            CrossProjectApprovalAccessError,
+            HarnessApprovalRecord,
+        )
+        from app.harness.events import utc_now_iso
+        from app.harness.opencode_adapter import OpenCodeHarnessAdapter
+        from app.routers.harness import get_harness_adapter
+
+        upload_dir: Path = isolate_upload_and_secret_paths["upload_dir"]
+
+        # 0. Verify idempotent SQLite migration on a pre-R2 `harness_approvals` table lacking `project_id`
+        legacy_appr_db_path = tmp_path / "syn_legacy_pre_r2_approvals.db"
+        raw_conn = sqlite3.connect(str(legacy_appr_db_path))
+        raw_conn.execute(
+            """
+            CREATE TABLE harness_approvals (
+                approval_id VARCHAR(64) PRIMARY KEY,
+                action VARCHAR(120) NOT NULL,
+                title VARCHAR(255) NOT NULL,
+                summary TEXT NOT NULL,
+                options_json TEXT NOT NULL,
+                status VARCHAR(32) NOT NULL DEFAULT 'pending',
+                selected_option VARCHAR(255),
+                comment TEXT,
+                conversation_id VARCHAR(36),
+                session_id VARCHAR(128),
+                permission_id VARCHAR(128),
+                created_at VARCHAR(64) NOT NULL,
+                resolved_at VARCHAR(64)
+            )
+            """
+        )
+        raw_conn.commit()
+        raw_conn.close()
+
+        mig_engine = create_engine(
+            f"sqlite:///{legacy_appr_db_path}",
+            connect_args={"check_same_thread": False},
+        )
+        MigSession = sessionmaker(autocommit=False, autoflush=False, bind=mig_engine)
+        with MigSession() as mig_db:
+            ApprovalStore(mig_db)
+            cols = {
+                row[1]
+                for row in mig_db.execute(
+                    text("PRAGMA table_info(harness_approvals)")
+                ).fetchall()
+            }
+            assert "project_id" in cols
+        mig_engine.dispose()
+
+        # 1. Seed two isolated synthetic projects (`SYN-PROJ-APPR-A` and `SYN-PROJ-APPR-B`)
+        proj_a = s1_client.post("/api/projects", json={"name": "SYN-PROJ-APPR-A"}).json()
+        proj_b = s1_client.post("/api/projects", json={"name": "SYN-PROJ-APPR-B"}).json()
+        proj_a_id = proj_a["id"]
+        proj_b_id = proj_b["id"]
+
+        conv_a = Conversation(
+            id="syn-conv-appr-a",
+            title="SYN NSCLC FAS Approval Turn",
+            project_id=proj_a_id,
+        )
+        test_db.add(conv_a)
+        test_db.commit()
+
+        # Create a clinical approval checkpoint in Project A via `ICDEMCPTools`
+        tools_a = ICDEMCPTools(
+            test_db,
+            upload_dir=upload_dir,
+            conversation_id=conv_a.id,
+            project_id=proj_a_id,
+        )
+        appr_payload = tools_a.icde_request_approval(
+            action="confirm_syn_nsclc_fas",
+            title="Confirm SYN-NSCLC-01 FAS Cohort (n=27)",
+            summary="Sensitive Project A summary: exclude SYN-SUBJ-0007 protocol deviation.",
+            options=["Confirm FAS (n=27)", "Reject"],
+        )
+        appr_a_id = appr_payload["approval"]["approval_id"]
+
+        # Also create an OpenCode permission checkpoint in Project A
+        store = ApprovalStore(test_db)
+        store.create(
+            approval_id="appr_syn_perm_a_01",
+            action="bash",
+            title="OpenCode Permission Required: bash",
+            summary="Run SYN-NSCLC survival check",
+            options=["Allow Once", "Reject"],
+            project_id=proj_a_id,
+            conversation_id=conv_a.id,
+            session_id="ses_syn_proj_a",
+            permission_id="perm_syn_proj_a",
+        )
+
+        # Also seed a legacy approval row with `project_id=None` linked to `conv_a.id`
+        legacy_row = HarnessApprovalRecord(
+            approval_id="appr_syn_legacy_conv_a",
+            project_id=None,
+            conversation_id=conv_a.id,
+            action="legacy_fas_confirm",
+            title="Legacy Conv-Scoped Project A Checkpoint",
+            summary="Legacy Project A sensitive summary",
+            options_json=json.dumps(["Approve", "Reject"]),
+            status="pending",
+            created_at=utc_now_iso(),
+        )
+        test_db.add(legacy_row)
+        test_db.commit()
+
+        # Store-level direct checks: omitted project_id & cross-project calls fail closed
+        with pytest.raises(ApprovalProjectScopeRequiredError):
+            store.get(appr_a_id)
+        with pytest.raises(CrossProjectApprovalAccessError):
+            store.get(appr_a_id, project_id=proj_b_id)
+        with pytest.raises(CrossProjectApprovalAccessError):
+            store.get("appr_syn_legacy_conv_a", project_id=proj_b_id)
+
+        # Install a fresh adapter with a tracked mock OpenCode transport
+        transport_calls: list[tuple] = []
+
+        class _FakeOpenCodeTransport:
+            async def check_health(self) -> bool:
+                return True
+
+            async def create_session(self, **_kwargs) -> str:
+                return "ses_syn_proj_a"
+
+            async def stream_prompt(self, **_kwargs):
+                if False:
+                    yield {}
+
+            async def respond_permission(
+                self,
+                *,
+                session_id: str,
+                permission_id: str,
+                response: str,
+                remember: bool = False,
+            ):
+                transport_calls.append((session_id, permission_id, response, remember))
+                return {"ok": True}
+
+            async def aclose(self):
+                return None
+
+        adapter = OpenCodeHarnessAdapter(
+            transport=_FakeOpenCodeTransport(),  # type: ignore[arg-type]
+            upload_dir=upload_dir,
+        )
+
+        prev_override = app.dependency_overrides.get(get_harness_adapter)
+        app.dependency_overrides[get_harness_adapter] = lambda: adapter
+        try:
+            # 2. Omitted `project_id` on GET and POST -> HTTP 422 PROJECT_SCOPE_REQUIRED
+            get_no_proj = s1_client.get(f"/api/harness/approvals/{appr_a_id}")
+            assert get_no_proj.status_code == 422
+            assert "PROJECT_SCOPE_REQUIRED" in get_no_proj.json()["detail"]
+            assert "SYN-SUBJ-0007" not in get_no_proj.text
+
+            post_no_proj = s1_client.post(
+                f"/api/harness/approvals/{appr_a_id}",
+                json={"decision": "approved", "selected_option": "Confirm FAS (n=27)"},
+            )
+            assert post_no_proj.status_code == 422
+            assert "PROJECT_SCOPE_REQUIRED" in post_no_proj.json()["detail"]
+
+            # 3. Cross-project GET and POST from Project B -> HTTP 422 CROSS_PROJECT_APPROVAL_ACCESS_DENIED
+            for target_id in (appr_a_id, "appr_syn_perm_a_01", "appr_syn_legacy_conv_a"):
+                cross_get = s1_client.get(
+                    f"/api/harness/approvals/{target_id}?project_id={proj_b_id}"
+                )
+                assert cross_get.status_code == 422
+                assert "CROSS_PROJECT_APPROVAL_ACCESS_DENIED" in cross_get.json()["detail"]
+                assert "CONVERSATION_PROJECT_MISMATCH" in cross_get.json()["detail"]
+                assert "SYN-SUBJ-0007" not in cross_get.text
+                assert "Legacy Project A" not in cross_get.text
+
+                cross_post = s1_client.post(
+                    f"/api/harness/approvals/{target_id}?project_id={proj_b_id}",
+                    json={"decision": "approved", "selected_option": "Allow Once"},
+                )
+                assert cross_post.status_code == 422
+                assert "CROSS_PROJECT_APPROVAL_ACCESS_DENIED" in cross_post.json()["detail"]
+                assert "CONVERSATION_PROJECT_MISMATCH" in cross_post.json()["detail"]
+
+            # Conflicting query vs body project_id also fails closed with 422
+            conflict_post = s1_client.post(
+                f"/api/harness/approvals/{appr_a_id}?project_id={proj_a_id}",
+                json={
+                    "decision": "approved",
+                    "selected_option": "Confirm FAS (n=27)",
+                    "project_id": proj_b_id,
+                },
+            )
+            assert conflict_post.status_code == 422
+            assert "CROSS_PROJECT_APPROVAL_ACCESS_DENIED" in conflict_post.json()["detail"]
+
+            # Verify ZERO DB mutation and ZERO OpenCode permission forwarding occurred!
+            test_db.expire_all()
+            for target_id in (appr_a_id, "appr_syn_perm_a_01", "appr_syn_legacy_conv_a"):
+                row = (
+                    test_db.query(HarnessApprovalRecord)
+                    .filter(HarnessApprovalRecord.approval_id == target_id)
+                    .first()
+                )
+                assert row is not None
+                assert row.status == "pending"
+                assert row.resolved_at is None
+            assert transport_calls == []
+
+            # 4. Same-project GET and POST with Project A succeed cleanly (200)
+            ok_get = s1_client.get(
+                f"/api/harness/approvals/{appr_a_id}?project_id={proj_a_id}"
+            )
+            assert ok_get.status_code == 200
+            assert ok_get.json()["project_id"] == proj_a_id
+            assert ok_get.json()["status"] == "pending"
+
+            ok_post_perm = s1_client.post(
+                f"/api/harness/approvals/appr_syn_perm_a_01?project_id={proj_a_id}",
+                json={"decision": "approved", "selected_option": "Allow Once"},
+            )
+            assert ok_post_perm.status_code == 200
+            assert ok_post_perm.json()["status"] == "approved"
+            assert len(transport_calls) == 1
+            assert transport_calls[0][:3] == ("ses_syn_proj_a", "perm_syn_proj_a", "allow")
+
+            ok_legacy = s1_client.post(
+                f"/api/harness/approvals/appr_syn_legacy_conv_a",
+                json={
+                    "decision": "rejected",
+                    "selected_option": "Reject",
+                    "project_id": proj_a_id,
+                },
+            )
+            assert ok_legacy.status_code == 200
+            assert ok_legacy.json()["status"] == "rejected"
+
+            # 5. Deleting Project A purges its `HarnessApprovalRecord` rows cleanly
+            del_proj_a = s1_client.delete(f"/api/projects/{proj_a_id}")
+            assert del_proj_a.status_code == 204
+            test_db.expire_all()
+            assert (
+                test_db.query(HarnessApprovalRecord)
+                .filter(HarnessApprovalRecord.project_id == proj_a_id)
+                .count()
+                == 0
+            )
+        finally:
+            if prev_override is not None:
+                app.dependency_overrides[get_harness_adapter] = prev_override
+            else:
+                app.dependency_overrides.pop(get_harness_adapter, None)
+
+    @pytest.mark.parametrize("target_kind", ["project", "dataset"])
+    def test_r2_p1_2_durability_fsync_errors_not_swallowed_in_quarantine_or_post_commit_purge_pending(
+        self,
+        s1_client: TestClient,
+        test_db: Session,
+        isolate_upload_and_secret_paths: dict,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        target_kind: str,
+    ):
+        import errno
+        from app.services import deletion_coordinator as dc
+        from app.services.deletion_coordinator import ManifestDurabilityError
+
+        upload_dir: Path = isolate_upload_and_secret_paths["upload_dir"]
+
+        # --- Sub-case 1: Quarantine transition fails to persist/fsync manifest during rollback & reconciliation ---
+        ctx1 = TestF03FaultInjectionDeletion._seed_fault_project(s1_client, test_db)
+        endpoint1 = (
+            f"/api/projects/{ctx1['project_id']}"
+            if target_kind == "project"
+            else f"/api/datasets/{ctx1['ds1_id']}?project_id={ctx1['project_id']}"
+        )
+        real_write_manifest = dc._write_and_fsync_manifest
+        real_replace = dc.os.replace
+        stage_moves = {"count": 0}
+
+        def collide_and_fail_quarantine_fsync_replace(src, dst):
+            # Allow `manifest.json.tmp` -> `manifest.json`, and allow initial forward staging into `.deleting/`,
+            # then simulate an original_path collision on reverse rollback!
+            if str(src).endswith("manifest.json.tmp"):
+                return real_write_manifest.__globals__["os"].replace(src, dst)
+            src_str = str(src)
+            dst_str = str(dst)
+            if ".deleting" in dst_str and ".deleting" not in src_str:
+                stage_moves["count"] += 1
+                res = real_replace(src, dst)
+                # Plant collision at original_path so rollback triggers `_mark_manifest_quarantined`
+                Path(src_str).mkdir(parents=True, exist_ok=True)
+                raise PermissionError(errno.EACCES, "Simulated staging abort after first dataset move")
+            return real_replace(src, dst)
+
+        def fail_quarantine_manifest_write(op_dir: Path, manifest: dict) -> None:
+            if manifest.get("state") == "quarantined_alert":
+                raise OSError(errno.EIO, "Simulated disk EIO while fsyncing quarantined_alert manifest")
+            return real_write_manifest(op_dir, manifest)
+
+        caplog.clear()
+        with monkeypatch.context() as mp:
+            mp.setattr("app.services.deletion_coordinator.os.replace", collide_and_fail_quarantine_fsync_replace)
+            mp.setattr(
+                "app.services.deletion_coordinator._write_and_fsync_manifest",
+                fail_quarantine_manifest_write,
+            )
+            with caplog.at_level(logging.CRITICAL):
+                resp_q = s1_client.delete(endpoint1)
+
+        assert resp_q.status_code == 500
+        assert resp_q.status_code != 204
+        body_q = resp_q.json()
+        assert body_q["code"] == "MANIFEST_DURABILITY_FAILURE"
+        assert body_q["reconciliation_status"] == "quarantine_durability_failed"
+        assert body_q["manifest_persisted"] is False
+        assert "Simulated disk EIO" in body_q["durability_error"]
+        assert any("CRITICAL_DURABILITY_ALERT" in rec.message for rec in caplog.records)
+
+        # Reconciliation ALSO surfaces `manifest_persisted=False` & `durability_errors` (and raises when requested)
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                "app.services.deletion_coordinator._write_and_fsync_manifest",
+                fail_quarantine_manifest_write,
+            )
+            rec_report = reconcile_staged_deletions(test_db, upload_dir=upload_dir)
+            assert len(rec_report["durability_errors"]) >= 1
+            dur_op = next(
+                op for op in rec_report["quarantined"] if op["op_id"] == body_q["op_id"]
+            )
+            assert dur_op["manifest_persisted"] is False
+            assert dur_op["state"] == "quarantine_durability_failed"
+            assert "Simulated disk EIO" in dur_op["durability_error"]
+
+            with pytest.raises(ManifestDurabilityError):
+                reconcile_staged_deletions(
+                    test_db,
+                    upload_dir=upload_dir,
+                    raise_on_durability_error=True,
+                )
+
+        # Clean up sub-case 1 collision & tombstone so sub-case 2 starts clean
+        for p in (upload_dir / ".deleting").iterdir():
+            WorkspaceGuard.unlock_for_deletion(p)
+            shutil.rmtree(p)
+
+        # --- Sub-case 2: Post-commit Phase 3 `rmtree` fails AND `purge_pending` manifest fsync raises EIO ---
+        ctx2 = TestF03FaultInjectionDeletion._seed_fault_project(s1_client, test_db)
+        endpoint2 = (
+            f"/api/projects/{ctx2['project_id']}"
+            if target_kind == "project"
+            else f"/api/datasets/{ctx2['ds1_id']}?project_id={ctx2['project_id']}"
+        )
+
+        def fail_rmtree(_path):
+            raise PermissionError(errno.EACCES, "Simulated Phase 3 rmtree failure")
+
+        def fail_purge_pending_manifest_write(op_dir: Path, manifest: dict) -> None:
+            if manifest.get("state") == "purge_pending":
+                raise OSError(errno.EIO, "Simulated disk EIO while fsyncing purge_pending manifest")
+            return real_write_manifest(op_dir, manifest)
+
+        caplog.clear()
+        with monkeypatch.context() as mp:
+            mp.setattr("app.services.deletion_coordinator.shutil.rmtree", fail_rmtree)
+            mp.setattr(
+                "app.services.deletion_coordinator._write_and_fsync_manifest",
+                fail_purge_pending_manifest_write,
+            )
+            with caplog.at_level(logging.CRITICAL):
+                resp_p = s1_client.delete(endpoint2)
+
+        assert resp_p.status_code == 500
+        assert resp_p.status_code != 204
+        body_p = resp_p.json()
+        assert body_p["code"] == "POST_COMMIT_DURABILITY_FAILURE"
+        assert body_p["reconciliation_status"] == "purge_pending_durability_failed"
+        assert body_p["manifest_persisted"] is False
+        assert "Simulated disk EIO" in body_p["durability_error"]
+        assert any("CRITICAL_DURABILITY_ALERT" in rec.message for rec in caplog.records)
+
+        # Clean up staged files via normal reconciliation once disk EIO clears
+        clean_rep = reconcile_staged_deletions(test_db, upload_dir=upload_dir)
+        assert clean_rep["durability_errors"] == []
+
+    def test_r2_p1_3_staged_path_strictly_confined_to_own_op_dir_protecting_deleting_root_and_sibling_tombstones(
+        self,
+        test_db: Session,
+        isolate_upload_and_secret_paths: dict,
+    ):
+        upload_dir: Path = isolate_upload_and_secret_paths["upload_dir"]
+        deleting_root = upload_dir / ".deleting"
+        deleting_root.mkdir(parents=True, exist_ok=True)
+
+        # 1. Create a legitimate sibling quarantined tombstone holding a `0o444` protected RAW clinical file
+        sibling_op_dir = deleting_root / "syn-op-sibling-quarantined"
+        sibling_ds_dir = sibling_op_dir / "ds-syn-sibling-01"
+        (sibling_ds_dir / "raw").mkdir(parents=True, exist_ok=True)
+        sibling_raw_file = sibling_ds_dir / "raw" / "SYN_PROTECTED_SIBLING_RAW.csv"
+        sibling_raw_file.write_text(
+            "STUDYID,SUBJID,ARM\nSYN-SIB-01,SYN-SUBJ-9001,EXPERIMENTAL\n",
+            encoding="utf-8",
+        )
+        os.chmod(sibling_raw_file, 0o444)
+        os.chmod(sibling_ds_dir / "raw", 0o555)
+        sibling_sha = WorkspaceGuard.compute_sha256(sibling_raw_file)
+        sibling_manifest_path = sibling_op_dir / "manifest.json"
+        sibling_manifest_path.write_text(
+            json.dumps(
+                {
+                    "op_id": "syn-op-sibling-quarantined",
+                    "scope": "dataset",
+                    "target_id": "ds-syn-sibling-01",
+                    "state": "quarantined_alert",
+                    "entries": [
+                        {
+                            "dataset_id": "ds-syn-sibling-01",
+                            "original_path": str(upload_dir / "ds-syn-sibling-01"),
+                            "staged_path": str(sibling_ds_dir),
+                            "raw_files": [
+                                {
+                                    "rel_path": "raw/SYN_PROTECTED_SIBLING_RAW.csv",
+                                    "sha256": sibling_sha,
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # 2. Seed four tampered committed tombstones attempting to target:
+        #    (a) `UPLOAD_DIR/.deleting` itself
+        #    (b) `UPLOAD_DIR/.deleting/syn-op-sibling-quarantined` (sibling tombstone root)
+        #    (c) `UPLOAD_DIR/.deleting/syn-op-sibling-quarantined/ds-syn-sibling-01` (leaf inside sibling tombstone)
+        #    (d) `op_dir` itself (`UPLOAD_DIR/.deleting/syn-op-self-dir`) + an `op_id` spoofing case
+        tampered_cases = [
+            ("syn-op-attack-deleting-root", "syn-op-attack-deleting-root", str(deleting_root)),
+            ("syn-op-attack-sibling-root", "syn-op-attack-sibling-root", str(sibling_op_dir)),
+            ("syn-op-attack-sibling-leaf", "syn-op-attack-sibling-leaf", str(sibling_ds_dir)),
+            (
+                "syn-op-attack-self-opdir",
+                "syn-op-attack-self-opdir",
+                str(deleting_root / "syn-op-attack-self-opdir"),
+            ),
+            ("syn-op-attack-spoofed-id", "syn-op-sibling-quarantined", str(sibling_ds_dir)),
+        ]
+
+        for dir_name, claimed_op_id, malicious_staged_path in tampered_cases:
+            bad_op_dir = deleting_root / dir_name
+            bad_op_dir.mkdir(parents=True, exist_ok=True)
+            (bad_op_dir / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "op_id": claimed_op_id,
+                        "scope": "dataset",
+                        "target_id": f"ds-committed-nonexistent-{dir_name}",
+                        "state": "purging",
+                        "entries": [
+                            {
+                                "dataset_id": f"ds-committed-nonexistent-{dir_name}",
+                                "original_path": str(upload_dir / f"ds-legit-{dir_name}"),
+                                "staged_path": malicious_staged_path,
+                                "raw_files": [],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+        # Also test uncommitted rollback branch with tampered staged_path pointing to sibling dataset
+        live_ds = Dataset(
+            id="ds-syn-uncommitted-tampered",
+            name="SYN_UNCOMMITTED_TAMPERED",
+            type=DatasetType.RAW,
+            folder_path=str(upload_dir / "ds-syn-uncommitted-tampered"),
+        )
+        test_db.add(live_ds)
+        test_db.commit()
+        uncommitted_bad_dir = deleting_root / "syn-op-attack-uncommitted-sibling"
+        uncommitted_bad_dir.mkdir(parents=True, exist_ok=True)
+        (uncommitted_bad_dir / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "op_id": "syn-op-attack-uncommitted-sibling",
+                    "scope": "dataset",
+                    "target_id": live_ds.id,
+                    "state": "staging",
+                    "entries": [
+                        {
+                            "dataset_id": live_ds.id,
+                            "folder_existed": True,
+                            "original_path": str(upload_dir / "ds-syn-uncommitted-tampered"),
+                            "staged_path": str(sibling_ds_dir),
+                            "raw_files": [],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # 3. Run reconciliation and assert ZERO deletion/relocation of `.deleting/` or sibling tombstone!
+        report = reconcile_staged_deletions(test_db, upload_dir=upload_dir)
+        by_op = {op["op_id"]: op for op in report["quarantined"]}
+
+        for dir_name, _, _ in tampered_cases:
+            assert by_op[dir_name]["state"] == "quarantined_alert"
+            if dir_name == "syn-op-attack-spoofed-id":
+                assert "MANIFEST_OP_ID_MISMATCH" in by_op[dir_name]["reason"]
+            else:
+                assert "UNCONFINED_STAGED_PATH_FORBIDDEN" in by_op[dir_name]["reason"]
+
+        assert by_op["syn-op-attack-uncommitted-sibling"]["state"] == "quarantined_alert"
+        assert (
+            "UNCONFINED_STAGED_PATH_FORBIDDEN"
+            in by_op["syn-op-attack-uncommitted-sibling"]["reason"]
+        )
+        assert not (upload_dir / "ds-syn-uncommitted-tampered").exists()
+
+        # `.deleting/` root and the sibling quarantined tombstone + `0o444` RAW file are 100% intact!
+        assert deleting_root.is_dir()
+        assert sibling_op_dir.is_dir()
+        assert sibling_manifest_path.is_file()
+        assert sibling_raw_file.is_file()
+        assert WorkspaceGuard.compute_sha256(sibling_raw_file) == sibling_sha
+        assert stat.S_IMODE(sibling_raw_file.stat().st_mode) == 0o444
 
 
 def test_real_backend_uploads_directory_has_zero_test_residue():

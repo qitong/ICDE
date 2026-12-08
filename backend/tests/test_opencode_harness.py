@@ -522,7 +522,7 @@ class TestHarnessFastAPIEndToEnd:
             perm_appr = next(a for a in approvals if a["action"] == "bash")
 
             resolve_clinical = client.post(
-                f"/api/harness/approvals/{clinical_appr['approval_id']}",
+                f"/api/harness/approvals/{clinical_appr['approval_id']}?project_id={harness_fixture['project'].id}",
                 json={
                     "decision": "approved",
                     "selected_option": "Confirm FAS (n=3)",
@@ -534,7 +534,7 @@ class TestHarnessFastAPIEndToEnd:
             assert resolve_clinical.json()["selected_option"] == "Confirm FAS (n=3)"
 
             resolve_perm = client.post(
-                f"/api/harness/approvals/{perm_appr['approval_id']}",
+                f"/api/harness/approvals/{perm_appr['approval_id']}?project_id={harness_fixture['project'].id}",
                 json={
                     "decision": "approved",
                     "selected_option": "Always Allow",
@@ -834,6 +834,7 @@ class TestLocalBinarySubprocessLifecycleAndPermissions:
                 checkpoint.approval_id,
                 ApprovalDecisionRequest(decision="approved", selected_option="Approve"),
                 harness_fixture["db"],
+                project_id=harness_fixture["project"].id,
             )
             assert resolved.status == "approved"
 

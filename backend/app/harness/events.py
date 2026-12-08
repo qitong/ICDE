@@ -47,6 +47,7 @@ class ApprovalCheckpoint(BaseModel):
     status: ApprovalStatus = "pending"
     selected_option: Optional[str] = None
     comment: Optional[str] = None
+    project_id: Optional[str] = None
     conversation_id: Optional[str] = None
     session_id: Optional[str] = None
     permission_id: Optional[str] = None
