@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 import os
 from pathlib import Path
 from typing import Optional
@@ -9,7 +10,8 @@ from fastapi.responses import FileResponse, JSONResponse
 
 from . import config as app_config
 from .auth import TrialAuthMiddleware
-from .database import init_db
+from .database import get_db, init_db
+from .services.deletion_coordinator import reconcile_staged_deletions
 from .routers import (
     datasets_router,
     projects_router,
@@ -43,10 +45,27 @@ def _has_unsafe_path_segments(raw_path: str, decoded_path: str) -> bool:
 
 def create_app(static_dir: Optional[Path] = None) -> FastAPI:
     """Create and configure the ICDE FastAPI application."""
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        init_db()
+        db_dep = application.dependency_overrides.get(get_db, get_db)
+        db_gen = db_dep()
+        try:
+            db = next(db_gen)
+            reconcile_staged_deletions(db, upload_dir=app_config.UPLOAD_DIR)
+        finally:
+            try:
+                next(db_gen)
+            except StopIteration:
+                pass
+        yield
+
     application = FastAPI(
         title="ICDE API",
         description="Intelligent Clinical Data Environment API",
         version="0.1.0",
+        lifespan=lifespan,
     )
 
     # CORS middleware (inner) + Pure ASGI TrialAuthMiddleware (outermost HTTP gate)
@@ -66,11 +85,6 @@ def create_app(static_dir: Optional[Path] = None) -> FastAPI:
     application.include_router(chat_router)
     application.include_router(settings_router)
     application.include_router(harness_router)
-
-    @application.on_event("startup")
-    async def startup_event():
-        """Initialize database on startup."""
-        init_db()
 
     @application.api_route("/healthz", methods=["GET", "HEAD"])
     async def healthz_check():

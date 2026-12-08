@@ -172,6 +172,13 @@ class OpenCodeConfigBuilder:
         """
         Build runtime `opencode.json`, `AGENTS.md`, and environment map.
         """
+        normalized_project_id = (project_id or "").strip()
+        if not normalized_project_id:
+            raise ValueError(
+                "PROJECT_SCOPE_REQUIRED: Explicit project_id is required to build OpenCode runtime config"
+            )
+        project_id = normalized_project_id
+
         spec, setting, decrypted_key = self._resolve_setting(provider_name)
         if require_api_key and not decrypted_key:
             raise ValueError(f"API key not configured for provider: {spec.icde_provider}")
@@ -198,8 +205,17 @@ class OpenCodeConfigBuilder:
         )
         workspace_dir.mkdir(parents=True, exist_ok=True)
 
-        # Collect RAW dataset paths for OpenCode permission rules
-        raw_paths = sorted({str(path) for _, path in self.guard.get_protected_raw_roots()})
+        # Collect RAW dataset paths for OpenCode permission rules (defense-in-depth across disk),
+        # while exposing ONLY active-project RAW paths in `AGENTS.md`.
+        protected_roots = self.guard.get_protected_raw_roots()
+        raw_paths = sorted({str(path) for _, path in protected_roots})
+        scoped_raw_paths = sorted(
+            {
+                str(path)
+                for ds_obj, path in protected_roots
+                if getattr(ds_obj, "project_id", None) == project_id
+            }
+        )
 
         edit_permissions: Dict[str, str] = {"*": "allow"}
         bash_permissions: Dict[str, str] = {
@@ -237,16 +253,21 @@ class OpenCodeConfigBuilder:
                 "url": self.mcp_http_url,
                 "enabled": True,
             }
+            if project_id:
+                mcp_entry["headers"] = {"X-ICDE-Project-ID": "{env:ICDE_PROJECT_ID}"}
         else:
+            mcp_env_map: Dict[str, str] = {
+                "PYTHONPATH": str(backend_root),
+                "DATABASE_URL": "{env:ICDE_DATABASE_URL}",
+                "ICDE_UPLOAD_DIR": "{env:ICDE_UPLOAD_DIR}",
+            }
+            if project_id:
+                mcp_env_map["ICDE_PROJECT_ID"] = "{env:ICDE_PROJECT_ID}"
             mcp_entry = {
                 "type": "local",
                 "command": [sys.executable, "-m", "app.mcp.icde_mcp_server"],
                 "enabled": True,
-                "environment": {
-                    "PYTHONPATH": str(backend_root),
-                    "DATABASE_URL": "{env:ICDE_DATABASE_URL}",
-                    "ICDE_UPLOAD_DIR": "{env:ICDE_UPLOAD_DIR}",
-                },
+                "environment": mcp_env_map,
             }
 
         config_dict: Dict[str, Any] = {
@@ -268,7 +289,7 @@ class OpenCodeConfigBuilder:
         agents_md = self._build_agents_markdown(
             project_id=project_id,
             mentions=mentions or [],
-            raw_paths=raw_paths,
+            raw_paths=scoped_raw_paths,
         )
 
         config_json = json.dumps(config_dict, indent=2, ensure_ascii=False)

@@ -395,13 +395,15 @@ class TestScriptMetadataPersistence:
             ],
         }
 
+        proj_id = client.post("/api/projects", json={"name": "SYN-PROJ-FOUNDATION-SC"}).json()["id"]
+        create_payload["project_id"] = proj_id
         create_resp = client.post("/api/scripts", json=create_payload)
         assert create_resp.status_code == 201
         created = create_resp.json()
         script_id = created["id"]
 
         # Verify GET round-trip after POST
-        get_resp = client.get(f"/api/scripts/{script_id}")
+        get_resp = client.get(f"/api/scripts/{script_id}?project_id={proj_id}")
         assert get_resp.status_code == 200
         fetched = get_resp.json()
 
@@ -464,17 +466,17 @@ class TestScriptMetadataPersistence:
             ],
         }
 
-        put_resp = client.put(f"/api/scripts/{script_id}", json=update_payload)
+        put_resp = client.put(f"/api/scripts/{script_id}?project_id={proj_id}", json=update_payload)
         assert put_resp.status_code == 200
 
         # Partial update of description only must preserve all 5 structured metadata fields
         partial_resp = client.put(
-            f"/api/scripts/{script_id}",
+            f"/api/scripts/{script_id}?project_id={proj_id}",
             json={"description": "Updated description only"},
         )
         assert partial_resp.status_code == 200
 
-        final_get = client.get(f"/api/scripts/{script_id}")
+        final_get = client.get(f"/api/scripts/{script_id}?project_id={proj_id}")
         assert final_get.status_code == 200
         final_data = final_get.json()
 
@@ -499,12 +501,18 @@ class TestWorkspaceIsolation:
         """Creating datasets, uploading files, and saving encrypted keys stay strictly inside tmp_path."""
         monkeypatch.delenv("LLM_ENCRYPTION_KEY", raising=False)
 
-        ds_resp = client.post("/api/datasets", json={"name": "Synthetic_Isolation_Check"})
+        proj_id = client.post("/api/projects", json={"name": "SYN-PROJ-FOUNDATION-ISO"}).json()["id"]
+        ds_resp = client.post(
+            "/api/datasets",
+            json={"name": "Synthetic_Isolation_Check", "project_id": proj_id},
+        )
         assert ds_resp.status_code == 201
         ds_id = ds_resp.json()["id"]
 
         files = {"files": ("synthetic.csv", io.BytesIO(sample_csv_content.encode()), "text/csv")}
-        upload_resp = client.post(f"/api/datasets/{ds_id}/files", files=files)
+        upload_resp = client.post(
+            f"/api/datasets/{ds_id}/files?project_id={proj_id}", files=files
+        )
         assert upload_resp.status_code == 200
 
         key_resp = client.put(

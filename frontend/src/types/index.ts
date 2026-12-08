@@ -89,6 +89,8 @@ export interface AppState {
   // File navigation
   selectedFileId: string | null;
   expandedFolders: Set<string>;
+  preSearchExpandedFolders: Set<string> | null;
+  sidebarSearchQuery: string;
   files: FileNode[];
   sidebarCollapsed: boolean;
   sidebarWidth: number;
@@ -102,6 +104,9 @@ export interface AppState {
   isProcessing: boolean;
   currentConversationId: string | null;
   currentProvider: string;
+  conversations: Conversation[];
+  conversationsLoading: boolean;
+  historyDrawerOpen: boolean;
 
   // Analysis
   analysisStatus: AnalysisStatus;
@@ -111,10 +116,12 @@ export interface AppState {
   uploadModalOpen: boolean;
   datasets: Dataset[];
 
-  // Projects
+  // Projects & Unassigned legacy pool
   currentProjectId: string | null;
   projects: Project[];
   projectTree: ProjectTree | null;
+  unassignedDatasets: Dataset[];
+  unassignedScripts: Script[];
 
   // Lineage
   selectedDatasetId: string | null;
@@ -140,10 +147,12 @@ export interface AppState {
 export type AppAction =
   | { type: 'SELECT_FILE'; payload: string }
   | { type: 'TOGGLE_FOLDER'; payload: string }
+  | { type: 'SET_EXPANDED_FOLDERS'; payload: Set<string> }
+  | { type: 'SET_SIDEBAR_SEARCH_QUERY'; payload: string }
   | { type: 'TOGGLE_SIDEBAR' }
   | { type: 'SET_SIDEBAR_WIDTH'; payload: number }
   | { type: 'SET_ACTIVE_TAB'; payload: TabType }
-  | { type: 'SET_CANVAS_CONTENT'; payload: CanvasContent }
+  | { type: 'SET_CANVAS_CONTENT'; payload: CanvasContent | null }
   | { type: 'ADD_MESSAGE'; payload: Message }
   | { type: 'UPDATE_LAST_MESSAGE'; payload: { content: string } }
   | { type: 'COMPLETE_LAST_MESSAGE' }
@@ -161,14 +170,20 @@ export type AppAction =
   | { type: 'SET_CONVERSATION_ID'; payload: string | null }
   | { type: 'SET_PROVIDER'; payload: string }
   | { type: 'CLEAR_MESSAGES' }
+  | { type: 'SET_CONVERSATIONS'; payload: Conversation[] }
+  | { type: 'SET_CONVERSATIONS_LOADING'; payload: boolean }
+  | { type: 'SET_HISTORY_DRAWER_OPEN'; payload: boolean }
+  | { type: 'RESTORE_CONVERSATION'; payload: { conversationId: string; messages: Message[] } }
   | { type: 'SET_ANALYSIS_STATUS'; payload: AnalysisStatus }
   | { type: 'SET_DATA_SOURCE'; payload: string }
   | { type: 'SET_UPLOAD_MODAL_OPEN'; payload: boolean }
   | { type: 'SET_DATASETS'; payload: Dataset[] }
   | { type: 'ADD_DATASET'; payload: Dataset }
   | { type: 'SET_CURRENT_PROJECT'; payload: string | null }
+  | { type: 'RESET_PROJECT_WORKSPACE'; payload: string | null }
   | { type: 'SET_PROJECTS'; payload: Project[] }
   | { type: 'SET_PROJECT_TREE'; payload: ProjectTree | null }
+  | { type: 'SET_UNASSIGNED_ASSETS'; payload: { datasets: Dataset[]; scripts: Script[] } }
   | { type: 'SET_SELECTED_DATASET'; payload: string | null }
   | { type: 'SET_METADATA_DATA'; payload: DatasetMetadata | null }
   | { type: 'SET_METADATA_LOADING'; payload: boolean }
@@ -186,6 +201,9 @@ export interface Project {
   id: string;
   name: string;
   description: string | null;
+  dataset_count?: number;
+  script_count?: number;
+  conversation_count?: number;
   created_at: string;
   updated_at: string;
 }
@@ -193,6 +211,13 @@ export interface Project {
 export interface ProjectCreate {
   name: string;
   description?: string;
+}
+
+export interface UnassignedAssets {
+  dataset_count: number;
+  script_count: number;
+  datasets: Dataset[];
+  scripts: Script[];
 }
 
 export interface DatasetSummary {
@@ -336,6 +361,7 @@ export interface ExampleCall {
 
 export interface Script {
   id: string;
+  project_id: string | null;
   name: string;
   display_name: string;
   description: string;
@@ -366,6 +392,7 @@ export interface ScriptCreate {
   display_name: string;
   description: string;
   code: string;
+  project_id?: string;
   keywords?: string[];
   language?: string;
   input_requirements?: string;

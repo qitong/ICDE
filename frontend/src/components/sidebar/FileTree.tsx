@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { useApp } from '../../contexts/AppContext';
 import {
   ChevronRight,
@@ -12,11 +12,18 @@ import {
   History,
   Clock,
   Plus,
+  ArchiveRestore,
+  AlertCircle,
 } from 'lucide-react';
-import type { Dataset, Script } from '../../types';
+import type { Dataset, DatasetFile, Script } from '../../types';
 import { ScriptCreateModal } from '../modals';
+import {
+  filterProjectAssetTree,
+  getScriptExtension,
+  type FilteredDatasetEntry,
+  type FilteredOrphanDerivedEntry,
+} from '../../utils/treeFilter';
 
-// Depth constants for indentation
 const INDENT_SIZE = 16;
 
 interface TreeItemProps {
@@ -51,9 +58,10 @@ function TreeItem({
       onClick={onClick}
       className={`w-full flex items-center gap-2 px-2 py-1.5 text-left text-sm
         transition-colors duration-100 rounded-md group
-        ${isSelected
-          ? 'bg-primary/10 text-primary font-medium'
-          : 'text-foreground hover:bg-surface'
+        ${
+          isSelected
+            ? 'bg-primary/10 text-primary font-medium'
+            : 'text-foreground hover:bg-surface'
         } ${className}`}
       style={{ paddingLeft }}
     >
@@ -91,6 +99,8 @@ interface FolderCategoryProps {
   children: React.ReactNode;
   badge?: string;
   defaultExpanded?: boolean;
+  effectiveExpandedFolders: Set<string>;
+  isSearching: boolean;
   onAdd?: () => void;
 }
 
@@ -102,17 +112,21 @@ function FolderCategory({
   children,
   badge,
   defaultExpanded = true,
+  effectiveExpandedFolders,
+  isSearching,
   onAdd,
 }: FolderCategoryProps) {
-  const { state, toggleFolder } = useApp();
+  const { toggleFolder } = useApp();
 
-  // Initialize as expanded if not in set
-  const isExpanded = state.expandedFolders.has(folderId) ||
-    (!state.expandedFolders.has(`${folderId}-collapsed`) && defaultExpanded);
+  const isExpanded = isSearching
+    ? effectiveExpandedFolders.has(folderId)
+    : effectiveExpandedFolders.has(folderId) ||
+      (!effectiveExpandedFolders.has(`${folderId}-collapsed`) && defaultExpanded);
 
   const handleToggle = () => {
+    if (isSearching) return;
     toggleFolder(folderId);
-    if (defaultExpanded && !state.expandedFolders.has(folderId)) {
+    if (defaultExpanded && !effectiveExpandedFolders.has(folderId)) {
       toggleFolder(`${folderId}-collapsed`);
     }
   };
@@ -145,11 +159,7 @@ function FolderCategory({
           </button>
         )}
       </div>
-      {isExpanded && (
-        <div className="animate-fade-in">
-          {children}
-        </div>
-      )}
+      {isExpanded && <div className="animate-fade-in">{children}</div>}
     </div>
   );
 }
@@ -157,28 +167,36 @@ function FolderCategory({
 // ============ Dataset Components ============
 
 interface SourceDatasetItemProps {
-  dataset: Dataset;
-  derivedDatasets: Dataset[];
-  historicalVersions: Dataset[];
+  entry: FilteredDatasetEntry;
   depth: number;
+  effectiveExpandedFolders: Set<string>;
+  isSearching: boolean;
 }
 
-function SourceDatasetItem({ dataset, derivedDatasets, historicalVersions, depth }: SourceDatasetItemProps) {
+function SourceDatasetItem({
+  entry,
+  depth,
+  effectiveExpandedFolders,
+  isSearching,
+}: SourceDatasetItemProps) {
   const { state, toggleFolder, viewDatasetMetadata, viewFile } = useApp();
+  const { dataset, visibleFiles, historicalVersions, derivedDatasets } = entry;
   const folderId = `source-dataset-${dataset.id}`;
-  const isExpanded = state.expandedFolders.has(folderId);
+  const isExpanded = effectiveExpandedFolders.has(folderId);
   const isSelected = state.selectedDatasetId === dataset.id;
-  const hasChildren = (dataset.files && dataset.files.length > 0) || derivedDatasets.length > 0 || historicalVersions.length > 0;
+  const hasChildren =
+    visibleFiles.length > 0 || historicalVersions.length > 0 || derivedDatasets.length > 0;
 
   const handleToggle = () => {
-    toggleFolder(folderId);
+    if (!isSearching) {
+      toggleFolder(folderId);
+    }
   };
 
   const handleClick = () => {
-    viewDatasetMetadata(dataset.id);
+    void viewDatasetMetadata(dataset.id);
   };
 
-  // Format version badge
   const versionBadge = dataset.version_name || 'current';
 
   return (
@@ -203,11 +221,12 @@ function SourceDatasetItem({ dataset, derivedDatasets, historicalVersions, depth
 
       {isExpanded && (
         <div className="animate-fade-in">
-          {/* Dataset files */}
-          {dataset.files && dataset.files.map((file) => (
+          {visibleFiles.map((file) => (
             <button
               key={file.id}
-              onClick={() => viewFile(dataset.id, file.id, file.original_name, file.file_type)}
+              onClick={() =>
+                void viewFile(dataset.id, file.id, file.original_name, file.file_type)
+              }
               className="w-full flex items-center gap-2 px-2 py-1.5 text-sm text-foreground hover:bg-surface rounded-md cursor-pointer text-left"
               style={{ paddingLeft: 8 + (depth + 1) * INDENT_SIZE }}
             >
@@ -220,21 +239,23 @@ function SourceDatasetItem({ dataset, derivedDatasets, historicalVersions, depth
             </button>
           ))}
 
-          {/* Version history folder */}
           {historicalVersions.length > 0 && (
             <VersionHistoryFolder
               datasetId={dataset.id}
               versions={historicalVersions}
               depth={depth + 1}
+              effectiveExpandedFolders={effectiveExpandedFolders}
+              isSearching={isSearching}
             />
           )}
 
-          {/* Derived datasets folder */}
           {derivedDatasets.length > 0 && (
             <DerivedDatasetsFolder
               sourceDatasetId={dataset.id}
-              derivedDatasets={derivedDatasets}
+              derivedEntries={derivedDatasets}
               depth={depth + 1}
+              effectiveExpandedFolders={effectiveExpandedFolders}
+              isSearching={isSearching}
             />
           )}
         </div>
@@ -243,26 +264,34 @@ function SourceDatasetItem({ dataset, derivedDatasets, historicalVersions, depth
   );
 }
 
-// ============ Version History Components ============
-
 interface VersionHistoryFolderProps {
   datasetId: string;
-  versions: Dataset[];
+  versions: Array<{ dataset: Dataset; visibleFiles: DatasetFile[] }>;
   depth: number;
+  effectiveExpandedFolders: Set<string>;
+  isSearching: boolean;
 }
 
-function VersionHistoryFolder({ datasetId, versions, depth }: VersionHistoryFolderProps) {
-  const { state, toggleFolder } = useApp();
+function VersionHistoryFolder({
+  datasetId,
+  versions,
+  depth,
+  effectiveExpandedFolders,
+  isSearching,
+}: VersionHistoryFolderProps) {
+  const { toggleFolder } = useApp();
   const folderId = `history-folder-${datasetId}`;
-  const isExpanded = state.expandedFolders.has(folderId);
+  const isExpanded = effectiveExpandedFolders.has(folderId);
 
   const handleToggle = () => {
-    toggleFolder(folderId);
+    if (!isSearching) {
+      toggleFolder(folderId);
+    }
   };
 
-  // Sort versions by created_at descending (newest first, but these are historical so oldest first)
-  const sortedVersions = [...versions].sort((a, b) =>
-    new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+  const sortedVersions = [...versions].sort(
+    (a, b) =>
+      new Date(b.dataset.created_at).getTime() - new Date(a.dataset.created_at).getTime()
   );
 
   return (
@@ -286,8 +315,15 @@ function VersionHistoryFolder({ datasetId, versions, depth }: VersionHistoryFold
 
       {isExpanded && (
         <div className="animate-fade-in">
-          {sortedVersions.map((version) => (
-            <HistoricalVersionItem key={version.id} dataset={version} depth={depth + 1} />
+          {sortedVersions.map((verEntry) => (
+            <HistoricalVersionItem
+              key={verEntry.dataset.id}
+              dataset={verEntry.dataset}
+              visibleFiles={verEntry.visibleFiles}
+              depth={depth + 1}
+              effectiveExpandedFolders={effectiveExpandedFolders}
+              isSearching={isSearching}
+            />
           ))}
         </div>
       )}
@@ -297,30 +333,40 @@ function VersionHistoryFolder({ datasetId, versions, depth }: VersionHistoryFold
 
 interface HistoricalVersionItemProps {
   dataset: Dataset;
+  visibleFiles: DatasetFile[];
   depth: number;
+  effectiveExpandedFolders: Set<string>;
+  isSearching: boolean;
 }
 
-function HistoricalVersionItem({ dataset, depth }: HistoricalVersionItemProps) {
+function HistoricalVersionItem({
+  dataset,
+  visibleFiles,
+  depth,
+  effectiveExpandedFolders,
+  isSearching,
+}: HistoricalVersionItemProps) {
   const { state, toggleFolder, viewDatasetMetadata, viewFile } = useApp();
   const folderId = `history-version-${dataset.id}`;
-  const isExpanded = state.expandedFolders.has(folderId);
+  const isExpanded = effectiveExpandedFolders.has(folderId);
   const isSelected = state.selectedDatasetId === dataset.id;
 
   const handleToggle = () => {
-    toggleFolder(folderId);
+    if (!isSearching) {
+      toggleFolder(folderId);
+    }
   };
 
   const handleClick = () => {
-    viewDatasetMetadata(dataset.id);
+    void viewDatasetMetadata(dataset.id);
   };
 
-  // Format date for display
   const formatDate = (dateStr: string) => {
     const date = new Date(dateStr);
     return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
   };
 
-  const versionLabel = dataset.version_name || formatDate(dataset.created_at);
+  const versionLabel = dataset.version_name || dataset.name || formatDate(dataset.created_at);
 
   return (
     <div>
@@ -339,15 +385,17 @@ function HistoricalVersionItem({ dataset, depth }: HistoricalVersionItemProps) {
         badge={formatDate(dataset.created_at)}
         onClick={handleClick}
         onToggle={handleToggle}
-        hasChildren={dataset.files && dataset.files.length > 0}
+        hasChildren={visibleFiles.length > 0}
       />
 
-      {isExpanded && dataset.files && (
+      {isExpanded && visibleFiles.length > 0 && (
         <div className="animate-fade-in">
-          {dataset.files.map((file) => (
+          {visibleFiles.map((file) => (
             <button
               key={file.id}
-              onClick={() => viewFile(dataset.id, file.id, file.original_name, file.file_type)}
+              onClick={() =>
+                void viewFile(dataset.id, file.id, file.original_name, file.file_type)
+              }
               className="w-full flex items-center gap-2 px-2 py-1.5 text-sm text-muted hover:bg-surface rounded-md cursor-pointer text-left"
               style={{ paddingLeft: 8 + (depth + 1) * INDENT_SIZE }}
             >
@@ -364,17 +412,27 @@ function HistoricalVersionItem({ dataset, depth }: HistoricalVersionItemProps) {
 
 interface DerivedDatasetsFolderProps {
   sourceDatasetId: string;
-  derivedDatasets: Dataset[];
+  derivedEntries: FilteredOrphanDerivedEntry[];
   depth: number;
+  effectiveExpandedFolders: Set<string>;
+  isSearching: boolean;
 }
 
-function DerivedDatasetsFolder({ sourceDatasetId, derivedDatasets, depth }: DerivedDatasetsFolderProps) {
-  const { state, toggleFolder } = useApp();
+function DerivedDatasetsFolder({
+  sourceDatasetId,
+  derivedEntries,
+  depth,
+  effectiveExpandedFolders,
+  isSearching,
+}: DerivedDatasetsFolderProps) {
+  const { toggleFolder } = useApp();
   const folderId = `derived-folder-${sourceDatasetId}`;
-  const isExpanded = state.expandedFolders.has(folderId);
+  const isExpanded = effectiveExpandedFolders.has(folderId);
 
   const handleToggle = () => {
-    toggleFolder(folderId);
+    if (!isSearching) {
+      toggleFolder(folderId);
+    }
   };
 
   return (
@@ -390,7 +448,7 @@ function DerivedDatasetsFolder({ sourceDatasetId, derivedDatasets, depth }: Deri
           )
         }
         label="derived"
-        badge={`${derivedDatasets.length}`}
+        badge={`${derivedEntries.length}`}
         onClick={handleToggle}
         onToggle={handleToggle}
         hasChildren={true}
@@ -398,8 +456,15 @@ function DerivedDatasetsFolder({ sourceDatasetId, derivedDatasets, depth }: Deri
 
       {isExpanded && (
         <div className="animate-fade-in">
-          {derivedDatasets.map((derived) => (
-            <DerivedDatasetItem key={derived.id} dataset={derived} depth={depth + 1} />
+          {derivedEntries.map((derivedEntry) => (
+            <DerivedDatasetItem
+              key={derivedEntry.dataset.id}
+              dataset={derivedEntry.dataset}
+              visibleFiles={derivedEntry.visibleFiles}
+              depth={depth + 1}
+              effectiveExpandedFolders={effectiveExpandedFolders}
+              isSearching={isSearching}
+            />
           ))}
         </div>
       )}
@@ -409,29 +474,32 @@ function DerivedDatasetsFolder({ sourceDatasetId, derivedDatasets, depth }: Deri
 
 interface DerivedDatasetItemProps {
   dataset: Dataset;
+  visibleFiles: DatasetFile[];
   depth: number;
+  effectiveExpandedFolders: Set<string>;
+  isSearching: boolean;
 }
 
-function DerivedDatasetItem({ dataset, depth }: DerivedDatasetItemProps) {
+function DerivedDatasetItem({
+  dataset,
+  visibleFiles,
+  depth,
+  effectiveExpandedFolders,
+  isSearching,
+}: DerivedDatasetItemProps) {
   const { state, toggleFolder, viewDatasetMetadata, viewFile } = useApp();
   const folderId = `derived-dataset-${dataset.id}`;
-  const isExpanded = state.expandedFolders.has(folderId);
+  const isExpanded = effectiveExpandedFolders.has(folderId);
   const isSelected = state.selectedDatasetId === dataset.id;
 
   const handleToggle = () => {
-    toggleFolder(folderId);
+    if (!isSearching) {
+      toggleFolder(folderId);
+    }
   };
 
   const handleClick = () => {
-    viewDatasetMetadata(dataset.id);
-  };
-
-  // Determine the badge - show "Manual" for manual uploads, otherwise show nothing
-  const getBadge = () => {
-    if (dataset.is_manual) {
-      return 'Manual';
-    }
-    return undefined;
+    void viewDatasetMetadata(dataset.id);
   };
 
   return (
@@ -448,18 +516,20 @@ function DerivedDatasetItem({ dataset, depth }: DerivedDatasetItemProps) {
           />
         }
         label={dataset.name}
-        badge={getBadge()}
+        badge={dataset.is_manual ? 'Manual' : undefined}
         onClick={handleClick}
         onToggle={handleToggle}
-        hasChildren={dataset.files && dataset.files.length > 0}
+        hasChildren={visibleFiles.length > 0}
       />
 
-      {isExpanded && dataset.files && (
+      {isExpanded && visibleFiles.length > 0 && (
         <div className="animate-fade-in">
-          {dataset.files.map((file) => (
+          {visibleFiles.map((file) => (
             <button
               key={file.id}
-              onClick={() => viewFile(dataset.id, file.id, file.original_name, file.file_type)}
+              onClick={() =>
+                void viewFile(dataset.id, file.id, file.original_name, file.file_type)
+              }
               className="w-full flex items-center gap-2 px-2 py-1.5 text-sm text-foreground hover:bg-surface rounded-md cursor-pointer text-left"
               style={{ paddingLeft: 8 + (depth + 1) * INDENT_SIZE }}
             >
@@ -485,21 +555,6 @@ function ScriptItem({ script, depth }: ScriptItemProps) {
   const { state, viewScript } = useApp();
   const isSelected = state.selectedScriptId === script.id;
 
-  const handleClick = () => {
-    viewScript(script.id);
-  };
-
-  // Get file extension based on language
-  const getExtension = (lang: string) => {
-    switch (lang.toLowerCase()) {
-      case 'python': return '.py';
-      case 'r': return '.R';
-      case 'sas': return '.sas';
-      case 'sql': return '.sql';
-      default: return '.py';
-    }
-  };
-
   return (
     <TreeItem
       depth={depth}
@@ -511,10 +566,143 @@ function ScriptItem({ script, depth }: ScriptItemProps) {
           className={isSelected ? 'text-primary' : 'text-yellow-600'}
         />
       }
-      label={`${script.name}${getExtension(script.language)}`}
-      onClick={handleClick}
+      label={`${script.name}${getScriptExtension(script.language)}`}
+      onClick={() => viewScript(script.id)}
       hasChildren={false}
     />
+  );
+}
+
+// ============ Unassigned Legacy Assets Collapsible Section ============
+
+function UnassignedAssetsSection() {
+  const {
+    state,
+    assignDatasetToCurrentProject,
+    assignScriptToCurrentProject,
+  } = useApp();
+  const [expanded, setExpanded] = useState(false);
+  const [assigningId, setAssigningId] = useState<string | null>(null);
+  const [assignError, setAssignError] = useState<string | null>(null);
+
+  const totalUnassigned =
+    state.unassignedDatasets.length + state.unassignedScripts.length;
+
+  if (totalUnassigned === 0) {
+    return null;
+  }
+
+  const activeProject = state.projects.find((p) => p.id === state.currentProjectId);
+
+  const handleAssignDataset = async (datasetId: string) => {
+    setAssignError(null);
+    setAssigningId(`ds:${datasetId}`);
+    try {
+      await assignDatasetToCurrentProject(datasetId);
+    } catch (err) {
+      setAssignError(err instanceof Error ? err.message : '归入课题失败');
+    } finally {
+      setAssigningId(null);
+    }
+  };
+
+  const handleAssignScript = async (scriptId: string) => {
+    setAssignError(null);
+    setAssigningId(`sc:${scriptId}`);
+    try {
+      await assignScriptToCurrentProject(scriptId);
+    } catch (err) {
+      setAssignError(err instanceof Error ? err.message : '归入课题失败');
+    } finally {
+      setAssigningId(null);
+    }
+  };
+
+  return (
+    <div className="mt-3 pt-2 border-t border-amber-200/90 bg-amber-50/40">
+      <button
+        type="button"
+        onClick={() => setExpanded((prev) => !prev)}
+        className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-xs font-medium text-amber-900 hover:bg-amber-100/60 transition-colors"
+      >
+        {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+        <ArchiveRestore size={14} className="text-amber-700 shrink-0" />
+        <span className="truncate flex-1">未归属资产 (Unassigned)</span>
+        <span className="px-1.5 py-0.5 rounded-full bg-amber-200/80 text-amber-950 text-[10px]">
+          {totalUnassigned}
+        </span>
+      </button>
+
+      {expanded && (
+        <div className="px-2.5 pb-2.5 pt-1 space-y-1.5">
+          <p className="text-[11px] text-amber-800 leading-snug">
+            历史遗留 <code className="font-mono">project_id = NULL</code> 资产不会自动混入课题树，需手动确认归属。
+          </p>
+
+          {assignError && (
+            <div className="p-2 rounded bg-red-50 border border-red-200 text-red-700 text-[11px] flex items-start gap-1.5">
+              <AlertCircle size={12} className="shrink-0 mt-0.5" />
+              <span className="break-words">{assignError}</span>
+            </div>
+          )}
+
+          {state.unassignedDatasets.map((ds) => (
+            <div
+              key={ds.id}
+              className="flex items-center justify-between gap-1.5 px-2 py-1.5 rounded bg-white border border-amber-200/80 text-xs"
+            >
+              <div className="flex items-center gap-1.5 min-w-0">
+                <Database size={13} className="text-blue-500 shrink-0" />
+                <span className="truncate" title={ds.name}>
+                  {ds.name}
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={!state.currentProjectId || assigningId === `ds:${ds.id}`}
+                onClick={() => void handleAssignDataset(ds.id)}
+                title={
+                  activeProject
+                    ? `归入当前课题「${activeProject.name}」`
+                    : '请先选择目标课题项目'
+                }
+                className="shrink-0 px-2 py-0.5 rounded bg-primary/10 text-primary hover:bg-primary/20 disabled:opacity-40 text-[11px] font-medium transition-colors"
+              >
+                {assigningId === `ds:${ds.id}` ? '归入中...' : '归入当前项目'}
+              </button>
+            </div>
+          ))}
+
+          {state.unassignedScripts.map((sc) => (
+            <div
+              key={sc.id}
+              className="flex items-center justify-between gap-1.5 px-2 py-1.5 rounded bg-white border border-amber-200/80 text-xs"
+            >
+              <div className="flex items-center gap-1.5 min-w-0">
+                <FileCode size={13} className="text-yellow-600 shrink-0" />
+                <span className="truncate font-mono" title={sc.name}>
+                  {sc.name}
+                  {getScriptExtension(sc.language)}
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={!state.currentProjectId || assigningId === `sc:${sc.id}`}
+                onClick={() => void handleAssignScript(sc.id)}
+                title={
+                  activeProject
+                    ? `归入当前课题「${activeProject.name}」`
+                    : '请先选择目标课题项目'
+                }
+                className="shrink-0 px-2 py-0.5 rounded bg-primary/10 text-primary hover:bg-primary/20 disabled:opacity-40 text-[11px] font-medium transition-colors"
+              >
+                {assigningId === `sc:${sc.id}` ? '归入中...' : '归入当前项目'}
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -522,144 +710,172 @@ function ScriptItem({ script, depth }: ScriptItemProps) {
 
 export function FileTree() {
   const { state } = useApp();
-  const { datasets, scripts } = state;
   const [showScriptModal, setShowScriptModal] = useState(false);
 
-  // Separate source datasets (RAW without source_dataset_id) from derived
-  const allSourceDatasets = datasets.filter(d => d.type === 'RAW' && !d.source_dataset_id);
-  const derivedDatasets = datasets.filter(d => d.type === 'DERIVED' || d.source_dataset_id);
-
-  // Find IDs of datasets that are parents of other datasets (historical versions)
-  const parentIds = new Set(
-    allSourceDatasets
-      .filter(d => d.parent_dataset_id)
-      .map(d => d.parent_dataset_id as string)
+  // Strictly guarantee only currentProjectId assets enter the active project tree
+  const scopedDatasets = useMemo(
+    () =>
+      state.currentProjectId
+        ? state.datasets.filter((d) => d.project_id === state.currentProjectId)
+        : [],
+    [state.datasets, state.currentProjectId]
   );
 
-  // Current versions = source datasets that are NOT a parent of any other dataset
-  const currentVersions = allSourceDatasets.filter(d => !parentIds.has(d.id));
-
-  // Build version history for each current version by tracing parent_dataset_id chain
-  const getVersionHistory = (currentDataset: Dataset): Dataset[] => {
-    const history: Dataset[] = [];
-    let parentId = currentDataset.parent_dataset_id;
-
-    while (parentId) {
-      const parent = allSourceDatasets.find(d => d.id === parentId);
-      if (parent) {
-        history.push(parent);
-        parentId = parent.parent_dataset_id;
-      } else {
-        break;
-      }
-    }
-
-    return history;
-  };
-
-  // Group derived datasets by their source (including all versions)
-  const getDerivedForDataset = (datasetId: string, versionHistory: Dataset[]): Dataset[] => {
-    const allVersionIds = [datasetId, ...versionHistory.map(v => v.id)];
-    return derivedDatasets.filter(d => d.source_dataset_id && allVersionIds.includes(d.source_dataset_id));
-  };
-
-  // Datasets that are derived but their source is not in our list (orphaned)
-  const allSourceIds = new Set(allSourceDatasets.map(d => d.id));
-  const orphanedDerived = derivedDatasets.filter(d =>
-    d.source_dataset_id && !allSourceIds.has(d.source_dataset_id)
+  const scopedScripts = useMemo(
+    () =>
+      state.currentProjectId
+        ? state.scripts.filter((s) => s.project_id === state.currentProjectId)
+        : [],
+    [state.scripts, state.currentProjectId]
   );
 
-  // Count unique dataset names (for badge)
-  const uniqueDatasetCount = currentVersions.length + orphanedDerived.length;
+  const filteredTree = useMemo(
+    () =>
+      filterProjectAssetTree(
+        scopedDatasets,
+        scopedScripts,
+        state.sidebarSearchQuery,
+        state.expandedFolders
+      ),
+    [scopedDatasets, scopedScripts, state.sidebarSearchQuery, state.expandedFolders]
+  );
+
+  const uniqueDatasetCount =
+    filteredTree.sourceEntries.length + filteredTree.orphanedDerivedEntries.length;
 
   return (
-    <div className="py-2">
-      {/* datasets/ folder */}
-      <FolderCategory
-        folderId="folder-datasets"
-        label="datasets"
-        icon={<Folder size={16} strokeWidth={1.5} className="text-blue-500" />}
-        iconOpen={<FolderOpen size={16} strokeWidth={1.5} className="text-blue-500" />}
-        badge={`${uniqueDatasetCount}`}
-        defaultExpanded={true}
-      >
-        {currentVersions.length === 0 && orphanedDerived.length === 0 ? (
-          <div className="px-3 py-2 text-xs text-muted italic" style={{ paddingLeft: 8 + INDENT_SIZE }}>
-            No datasets yet
+    <div className="py-2 flex flex-col min-h-full justify-between">
+      <div>
+        {!state.currentProjectId ? (
+          <div className="px-4 py-6 text-xs text-muted text-center">
+            请在顶部选择或新建一个课题项目以查看工作区资产
+          </div>
+        ) : filteredTree.isSearching && filteredTree.totalMatches === 0 ? (
+          <div className="px-4 py-6 text-xs text-muted text-center">
+            未找到匹配「{state.sidebarSearchQuery.trim()}」的数据集、版本、派生表或脚本
           </div>
         ) : (
           <>
-            {currentVersions.map((dataset) => {
-              const versionHistory = getVersionHistory(dataset);
-              return (
-                <SourceDatasetItem
-                  key={dataset.id}
-                  dataset={dataset}
-                  derivedDatasets={getDerivedForDataset(dataset.id, versionHistory)}
-                  historicalVersions={versionHistory}
-                  depth={1}
-                />
-              );
-            })}
-            {orphanedDerived.map((dataset) => (
-              <DerivedDatasetItem
-                key={dataset.id}
-                dataset={dataset}
-                depth={1}
-              />
-            ))}
+            {/* datasets/ folder */}
+            {(!filteredTree.isSearching || uniqueDatasetCount > 0) && (
+              <FolderCategory
+                folderId="folder-datasets"
+                label="datasets"
+                icon={<Folder size={16} strokeWidth={1.5} className="text-blue-500" />}
+                iconOpen={<FolderOpen size={16} strokeWidth={1.5} className="text-blue-500" />}
+                badge={`${uniqueDatasetCount}`}
+                defaultExpanded={true}
+                effectiveExpandedFolders={filteredTree.effectiveExpandedFolders}
+                isSearching={filteredTree.isSearching}
+              >
+                {uniqueDatasetCount === 0 ? (
+                  <div
+                    className="px-3 py-2 text-xs text-muted italic"
+                    style={{ paddingLeft: 8 + INDENT_SIZE }}
+                  >
+                    No datasets yet
+                  </div>
+                ) : (
+                  <>
+                    {filteredTree.sourceEntries.map((entry) => (
+                      <SourceDatasetItem
+                        key={entry.dataset.id}
+                        entry={entry}
+                        depth={1}
+                        effectiveExpandedFolders={filteredTree.effectiveExpandedFolders}
+                        isSearching={filteredTree.isSearching}
+                      />
+                    ))}
+                    {filteredTree.orphanedDerivedEntries.map((entry) => (
+                      <DerivedDatasetItem
+                        key={entry.dataset.id}
+                        dataset={entry.dataset}
+                        visibleFiles={entry.visibleFiles}
+                        depth={1}
+                        effectiveExpandedFolders={filteredTree.effectiveExpandedFolders}
+                        isSearching={filteredTree.isSearching}
+                      />
+                    ))}
+                  </>
+                )}
+              </FolderCategory>
+            )}
+
+            {/* scripts/ folder */}
+            {(!filteredTree.isSearching || filteredTree.visibleScripts.length > 0) && (
+              <FolderCategory
+                folderId="folder-scripts"
+                label="scripts"
+                icon={<Folder size={16} strokeWidth={1.5} className="text-yellow-600" />}
+                iconOpen={<FolderOpen size={16} strokeWidth={1.5} className="text-yellow-600" />}
+                badge={`${filteredTree.visibleScripts.length}`}
+                defaultExpanded={true}
+                effectiveExpandedFolders={filteredTree.effectiveExpandedFolders}
+                isSearching={filteredTree.isSearching}
+                onAdd={state.currentProjectId ? () => setShowScriptModal(true) : undefined}
+              >
+                {filteredTree.visibleScripts.length === 0 ? (
+                  <div
+                    className="px-3 py-2 text-xs text-muted italic"
+                    style={{ paddingLeft: 8 + INDENT_SIZE }}
+                  >
+                    No scripts yet
+                  </div>
+                ) : (
+                  filteredTree.visibleScripts.map((script) => (
+                    <ScriptItem key={script.id} script={script} depth={1} />
+                  ))
+                )}
+              </FolderCategory>
+            )}
+
+            {/* Collapse unmatched references/reports branches automatically during active search */}
+            {!filteredTree.isSearching && (
+              <>
+                <FolderCategory
+                  folderId="folder-references"
+                  label="references"
+                  icon={<Folder size={16} strokeWidth={1.5} className="text-orange-500" />}
+                  iconOpen={
+                    <FolderOpen size={16} strokeWidth={1.5} className="text-orange-500" />
+                  }
+                  defaultExpanded={false}
+                  effectiveExpandedFolders={filteredTree.effectiveExpandedFolders}
+                  isSearching={false}
+                >
+                  <div
+                    className="px-3 py-2 text-xs text-muted italic"
+                    style={{ paddingLeft: 8 + INDENT_SIZE }}
+                  >
+                    No references yet
+                  </div>
+                </FolderCategory>
+
+                <FolderCategory
+                  folderId="folder-reports"
+                  label="reports"
+                  icon={<Folder size={16} strokeWidth={1.5} className="text-red-500" />}
+                  iconOpen={<FolderOpen size={16} strokeWidth={1.5} className="text-red-500" />}
+                  defaultExpanded={false}
+                  effectiveExpandedFolders={filteredTree.effectiveExpandedFolders}
+                  isSearching={false}
+                >
+                  <div
+                    className="px-3 py-2 text-xs text-muted italic"
+                    style={{ paddingLeft: 8 + INDENT_SIZE }}
+                  >
+                    No reports yet
+                  </div>
+                </FolderCategory>
+              </>
+            )}
           </>
         )}
-      </FolderCategory>
+      </div>
 
-      {/* scripts/ folder */}
-      <FolderCategory
-        folderId="folder-scripts"
-        label="scripts"
-        icon={<Folder size={16} strokeWidth={1.5} className="text-yellow-600" />}
-        iconOpen={<FolderOpen size={16} strokeWidth={1.5} className="text-yellow-600" />}
-        badge={`${scripts.length}`}
-        defaultExpanded={true}
-        onAdd={() => setShowScriptModal(true)}
-      >
-        {scripts.length === 0 ? (
-          <div className="px-3 py-2 text-xs text-muted italic" style={{ paddingLeft: 8 + INDENT_SIZE }}>
-            No scripts yet
-          </div>
-        ) : (
-          scripts.map((script) => (
-            <ScriptItem key={script.id} script={script} depth={1} />
-          ))
-        )}
-      </FolderCategory>
+      {/* Dedicated Unassigned Legacy Pool — strictly separated from active project tree */}
+      <UnassignedAssetsSection />
 
-      {/* references/ folder */}
-      <FolderCategory
-        folderId="folder-references"
-        label="references"
-        icon={<Folder size={16} strokeWidth={1.5} className="text-orange-500" />}
-        iconOpen={<FolderOpen size={16} strokeWidth={1.5} className="text-orange-500" />}
-        defaultExpanded={false}
-      >
-        <div className="px-3 py-2 text-xs text-muted italic" style={{ paddingLeft: 8 + INDENT_SIZE }}>
-          No references yet
-        </div>
-      </FolderCategory>
-
-      {/* reports/ folder */}
-      <FolderCategory
-        folderId="folder-reports"
-        label="reports"
-        icon={<Folder size={16} strokeWidth={1.5} className="text-red-500" />}
-        iconOpen={<FolderOpen size={16} strokeWidth={1.5} className="text-red-500" />}
-        defaultExpanded={false}
-      >
-        <div className="px-3 py-2 text-xs text-muted italic" style={{ paddingLeft: 8 + INDENT_SIZE }}>
-          No reports yet
-        </div>
-      </FolderCategory>
-
-      {/* Script Create Modal */}
       <ScriptCreateModal
         isOpen={showScriptModal}
         onClose={() => setShowScriptModal(false)}

@@ -26,6 +26,18 @@ from app.services.script_executor import ScriptExecutor
 EventSink = Callable[[HarnessEvent], None]
 
 
+class CrossProjectToolAccessError(PermissionError):
+    """Raised when an `icde-mcp` tool attempts to access or mutate an asset outside its bound `project_id`."""
+
+    code = "CROSS_PROJECT_TOOL_ACCESS_DENIED"
+
+
+class ProjectScopeRequiredError(PermissionError):
+    """Raised when an `icde-mcp` tool is invoked without a bound or explicit `project_id` scope."""
+
+    code = "PROJECT_SCOPE_REQUIRED"
+
+
 TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "name": "icde_list_datasets",
@@ -57,6 +69,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "UUID of the dataset to inspect.",
                 },
+                "project_id": {
+                    "type": "string",
+                    "description": "Optional project UUID scope guard.",
+                },
             },
             "required": ["dataset_id"],
             "additionalProperties": False,
@@ -71,6 +87,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "query": {
                     "type": "string",
                     "description": "Optional search keyword matching name, display_name, description, or keywords.",
+                },
+                "project_id": {
+                    "type": "string",
+                    "description": "Optional project UUID to scope scripts.",
                 },
             },
             "additionalProperties": False,
@@ -99,6 +119,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "output_description": {"type": "string"},
                 "script_id": {"type": "string", "description": "Optional existing script ID to update."},
                 "created_from_prompt": {"type": "string"},
+                "project_id": {"type": "string", "description": "Optional project UUID scope."},
             },
             "required": ["name", "display_name", "description", "code"],
             "additionalProperties": False,
@@ -117,6 +138,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "source_dataset_id": {"type": "string", "description": "Source dataset UUID."},
                 "script_id": {"type": "string", "description": "Transformation script UUID."},
                 "output_name": {"type": "string", "description": "Name of the new derived dataset."},
+                "project_id": {"type": "string", "description": "Optional project UUID scope guard."},
             },
             "required": ["source_dataset_id", "script_id", "output_name"],
             "additionalProperties": False,
@@ -138,6 +160,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Selectable decision options for the PI.",
+                },
+                "project_id": {
+                    "type": "string",
+                    "description": "Optional project UUID scope guard.",
                 },
             },
             "required": ["action", "title", "summary"],
@@ -162,6 +188,7 @@ class ICDEMCPTools:
         upload_dir: Optional[Path] = None,
         event_sink: Optional[EventSink] = None,
         conversation_id: Optional[str] = None,
+        project_id: Optional[str] = None,
     ) -> None:
         self.db = db
         env_upload = os.environ.get("ICDE_UPLOAD_DIR")
@@ -174,7 +201,33 @@ class ICDEMCPTools:
         self.approval_store = ApprovalStore(db)
         self._event_sink = event_sink
         self.conversation_id = conversation_id
+        env_project_id = (os.environ.get("ICDE_PROJECT_ID") or "").strip()
+        explicit_pid = (project_id or "").strip() if project_id is not None else ""
+        self.project_id: Optional[str] = (
+            explicit_pid if explicit_pid else (env_project_id or None)
+        )
         self.emitted_events: List[HarnessEvent] = []
+
+    def _resolve_scope_project_id(self, requested_project_id: Optional[str] = None) -> str:
+        """
+        Return mandatory effective `project_id`, failing closed if:
+        - neither session `self.project_id` nor `requested_project_id` is set (`PROJECT_SCOPE_REQUIRED`), or
+        - caller attempts cross-project override against a bound session (`CROSS_PROJECT_TOOL_ACCESS_DENIED`).
+        """
+        bound = (self.project_id or "").strip() or None
+        req = (requested_project_id or "").strip() or None
+        if bound is not None:
+            if req is not None and req != bound:
+                raise CrossProjectToolAccessError(
+                    f"CROSS_PROJECT_TOOL_ACCESS_DENIED: MCP tool session is bound to project "
+                    f"'{bound}'; access to project '{req}' is denied."
+                )
+            return bound
+        if req is not None:
+            return req
+        raise ProjectScopeRequiredError(
+            "PROJECT_SCOPE_REQUIRED: Explicit project_id scope is required for icde-mcp tools."
+        )
 
     def _emit(self, event: HarnessEvent) -> Dict[str, Any]:
         self.emitted_events.append(event)
@@ -185,10 +238,9 @@ class ICDEMCPTools:
     # ============== Tool 1: icde_list_datasets ==============
 
     def icde_list_datasets(self, project_id: Optional[str] = None) -> Dict[str, Any]:
-        """List datasets, versions, types (`RAW`/`DERIVED`), and row/column counts."""
-        query = self.db.query(Dataset)
-        if project_id:
-            query = query.filter(Dataset.project_id == project_id)
+        """List datasets, versions, types (`RAW`/`DERIVED`), and row/column counts within bound `project_id`."""
+        scope_project_id = self._resolve_scope_project_id(project_id)
+        query = self.db.query(Dataset).filter(Dataset.project_id == scope_project_id)
 
         datasets = query.order_by(Dataset.created_at.desc()).all()
         items: List[Dict[str, Any]] = []
@@ -229,11 +281,21 @@ class ICDEMCPTools:
 
     # ============== Tool 2: icde_inspect_dataset ==============
 
-    def icde_inspect_dataset(self, dataset_id: str) -> Dict[str, Any]:
+    def icde_inspect_dataset(
+        self,
+        dataset_id: str,
+        project_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Return column metadata and lineage summary without mutating dataset files."""
+        scope_project_id = self._resolve_scope_project_id(project_id)
         dataset = self.db.query(Dataset).filter(Dataset.id == dataset_id).first()
         if not dataset:
             raise ValueError(f"Dataset not found: {dataset_id}")
+        if dataset.project_id != scope_project_id:
+            raise CrossProjectToolAccessError(
+                f"CROSS_PROJECT_TOOL_ACCESS_DENIED: Dataset '{dataset_id}' does not belong "
+                f"to bound project '{scope_project_id}'."
+            )
 
         raw_snapshot = (
             self.guard.snapshot_raw_files([dataset.id])
@@ -277,7 +339,7 @@ class ICDEMCPTools:
                 }
             )
 
-        lineage = self._build_lineage_summary(dataset)
+        lineage = self._build_lineage_summary(dataset, scope_project_id=scope_project_id)
 
         if raw_snapshot is not None:
             self.guard.verify_raw_files_unchanged(raw_snapshot)
@@ -310,70 +372,173 @@ class ICDEMCPTools:
             "lineage": lineage,
         }
 
-    def _build_lineage_summary(self, dataset: Dataset) -> Dict[str, Any]:
+    def _build_lineage_summary(
+        self,
+        dataset: Dataset,
+        *,
+        scope_project_id: str,
+    ) -> Dict[str, Any]:
+        """Traverse upstream & downstream lineage strictly confined to `scope_project_id` (NEVER NULL or cross-project)."""
         ancestors: List[Dict[str, Any]] = []
+        recorded_ancestor_ids: set[str] = set()
         visited = set()
+
+        def _in_scope(candidate: Optional[Dataset]) -> bool:
+            return (
+                candidate is not None
+                and candidate.project_id is not None
+                and candidate.project_id == scope_project_id
+            )
 
         def walk_up(node: Dataset) -> None:
             if node.id in visited:
                 return
             visited.add(node.id)
             if node.parent_dataset_id:
-                parent = self.db.query(Dataset).filter(Dataset.id == node.parent_dataset_id).first()
-                if parent:
-                    ancestors.append(
-                        {
-                            "id": parent.id,
-                            "name": parent.name,
-                            "type": parent.type.value if parent.type else "RAW",
-                            "relationship": "version_parent",
-                        }
+                parent = (
+                    self.db.query(Dataset)
+                    .filter(
+                        Dataset.id == node.parent_dataset_id,
+                        Dataset.project_id == scope_project_id,
                     )
+                    .first()
+                )
+                if _in_scope(parent):
+                    if parent.id not in recorded_ancestor_ids:
+                        recorded_ancestor_ids.add(parent.id)
+                        ancestors.append(
+                            {
+                                "id": parent.id,
+                                "name": parent.name,
+                                "type": parent.type.value if parent.type else "RAW",
+                                "relationship": "version_parent",
+                            }
+                        )
                     walk_up(parent)
             if node.source_dataset_id:
-                source = self.db.query(Dataset).filter(Dataset.id == node.source_dataset_id).first()
-                if source:
-                    ancestors.append(
-                        {
-                            "id": source.id,
-                            "name": source.name,
-                            "type": source.type.value if source.type else "RAW",
-                            "relationship": "derivation_source",
-                            "script_id": node.script_id,
-                        }
+                source = (
+                    self.db.query(Dataset)
+                    .filter(
+                        Dataset.id == node.source_dataset_id,
+                        Dataset.project_id == scope_project_id,
                     )
+                    .first()
+                )
+                if _in_scope(source):
+                    if source.id not in recorded_ancestor_ids:
+                        recorded_ancestor_ids.add(source.id)
+                        ancestors.append(
+                            {
+                                "id": source.id,
+                                "name": source.name,
+                                "type": source.type.value if source.type else "RAW",
+                                "relationship": "derivation_source",
+                                "script_id": node.script_id,
+                            }
+                        )
                     walk_up(source)
+            for lin_up in self.db.query(DatasetLineage).filter(DatasetLineage.child_id == node.id).all():
+                if not lin_up.parent_id:
+                    continue
+                lin_parent = (
+                    self.db.query(Dataset)
+                    .filter(
+                        Dataset.id == lin_up.parent_id,
+                        Dataset.project_id == scope_project_id,
+                    )
+                    .first()
+                )
+                if _in_scope(lin_parent):
+                    if lin_parent.id not in recorded_ancestor_ids:
+                        recorded_ancestor_ids.add(lin_parent.id)
+                        is_ver = (lin_up.relationship or "").upper() == "VERSION_OF"
+                        entry: Dict[str, Any] = {
+                            "id": lin_parent.id,
+                            "name": lin_parent.name,
+                            "type": lin_parent.type.value if lin_parent.type else "RAW",
+                            "relationship": "version_parent" if is_ver else "derivation_source",
+                        }
+                        if not is_ver:
+                            entry["script_id"] = lin_up.script_id or node.script_id
+                        ancestors.append(entry)
+                    walk_up(lin_parent)
 
         walk_up(dataset)
 
         descendants: List[Dict[str, Any]] = []
+        recorded_descendant_ids: set[str] = set()
         visited.clear()
 
         def walk_down(node: Dataset) -> None:
             if node.id in visited:
                 return
             visited.add(node.id)
-            for vchild in self.db.query(Dataset).filter(Dataset.parent_dataset_id == node.id).all():
-                descendants.append(
-                    {
-                        "id": vchild.id,
-                        "name": vchild.name,
-                        "type": vchild.type.value if vchild.type else "RAW",
-                        "relationship": "version_child",
-                    }
+            for vchild in (
+                self.db.query(Dataset)
+                .filter(
+                    Dataset.parent_dataset_id == node.id,
+                    Dataset.project_id == scope_project_id,
                 )
-                walk_down(vchild)
-            for derived in self.db.query(Dataset).filter(Dataset.source_dataset_id == node.id).all():
-                descendants.append(
-                    {
-                        "id": derived.id,
-                        "name": derived.name,
-                        "type": derived.type.value if derived.type else "DERIVED",
-                        "relationship": "derived",
-                        "script_id": derived.script_id,
-                    }
+                .all()
+            ):
+                if _in_scope(vchild):
+                    if vchild.id not in recorded_descendant_ids:
+                        recorded_descendant_ids.add(vchild.id)
+                        descendants.append(
+                            {
+                                "id": vchild.id,
+                                "name": vchild.name,
+                                "type": vchild.type.value if vchild.type else "RAW",
+                                "relationship": "version_child",
+                            }
+                        )
+                    walk_down(vchild)
+            for derived in (
+                self.db.query(Dataset)
+                .filter(
+                    Dataset.source_dataset_id == node.id,
+                    Dataset.project_id == scope_project_id,
                 )
-                walk_down(derived)
+                .all()
+            ):
+                if _in_scope(derived):
+                    if derived.id not in recorded_descendant_ids:
+                        recorded_descendant_ids.add(derived.id)
+                        descendants.append(
+                            {
+                                "id": derived.id,
+                                "name": derived.name,
+                                "type": derived.type.value if derived.type else "DERIVED",
+                                "relationship": "derived",
+                                "script_id": derived.script_id,
+                            }
+                        )
+                    walk_down(derived)
+            for lin_down in self.db.query(DatasetLineage).filter(DatasetLineage.parent_id == node.id).all():
+                if not lin_down.child_id:
+                    continue
+                lin_child = (
+                    self.db.query(Dataset)
+                    .filter(
+                        Dataset.id == lin_down.child_id,
+                        Dataset.project_id == scope_project_id,
+                    )
+                    .first()
+                )
+                if _in_scope(lin_child):
+                    if lin_child.id not in recorded_descendant_ids:
+                        recorded_descendant_ids.add(lin_child.id)
+                        is_ver = (lin_down.relationship or "").upper() == "VERSION_OF"
+                        entry = {
+                            "id": lin_child.id,
+                            "name": lin_child.name,
+                            "type": lin_child.type.value if lin_child.type else "DERIVED",
+                            "relationship": "version_child" if is_ver else "derived",
+                        }
+                        if not is_ver:
+                            entry["script_id"] = lin_down.script_id or lin_child.script_id
+                        descendants.append(entry)
+                    walk_down(lin_child)
 
         walk_down(dataset)
         return {
@@ -383,9 +548,14 @@ class ICDEMCPTools:
 
     # ============== Tool 3: icde_list_scripts ==============
 
-    def icde_list_scripts(self, query: Optional[str] = None) -> Dict[str, Any]:
-        """List or search transformation/analysis scripts."""
-        q = self.db.query(Script)
+    def icde_list_scripts(
+        self,
+        query: Optional[str] = None,
+        project_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """List or search transformation/analysis scripts within bound `project_id`."""
+        scope_project_id = self._resolve_scope_project_id(project_id)
+        q = self.db.query(Script).filter(Script.project_id == scope_project_id)
         if query and query.strip():
             term = f"%{query.strip()}%"
             q = q.filter(
@@ -409,6 +579,7 @@ class ICDEMCPTools:
             items.append(
                 {
                     "id": sc.id,
+                    "project_id": sc.project_id,
                     "name": sc.name,
                     "display_name": sc.display_name,
                     "description": sc.description,
@@ -439,8 +610,10 @@ class ICDEMCPTools:
         output_description: Optional[str] = None,
         script_id: Optional[str] = None,
         created_from_prompt: Optional[str] = None,
+        project_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Create or update a script in SQLite and emit `script_saved`."""
+        """Create or update a script in SQLite within bound `project_id` and emit `script_saved`."""
+        scope_project_id = self._resolve_scope_project_id(project_id)
         if language.lower() == "python":
             executor = ScriptExecutor()
             is_valid, syntax_err = executor.validate_syntax(code)
@@ -454,8 +627,17 @@ class ICDEMCPTools:
             existing = self.db.query(Script).filter(Script.id == script_id).first()
             if not existing:
                 raise ValueError(f"Script not found for update: {script_id}")
+            if existing.project_id != scope_project_id:
+                raise CrossProjectToolAccessError(
+                    f"CROSS_PROJECT_TOOL_ACCESS_DENIED: Script '{script_id}' does not belong "
+                    f"to bound project '{scope_project_id}'."
+                )
         else:
-            existing = self.db.query(Script).filter(Script.name == name).first()
+            existing = (
+                self.db.query(Script)
+                .filter(Script.project_id == scope_project_id, Script.name == name)
+                .first()
+            )
 
         action_kind = "updated" if existing else "created"
         if existing:
@@ -474,6 +656,7 @@ class ICDEMCPTools:
             script = existing
         else:
             script = Script(
+                project_id=scope_project_id,
                 name=name,
                 display_name=display_name,
                 description=description,
@@ -528,12 +711,14 @@ class ICDEMCPTools:
         source_dataset_id: str,
         script_id: str,
         output_name: str,
+        project_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Derive a `DERIVED` dataset from `source_dataset_id` + `script_id`, enforcing
-        `WorkspaceGuard` RAW immutability and atomic `Dataset` + `DatasetFile` +
-        `DatasetLineage` persistence.
+        bound `project_id` scope, `WorkspaceGuard` RAW immutability, and atomic
+        `Dataset` + `DatasetFile` + `DatasetLineage` persistence.
         """
+        scope_project_id = self._resolve_scope_project_id(project_id)
         if not output_name or not output_name.strip():
             raise ValueError("output_name must not be empty")
         if "/" in output_name or "\\" in output_name or ".." in output_name:
@@ -544,12 +729,23 @@ class ICDEMCPTools:
         source = self.db.query(Dataset).filter(Dataset.id == source_dataset_id).first()
         if not source:
             raise ValueError(f"Source dataset not found: {source_dataset_id}")
-        if not source.files:
-            raise ValueError(f"Source dataset '{source.name}' ({source.id}) has no files")
+        if source.project_id != scope_project_id:
+            raise CrossProjectToolAccessError(
+                f"CROSS_PROJECT_TOOL_ACCESS_DENIED: Source dataset '{source_dataset_id}' "
+                f"does not belong to bound project '{scope_project_id}'."
+            )
 
         script = self.db.query(Script).filter(Script.id == script_id).first()
         if not script:
             raise ValueError(f"Script not found: {script_id}")
+        if script.project_id != scope_project_id:
+            raise CrossProjectToolAccessError(
+                f"CROSS_PROJECT_TOOL_ACCESS_DENIED: Script '{script_id}' "
+                f"does not belong to bound project '{scope_project_id}'."
+            )
+
+        if not source.files:
+            raise ValueError(f"Source dataset '{source.name}' ({source.id}) has no files")
 
         source_file = source.files[0]
         input_path = Path(source_file.file_path).resolve()
@@ -708,13 +904,16 @@ class ICDEMCPTools:
         title: str,
         summary: str,
         options: Optional[List[str]] = None,
+        project_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Create a tracked PI approval checkpoint and emit `approval_required`."""
+        """Create a tracked PI approval checkpoint within bound `project_id` and emit `approval_required`."""
+        scope_project_id = self._resolve_scope_project_id(project_id)
         checkpoint = self.approval_store.create(
             action=action,
             title=title,
             summary=summary,
             options=options,
+            project_id=scope_project_id,
             conversation_id=self.conversation_id,
         )
         ev_approval = self._emit(

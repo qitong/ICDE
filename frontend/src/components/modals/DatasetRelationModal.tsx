@@ -26,9 +26,12 @@ export function DatasetRelationModal({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Get available datasets for selection (exclude current dataset)
-  const availableDatasets = allDatasets.filter(d =>
-    d.id !== dataset?.id && d.type === 'RAW'
+  // Get available datasets for selection (strictly same project_id, exclude current dataset)
+  const availableDatasets = allDatasets.filter(
+    (d) =>
+      d.id !== dataset?.id &&
+      d.type === 'RAW' &&
+      d.project_id === dataset?.project_id
   );
 
   // Reset form when modal opens with new dataset
@@ -76,7 +79,18 @@ export function DatasetRelationModal({
         request.description = description;
       }
 
-      await api.setDatasetRelationship(dataset.id, request);
+      const scopeProjectId = dataset.project_id;
+      if (!scopeProjectId) {
+        setError('Please assign this legacy dataset to a project before configuring relationships');
+        setIsSubmitting(false);
+        return;
+      }
+
+      await api.setDatasetRelationship(
+        dataset.id,
+        request,
+        scopeProjectId
+      );
       onComplete();
       onClose();
     } catch (err) {

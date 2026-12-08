@@ -1,5 +1,6 @@
 """LLM Service for managing multiple LLM providers."""
 
+from datetime import datetime, timezone
 import json
 import logging
 import os
@@ -264,22 +265,28 @@ class LLMService:
         project_id: Optional[str] = None,
         mentions: List[MentionRef] = None,
     ) -> ChatContext:
-        """Build context information for the LLM including project structure."""
+        """Build context information for the LLM strictly confined to mandatory `project_id`."""
+        normalized_project_id = (project_id or "").strip()
+        if not normalized_project_id:
+            raise ValueError(
+                "PROJECT_SCOPE_REQUIRED: Explicit project_id is required to build LLM context"
+            )
+
         mentions = mentions or []
-        context = ChatContext(project_id=project_id)
+        context = ChatContext(project_id=normalized_project_id)
 
         # Get project info
-        if project_id:
-            from app.models.project import Project
-            project = self.db.query(Project).filter(Project.id == project_id).first()
-            if project:
-                context.project_name = project.name
+        from app.models.project import Project
+        project = self.db.query(Project).filter(Project.id == normalized_project_id).first()
+        if project:
+            context.project_name = project.name
 
-        # Get available datasets
-        dataset_query = self.db.query(Dataset)
-        if project_id:
-            dataset_query = dataset_query.filter(Dataset.project_id == project_id)
-        datasets = dataset_query.all()
+        # Get available datasets strictly in `normalized_project_id` (NEVER NULL or other projects)
+        datasets = (
+            self.db.query(Dataset)
+            .filter(Dataset.project_id == normalized_project_id)
+            .all()
+        )
 
         for ds in datasets:
             context.available_datasets.append({
@@ -292,8 +299,12 @@ class LLMService:
                 "type": ds.type.value if ds.type else None,
             })
 
-        # Get available scripts
-        scripts = self.db.query(Script).all()
+        # Get available scripts strictly in `normalized_project_id` (NEVER NULL or other projects)
+        scripts = (
+            self.db.query(Script)
+            .filter(Script.project_id == normalized_project_id)
+            .all()
+        )
         for script in scripts:
             context.available_scripts.append({
                 "id": script.id,
@@ -305,17 +316,29 @@ class LLMService:
 
         # Process mentions to get detailed file context
         for mention in mentions:
-            file_context = self._get_file_context(mention)
+            file_context = self._get_file_context(mention, project_id=normalized_project_id)
             if file_context:
                 context.mentioned_files.append(file_context)
 
         return context
 
-    def _get_file_context(self, mention: MentionRef) -> Optional[FileContext]:
-        """Get detailed context for a mentioned file."""
+    def _get_file_context(
+        self,
+        mention: MentionRef,
+        project_id: Optional[str] = None,
+    ) -> Optional[FileContext]:
+        """Get detailed context for a mentioned file, strictly guarded by mandatory `project_id`."""
+        normalized_project_id = (project_id or "").strip()
+        if not normalized_project_id:
+            raise ValueError(
+                "PROJECT_SCOPE_REQUIRED: Explicit project_id is required to resolve mention context"
+            )
+
         if mention.type == "dataset":
             dataset = self.db.query(Dataset).filter(Dataset.id == mention.id).first()
             if dataset:
+                if dataset.project_id != normalized_project_id:
+                    return None
                 # Get column info from first file
                 columns = None
                 if dataset.files:
@@ -348,6 +371,8 @@ class LLMService:
 
             file = self.db.query(DatasetFile).filter(DatasetFile.id == file_id).first()
             if file:
+                if not file.dataset or file.dataset.project_id != normalized_project_id:
+                    return None
                 columns = None
                 if file.column_info:
                     try:
@@ -370,6 +395,8 @@ class LLMService:
         elif mention.type == "script":
             script = self.db.query(Script).filter(Script.id == mention.id).first()
             if script:
+                if script.project_id != normalized_project_id:
+                    return None
                 params_schema = None
                 if script.parameters_schema:
                     try:
@@ -442,21 +469,31 @@ class LLMService:
         Returns:
             Tuple of (LLMResponse, conversation_id, message_id)
         """
+        normalized_project_id = (project_id or "").strip()
+        if not normalized_project_id:
+            raise ValueError(
+                "PROJECT_SCOPE_REQUIRED: Explicit project_id is required for chat"
+            )
+
         mentions = mentions or []
 
         # Get or create conversation
         conversation = None
         if conversation_id:
             conversation = self.db.query(Conversation).filter(Conversation.id == conversation_id).first()
+            if conversation and conversation.project_id != normalized_project_id:
+                raise PermissionError(
+                    "CONVERSATION_PROJECT_MISMATCH: Conversation project_id does not match request project_id"
+                )
 
         if not conversation:
-            conversation = Conversation(project_id=project_id)
+            conversation = Conversation(project_id=normalized_project_id)
             self.db.add(conversation)
             self.db.commit()
             self.db.refresh(conversation)
 
         # Build context
-        context = self.build_context(project_id, mentions)
+        context = self.build_context(normalized_project_id, mentions)
 
         # Get conversation history
         history_messages = (
@@ -504,6 +541,7 @@ class LLMService:
         if not conversation.title and len(history_messages) == 0:
             # Generate title from first message (truncate to 50 chars)
             conversation.title = message[:50] + ("..." if len(message) > 50 else "")
+        conversation.updated_at = datetime.now(timezone.utc)
 
         self.db.commit()
 
@@ -523,21 +561,31 @@ class LLMService:
         Yields:
             Tuples of (content_chunk, conversation_id, message_id)
         """
+        normalized_project_id = (project_id or "").strip()
+        if not normalized_project_id:
+            raise ValueError(
+                "PROJECT_SCOPE_REQUIRED: Explicit project_id is required for chat"
+            )
+
         mentions = mentions or []
 
         # Get or create conversation
         conversation = None
         if conversation_id:
             conversation = self.db.query(Conversation).filter(Conversation.id == conversation_id).first()
+            if conversation and conversation.project_id != normalized_project_id:
+                raise PermissionError(
+                    "CONVERSATION_PROJECT_MISMATCH: Conversation project_id does not match request project_id"
+                )
 
         if not conversation:
-            conversation = Conversation(project_id=project_id)
+            conversation = Conversation(project_id=normalized_project_id)
             self.db.add(conversation)
             self.db.commit()
             self.db.refresh(conversation)
 
         # Build context
-        context = self.build_context(project_id, mentions)
+        context = self.build_context(normalized_project_id, mentions)
 
         # Get conversation history
         history_messages = (
@@ -593,6 +641,7 @@ class LLMService:
             # Update conversation title from first message
             if not conversation.title and len(history_messages) == 0:
                 conversation.title = message[:50] + ("..." if len(message) > 50 else "")
+            conversation.updated_at = datetime.now(timezone.utc)
 
             self.db.commit()
 
@@ -618,11 +667,19 @@ class LLMService:
         )
 
     def list_conversations(self, project_id: Optional[str] = None, limit: int = 50) -> List[Conversation]:
-        """List recent conversations."""
-        query = self.db.query(Conversation)
-        if project_id:
-            query = query.filter(Conversation.project_id == project_id)
-        return query.order_by(Conversation.updated_at.desc()).limit(limit).all()
+        """List recent conversations strictly confined to mandatory `project_id`."""
+        normalized_project_id = (project_id or "").strip()
+        if not normalized_project_id:
+            raise ValueError(
+                "PROJECT_SCOPE_REQUIRED: Explicit project_id is required to list conversations"
+            )
+        return (
+            self.db.query(Conversation)
+            .filter(Conversation.project_id == normalized_project_id)
+            .order_by(Conversation.updated_at.desc())
+            .limit(limit)
+            .all()
+        )
 
     def delete_conversation(self, conversation_id: str) -> bool:
         """Delete a conversation and all its messages."""

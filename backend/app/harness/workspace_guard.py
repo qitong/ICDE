@@ -313,10 +313,11 @@ class WorkspaceGuard:
         return locked
 
     @staticmethod
-    def unlock_for_deletion(dataset: Dataset) -> List[Path]:
+    def unlock_for_deletion(target: Union[Dataset, Path, str]) -> List[Path]:
         """
         Restore owner write permissions (`0o755` on directories, `0o644` on files)
-        top-down strictly prior to explicit dataset deletion or test teardown.
+        top-down strictly prior to explicit dataset deletion, post-commit staged purge,
+        or test teardown. Accepts either a `Dataset` ORM instance or a filesystem path.
         """
         dir_rw_mode = (
             stat.S_IRWXU
@@ -333,9 +334,34 @@ class WorkspaceGuard:
         )  # 0o644
 
         unlocked: List[Path] = []
+
+        if isinstance(target, (str, Path)):
+            root = Path(target).expanduser()
+            if root.exists() and not root.is_symlink():
+                if root.is_dir():
+                    os.chmod(root, dir_rw_mode)
+                    unlocked.append(root)
+                    for root_str, subdirs, files in os.walk(root, topdown=True):
+                        root_path = Path(root_str)
+                        for dname in subdirs:
+                            dpath = root_path / dname
+                            if dpath.is_dir() and not dpath.is_symlink():
+                                os.chmod(dpath, dir_rw_mode)
+                                unlocked.append(dpath)
+                        for fname in files:
+                            fpath = root_path / fname
+                            if fpath.is_file() and not fpath.is_symlink():
+                                os.chmod(fpath, file_rw_mode)
+                                unlocked.append(fpath)
+                elif root.is_file():
+                    os.chmod(root, file_rw_mode)
+                    unlocked.append(root)
+            return unlocked
+
+        dataset = target
         if dataset.folder_path:
             folder = Path(dataset.folder_path).expanduser()
-            if folder.exists() and folder.is_dir():
+            if folder.exists() and folder.is_dir() and not folder.is_symlink():
                 os.chmod(folder, dir_rw_mode)
                 unlocked.append(folder)
                 for root_str, subdirs, files in os.walk(folder, topdown=True):

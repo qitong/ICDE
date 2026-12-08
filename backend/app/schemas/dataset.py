@@ -125,3 +125,10 @@ class SetRelationshipRequest(BaseModel):
     version_name: Optional[str] = None           # Version label (e.g., v2.1)
     is_manual: bool = False                      # Whether manually created (自建)
     description: Optional[str] = None            # Additional description
+    project_id: Optional[str] = None             # Explicit project scope guard
+
+
+class AssignProjectRequest(BaseModel):
+    """Explicit manual assignment of a legacy unassigned (`project_id IS NULL`) asset."""
+    project_id: str = Field(..., min_length=1, max_length=36)
+    explicit_linked_dataset_ids: Optional[List[str]] = None

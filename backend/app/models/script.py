@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from sqlalchemy import String, Integer, Text, DateTime, ForeignKey
+from sqlalchemy import String, Integer, Text, DateTime, ForeignKey, Index, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from typing import Optional, List, TYPE_CHECKING
 
@@ -8,6 +8,7 @@ from .base import Base
 
 if TYPE_CHECKING:
     from .dataset import Dataset
+    from .project import Project
 
 
 def generate_uuid() -> str:
@@ -15,13 +16,36 @@ def generate_uuid() -> str:
 
 
 class Script(Base):
-    """Script model for storing reusable data transformation scripts."""
+    """Script model for storing reusable data transformation scripts scoped by project_id."""
     __tablename__ = "scripts"
+    __table_args__ = (
+        Index(
+            "uq_scripts_project_name",
+            "project_id",
+            "name",
+            unique=True,
+            sqlite_where=text("project_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_scripts_unassigned_name",
+            "name",
+            unique=True,
+            sqlite_where=text("project_id IS NULL"),
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
 
-    # Identification
-    name: Mapped[str] = mapped_column(String(100), nullable=False, unique=True)
+    # Project workspace association (NULL = legacy unassigned asset requiring manual assignment)
+    project_id: Mapped[Optional[str]] = mapped_column(
+        String(36),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+
+    # Identification (unique per project_id, or unique among unassigned project_id IS NULL)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
     display_name: Mapped[str] = mapped_column(String(255), nullable=False)
 
     # Description for LLM matching
@@ -85,6 +109,11 @@ class Script(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     # Relationships
+    project: Mapped[Optional["Project"]] = relationship(
+        "Project",
+        back_populates="scripts"
+    )
+
     datasets: Mapped[List["Dataset"]] = relationship(
         "Dataset",
         back_populates="script"

@@ -87,12 +87,11 @@ function Header() {
 }
 
 function App() {
-  const { state, closeUploadModal, loadDatasets } = useApp();
+  const { state, closeUploadModal, refreshDatasets } = useApp();
 
   const handleUploadComplete = useCallback(async () => {
-    // Refresh datasets list
-    await loadDatasets();
-  }, [loadDatasets]);
+    await refreshDatasets();
+  }, [refreshDatasets]);
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-background">

@@ -36,6 +36,7 @@ fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/icde_smoke_XXXXXX")"
 TEMP_SCRIPT_ID=""
+syn_project_id=""
 
 auth_curl() {
   if [[ -n "$AUTH_PASSWORD" ]]; then
@@ -46,8 +47,8 @@ auth_curl() {
 }
 
 cleanup() {
-  if [[ -n "$TEMP_SCRIPT_ID" ]]; then
-    auth_curl -o /dev/null -X DELETE "${BASE_URL}/api/scripts/${TEMP_SCRIPT_ID}" 2>/dev/null || true
+  if [[ -n "$TEMP_SCRIPT_ID" && -n "$syn_project_id" ]]; then
+    auth_curl -o /dev/null -X DELETE "${BASE_URL}/api/scripts/${TEMP_SCRIPT_ID}?project_id=${syn_project_id}" 2>/dev/null || true
   fi
   rm -rf "$TMP_DIR"
 }
@@ -149,8 +150,21 @@ echo "[PASS] 4/9 Authenticated SPA index.html and ${asset_path} returned 200"
 
 # 5. Positive: Verify SYN-ONCO-2026 project, SYN_ADSL_v2 dataset, and SYN-* SUBJID preview rows
 auth_curl "${BASE_URL}/api/projects" > "$TMP_DIR/projects.json"
-auth_curl "${BASE_URL}/api/datasets" > "$TMP_DIR/datasets.json"
-auth_curl "${BASE_URL}/api/scripts" > "$TMP_DIR/scripts.json"
+syn_project_id="$("$PYTHON_BIN" - "$TMP_DIR/projects.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+projects = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+syn_proj = next((p for p in projects if p.get("name") == "SYN-ONCO-2026"), None)
+if not syn_proj:
+    raise SystemExit("SYN-ONCO-2026 project missing")
+print(syn_proj["id"])
+PY
+)"
+
+auth_curl "${BASE_URL}/api/datasets?project_id=${syn_project_id}" > "$TMP_DIR/datasets.json"
+auth_curl "${BASE_URL}/api/scripts?project_id=${syn_project_id}" > "$TMP_DIR/scripts.json"
 
 "$PYTHON_BIN" - "$TMP_DIR/projects.json" "$TMP_DIR/datasets.json" "$TMP_DIR/scripts.json" > "$TMP_DIR/ids.txt" <<'PY'
 import json
@@ -161,7 +175,8 @@ projects = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 datasets = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
 scripts = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))
 
-if not any(p.get("name") == "SYN-ONCO-2026" for p in projects):
+syn_proj = next((p for p in projects if p.get("name") == "SYN-ONCO-2026"), None)
+if not syn_proj:
     raise SystemExit("SYN-ONCO-2026 project missing")
 
 adsl_v2 = next((d for d in datasets if d.get("name") == "SYN_ADSL_v2"), None)
@@ -172,12 +187,12 @@ fas_script = next((s for s in scripts if s.get("name") == "syn_fas_population_fi
 if not fas_script:
     raise SystemExit("syn_fas_population_filter script missing")
 
-print(adsl_v2["id"], adsl_v2["files"][0]["id"], fas_script["id"], len(datasets))
+print(syn_proj["id"], adsl_v2["id"], adsl_v2["files"][0]["id"], fas_script["id"], len(datasets))
 PY
 
-read -r adsl_v2_id adsl_v2_file_id fas_script_id baseline_ds_count < "$TMP_DIR/ids.txt"
+read -r syn_project_id adsl_v2_id adsl_v2_file_id fas_script_id baseline_ds_count < "$TMP_DIR/ids.txt"
 
-preview_code="$(auth_curl -o "$TMP_DIR/adsl_preview.json" -w "%{http_code}" "${BASE_URL}/api/datasets/${adsl_v2_id}/files/${adsl_v2_file_id}/preview")"
+preview_code="$(auth_curl -o "$TMP_DIR/adsl_preview.json" -w "%{http_code}" "${BASE_URL}/api/datasets/${adsl_v2_id}/files/${adsl_v2_file_id}/preview?project_id=${syn_project_id}")"
 if [[ "$preview_code" != "200" ]]; then
   echo "[FAIL] Expected 200 on SYN_ADSL_v2 preview, got ${preview_code}" >&2
   exit 1
@@ -203,8 +218,8 @@ echo "[PASS] 5/9 Verified SYN-ONCO-2026, SYN_ADSL_v2, and 100% SYN-* SUBJID prev
 smoke_name="SYN_SMOKE_DERIVED_$(date +%s)"
 derive_code="$(auth_curl -o "$TMP_DIR/derived.json" -w "%{http_code}" -X POST \
   -H "Content-Type: application/json" \
-  -d "{\"script_id\":\"${fas_script_id}\",\"output_name\":\"${smoke_name}\"}" \
-  "${BASE_URL}/api/datasets/${adsl_v2_id}/derive")"
+  -d "{\"script_id\":\"${fas_script_id}\",\"output_name\":\"${smoke_name}\",\"project_id\":\"${syn_project_id}\"}" \
+  "${BASE_URL}/api/datasets/${adsl_v2_id}/derive?project_id=${syn_project_id}")"
 
 if [[ "$derive_code" != "201" && "$derive_code" != "200" ]]; then
   echo "[FAIL] Expected 201 on POST /api/datasets/${adsl_v2_id}/derive, got ${derive_code}" >&2
@@ -226,9 +241,9 @@ PY
 
 read -r derived_id derived_file_id < "$TMP_DIR/derived_ids.txt"
 
-derived_preview_code="$(auth_curl -o "$TMP_DIR/derived_preview.json" -w "%{http_code}" "${BASE_URL}/api/datasets/${derived_id}/files/${derived_file_id}/preview")"
-lineage_code="$(auth_curl -o "$TMP_DIR/derived_lineage.json" -w "%{http_code}" "${BASE_URL}/api/datasets/${derived_id}/lineage")"
-delete_code="$(auth_curl -o /dev/null -w "%{http_code}" -X DELETE "${BASE_URL}/api/datasets/${derived_id}")"
+derived_preview_code="$(auth_curl -o "$TMP_DIR/derived_preview.json" -w "%{http_code}" "${BASE_URL}/api/datasets/${derived_id}/files/${derived_file_id}/preview?project_id=${syn_project_id}")"
+lineage_code="$(auth_curl -o "$TMP_DIR/derived_lineage.json" -w "%{http_code}" "${BASE_URL}/api/datasets/${derived_id}/lineage?project_id=${syn_project_id}")"
+delete_code="$(auth_curl -o /dev/null -w "%{http_code}" -X DELETE "${BASE_URL}/api/datasets/${derived_id}?project_id=${syn_project_id}")"
 
 if [[ "$derived_preview_code" != "200" || "$lineage_code" != "200" || "$delete_code" != "204" ]]; then
   echo "[FAIL] Derived verification/cleanup failed: preview=${derived_preview_code} lineage=${lineage_code} delete=${delete_code}" >&2
@@ -240,15 +255,15 @@ echo "[PASS] 6/9 Derived ${smoke_name}, verified CSV preview + lineage (200), an
 for idx in 1 2 3 4 5; do
   mal_script_name="syn_smoke_malicious_${idx}_$(date +%s)"
   if [[ "$idx" == "1" ]]; then
-    mal_payload="{\"name\":\"${mal_script_name}\",\"display_name\":\"Smoke Escape 1\",\"description\":\"Negative check import os\",\"code\":\"import os\\ndef transform(df):\\n    os.system('id')\\n    return df\\n\"}"
+    mal_payload="{\"project_id\":\"${syn_project_id}\",\"name\":\"${mal_script_name}\",\"display_name\":\"Smoke Escape 1\",\"description\":\"Negative check import os\",\"code\":\"import os\\ndef transform(df):\\n    os.system('id')\\n    return df\\n\"}"
   elif [[ "$idx" == "2" ]]; then
-    mal_payload="{\"name\":\"${mal_script_name}\",\"display_name\":\"Smoke Escape 2\",\"description\":\"Negative check ctypeslib\",\"code\":\"from numpy.ctypeslib import ctypes\\ndef transform(df):\\n    ctypes.CDLL(None).system(b'id')\\n    return df\\n\"}"
+    mal_payload="{\"project_id\":\"${syn_project_id}\",\"name\":\"${mal_script_name}\",\"display_name\":\"Smoke Escape 2\",\"description\":\"Negative check ctypeslib\",\"code\":\"from numpy.ctypeslib import ctypes\\ndef transform(df):\\n    ctypes.CDLL(None).system(b'id')\\n    return df\\n\"}"
   elif [[ "$idx" == "3" ]]; then
-    mal_payload="{\"name\":\"${mal_script_name}\",\"display_name\":\"Smoke Escape 3\",\"description\":\"Negative check pandas read_csv\",\"code\":\"import pandas as pd\\ndef transform(df):\\n    return pd.read_csv('/etc/passwd')\\n\"}"
+    mal_payload="{\"project_id\":\"${syn_project_id}\",\"name\":\"${mal_script_name}\",\"display_name\":\"Smoke Escape 3\",\"description\":\"Negative check pandas read_csv\",\"code\":\"import pandas as pd\\ndef transform(df):\\n    return pd.read_csv('/etc/passwd')\\n\"}"
   elif [[ "$idx" == "4" ]]; then
-    mal_payload="{\"name\":\"${mal_script_name}\",\"display_name\":\"Smoke Escape 4\",\"description\":\"Negative check np._core gadget\",\"code\":\"import numpy as np\\ndef transform(df):\\n    s = np._core.numeric.sys\\n    return df\\n\"}"
+    mal_payload="{\"project_id\":\"${syn_project_id}\",\"name\":\"${mal_script_name}\",\"display_name\":\"Smoke Escape 4\",\"description\":\"Negative check np._core gadget\",\"code\":\"import numpy as np\\ndef transform(df):\\n    s = np._core.numeric.sys\\n    return df\\n\"}"
   else
-    mal_payload="{\"name\":\"${mal_script_name}\",\"display_name\":\"Smoke Escape 5\",\"description\":\"Negative check __reduce__ cell gadget\",\"code\":\"class CellObj:\\n    def __reduce__(self):\\n        return (str, ('x',))\\ndef transform(df):\\n    out = df.copy()\\n    out['OBJ'] = [CellObj()] * len(out)\\n    return out\\n\"}"
+    mal_payload="{\"project_id\":\"${syn_project_id}\",\"name\":\"${mal_script_name}\",\"display_name\":\"Smoke Escape 5\",\"description\":\"Negative check __reduce__ cell gadget\",\"code\":\"class CellObj:\\n    def __reduce__(self):\\n        return (str, ('x',))\\ndef transform(df):\\n    out = df.copy()\\n    out['OBJ'] = [CellObj()] * len(out)\\n    return out\\n\"}"
   fi
 
   mal_create_code="$(auth_curl -o "$TMP_DIR/mal_script.json" -w "%{http_code}" -X POST \
@@ -265,8 +280,8 @@ for idx in 1 2 3 4 5; do
 
   mal_derive_code="$(auth_curl -o "$TMP_DIR/mal_derive.json" -w "%{http_code}" -X POST \
     -H "Content-Type: application/json" \
-    -d "{\"script_id\":\"${TEMP_SCRIPT_ID}\",\"output_name\":\"SYN_SHOULD_NEVER_EXIST_${idx}\"}" \
-    "${BASE_URL}/api/datasets/${adsl_v2_id}/derive")"
+    -d "{\"script_id\":\"${TEMP_SCRIPT_ID}\",\"output_name\":\"SYN_SHOULD_NEVER_EXIST_${idx}\",\"project_id\":\"${syn_project_id}\"}" \
+    "${BASE_URL}/api/datasets/${adsl_v2_id}/derive?project_id=${syn_project_id}")"
 
   if [[ "$mal_derive_code" != "400" ]]; then
     echo "[FAIL] Expected HTTP 400 blocking malicious script #${idx}, got ${mal_derive_code}" >&2
@@ -280,7 +295,7 @@ for idx in 1 2 3 4 5; do
     exit 1
   fi
 
-  mal_del_code="$(auth_curl -o /dev/null -w "%{http_code}" -X DELETE "${BASE_URL}/api/scripts/${TEMP_SCRIPT_ID}")"
+  mal_del_code="$(auth_curl -o /dev/null -w "%{http_code}" -X DELETE "${BASE_URL}/api/scripts/${TEMP_SCRIPT_ID}?project_id=${syn_project_id}")"
   if [[ "$mal_del_code" != "204" ]]; then
     echo "[FAIL] Expected 204 deleting temporary negative-check script #${idx}, got ${mal_del_code}" >&2
     exit 1
@@ -288,7 +303,7 @@ for idx in 1 2 3 4 5; do
   TEMP_SCRIPT_ID=""
 done
 
-auth_curl "${BASE_URL}/api/datasets" > "$TMP_DIR/datasets_after_mal.json"
+auth_curl "${BASE_URL}/api/datasets?project_id=${syn_project_id}" > "$TMP_DIR/datasets_after_mal.json"
 "$PYTHON_BIN" - "$TMP_DIR/datasets_after_mal.json" "$baseline_ds_count" <<'PY'
 import json
 import sys
@@ -304,7 +319,7 @@ echo "[PASS] 7/9 Negative script escape checks: 'import os', 'numpy.ctypeslib', 
 # 8. Negative: Chat zero-mock check on POST /api/chat/stream when provider is unconfigured
 chat_code="$(auth_curl -N -m 15 -o "$TMP_DIR/chat_stream.txt" -w "%{http_code}" -X POST \
   -H "Content-Type: application/json" \
-  -d '{"message":"Summarize demographic baseline and efficacy endpoint","provider":"unconfigured_smoke_provider","mode":"chat"}' \
+  -d "{\"message\":\"Summarize demographic baseline and efficacy endpoint\",\"provider\":\"unconfigured_smoke_provider\",\"mode\":\"chat\",\"project_id\":\"${syn_project_id}\"}" \
   "${BASE_URL}/api/chat/stream")"
 
 if [[ "$chat_code" != "200" ]]; then

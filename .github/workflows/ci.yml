@@ -75,5 +75,8 @@ jobs:
       - name: Run ESLint
         run: npm run lint
 
+      - name: Run Frontend Unit Tests & 1000-Node Benchmark
+        run: npm test
+
       - name: Build & Typecheck (tsc -b && vite build)
         run: npm run build

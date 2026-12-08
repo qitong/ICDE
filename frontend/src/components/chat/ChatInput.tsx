@@ -4,6 +4,7 @@ import { useApp } from '../../contexts/AppContext';
 import { MentionDropdown, MentionTag } from './MentionDropdown';
 import type { MentionableItem, MentionRef } from '../../types';
 import { getMentionableItems } from '../../services/api';
+import { runFetchMentionablesFlow } from '../../utils/workspaceAsyncFlows';
 
 interface ChatInputProps {
   onOpenSettings?: () => void;
@@ -19,7 +20,7 @@ export function ChatInput({ onOpenSettings }: ChatInputProps) {
   const [selectedMentionIndex, setSelectedMentionIndex] = useState(0);
   const [mentionStartIndex, setMentionStartIndex] = useState(-1);
 
-  const { sendMessage, state } = useApp();
+  const { sendMessage, state, projectEpochCoordinator } = useApp();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const inputContainerRef = useRef<HTMLDivElement>(null);
 
@@ -32,68 +33,51 @@ export function ChatInput({ onOpenSettings }: ChatInputProps) {
     }
   }, [message]);
 
-  // Fetch mentionable items when query changes
+  // Clear pending @ mentions and dropdown whenever active project workspace switches
+  useEffect(() => {
+    setMentions([]);
+    setMentionableItems([]);
+    setShowMentionDropdown(false);
+    setMentionQuery('');
+    setMentionStartIndex(-1);
+  }, [state.currentProjectId]);
+
+  // Fetch mentionable items strictly scoped to active currentProjectId + projectEpochRef
   useEffect(() => {
     if (!showMentionDropdown) return;
 
-    const fetchItems = async () => {
-      setMentionLoading(true);
-      try {
-        const result = await getMentionableItems(
-          state.currentProjectId || undefined,
-          mentionQuery
-        );
+    if (!state.currentProjectId) {
+      setMentionableItems([]);
+      setMentionLoading(false);
+      return;
+    }
 
-        // Flatten results
-        const items: MentionableItem[] = [
-          ...result.datasets.map((d) => ({
-            type: 'dataset' as const,
-            id: d.id,
-            name: d.name,
-            path: d.path,
-            metadata: {
-              row_count: d.row_count,
-              column_count: d.column_count,
-              study_name: d.study_name,
-              version_name: d.version_name,
-            },
-          })),
-          ...result.files.map((f) => ({
-            type: 'file' as const,
-            id: f.id,
-            name: f.name,
-            path: f.path,
-            metadata: {
-              row_count: f.row_count,
-              column_count: f.column_count,
-              file_type: f.file_type,
-            },
-          })),
-          ...result.scripts.map((s) => ({
-            type: 'script' as const,
-            id: s.id,
-            name: s.display_name || s.name,
-            path: s.path,
-            metadata: {
-              description: s.description,
-              language: s.language,
-            },
-          })),
-        ];
+    const activeProjectId = state.currentProjectId;
+    let abortActiveFetch: (() => void) | null = null;
 
-        setMentionableItems(items);
-        setSelectedMentionIndex(0);
-      } catch (error) {
-        console.error('Failed to fetch mentionable items:', error);
-        setMentionableItems([]);
-      } finally {
-        setMentionLoading(false);
-      }
+    const debounceTimer = setTimeout(() => {
+      const handle = runFetchMentionablesFlow({
+        activeProjectId,
+        query: mentionQuery,
+        coordinator: projectEpochCoordinator,
+        fetchMentionables: getMentionableItems,
+        onLoading: setMentionLoading,
+        onResolved: (items) => {
+          setMentionableItems(items);
+          setSelectedMentionIndex(0);
+        },
+        onError: (error) => {
+          console.error('Failed to fetch mentionable items:', error);
+        },
+      });
+      abortActiveFetch = handle.abort;
+    }, 150);
+
+    return () => {
+      clearTimeout(debounceTimer);
+      abortActiveFetch?.();
     };
-
-    const debounceTimer = setTimeout(fetchItems, 150);
-    return () => clearTimeout(debounceTimer);
-  }, [mentionQuery, showMentionDropdown, state.currentProjectId]);
+  }, [mentionQuery, projectEpochCoordinator, showMentionDropdown, state.currentProjectId]);
 
   // Handle text input changes
   const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {

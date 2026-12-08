@@ -1,0 +1,22 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM"],
+    "module": "CommonJS",
+    "moduleResolution": "node",
+    "types": ["node"],
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "verbatimModuleSyntax": false,
+    "rootDir": "./src",
+    "outDir": "./.test-dist"
+  },
+  "include": [
+    "src/types/index.ts",
+    "src/utils/treeFilter.ts",
+    "src/utils/workspaceState.ts",
+    "src/utils/workspaceAsyncFlows.ts",
+    "src/utils/__tests__/**/*.test.ts"
+  ]
+}

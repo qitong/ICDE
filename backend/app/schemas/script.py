@@ -53,6 +53,7 @@ class ScriptCreate(BaseModel):
     display_name: str = Field(..., min_length=1, max_length=255)
     description: str = Field(..., min_length=1)
     code: str = Field(..., min_length=1)
+    project_id: Optional[str] = None
     keywords: Optional[List[str]] = None
     language: str = Field(default="python", max_length=20)
     input_requirements: Optional[str] = None
@@ -86,6 +87,7 @@ class ScriptUpdate(BaseModel):
 class ScriptResponse(BaseModel):
     """Schema for script response."""
     id: str
+    project_id: Optional[str] = None
     name: str
     display_name: str
     description: str
@@ -134,6 +136,7 @@ class ScriptResponse(BaseModel):
 
         return cls(
             id=script.id,
+            project_id=getattr(script, "project_id", None),
             name=script.name,
             display_name=script.display_name,
             description=script.description,
@@ -162,3 +165,16 @@ class DeriveDatasetRequest(BaseModel):
     """Schema for deriving a dataset with a script."""
     script_id: str
     output_name: str = Field(..., min_length=1, max_length=255)
+    project_id: Optional[str] = None
+
+
+class RunScriptRequest(BaseModel):
+    """Schema for executing a script directly via `/api/scripts/{id}/run`."""
+    source_dataset_id: str
+    output_name: str = Field(..., min_length=1, max_length=255)
+    project_id: Optional[str] = None
+
+
+class AssignScriptProjectRequest(BaseModel):
+    """Explicit manual assignment of a legacy unassigned (`project_id IS NULL`) script."""
+    project_id: str = Field(..., min_length=1, max_length=36)

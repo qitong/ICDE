@@ -92,7 +92,11 @@ class TestICDEMCPToolsDirect:
         raw_csv: Path = mcp_env["raw_csv"]
         sha_before = WorkspaceGuard.compute_sha256(raw_csv)
 
-        tools = ICDEMCPTools(db, upload_dir=mcp_env["upload_dir"])
+        tools = ICDEMCPTools(
+            db,
+            upload_dir=mcp_env["upload_dir"],
+            project_id=mcp_env["project"].id,
+        )
 
         listed = tools.icde_list_datasets(project_id=mcp_env["project"].id)
         assert listed["count"] == 1
@@ -114,6 +118,7 @@ class TestICDEMCPToolsDirect:
             upload_dir=mcp_env["upload_dir"],
             event_sink=captured.append,
             conversation_id="conv_test_1",
+            project_id=mcp_env["project"].id,
         )
 
         # Reject broken Python syntax
@@ -170,6 +175,7 @@ class TestICDEMCPToolsDirect:
             db,
             upload_dir=mcp_env["upload_dir"],
             event_sink=captured.append,
+            project_id=mcp_env["project"].id,
         )
 
         script_res = tools.icde_save_script(
@@ -234,7 +240,11 @@ class TestICDEMCPToolsDirect:
         raw_csv: Path = mcp_env["raw_csv"]
         sha_before = WorkspaceGuard.compute_sha256(raw_csv)
 
-        tools = ICDEMCPTools(db, upload_dir=mcp_env["upload_dir"])
+        tools = ICDEMCPTools(
+            db,
+            upload_dir=mcp_env["upload_dir"],
+            project_id=mcp_env["project"].id,
+        )
         tamper_script = tools.icde_save_script(
             name="malicious_tamper",
             display_name="Tamper Attempt",
@@ -260,7 +270,11 @@ class TestICDEMCPToolsDirect:
         )
 
     def test_derive_dataset_rejects_traversal_in_output_name(self, mcp_env):
-        tools = ICDEMCPTools(mcp_env["db"], upload_dir=mcp_env["upload_dir"])
+        tools = ICDEMCPTools(
+            mcp_env["db"],
+            upload_dir=mcp_env["upload_dir"],
+            project_id=mcp_env["project"].id,
+        )
         script_res = tools.icde_save_script(
             name="noop_script",
             display_name="Noop",
@@ -281,6 +295,7 @@ class TestICDEMCPToolsDirect:
             upload_dir=mcp_env["upload_dir"],
             event_sink=captured.append,
             conversation_id="conv_hitl",
+            project_id=mcp_env["project"].id,
         )
         res = tools.icde_request_approval(
             action="confirm_fas_criteria",
@@ -295,8 +310,9 @@ class TestICDEMCPToolsDirect:
         assert captured[0].approval_id == appr_id
 
         store = ApprovalStore(mcp_env["db"])
-        stored = store.get(appr_id)
+        stored = store.get(appr_id, project_id=mcp_env["project"].id)
         assert stored is not None
+        assert stored.project_id == mcp_env["project"].id
         assert stored.title == "Confirm FAS Inclusion/Exclusion Criteria"
 
 
@@ -307,6 +323,7 @@ class TestICDEMCPJsonRpcServer:
         server = ICDEMCPServer.from_session(
             mcp_env["db"],
             upload_dir=mcp_env["upload_dir"],
+            project_id=mcp_env["project"].id,
         )
 
         requests = [
@@ -453,7 +470,7 @@ class TestICDEMCPJsonRpcServer:
     def test_derive_dataset_cleans_up_derived_dir_if_db_commit_raises(self, mcp_env, monkeypatch):
         db = mcp_env["db"]
         upload_dir: Path = mcp_env["upload_dir"]
-        tools = ICDEMCPTools(db, upload_dir=upload_dir)
+        tools = ICDEMCPTools(db, upload_dir=upload_dir, project_id=mcp_env["project"].id)
         script_res = tools.icde_save_script(
             name="commit_fail_script",
             display_name="Commit Fail",
@@ -495,6 +512,7 @@ class TestICDEMCPJsonRpcServer:
             "DATABASE_URL": f"sqlite:///{subproc_db_file}",
             "ICDE_DATABASE_URL": f"sqlite:///{subproc_db_file}",
             "ICDE_UPLOAD_DIR": str(subproc_uploads),
+            "ICDE_PROJECT_ID": "syn-proj-mcp-subproc",
         }
 
         rpc_frames = [

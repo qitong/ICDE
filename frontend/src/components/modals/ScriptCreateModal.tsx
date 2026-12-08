@@ -1,7 +1,12 @@
-import { useState, useCallback, useRef, useEffect } from 'react';
+import { useState, useCallback, useRef, useEffect, useLayoutEffect } from 'react';
 import { X, FileCode, Upload, Wand2, AlertCircle, FolderPlus, ChevronDown } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext';
-import type { ScriptCreate } from '../../types';
+import {
+  abortAndInvalidateScriptFileRead,
+  runScriptCreateSubmitFlow,
+  startGuardedScriptFileRead,
+  type ScriptFileReaderLike,
+} from '../../utils/workspaceAsyncFlows';
 
 interface ScriptCreateModalProps {
   isOpen: boolean;
@@ -40,7 +45,7 @@ if __name__ == "__main__":
 `;
 
 export function ScriptCreateModal({ isOpen, onClose, initialFolder = '' }: ScriptCreateModalProps) {
-  const { createScript, viewScript, state } = useApp();
+  const { createScript, viewScript, state, projectEpochCoordinator } = useApp();
 
   const [mode, setMode] = useState<CreateMode>('new');
   const [name, setName] = useState('');
@@ -54,8 +59,55 @@ export function ScriptCreateModal({ isOpen, onClose, initialFolder = '' }: Scrip
   const [isDragOver, setIsDragOver] = useState(false);
   const [showFolderDropdown, setShowFolderDropdown] = useState(false);
 
+  const modalSessionKey = `${state.currentProjectId ?? '__none__'}:${isOpen ? 'open' : 'closed'}:${initialFolder}`;
+  const [trackedSessionKey, setTrackedSessionKey] = useState(modalSessionKey);
+  if (trackedSessionKey !== modalSessionKey) {
+    setTrackedSessionKey(modalSessionKey);
+    setName('');
+    setDisplayName('');
+    setDescription('');
+    setCode(DEFAULT_PYTHON_TEMPLATE);
+    setLanguage('python');
+    setFolder(initialFolder);
+    setIsCreating(false);
+    setError(null);
+    setIsDragOver(false);
+    setShowFolderDropdown(false);
+    setMode('new');
+  }
+
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dropzoneRef = useRef<HTMLDivElement>(null);
+  const activeReaderRef = useRef<ScriptFileReaderLike<Blob, ProgressEvent<FileReader>> | null>(
+    null
+  );
+  const readSeqRef = useRef(0);
+  const isOpenRef = useRef(isOpen);
+  const currentProjectIdRef = useRef<string | null>(state.currentProjectId);
+
+  useLayoutEffect(() => {
+    isOpenRef.current = isOpen;
+    currentProjectIdRef.current = state.currentProjectId;
+  }, [isOpen, state.currentProjectId]);
+
+  const cancelPendingModalOperations = useCallback(() => {
+    abortAndInvalidateScriptFileRead({
+      activeReaderRef,
+      readSeqRef,
+      isOpenRef,
+      currentProjectIdRef,
+    });
+    projectEpochCoordinator.abortKeys(['scriptCreate']);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  }, [projectEpochCoordinator]);
+
+  const handleCloseModal = useCallback(() => {
+    isOpenRef.current = false;
+    cancelPendingModalOperations();
+    onClose();
+  }, [cancelPendingModalOperations, onClose]);
 
   // Get unique folders from existing scripts
   const existingFolders = Array.from(
@@ -69,54 +121,81 @@ export function ScriptCreateModal({ isOpen, onClose, initialFolder = '' }: Scrip
     )
   );
 
-  // Reset form when modal closes/opens
+  // Abort active FileReader / submit and close modal immediately if active project switches
+  const prevProjectIdRef = useRef<string | null>(state.currentProjectId);
   useEffect(() => {
-    if (isOpen) {
-      setName('');
-      setDisplayName('');
-      setDescription('');
-      setCode(DEFAULT_PYTHON_TEMPLATE);
-      setLanguage('python');
-      setFolder(initialFolder);
-      setError(null);
-      setMode('new');
-    }
-  }, [isOpen, initialFolder]);
-
-  const handleFileSelect = useCallback((files: FileList | null) => {
-    if (!files || files.length === 0) return;
-
-    const file = files[0];
-    const fileName = file.name;
-    const ext = fileName.split('.').pop()?.toLowerCase();
-
-    // Determine language from extension
-    if (ext === 'py') setLanguage('python');
-    else if (ext === 'r') setLanguage('r');
-    else if (ext === 'sas') setLanguage('sas');
-
-    // Extract name without extension
-    const baseName = fileName.replace(/\.[^/.]+$/, '');
-    setName(baseName.toLowerCase().replace(/[^a-z0-9_]/g, '_'));
-    setDisplayName(baseName);
-
-    // Read file content
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const content = e.target?.result as string;
-      setCode(content);
-
-      // Try to extract description from docstring
-      const docstringMatch = content.match(/^[\s\S]*?['"]{3}([\s\S]*?)['"]{3}/);
-      if (docstringMatch) {
-        const desc = docstringMatch[1].trim().split('\n')[0];
-        setDescription(desc);
+    if (prevProjectIdRef.current !== state.currentProjectId) {
+      prevProjectIdRef.current = state.currentProjectId;
+      currentProjectIdRef.current = state.currentProjectId;
+      cancelPendingModalOperations();
+      if (isOpen) {
+        isOpenRef.current = false;
+        onClose();
       }
-    };
-    reader.readAsText(file);
+    }
+  }, [state.currentProjectId, isOpen, onClose, cancelPendingModalOperations]);
 
-    setMode('upload');
-  }, []);
+  // Abort active FileReader / submit whenever modal opens or closes
+  useEffect(() => {
+    isOpenRef.current = isOpen;
+    cancelPendingModalOperations();
+  }, [isOpen, cancelPendingModalOperations]);
+
+  // Ensure unmount always aborts any active FileReader and in-flight scriptCreate request
+  useEffect(() => {
+    return () => {
+      isOpenRef.current = false;
+      cancelPendingModalOperations();
+    };
+  }, [cancelPendingModalOperations]);
+
+  const handleFileSelect = useCallback(
+    (files: FileList | null) => {
+      if (!files || files.length === 0) return;
+
+      const file = files[0];
+      const fileName = file.name;
+      const ext = fileName.split('.').pop()?.toLowerCase();
+
+      // Determine language from extension
+      if (ext === 'py') setLanguage('python');
+      else if (ext === 'r') setLanguage('r');
+      else if (ext === 'sas') setLanguage('sas');
+
+      // Extract name without extension
+      const baseName = fileName.replace(/\.[^/.]+$/, '');
+      setName(baseName.toLowerCase().replace(/[^a-z0-9_]/g, '_'));
+      setDisplayName(baseName);
+
+      // Read file content with FileReader abort + readSeq + projectEpoch + projectId guards
+      isOpenRef.current = isOpen;
+      currentProjectIdRef.current = state.currentProjectId;
+      startGuardedScriptFileRead({
+        file,
+        refs: {
+          activeReaderRef,
+          readSeqRef,
+          isOpenRef,
+          currentProjectIdRef,
+        },
+        getProjectEpoch: () => projectEpochCoordinator.currentEpoch,
+        getCoordinatorProjectId: () => projectEpochCoordinator.currentProjectId,
+        createReader: () => new FileReader(),
+        onLoaded: ({ code: loadedCode, extractedDescription }) => {
+          setCode(loadedCode);
+          if (extractedDescription !== null) {
+            setDescription(extractedDescription);
+          }
+        },
+        onError: (msg) => {
+          setError(msg);
+        },
+      });
+
+      setMode('upload');
+    },
+    [isOpen, state.currentProjectId, projectEpochCoordinator]
+  );
 
   const handleDrop = useCallback((e: React.DragEvent) => {
     e.preventDefault();
@@ -171,26 +250,25 @@ export function ScriptCreateModal({ isOpen, onClose, initialFolder = '' }: Scrip
     // Construct full name with folder
     const fullName = folder ? `${folder}/${name}` : name;
 
-    setIsCreating(true);
-
-    try {
-      const scriptData: ScriptCreate = {
+    await runScriptCreateSubmitFlow({
+      activeProjectId: state.currentProjectId,
+      scriptData: {
         name: fullName,
         display_name: displayName,
         description,
         code,
         language,
         created_by: 'user',
-      };
-
-      const newScript = await createScript(scriptData);
-      viewScript(newScript.id);
-      onClose();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to create script');
-    } finally {
-      setIsCreating(false);
-    }
+      },
+      coordinator: projectEpochCoordinator,
+      createScript,
+      onSubmitting: setIsCreating,
+      onError: setError,
+      onCreated: (newScript) => {
+        viewScript(newScript.id);
+        handleCloseModal();
+      },
+    });
   };
 
   if (!isOpen) return null;
@@ -200,7 +278,7 @@ export function ScriptCreateModal({ isOpen, onClose, initialFolder = '' }: Scrip
       {/* Backdrop */}
       <div
         className="absolute inset-0 bg-black/50 backdrop-blur-sm"
-        onClick={onClose}
+        onClick={handleCloseModal}
       />
 
       {/* Modal */}
@@ -217,7 +295,7 @@ export function ScriptCreateModal({ isOpen, onClose, initialFolder = '' }: Scrip
             </div>
           </div>
           <button
-            onClick={onClose}
+            onClick={handleCloseModal}
             className="p-2 text-gray-400 hover:text-gray-600 hover:bg-gray-100 rounded-lg transition-colors"
           >
             <X size={20} />
@@ -455,7 +533,7 @@ export function ScriptCreateModal({ isOpen, onClose, initialFolder = '' }: Scrip
         <div className="flex items-center justify-end gap-3 px-6 py-4 border-t border-gray-200 bg-gray-50">
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleCloseModal}
             className="px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 rounded-lg transition-colors"
           >
             Cancel

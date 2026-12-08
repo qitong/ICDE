@@ -32,6 +32,7 @@ class ApprovalDecisionRequest(BaseModel):
     decision: Literal["approved", "rejected"]
     selected_option: Optional[str] = None
     comment: Optional[str] = None
+    project_id: Optional[str] = None
 
 
 class HarnessStatus(BaseModel):
@@ -94,8 +95,10 @@ class ICDEHarnessAdapter(ABC):
         approval_id: str,
         decision: ApprovalDecisionRequest,
         db: Session,
+        *,
+        project_id: Optional[str] = None,
     ) -> ApprovalCheckpoint:
-        """Resolve a pending Human-in-the-loop approval checkpoint."""
+        """Resolve a pending Human-in-the-loop approval checkpoint within bound `project_id`."""
 
     @abstractmethod
     async def health_status(self, db: Session) -> HarnessStatus:
