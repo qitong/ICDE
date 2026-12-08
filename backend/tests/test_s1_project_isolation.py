@@ -1311,7 +1311,10 @@ class TestF03FaultInjectionDeletion:
         ctx = self._seed_fault_project(s1_client, test_db)
 
         real_stat = os.stat
-        d1_resolved = str(ctx["d1_path"].resolve())
+        d1_candidates = {
+            os.path.normpath(str(ctx["d1_path"])),
+            os.path.normpath(str(ctx["d1_path"].resolve())),
+        }
 
         class _FakeCrossDevStat:
             def __init__(self, orig_stat):
@@ -1323,8 +1326,10 @@ class TestF03FaultInjectionDeletion:
 
         def fake_stat(path_arg, *args, **kwargs):
             st = real_stat(path_arg, *args, **kwargs)
-            if str(Path(path_arg).resolve()) == d1_resolved:
-                return _FakeCrossDevStat(st)
+            if isinstance(path_arg, (str, bytes, os.PathLike)):
+                norm_arg = os.path.normpath(os.fsdecode(os.fspath(path_arg)))
+                if norm_arg in d1_candidates:
+                    return _FakeCrossDevStat(st)
             return st
 
         monkeypatch.setattr("app.services.deletion_coordinator.os.stat", fake_stat)
