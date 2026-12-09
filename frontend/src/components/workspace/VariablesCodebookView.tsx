@@ -86,6 +86,7 @@ export function VariablesCodebookView() {
   const guardRef = useRef(new CodebookRequestGuard());
   const mountedRef = useRef(true);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const lastCanonicalLoadedKeyRef = useRef<string>('');
 
   useEffect(() => {
     mountedRef.current = true;
@@ -107,6 +108,8 @@ export function VariablesCodebookView() {
 
   const applyResolvedCodebook = useCallback(
     (resp: DatasetVariablesResponse, notice?: string) => {
+      lastCanonicalLoadedKeyRef.current = `${resp.project_id}::${resp.dataset_id}::${resp.file_id}`;
+      setSelectedFileId(resp.file_id);
       setCodebookData(resp);
       setDrafts(buildDraftMapFromVariables(resp.variables));
       if (notice) {
@@ -131,6 +134,15 @@ export function VariablesCodebookView() {
 
   useEffect(() => {
     if (!effectiveScope.projectId || !effectiveScope.datasetId) {
+      return;
+    }
+    const candidateKey = `${effectiveScope.projectId}::${effectiveScope.datasetId}::${
+      effectiveScope.fileId ?? ''
+    }`;
+    if (
+      effectiveScope.fileId &&
+      lastCanonicalLoadedKeyRef.current === candidateKey
+    ) {
       return;
     }
     void loadCodebook();
@@ -409,7 +421,10 @@ export function VariablesCodebookView() {
             {codebookData && codebookData.available_files.length > 1 ? (
               <select
                 value={codebookData.file_id}
-                onChange={(e) => setSelectedFileId(e.target.value)}
+                onChange={(e) => {
+                  lastCanonicalLoadedKeyRef.current = '';
+                  setSelectedFileId(e.target.value);
+                }}
                 aria-label="选择数据表文件"
                 className="text-xs px-2.5 py-1 rounded border border-border bg-background text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
               >

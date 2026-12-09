@@ -140,7 +140,16 @@ async def import_dataset_variables(
                     message="INVALID_IMPORT_FORMAT: Multipart codebook import requires a 'file' upload field",
                 )
             raw_bytes = await uploaded.read()
-            raw_text = raw_bytes.decode("utf-8-sig")
+            try:
+                raw_text = raw_bytes.decode("utf-8-sig")
+            except UnicodeDecodeError as exc:
+                raise CodebookValidationError(
+                    code="INVALID_CSV_ENCODING",
+                    message=(
+                        "INVALID_CSV_ENCODING: Imported codebook file is not valid UTF-8; "
+                        "please save as UTF-8 encoded text"
+                    ),
+                ) from exc
             filename = (getattr(uploaded, "filename", "") or "").lower()
             if not detected_fmt:
                 if filename.endswith(".csv"):
@@ -149,7 +158,16 @@ async def import_dataset_variables(
                     detected_fmt = "json"
         else:
             raw_bytes = await request.body()
-            raw_text = raw_bytes.decode("utf-8-sig")
+            try:
+                raw_text = raw_bytes.decode("utf-8-sig")
+            except UnicodeDecodeError as exc:
+                raise CodebookValidationError(
+                    code="INVALID_CSV_ENCODING",
+                    message=(
+                        "INVALID_CSV_ENCODING: Imported codebook body is not valid UTF-8; "
+                        "please encode request body as UTF-8"
+                    ),
+                ) from exc
 
             if not detected_fmt and "text/csv" in content_type:
                 detected_fmt = "csv"

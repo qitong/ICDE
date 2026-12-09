@@ -387,4 +387,195 @@ describe('S2 Clinical Variable Codebook (F17): Tab Visibility, Draft State, Form
     assert.equal(exportDs2Outcome.committed, true);
     assert.equal(exportedFile, 'SYN_CARDIO_2_codebook.json');
   });
+
+  it('canonicalizes default dataset selection (fileId: undefined -> resolved file_id) so JSON & CSV exports commit cleanly while still rejecting cross-file/dataset/project stale exports (P1-1)', async () => {
+    const coordinator = new ProjectEpochCoordinator('syn-proj-nsclc');
+    const guard = new CodebookRequestGuard();
+
+    // 1. Default dataset click: loadVariables invoked with `fileId: undefined`
+    const defaultDatasetScope = {
+      projectId: 'syn-proj-nsclc',
+      datasetId: 'syn-ds-default',
+      fileId: undefined,
+    };
+
+    let loadedResponse: DatasetVariablesResponse | null = null;
+    let loadingState = false;
+
+    const loadRes = await runLoadVariablesCodebookFlow({
+      scope: defaultDatasetScope,
+      coordinator,
+      guard,
+      api: {
+        getDatasetVariables: async (dsId, pid, opts) => {
+          assert.equal(opts?.fileId, undefined);
+          return makeSyntheticCodebookResponse(pid, dsId, 'syn-file-1', [
+            makeSyntheticVariable({
+              dataset_id: dsId,
+              file_id: 'syn-file-1',
+              column_name: 'SUBJID',
+              clinical_role: 'primary_key',
+            }),
+          ]);
+        },
+      },
+      onLoading: (l) => {
+        loadingState = l;
+      },
+      onError: (err) => {
+        assert.equal(err, null);
+      },
+      onResolved: (resp) => {
+        loadedResponse = resp;
+      },
+    });
+
+    assert.equal(loadRes.committed, true);
+    assert.equal(loadingState, false);
+    assert.ok(loadedResponse);
+    assert.equal((loadedResponse as DatasetVariablesResponse).file_id, 'syn-file-1');
+    assert.deepEqual(guard.getActiveScope(), {
+      projectId: 'syn-proj-nsclc',
+      datasetId: 'syn-ds-default',
+      fileId: 'syn-file-1',
+    });
+
+    // 2. Immediately export JSON & CSV using the resolved `codebookData.file_id` ('syn-file-1'),
+    //    AND verify `fileId: undefined` fallback also uses canonicalized 'syn-file-1'.
+    const exportedCalls: Array<{ format: string; requestedFileId: string | undefined; filename: string }> = [];
+
+    for (const fmt of ['json', 'csv'] as const) {
+      const expOutcome = await runExportVariablesCodebookFlow({
+        scope: {
+          projectId: 'syn-proj-nsclc',
+          datasetId: 'syn-ds-default',
+          fileId: 'syn-file-1',
+        },
+        format: fmt,
+        coordinator,
+        guard,
+        api: {
+          exportDatasetVariables: async (_dsId, format, _pid, opts) => ({
+            content: format === 'json' ? '{"variables":[]}' : 'column_name\nSUBJID\n',
+            filename: `SYN_DEFAULT_codebook.${format}`,
+            contentType: format === 'json' ? 'application/json' : 'text/csv',
+            ...(exportedCalls.push({
+              format,
+              requestedFileId: opts?.fileId,
+              filename: `SYN_DEFAULT_codebook.${format}`,
+            }) && {}),
+          }),
+        },
+        onExporting: () => {},
+        onError: (err) => assert.equal(err, null),
+        onExported: () => {},
+      });
+      assert.equal(expOutcome.committed, true);
+    }
+
+    const fallbackExport = await runExportVariablesCodebookFlow({
+      scope: {
+        projectId: 'syn-proj-nsclc',
+        datasetId: 'syn-ds-default',
+        fileId: undefined,
+      },
+      format: 'json',
+      coordinator,
+      guard,
+      api: {
+        exportDatasetVariables: async (_dsId, format, _pid, opts) => {
+          exportedCalls.push({
+            format,
+            requestedFileId: opts?.fileId,
+            filename: 'SYN_DEFAULT_FALLBACK_codebook.json',
+          });
+          return {
+            content: '{"variables":[]}',
+            filename: 'SYN_DEFAULT_FALLBACK_codebook.json',
+            contentType: 'application/json',
+          };
+        },
+      },
+      onExporting: () => {},
+      onError: () => {},
+      onExported: () => {},
+    });
+    assert.equal(fallbackExport.committed, true);
+    assert.deepEqual(exportedCalls, [
+      { format: 'json', requestedFileId: 'syn-file-1', filename: 'SYN_DEFAULT_codebook.json' },
+      { format: 'csv', requestedFileId: 'syn-file-1', filename: 'SYN_DEFAULT_codebook.csv' },
+      {
+        format: 'json',
+        requestedFileId: 'syn-file-1',
+        filename: 'SYN_DEFAULT_FALLBACK_codebook.json',
+      },
+    ]);
+
+    // 3. Stale export rejection when switching to another file ('syn-file-2'), dataset, or project mid-export
+    let resolveInFlightExport:
+      | ((res: { content: string; filename: string; contentType: string }) => void)
+      | null = null;
+    let staleExportCommittedCount = 0;
+
+    const inFlightFileExport = runExportVariablesCodebookFlow({
+      scope: {
+        projectId: 'syn-proj-nsclc',
+        datasetId: 'syn-ds-default',
+        fileId: 'syn-file-1',
+      },
+      format: 'csv',
+      coordinator,
+      guard,
+      api: {
+        exportDatasetVariables: () =>
+          new Promise((resolve) => {
+            resolveInFlightExport = resolve;
+          }),
+      },
+      onExporting: () => {},
+      onError: () => {},
+      onExported: () => {
+        staleExportCommittedCount += 1;
+      },
+    });
+
+    // User switches file dropdown to 'syn-file-2' while 'syn-file-1' export is in flight
+    guard.syncTarget({
+      projectId: 'syn-proj-nsclc',
+      datasetId: 'syn-ds-default',
+      fileId: 'syn-file-2',
+    });
+    resolveInFlightExport!({
+      content: 'STALE',
+      filename: 'STALE.csv',
+      contentType: 'text/csv',
+    });
+    const staleFileOutcome = await inFlightFileExport;
+    assert.equal(staleFileOutcome.committed, false);
+    assert.equal(staleExportCommittedCount, 0);
+
+    // Calling export with mismatched fileId ('syn-file-1' while active is 'syn-file-2') is immediately rejected
+    const mismatchedExport = await runExportVariablesCodebookFlow({
+      scope: {
+        projectId: 'syn-proj-nsclc',
+        datasetId: 'syn-ds-default',
+        fileId: 'syn-file-1',
+      },
+      format: 'json',
+      coordinator,
+      guard,
+      api: {
+        exportDatasetVariables: async () => {
+          throw new Error('Should not be called on mismatched file scope');
+        },
+      },
+      onExporting: () => {},
+      onError: () => {},
+      onExported: () => {
+        staleExportCommittedCount += 1;
+      },
+    });
+    assert.equal(mismatchedExport.committed, false);
+    assert.equal(staleExportCommittedCount, 0);
+  });
 });

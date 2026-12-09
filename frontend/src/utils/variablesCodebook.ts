@@ -337,16 +337,45 @@ export interface MutableBox<T> {
 export class CodebookRequestGuard {
   private requestSeq = 0;
   private activeTargetKey = '';
+  private activeScope: CodebookScopeSnapshot = {
+    projectId: null,
+    datasetId: null,
+    fileId: undefined,
+  };
   private activeReader: CodebookFileReaderLike<unknown, unknown> | null = null;
 
   private static makeKey(scope: CodebookScopeSnapshot): string {
     return `${scope.projectId ?? ''}::${scope.datasetId ?? ''}::${scope.fileId ?? ''}`;
   }
 
+  getActiveTargetKey(): string {
+    return this.activeTargetKey;
+  }
+
+  getActiveScope(): CodebookScopeSnapshot {
+    return { ...this.activeScope };
+  }
+
+  matchesActiveScope(scope: CodebookScopeSnapshot): boolean {
+    if (
+      !scope.projectId ||
+      !scope.datasetId ||
+      this.activeScope.projectId !== scope.projectId ||
+      this.activeScope.datasetId !== scope.datasetId
+    ) {
+      return false;
+    }
+    if (scope.fileId === undefined) {
+      return true;
+    }
+    return this.activeScope.fileId === scope.fileId;
+  }
+
   syncTarget(scope: CodebookScopeSnapshot): void {
     const nextKey = CodebookRequestGuard.makeKey(scope);
     if (nextKey !== this.activeTargetKey) {
       this.requestSeq += 1;
+      this.activeScope = { ...scope };
       this.activeTargetKey = nextKey;
       this.abortActiveReader();
     }
@@ -354,9 +383,33 @@ export class CodebookRequestGuard {
 
   nextSequence(scope: CodebookScopeSnapshot): { seq: number; targetKey: string } {
     const targetKey = CodebookRequestGuard.makeKey(scope);
+    this.activeScope = { ...scope };
     this.activeTargetKey = targetKey;
     this.requestSeq += 1;
     return { seq: this.requestSeq, targetKey };
+  }
+
+  /**
+   * Canonicalize an initially-unspecified `fileId: undefined` load/mutation scope to the
+   * backend's resolved `resp.file_id` ONLY when `(seq, expectedTargetKey)` is still current.
+   */
+  canonicalizeResolvedFileId(
+    seq: number,
+    expectedTargetKey: string,
+    resolvedFileId: string
+  ): string | null {
+    if (!this.isCurrent(seq, expectedTargetKey)) {
+      return null;
+    }
+    const nextScope: CodebookScopeSnapshot = {
+      projectId: this.activeScope.projectId,
+      datasetId: this.activeScope.datasetId,
+      fileId: resolvedFileId,
+    };
+    const canonicalKey = CodebookRequestGuard.makeKey(nextScope);
+    this.activeScope = nextScope;
+    this.activeTargetKey = canonicalKey;
+    return canonicalKey;
   }
 
   attachReader<TFile, TEvent>(reader: CodebookFileReaderLike<TFile, TEvent>): void {
@@ -384,6 +437,8 @@ export class CodebookRequestGuard {
 
   invalidateAll(): void {
     this.requestSeq += 1;
+    this.activeScope = { projectId: null, datasetId: null, fileId: undefined };
+    this.activeTargetKey = '';
     this.abortActiveReader();
   }
 
@@ -407,13 +462,14 @@ export async function runLoadVariablesCodebookFlow(params: {
   }
 
   const { seq, targetKey } = guard.nextSequence(scope);
+  let currentTargetKey = targetKey;
   const op = coordinator.beginOperation('datasetVariablesLoad', scope.projectId);
   if (!op.isCurrent()) {
     op.release();
     return { committed: false };
   }
 
-  const isLive = () => op.isCurrent() && guard.isCurrent(seq, targetKey);
+  const isLive = () => op.isCurrent() && guard.isCurrent(seq, currentTargetKey);
 
   onLoading(true);
   onError(null);
@@ -425,9 +481,19 @@ export async function runLoadVariablesCodebookFlow(params: {
       { fileId: scope.fileId },
       op.signal
     );
-    if (!isLive() || resp.project_id !== scope.projectId || resp.dataset_id !== scope.datasetId) {
+    if (
+      !isLive() ||
+      resp.project_id !== scope.projectId ||
+      resp.dataset_id !== scope.datasetId ||
+      (scope.fileId !== undefined && resp.file_id !== scope.fileId)
+    ) {
       return { committed: false };
     }
+    const canonicalKey = guard.canonicalizeResolvedFileId(seq, currentTargetKey, resp.file_id);
+    if (!canonicalKey) {
+      return { committed: false };
+    }
+    currentTargetKey = canonicalKey;
     onResolved(resp);
     return { committed: true };
   } catch (err) {
@@ -460,13 +526,14 @@ export async function runSaveVariablesCodebookFlow(params: {
   }
 
   const { seq, targetKey } = guard.nextSequence(scope);
+  let currentTargetKey = targetKey;
   const op = coordinator.beginOperation('datasetVariablesMutate', scope.projectId);
   if (!op.isCurrent()) {
     op.release();
     return { committed: false };
   }
 
-  const isLive = () => op.isCurrent() && guard.isCurrent(seq, targetKey);
+  const isLive = () => op.isCurrent() && guard.isCurrent(seq, currentTargetKey);
 
   onSaving(true);
   onError(null);
@@ -479,9 +546,19 @@ export async function runSaveVariablesCodebookFlow(params: {
       { fileId: scope.fileId },
       op.signal
     );
-    if (!isLive() || resp.project_id !== scope.projectId || resp.dataset_id !== scope.datasetId) {
+    if (
+      !isLive() ||
+      resp.project_id !== scope.projectId ||
+      resp.dataset_id !== scope.datasetId ||
+      (scope.fileId !== undefined && resp.file_id !== scope.fileId)
+    ) {
       return { committed: false };
     }
+    const canonicalKey = guard.canonicalizeResolvedFileId(seq, currentTargetKey, resp.file_id);
+    if (!canonicalKey) {
+      return { committed: false };
+    }
+    currentTargetKey = canonicalKey;
     onSaved(resp);
     return { committed: true };
   } catch (err) {
@@ -525,13 +602,14 @@ export async function runResetVariablesCodebookFlow(params: {
   }
 
   const { seq, targetKey } = guard.nextSequence(scope);
+  let currentTargetKey = targetKey;
   const op = coordinator.beginOperation('datasetVariablesMutate', scope.projectId);
   if (!op.isCurrent()) {
     op.release();
     return { committed: false };
   }
 
-  const isLive = () => op.isCurrent() && guard.isCurrent(seq, targetKey);
+  const isLive = () => op.isCurrent() && guard.isCurrent(seq, currentTargetKey);
 
   onSaving(true);
   onError(null);
@@ -547,9 +625,19 @@ export async function runResetVariablesCodebookFlow(params: {
       },
       op.signal
     );
-    if (!isLive() || resp.project_id !== scope.projectId || resp.dataset_id !== scope.datasetId) {
+    if (
+      !isLive() ||
+      resp.project_id !== scope.projectId ||
+      resp.dataset_id !== scope.datasetId ||
+      (scope.fileId !== undefined && resp.file_id !== scope.fileId)
+    ) {
       return { committed: false };
     }
+    const canonicalKey = guard.canonicalizeResolvedFileId(seq, currentTargetKey, resp.file_id);
+    if (!canonicalKey) {
+      return { committed: false };
+    }
+    currentTargetKey = canonicalKey;
     onReset(resp);
     return { committed: true };
   } catch (err) {
@@ -581,6 +669,20 @@ export async function runExportVariablesCodebookFlow(params: {
     return { committed: false };
   }
 
+  if (guard.getActiveTargetKey() !== '' && !guard.matchesActiveScope(scope)) {
+    return { committed: false };
+  }
+
+  const resolvedFileId = scope.fileId ?? guard.getActiveScope().fileId;
+  if (guard.getActiveTargetKey() === '') {
+    guard.syncTarget({
+      projectId: scope.projectId,
+      datasetId: scope.datasetId,
+      fileId: resolvedFileId,
+    });
+  }
+  const capturedTargetKey = guard.getActiveTargetKey();
+
   const capturedEpoch = coordinator.currentEpoch;
   const op = coordinator.beginOperation('datasetVariablesExport', scope.projectId);
   if (!op.isCurrent()) {
@@ -588,11 +690,10 @@ export async function runExportVariablesCodebookFlow(params: {
     return { committed: false };
   }
 
-  const targetKey = `${scope.projectId}::${scope.datasetId}::${scope.fileId ?? ''}`;
   const isLive = () =>
     op.isCurrent() &&
     coordinator.currentEpoch === capturedEpoch &&
-    guard['activeTargetKey'] === targetKey;
+    guard.getActiveTargetKey() === capturedTargetKey;
 
   onExporting(true);
   onError(null);
@@ -602,7 +703,7 @@ export async function runExportVariablesCodebookFlow(params: {
       scope.datasetId,
       format,
       scope.projectId,
-      { fileId: scope.fileId },
+      { fileId: resolvedFileId },
       op.signal
     );
     if (!isLive()) {
@@ -664,6 +765,7 @@ export function startGuardedCodebookFileImport<TFile extends { name: string }, T
   const datasetId = scope.datasetId;
   const format = detectCodebookFormatFromFilename(file.name);
   const { seq, targetKey } = guard.nextSequence(scope);
+  let currentTargetKey = targetKey;
   const op = coordinator.beginOperation('datasetVariablesMutate', projectId);
 
   if (!op.isCurrent()) {
@@ -672,7 +774,7 @@ export function startGuardedCodebookFileImport<TFile extends { name: string }, T
   }
 
   const isLive = () =>
-    mountedRef.current === true && op.isCurrent() && guard.isCurrent(seq, targetKey);
+    mountedRef.current === true && op.isCurrent() && guard.isCurrent(seq, currentTargetKey);
 
   onSaving(true);
   onError(null);
@@ -720,10 +822,21 @@ export function startGuardedCodebookFileImport<TFile extends { name: string }, T
           { fileId: scope.fileId },
           op.signal
         );
-        if (!isLive() || resp.project_id !== projectId || resp.dataset_id !== datasetId) {
+        if (
+          !isLive() ||
+          resp.project_id !== projectId ||
+          resp.dataset_id !== datasetId ||
+          (scope.fileId !== undefined && resp.file_id !== scope.fileId)
+        ) {
           resolve({ committed: false });
           return;
         }
+        const canonicalKey = guard.canonicalizeResolvedFileId(seq, currentTargetKey, resp.file_id);
+        if (!canonicalKey) {
+          resolve({ committed: false });
+          return;
+        }
+        currentTargetKey = canonicalKey;
         onImported(resp);
         resolve({ committed: true });
       } catch (err) {

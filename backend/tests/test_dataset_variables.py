@@ -5,6 +5,7 @@ cascade deletion, and Q2 Canary Dual-End `sample_values` Redaction tests for `qi
 
 from __future__ import annotations
 
+import csv
 import io
 import json
 import os
@@ -964,3 +965,489 @@ class TestS2CanaryDualEndRedaction:
                 assert canary not in full_text, (
                     f"Q2 Redaction Violation: Canary '{canary}' leaked into '{surface_name}'!"
                 )
+
+
+class TestS2CodexRound1FixesAndEdgeCases:
+    """Regression suite for Codex Round 1 P1 blockers (P1-2, P1-3) and P2 edge-case hardening."""
+
+    def test_p1_2_csv_formula_injection_neutralization_and_bijective_lossless_round_trip(
+        self, s2_app_env
+    ):
+        client: TestClient = s2_app_env["client"]
+
+        # Dataset includes hazardous column names `-delta_score` and `=raw_col`
+        hazard_csv = (
+            "SUBJID,-delta_score,=raw_col,ARM_CODE,LAB_VAL,CLIN_NOTE\n"
+            "SYN-SUBJ-01,-1.5,10,0,4.2,SYN_NOTE_A\n"
+            "SYN-SUBJ-02,0.5,20,1,5.8,SYN_NOTE_B\n"
+        )
+        project, ds_src, _ = _create_project_and_upload_csv(
+            client,
+            project_name="SYN-PROJ-CSV-CODEC",
+            dataset_name="SYN_CSV_HAZARD_SRC",
+            filename="SYN_CSV_HAZARD_SRC.csv",
+            csv_content=hazard_csv,
+        )
+        pid = project["id"]
+
+        hazardous_specs = [
+            {
+                "column_name": "SUBJID",
+                "effective_data_type": "identifier",
+                "clinical_role": "primary_key",
+                "label": "=1+1",
+                "unit": "+10",
+                "value_labels": None,
+                "missing_codes": [],
+                "description": "  =cmd(\"SYN\")",
+            },
+            {
+                "column_name": "-delta_score",
+                "effective_data_type": "numeric",
+                "clinical_role": "endpoint",
+                "label": "-0.5 SD, \"quoted\" threshold",
+                "unit": "-SD",
+                "value_labels": None,
+                "missing_codes": ["-99", "=NA"],
+                "description": "@ cohort delta,\n=second_line_formula",
+            },
+            {
+                "column_name": "=raw_col",
+                "effective_data_type": "numeric",
+                "clinical_role": "baseline_covariate",
+                "label": "'quoted'",
+                "unit": "\t=tab_unit",
+                "value_labels": None,
+                "missing_codes": [],
+                "description": "\n+newline_leading_plus, \"with, comma\"",
+            },
+            {
+                "column_name": "ARM_CODE",
+                "effective_data_type": "categorical",
+                "clinical_role": "treatment_arm",
+                "label": "@ treatment_arm",
+                "unit": None,
+                "value_labels": {"0": "=Arm0, \"control\"", "1": "+Arm1\nactive"},
+                "missing_codes": [],
+                "description": "Standard multi-line,\n\"quoted\" description",
+            },
+            {
+                "column_name": "LAB_VAL",
+                "effective_data_type": "numeric",
+                "clinical_role": "baseline_covariate",
+                "label": "+SUM(A1:A2)",
+                "unit": "'mg/dL'",
+                "value_labels": None,
+                "missing_codes": ["UNK"],
+                "description": "'-leading_apostrophe_and_minus",
+            },
+            {
+                "column_name": "CLIN_NOTE",
+                "effective_data_type": "text",
+                "clinical_role": "general",
+                "label": "  @leading_spaces_at",
+                "unit": None,
+                "value_labels": None,
+                "missing_codes": [],
+                "description": "'\tleading_apostrophe_tab",
+            },
+        ]
+
+        patch_resp = client.patch(
+            f"/api/datasets/{ds_src['id']}/variables?project_id={pid}",
+            json={"variables": hazardous_specs},
+        )
+        assert patch_resp.status_code == 200, patch_resp.text
+
+        export_resp = client.get(
+            f"/api/datasets/{ds_src['id']}/variables/export?project_id={pid}&format=csv"
+        )
+        assert export_resp.status_code == 200
+        exported_csv = export_resp.text
+
+        # 1. Inspect every raw cell in exported CSV: ZERO cell may begin with unescaped
+        #    `=`, `+`, `-`, `@`, `\t`, `\r`, `\n`, or leading-whitespace `=,+,-,@`!
+        parsed_rows = list(csv.reader(io.StringIO(exported_csv)))
+        assert len(parsed_rows) == 1 + len(hazardous_specs)
+        for row_idx, row_cells in enumerate(parsed_rows[1:], start=2):
+            for col_idx, cell in enumerate(row_cells):
+                if not cell:
+                    continue
+                assert cell[0] not in ("=", "+", "-", "@", "\t", "\r", "\n"), (
+                    f"Formula hazard at CSV row {row_idx}, col {col_idx}: {cell!r}"
+                )
+                lstripped = cell.lstrip(" \t\r\n")
+                assert not lstripped.startswith(("=", "+", "-", "@")), (
+                    f"Whitespace-prefixed formula hazard at CSV row {row_idx}, col {col_idx}: {cell!r}"
+                )
+
+        # 2. Import exact exported CSV into a clean reset dataset -> 100% byte-for-byte lossless round-trip!
+        reset_resp = client.post(
+            f"/api/datasets/{ds_src['id']}/variables/reset?project_id={pid}",
+            json={},
+        )
+        assert reset_resp.status_code == 200
+
+        imp_resp = client.post(
+            f"/api/datasets/{ds_src['id']}/variables/import?project_id={pid}",
+            files=[("file", ("hazard_codebook.csv", io.BytesIO(exported_csv.encode("utf-8")), "text/csv"))],
+        )
+        assert imp_resp.status_code == 200, imp_resp.text
+        restored = {v["column_name"]: v for v in imp_resp.json()["variables"]}
+
+        for spec in hazardous_specs:
+            got = restored[spec["column_name"]]
+            assert got["effective_data_type"] == spec["effective_data_type"]
+            assert got["clinical_role"] == spec["clinical_role"]
+            assert got["label"] == spec["label"]
+            assert got["unit"] == spec["unit"]
+            assert got["value_labels"] == spec["value_labels"]
+            assert got["missing_codes"] == spec["missing_codes"]
+            assert got["description"] == spec["description"]
+
+        # 3. Verify hand-authored CSV with unescaped `'Footnote` and `=1+1` imports cleanly
+        hand_csv = (
+            "column_name,label,description\n"
+            "SUBJID,'Footnote text,=1+1\n"
+        )
+        hand_imp = client.post(
+            f"/api/datasets/{ds_src['id']}/variables/import?project_id={pid}&format=csv",
+            content=hand_csv.encode("utf-8"),
+            headers={"Content-Type": "text/csv; charset=utf-8"},
+        )
+        assert hand_imp.status_code == 200, hand_imp.text
+        subjid_hand = {v["column_name"]: v for v in hand_imp.json()["variables"]}["SUBJID"]
+        assert subjid_hand["label"] == "'Footnote text"
+        assert subjid_hand["description"] == "=1+1"
+
+    def test_p1_3_multi_file_patient_id_column_deterministic_reconciliation(self, s2_app_env):
+        client: TestClient = s2_app_env["client"]
+
+        csv_a = "syn_pat_a,age\nSYN-A-01,52\nSYN-A-02,60\n"
+        csv_b = "syn_pat_b,visit_code\nSYN-B-01,V1\nSYN-B-02,V2\n"
+
+        project, dataset, file_a = _create_project_and_upload_csv(
+            client,
+            project_name="SYN-PROJ-MULTIFILE-PK",
+            dataset_name="SYN_MULTIFILE_DATASET",
+            filename="SYN_FILE_A.csv",
+            csv_content=csv_a,
+        )
+        pid = project["id"]
+        ds_id = dataset["id"]
+        file_a_id = file_a["id"]
+
+        up_b = client.post(
+            f"/api/datasets/{ds_id}/files?project_id={pid}",
+            files=[("files", ("SYN_FILE_B.csv", io.BytesIO(csv_b.encode("utf-8")), "text/csv"))],
+        )
+        assert up_b.status_code == 200, up_b.text
+        file_b_id = up_b.json()[0]["id"]
+
+        def get_dataset_pk() -> str | None:
+            return client.get(f"/api/datasets/{ds_id}?project_id={pid}").json()["patient_id_column"]
+
+        # 1. PATCH PK `syn_pat_a` on File A -> `patient_id_column == "syn_pat_a"`
+        r1 = client.patch(
+            f"/api/datasets/{ds_id}/variables?project_id={pid}&file_id={file_a_id}",
+            json={"variables": [{"column_name": "syn_pat_a", "clinical_role": "primary_key"}]},
+        )
+        assert r1.status_code == 200
+        assert get_dataset_pk() == "syn_pat_a"
+
+        # 2. PATCH PK `syn_pat_b` on File B -> canonical primary File A still holds priority
+        r2 = client.patch(
+            f"/api/datasets/{ds_id}/variables?project_id={pid}&file_id={file_b_id}",
+            json={"variables": [{"column_name": "syn_pat_b", "clinical_role": "primary_key"}]},
+        )
+        assert r2.status_code == 200
+        assert get_dataset_pk() == "syn_pat_a"
+
+        # 3. Reset File A -> File B still has PK `syn_pat_b`, so `patient_id_column` MUST reconcile to `"syn_pat_b"` (NOT None!)
+        r3 = client.post(
+            f"/api/datasets/{ds_id}/variables/reset?project_id={pid}&file_id={file_a_id}",
+            json={},
+        )
+        assert r3.status_code == 200
+        assert r3.json()["patient_id_column"] == "syn_pat_b"
+        assert get_dataset_pk() == "syn_pat_b"
+
+        # 4. Import on File B switching PK from `syn_pat_b` -> `visit_code`
+        r4 = client.post(
+            f"/api/datasets/{ds_id}/variables/import?project_id={pid}&file_id={file_b_id}",
+            json={
+                "variables": [
+                    {"column_name": "syn_pat_b", "clinical_role": "general"},
+                    {"column_name": "visit_code", "clinical_role": "primary_key"},
+                ]
+            },
+        )
+        assert r4.status_code == 200
+        assert get_dataset_pk() == "visit_code"
+
+        # 5. Import on File B clearing PK -> zero files have PK -> `patient_id_column is None`
+        r5 = client.post(
+            f"/api/datasets/{ds_id}/variables/import?project_id={pid}&file_id={file_b_id}",
+            json={"variables": [{"column_name": "visit_code", "clinical_role": "general"}]},
+        )
+        assert r5.status_code == 200
+        assert get_dataset_pk() is None
+
+        # 6. PATCH on File B setting PK `syn_pat_b`, then reset File B -> `None`
+        r6 = client.patch(
+            f"/api/datasets/{ds_id}/variables?project_id={pid}&file_id={file_b_id}",
+            json={"variables": [{"column_name": "syn_pat_b", "clinical_role": "primary_key"}]},
+        )
+        assert r6.status_code == 200
+        assert get_dataset_pk() == "syn_pat_b"
+
+        r7 = client.post(
+            f"/api/datasets/{ds_id}/variables/reset?project_id={pid}&file_id={file_b_id}",
+            json={},
+        )
+        assert r7.status_code == 200
+        assert r7.json()["patient_id_column"] is None
+        assert get_dataset_pk() is None
+
+    def test_p2_1_header_only_zero_row_table_lifecycle(self, s2_app_env):
+        client: TestClient = s2_app_env["client"]
+        zero_row_csv = "SUBJID,AGE,SEX,CNSR\n"
+
+        project, dataset, _ = _create_project_and_upload_csv(
+            client,
+            project_name="SYN-PROJ-ZERO-ROW",
+            dataset_name="SYN_ZERO_ROW_COHORT",
+            filename="SYN_ZERO_ROW.csv",
+            csv_content=zero_row_csv,
+        )
+        pid = project["id"]
+        ds_id = dataset["id"]
+
+        get_resp = client.get(f"/api/datasets/{ds_id}/variables?project_id={pid}")
+        assert get_resp.status_code == 200, get_resp.text
+        body = get_resp.json()
+        assert body["row_count"] == 0
+        assert body["column_count"] == 4
+        for var in body["variables"]:
+            assert var["total_count"] == 0
+            assert var["non_null_count"] == 0
+            assert var["missing_count"] == 0
+            assert var["missing_rate"] == 0.0
+            assert var["quantiles"] is None
+
+        patch_resp = client.patch(
+            f"/api/datasets/{ds_id}/variables?project_id={pid}",
+            json={
+                "variables": [
+                    {
+                        "column_name": "SUBJID",
+                        "effective_data_type": "identifier",
+                        "clinical_role": "primary_key",
+                        "label": "空表主键",
+                    },
+                    {
+                        "column_name": "AGE",
+                        "effective_data_type": "numeric",
+                        "unit": "岁",
+                        "missing_codes": ["UNK"],
+                    },
+                    {
+                        "column_name": "CNSR",
+                        "effective_data_type": "categorical",
+                        "value_labels": {"0": "事件", "1": "删失"},
+                    },
+                ]
+            },
+        )
+        assert patch_resp.status_code == 200, patch_resp.text
+        pvars = {v["column_name"]: v for v in patch_resp.json()["variables"]}
+        assert pvars["AGE"]["quantiles"] is None
+        assert pvars["AGE"]["missing_rate"] == 0.0
+        assert pvars["CNSR"]["frequencies"] == []
+
+        exp_json = client.get(
+            f"/api/datasets/{ds_id}/variables/export?project_id={pid}&format=json"
+        )
+        assert exp_json.status_code == 200
+        exp_csv = client.get(
+            f"/api/datasets/{ds_id}/variables/export?project_id={pid}&format=csv"
+        )
+        assert exp_csv.status_code == 200
+
+        assert (
+            client.post(
+                f"/api/datasets/{ds_id}/variables/reset?project_id={pid}", json={}
+            ).status_code
+            == 200
+        )
+        imp_csv = client.post(
+            f"/api/datasets/{ds_id}/variables/import?project_id={pid}&format=csv",
+            content=exp_csv.text.encode("utf-8"),
+            headers={"Content-Type": "text/csv; charset=utf-8"},
+        )
+        assert imp_csv.status_code == 200
+        assert {v["column_name"]: v for v in imp_csv.json()["variables"]}["SUBJID"]["label"] == "空表主键"
+
+    def test_p2_2_multi_sheet_excel_xlsx_deterministic_first_sheet_lifecycle(self, s2_app_env):
+        client: TestClient = s2_app_env["client"]
+
+        proj = client.post("/api/projects", json={"name": "SYN-PROJ-XLSX"}).json()
+        pid = proj["id"]
+        ds = client.post(
+            "/api/datasets",
+            json={"name": "SYN_MULTISHEET_XLSX", "project_id": pid},
+        ).json()
+        ds_id = ds["id"]
+
+        xlsx_buf = io.BytesIO()
+        df_sheet1 = pd.DataFrame(
+            {
+                "SUBJID": ["SYN-X-01", "SYN-X-02", "SYN-X-03", "SYN-X-04"],
+                "AGE": ["50", "60", "UNK", "70"],
+                "CNSR": [0, 1, 1, 0],
+            }
+        )
+        df_sheet2 = pd.DataFrame(
+            {
+                "SECONDARY_ONLY_COL": ["IGNORE_1", "IGNORE_2"],
+            }
+        )
+        with pd.ExcelWriter(xlsx_buf, engine="openpyxl") as writer:
+            df_sheet1.to_excel(writer, sheet_name="PrimaryCohort", index=False)
+            df_sheet2.to_excel(writer, sheet_name="SecondaryNotes", index=False)
+        xlsx_bytes = xlsx_buf.getvalue()
+
+        up_resp = client.post(
+            f"/api/datasets/{ds_id}/files?project_id={pid}",
+            files=[
+                (
+                    "files",
+                    (
+                        "SYN_MULTISHEET.xlsx",
+                        io.BytesIO(xlsx_bytes),
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    ),
+                )
+            ],
+        )
+        assert up_resp.status_code == 200, up_resp.text
+        uploaded_xlsx = up_resp.json()[0]
+
+        with s2_app_env["SessionLocal"]() as db:
+            db_file = db.query(DatasetFile).filter(DatasetFile.id == uploaded_xlsx["id"]).first()
+            assert db_file is not None
+            xlsx_path = Path(db_file.file_path)
+            sha_before = WorkspaceGuard.compute_sha256(xlsx_path)
+
+        get_resp = client.get(f"/api/datasets/{ds_id}/variables?project_id={pid}")
+        assert get_resp.status_code == 200, get_resp.text
+        col_names = [v["column_name"] for v in get_resp.json()["variables"]]
+        assert col_names == ["SUBJID", "AGE", "CNSR"]
+
+        patch_resp = client.patch(
+            f"/api/datasets/{ds_id}/variables?project_id={pid}",
+            json={
+                "variables": [
+                    {"column_name": "SUBJID", "clinical_role": "primary_key"},
+                    {
+                        "column_name": "AGE",
+                        "effective_data_type": "numeric",
+                        "missing_codes": ["UNK"],
+                        "unit": "岁",
+                    },
+                    {
+                        "column_name": "CNSR",
+                        "effective_data_type": "categorical",
+                        "value_labels": {"0": "事件", "1": "删失"},
+                    },
+                ]
+            },
+        )
+        assert patch_resp.status_code == 200, patch_resp.text
+        pvars = {v["column_name"]: v for v in patch_resp.json()["variables"]}
+        assert pvars["AGE"]["missing_count"] == 1
+        assert pvars["AGE"]["quantiles"]["median"] == 60.0
+
+        exp_csv = client.get(
+            f"/api/datasets/{ds_id}/variables/export?project_id={pid}&format=csv"
+        )
+        assert exp_csv.status_code == 200
+        imp_csv = client.post(
+            f"/api/datasets/{ds_id}/variables/import?project_id={pid}&format=csv",
+            content=exp_csv.text.encode("utf-8"),
+            headers={"Content-Type": "text/csv; charset=utf-8"},
+        )
+        assert imp_csv.status_code == 200
+        assert WorkspaceGuard.compute_sha256(xlsx_path) == sha_before
+
+    def test_p2_3_non_utf8_and_malformed_csv_fail_closed_without_500(self, s2_app_env):
+        client: TestClient = s2_app_env["client"]
+
+        proj = client.post("/api/projects", json={"name": "SYN-PROJ-ENCODING"}).json()
+        pid = proj["id"]
+        ds = client.post(
+            "/api/datasets",
+            json={"name": "SYN_NON_UTF8_DATASET", "project_id": pid},
+        ).json()
+        ds_id = ds["id"]
+
+        # Upload non-UTF8 bytes (Latin-1 / GBK / invalid UTF-8 continuation bytes)
+        non_utf8_bytes = b"SUBJID,NOTE\nSYN-01,\xff\xfe\xfd\xb0\xa1\xe9\n"
+        up_resp = client.post(
+            f"/api/datasets/{ds_id}/files?project_id={pid}",
+            files=[("files", ("SYN_BAD_ENCODING.csv", io.BytesIO(non_utf8_bytes), "text/csv"))],
+        )
+        assert up_resp.status_code == 200, up_resp.text
+
+        # All codebook endpoints fail closed with structured HTTP 422 (INVALID_CSV_ENCODING) — NEVER 500!
+        for method, path, kwargs in [
+            ("GET", f"/api/datasets/{ds_id}/variables?project_id={pid}", {}),
+            (
+                "PATCH",
+                f"/api/datasets/{ds_id}/variables?project_id={pid}",
+                {"json": {"variables": [{"column_name": "SUBJID", "label": "主键"}]}},
+            ),
+            ("POST", f"/api/datasets/{ds_id}/variables/reset?project_id={pid}", {"json": {}}),
+            ("GET", f"/api/datasets/{ds_id}/variables/export?project_id={pid}&format=csv", {}),
+        ]:
+            resp = client.request(method, path, **kwargs)
+            assert resp.status_code == 422, f"{method} {path} returned {resp.status_code}: {resp.text}"
+            assert resp.json()["code"] == "INVALID_CSV_ENCODING"
+
+        # MCP `icde_inspect_dataset` and `LLMService.build_context` degrade gracefully without 500
+        with s2_app_env["SessionLocal"]() as db:
+            mcp_tools = ICDEMCPTools(db, upload_dir=s2_app_env["upload_dir"], project_id=pid)
+            inspected = mcp_tools.icde_inspect_dataset(ds_id)
+            assert inspected["columns"] == []
+
+            llm_svc = LLMService(db, secret_key_file=s2_app_env["secret_path"])
+            ctx = llm_svc.build_context(
+                project_id=pid,
+                mentions=[MentionRef(type="dataset", id=ds_id, path="@SYN_NON_UTF8_DATASET")],
+            )
+            assert ctx.mentioned_files[0].columns == []
+
+        # Importing non-UTF8 codebook bytes into a valid UTF-8 dataset ALSO fails closed with HTTP 422
+        _, valid_ds, _ = _create_project_and_upload_csv(
+            client,
+            project_name="SYN-PROJ-VALID-TARGET",
+            dataset_name="SYN_VALID_TARGET",
+            filename="SYN_VALID.csv",
+            csv_content="SUBJID,AGE\nSYN-01,55\n",
+        )
+        valid_pid = valid_ds["project_id"]
+        bad_import_multipart = client.post(
+            f"/api/datasets/{valid_ds['id']}/variables/import?project_id={valid_pid}",
+            files=[("file", ("bad_codebook.csv", io.BytesIO(non_utf8_bytes), "text/csv"))],
+        )
+        assert bad_import_multipart.status_code == 422
+        assert bad_import_multipart.json()["code"] == "INVALID_CSV_ENCODING"
+
+        bad_import_raw = client.post(
+            f"/api/datasets/{valid_ds['id']}/variables/import?project_id={valid_pid}&format=csv",
+            content=non_utf8_bytes,
+            headers={"Content-Type": "text/csv"},
+        )
+        assert bad_import_raw.status_code == 422
+        assert bad_import_raw.json()["code"] == "INVALID_CSV_ENCODING"
+

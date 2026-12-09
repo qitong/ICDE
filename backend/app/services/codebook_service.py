@@ -72,6 +72,39 @@ CSV_EXPORT_HEADERS = [
     "unique_count",
 ]
 
+CSV_FORMULA_TRIGGERS = ("=", "+", "-", "@")
+CSV_RAW_HAZARD_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
+
+
+def _is_csv_formula_hazard(value: str) -> bool:
+    """Return True if `value` starts with a spreadsheet formula trigger (directly or after leading whitespace)."""
+    if not value:
+        return False
+    return value[0] in CSV_RAW_HAZARD_PREFIXES or value.lstrip(" \t\r\n").startswith(
+        CSV_FORMULA_TRIGGERS
+    )
+
+
+def _escape_csv_cell(value: str) -> str:
+    """
+    Bijective spreadsheet-safe CSV cell encoder (CWE-1236):
+    Prefixes hazardous formula-trigger strings and leading-apostrophe strings with `'`.
+    """
+    if not value:
+        return value
+    if value.startswith("'") or _is_csv_formula_hazard(value):
+        return "'" + value
+    return value
+
+
+def _unescape_csv_cell(value: str) -> str:
+    """Exact inverse of `_escape_csv_cell` while leaving hand-authored non-escaped strings intact."""
+    if value.startswith("'") and (
+        value[1:].startswith("'") or _is_csv_formula_hazard(value[1:])
+    ):
+        return value[1:]
+    return value
+
 
 class CodebookValidationError(Exception):
     """Structured `HTTP 422` validation exception guaranteeing all-or-nothing atomic rollback."""
@@ -139,6 +172,19 @@ class CodebookService:
         ]
 
     @classmethod
+    def canonical_tabular_files(cls, db: Session, dataset: Dataset) -> List[DatasetFile]:
+        """
+        Return tabular `DatasetFile` rows in canonical priority order:
+        parsed tabular files first (ordered by `created_at.asc(), id.asc()`), followed by
+        remaining tabular files in the same deterministic creation order.
+        """
+        tabular_files = cls.list_tabular_files(db, dataset)
+        return sorted(
+            tabular_files,
+            key=lambda f: (0 if f.parse_status == "parsed" else 1),
+        )
+
+    @classmethod
     def resolve_target_file(
         cls,
         db: Session,
@@ -167,45 +213,97 @@ class CodebookService:
                 )
             return ds_file, tabular_files
 
-        if not tabular_files:
+        canonical_files = cls.canonical_tabular_files(db, dataset)
+        if not canonical_files:
             raise HTTPException(status_code=404, detail="No tabular file found in dataset")
 
-        parsed_first = sorted(
-            tabular_files,
-            key=lambda f: (0 if f.parse_status == "parsed" else 1),
-        )
-        return parsed_first[0], tabular_files
+        return canonical_files[0], tabular_files
 
     @staticmethod
     def read_tabular_for_profiling(file_path: Path) -> pd.DataFrame:
         """
         Read CSV / Excel read-only while treating ONLY `NaN / null / ""` as standard missing.
         Never heuristically converts `"NA"`, `"UNK"`, `"999"`, `"-99"`, or `"None"` to NaN!
+        Fails closed with structured `CodebookValidationError` (`HTTP 422`) on non-UTF8 or malformed CSV/Excel.
         """
         if not file_path.exists():
             raise HTTPException(status_code=404, detail="Dataset file not found on disk")
 
         suffix = file_path.suffix.lower()
         if suffix == ".csv":
-            return pd.read_csv(
-                file_path,
-                keep_default_na=False,
-                na_values=STANDARD_NA_STRINGS,
-            )
+            try:
+                raw_bytes = file_path.read_bytes()
+            except OSError as exc:
+                raise CodebookValidationError(
+                    code="MALFORMED_TABULAR_FILE",
+                    message=f"MALFORMED_TABULAR_FILE: Unable to read CSV file: {exc}",
+                ) from exc
+
+            try:
+                decoded_text = raw_bytes.decode("utf-8-sig")
+            except UnicodeDecodeError as exc:
+                raise CodebookValidationError(
+                    code="INVALID_CSV_ENCODING",
+                    message=(
+                        "INVALID_CSV_ENCODING: Tabular CSV file is not valid UTF-8; "
+                        "please re-save as UTF-8 encoded CSV"
+                    ),
+                ) from exc
+
+            if "\x00" in decoded_text:
+                raise CodebookValidationError(
+                    code="MALFORMED_TABULAR_FILE",
+                    message="MALFORMED_TABULAR_FILE: Binary NUL bytes are not permitted in CSV files",
+                )
+
+            if not decoded_text.strip():
+                raise CodebookValidationError(
+                    code="MALFORMED_TABULAR_FILE",
+                    message="MALFORMED_TABULAR_FILE: CSV file is empty and contains no header row",
+                )
+
+            try:
+                return pd.read_csv(
+                    io.StringIO(decoded_text),
+                    keep_default_na=False,
+                    na_values=STANDARD_NA_STRINGS,
+                )
+            except (pd.errors.ParserError, pd.errors.EmptyDataError, csv.Error, ValueError) as exc:
+                raise CodebookValidationError(
+                    code="MALFORMED_TABULAR_FILE",
+                    message=f"MALFORMED_TABULAR_FILE: Malformed CSV structure ({exc})",
+                ) from exc
+
         if suffix == ".xlsx":
-            return pd.read_excel(
-                file_path,
-                engine="openpyxl",
-                keep_default_na=False,
-                na_values=STANDARD_NA_STRINGS,
-            )
+            try:
+                return pd.read_excel(
+                    file_path,
+                    sheet_name=0,
+                    engine="openpyxl",
+                    keep_default_na=False,
+                    na_values=STANDARD_NA_STRINGS,
+                )
+            except Exception as exc:
+                raise CodebookValidationError(
+                    code="MALFORMED_TABULAR_FILE",
+                    message=f"MALFORMED_TABULAR_FILE: Unable to parse Excel .xlsx file ({exc})",
+                ) from exc
+
         if suffix == ".xls":
-            return pd.read_excel(
-                file_path,
-                engine="xlrd",
-                keep_default_na=False,
-                na_values=STANDARD_NA_STRINGS,
-            )
+            try:
+                return pd.read_excel(
+                    file_path,
+                    sheet_name=0,
+                    engine="xlrd",
+                    keep_default_na=False,
+                    na_values=STANDARD_NA_STRINGS,
+                )
+            except Exception as exc:
+                raise CodebookValidationError(
+                    code="MALFORMED_TABULAR_FILE",
+                    message=f"MALFORMED_TABULAR_FILE: Unable to parse Excel .xls file ({exc})",
+                ) from exc
+
         raise HTTPException(status_code=400, detail=f"Unsupported tabular file type: {suffix}")
 
     @classmethod
@@ -237,7 +335,10 @@ class CodebookService:
                 inferred[col_name] = stored_map[col_name]
             else:
                 if default_df is None:
-                    default_df = FileParser.read_file(file_path)
+                    try:
+                        default_df = FileParser.read_file(file_path)
+                    except Exception:
+                        default_df = df
                 series = default_df[raw_col] if raw_col in default_df.columns else df[raw_col]
                 inferred[col_name] = cls.map_inferred_type(FileParser.infer_data_type(series))
         return inferred
@@ -596,10 +697,9 @@ class CodebookService:
                     f"must be a string or null"
                 ),
             )
-        cleaned = raw_val.strip()
-        if not cleaned:
+        if not raw_val.strip():
             return None
-        if max_len is not None and len(cleaned) > max_len:
+        if max_len is not None and len(raw_val) > max_len:
             raise CodebookValidationError(
                 code="INVALID_CODEBOOK_VALUES",
                 message=(
@@ -607,7 +707,7 @@ class CodebookService:
                     f"exceeds maximum length {max_len}"
                 ),
             )
-        return cleaned
+        return raw_val
 
     @staticmethod
     def _validate_value_labels(raw_val: Any, *, column_name: str) -> Optional[Dict[str, str]]:
@@ -675,6 +775,84 @@ class CodebookService:
                 seen.add(code_str)
                 deduped.append(code_str)
         return deduped
+
+    @classmethod
+    def _extract_file_column_names(cls, ds_file: DatasetFile) -> Set[str]:
+        """Return actual column names of `ds_file` (from disk when readable, else `column_info` metadata)."""
+        if ds_file.file_path:
+            fpath = Path(ds_file.file_path)
+            if fpath.exists():
+                try:
+                    df = cls.read_tabular_for_profiling(fpath)
+                    return {str(c) for c in df.columns}
+                except (CodebookValidationError, HTTPException):
+                    pass
+        if ds_file.column_info:
+            try:
+                parsed = json.loads(ds_file.column_info)
+                if isinstance(parsed, list):
+                    return {
+                        str(item["name"])
+                        for item in parsed
+                        if isinstance(item, dict) and "name" in item
+                    }
+            except json.JSONDecodeError:
+                pass
+        return set()
+
+    @classmethod
+    def _reconcile_dataset_patient_id_column(
+        cls,
+        db: Session,
+        dataset: Dataset,
+        *,
+        now: datetime,
+    ) -> Optional[str]:
+        """
+        Deterministically reconcile `dataset.patient_id_column` across ALL tabular files of `dataset`:
+        - Scans tabular files in canonical `CodebookService` order (`canonical_tabular_files`).
+        - Picks the `column_name` of the first file in canonical order that has an active
+          `clinical_role == 'primary_key'` variable present in that file's columns.
+        - Sets `None` ONLY when zero tabular files in `dataset` have an active `primary_key`.
+        """
+        ordered_files = cls.canonical_tabular_files(db, dataset)
+        ordered_file_ids = [f.id for f in ordered_files]
+        resolved_pk: Optional[str] = None
+
+        if ordered_file_ids:
+            pk_rows = (
+                db.query(DatasetVariable)
+                .filter(
+                    DatasetVariable.dataset_id == dataset.id,
+                    DatasetVariable.file_id.in_(ordered_file_ids),
+                    DatasetVariable.clinical_role == "primary_key",
+                )
+                .order_by(
+                    DatasetVariable.column_order.asc(),
+                    DatasetVariable.column_name.asc(),
+                )
+                .all()
+            )
+            pk_by_file: Dict[str, List[DatasetVariable]] = {}
+            for row in pk_rows:
+                pk_by_file.setdefault(row.file_id, []).append(row)
+
+            for ds_file in ordered_files:
+                candidates = pk_by_file.get(ds_file.id)
+                if not candidates:
+                    continue
+                valid_cols = cls._extract_file_column_names(ds_file)
+                for cand in candidates:
+                    if not valid_cols or cand.column_name in valid_cols:
+                        resolved_pk = cand.column_name
+                        break
+                if resolved_pk is not None:
+                    break
+
+        if dataset.patient_id_column != resolved_pk:
+            dataset.patient_id_column = resolved_pk
+            dataset.updated_at = now
+        return resolved_pk
 
     @classmethod
     def apply_batch_updates(
@@ -858,25 +1036,14 @@ class CodebookService:
                 "description": next_description,
             }
 
-        # 3. Validate Single-Column Primary Key Invariant across ALL columns in the file
+        # 3. Validate Single-Column Primary Key Invariant across ALL columns in the target file
         resulting_pk_columns: List[str] = []
-        had_previous_pk = False
-        previous_pk_cleared = False
-
         for col_name in actual_columns:
-            prev_row = existing_by_col.get(col_name)
-            prev_role = prev_row.clinical_role if prev_row is not None else "general"
-            if prev_role == "primary_key":
-                had_previous_pk = True
-
             if col_name in staged_changes:
                 final_role = staged_changes[col_name]["clinical_role"]
-                if (
-                    prev_role == "primary_key" or dataset.patient_id_column == col_name
-                ) and final_role != "primary_key":
-                    previous_pk_cleared = True
             else:
-                final_role = prev_role
+                prev_row = existing_by_col.get(col_name)
+                final_role = prev_row.clinical_role if prev_row is not None else "general"
 
             if final_role == "primary_key":
                 resulting_pk_columns.append(col_name)
@@ -891,7 +1058,7 @@ class CodebookService:
                 extra={"primary_key_columns": resulting_pk_columns},
             )
 
-        # 4. All checks passed -> apply transaction atomically
+        # 4. All checks passed -> apply transaction atomically and reconcile dataset.patient_id_column
         now = datetime.utcnow()
         try:
             for col_name, attrs in staged_changes.items():
@@ -909,12 +1076,8 @@ class CodebookService:
                         setattr(row, k, v)
                     row.updated_at = now
 
-            if len(resulting_pk_columns) == 1:
-                dataset.patient_id_column = resulting_pk_columns[0]
-                dataset.updated_at = now
-            elif len(resulting_pk_columns) == 0 and (had_previous_pk or previous_pk_cleared):
-                dataset.patient_id_column = None
-                dataset.updated_at = now
+            db.flush()
+            cls._reconcile_dataset_patient_id_column(db, dataset, now=now)
 
             if raw_snapshot is not None:
                 guard.verify_raw_files_unchanged(raw_snapshot)
@@ -979,7 +1142,6 @@ class CodebookService:
         )
 
         now = datetime.utcnow()
-        pk_cleared = False
         try:
             for row in existing_rows:
                 if row.column_name not in target_cols:
@@ -991,21 +1153,10 @@ class CodebookService:
                     row.is_type_overridden = False
                     row.updated_at = now
                 else:
-                    if row.clinical_role == "primary_key":
-                        pk_cleared = True
                     db.delete(row)
 
-            if not reset_type_only and pk_cleared:
-                remaining_pk = next(
-                    (
-                        r.column_name
-                        for r in existing_rows
-                        if r.column_name not in target_cols and r.clinical_role == "primary_key"
-                    ),
-                    None,
-                )
-                dataset.patient_id_column = remaining_pk
-                dataset.updated_at = now
+            db.flush()
+            cls._reconcile_dataset_patient_id_column(db, dataset, now=now)
 
             if raw_snapshot is not None:
                 guard.verify_raw_files_unchanged(raw_snapshot)
@@ -1079,97 +1230,125 @@ class CodebookService:
             return items
 
         if norm_fmt == "csv":
-            reader = csv.DictReader(io.StringIO(raw_text))
-            if not reader.fieldnames or "column_name" not in [
-                (h or "").strip() for h in reader.fieldnames
-            ]:
+            if "\x00" in raw_text:
                 raise CodebookValidationError(
                     code="INVALID_IMPORT_FORMAT",
-                    message="INVALID_IMPORT_FORMAT: CSV codebook must include a 'column_name' header column",
+                    message="INVALID_IMPORT_FORMAT: Binary NUL bytes are not permitted in CSV codebook",
                 )
-
-            items = []
-            for row_idx, raw_row in enumerate(reader, start=2):
-                row = {(k or "").strip(): v for k, v in raw_row.items() if k is not None}
-                col_name = (row.get("column_name") or "").strip()
-                if not col_name:
+            try:
+                reader = csv.DictReader(io.StringIO(raw_text))
+                header_names = [_unescape_csv_cell(h or "").strip() for h in (reader.fieldnames or [])]
+                if not header_names or "column_name" not in header_names:
                     raise CodebookValidationError(
-                        code="INVALID_COLUMN_NAME",
-                        message=f"INVALID_COLUMN_NAME: CSV row {row_idx} has an empty 'column_name'",
+                        code="INVALID_IMPORT_FORMAT",
+                        message="INVALID_IMPORT_FORMAT: CSV codebook must include a 'column_name' header column",
                     )
 
-                kwargs: Dict[str, Any] = {"column_name": col_name}
+                items = []
+                for row_idx, raw_row in enumerate(reader, start=2):
+                    if None in raw_row and raw_row[None]:
+                        raise CodebookValidationError(
+                            code="INVALID_IMPORT_FORMAT",
+                            message=(
+                                f"INVALID_IMPORT_FORMAT: CSV row {row_idx} contains unexpected extra columns"
+                            ),
+                        )
+                    row = {
+                        _unescape_csv_cell(k or "").strip(): v
+                        for k, v in raw_row.items()
+                        if k is not None
+                    }
+                    col_name = _unescape_csv_cell(row.get("column_name") or "")
+                    if not col_name or not col_name.strip():
+                        raise CodebookValidationError(
+                            code="INVALID_COLUMN_NAME",
+                            message=f"INVALID_COLUMN_NAME: CSV row {row_idx} has an empty 'column_name'",
+                        )
 
-                if "effective_data_type" in row and (row["effective_data_type"] or "").strip():
-                    kwargs["effective_data_type"] = row["effective_data_type"].strip()
+                    kwargs: Dict[str, Any] = {"column_name": col_name}
 
-                if "clinical_role" in row and (row["clinical_role"] or "").strip():
-                    kwargs["clinical_role"] = row["clinical_role"].strip()
+                    if "effective_data_type" in row:
+                        eff_val = _unescape_csv_cell(row["effective_data_type"] or "").strip()
+                        if eff_val:
+                            kwargs["effective_data_type"] = eff_val
 
-                if "label" in row:
-                    kwargs["label"] = (row["label"] or "").strip() or None
+                    if "clinical_role" in row:
+                        role_val = _unescape_csv_cell(row["clinical_role"] or "").strip()
+                        if role_val:
+                            kwargs["clinical_role"] = role_val
 
-                if "unit" in row:
-                    kwargs["unit"] = (row["unit"] or "").strip() or None
+                    if "label" in row:
+                        lbl_val = _unescape_csv_cell(row["label"] or "")
+                        kwargs["label"] = lbl_val if lbl_val.strip() else None
 
-                if "description" in row:
-                    kwargs["description"] = (row["description"] or "").strip() or None
+                    if "unit" in row:
+                        unit_val = _unescape_csv_cell(row["unit"] or "")
+                        kwargs["unit"] = unit_val if unit_val.strip() else None
 
-                if "value_labels" in row:
-                    raw_vl = (row["value_labels"] or "").strip()
-                    if not raw_vl:
-                        kwargs["value_labels"] = None
-                    elif raw_vl.startswith("{"):
-                        try:
-                            kwargs["value_labels"] = json.loads(raw_vl)
-                        except json.JSONDecodeError as exc:
-                            raise CodebookValidationError(
-                                code="INVALID_VALUE_LABELS",
-                                message=(
-                                    f"INVALID_VALUE_LABELS: Malformed JSON value_labels on "
-                                    f"column '{col_name}' (CSV row {row_idx})"
-                                ),
-                            ) from exc
-                    else:
-                        parsed_vl: Dict[str, str] = {}
-                        for segment in raw_vl.split("|"):
-                            seg = segment.strip()
-                            if not seg:
-                                continue
-                            if "=" not in seg:
+                    if "description" in row:
+                        desc_val = _unescape_csv_cell(row["description"] or "")
+                        kwargs["description"] = desc_val if desc_val.strip() else None
+
+                    if "value_labels" in row:
+                        raw_vl = _unescape_csv_cell(row["value_labels"] or "").strip()
+                        if not raw_vl:
+                            kwargs["value_labels"] = None
+                        elif raw_vl.startswith("{"):
+                            try:
+                                kwargs["value_labels"] = json.loads(raw_vl)
+                            except json.JSONDecodeError as exc:
                                 raise CodebookValidationError(
                                     code="INVALID_VALUE_LABELS",
                                     message=(
-                                        f"INVALID_VALUE_LABELS: Invalid key=label pair '{seg}' "
-                                        f"on column '{col_name}' (CSV row {row_idx})"
+                                        f"INVALID_VALUE_LABELS: Malformed JSON value_labels on "
+                                        f"column '{col_name}' (CSV row {row_idx})"
                                     ),
-                                )
-                            k_part, v_part = seg.split("=", 1)
-                            parsed_vl[k_part.strip()] = v_part.strip()
-                        kwargs["value_labels"] = parsed_vl or None
+                                ) from exc
+                        else:
+                            parsed_vl: Dict[str, str] = {}
+                            for segment in raw_vl.split("|"):
+                                seg = segment.strip()
+                                if not seg:
+                                    continue
+                                if "=" not in seg:
+                                    raise CodebookValidationError(
+                                        code="INVALID_VALUE_LABELS",
+                                        message=(
+                                            f"INVALID_VALUE_LABELS: Invalid key=label pair '{seg}' "
+                                            f"on column '{col_name}' (CSV row {row_idx})"
+                                        ),
+                                    )
+                                k_part, v_part = seg.split("=", 1)
+                                parsed_vl[k_part.strip()] = v_part.strip()
+                            kwargs["value_labels"] = parsed_vl or None
 
-                if "missing_codes" in row:
-                    raw_mc = (row["missing_codes"] or "").strip()
-                    if not raw_mc:
-                        kwargs["missing_codes"] = []
-                    elif raw_mc.startswith("["):
-                        try:
-                            kwargs["missing_codes"] = json.loads(raw_mc)
-                        except json.JSONDecodeError as exc:
-                            raise CodebookValidationError(
-                                code="INVALID_MISSING_CODES",
-                                message=(
-                                    f"INVALID_MISSING_CODES: Malformed JSON missing_codes on "
-                                    f"column '{col_name}' (CSV row {row_idx})"
-                                ),
-                            ) from exc
-                    else:
-                        parts = [p.strip() for p in raw_mc.split("|")]
-                        kwargs["missing_codes"] = parts
+                    if "missing_codes" in row:
+                        raw_mc = _unescape_csv_cell(row["missing_codes"] or "").strip()
+                        if not raw_mc:
+                            kwargs["missing_codes"] = []
+                        elif raw_mc.startswith("["):
+                            try:
+                                kwargs["missing_codes"] = json.loads(raw_mc)
+                            except json.JSONDecodeError as exc:
+                                raise CodebookValidationError(
+                                    code="INVALID_MISSING_CODES",
+                                    message=(
+                                        f"INVALID_MISSING_CODES: Malformed JSON missing_codes on "
+                                        f"column '{col_name}' (CSV row {row_idx})"
+                                    ),
+                                ) from exc
+                        else:
+                            parts = [p.strip() for p in raw_mc.split("|")]
+                            kwargs["missing_codes"] = parts
 
-                items.append(DatasetVariableUpdateItem(**kwargs))
+                    items.append(DatasetVariableUpdateItem(**kwargs))
 
-            return items
+                return items
+            except csv.Error as exc:
+                raise CodebookValidationError(
+                    code="INVALID_IMPORT_FORMAT",
+                    message=f"INVALID_IMPORT_FORMAT: Malformed CSV syntax ({exc})",
+                ) from exc
 
         raise CodebookValidationError(
             code="INVALID_IMPORT_FORMAT",
@@ -1259,21 +1438,25 @@ class CodebookService:
             mc_list = entry["missing_codes"]
             writer.writerow(
                 {
-                    "column_name": entry["column_name"],
+                    "column_name": _escape_csv_cell(str(entry["column_name"])),
                     "column_order": entry["column_order"],
-                    "inferred_data_type": entry["inferred_data_type"],
-                    "effective_data_type": entry["effective_data_type"],
+                    "inferred_data_type": _escape_csv_cell(str(entry["inferred_data_type"])),
+                    "effective_data_type": _escape_csv_cell(str(entry["effective_data_type"])),
                     "is_type_overridden": "true" if entry["is_type_overridden"] else "false",
-                    "label": entry["label"] or "",
-                    "unit": entry["unit"] or "",
-                    "clinical_role": entry["clinical_role"],
+                    "label": _escape_csv_cell(entry["label"] or ""),
+                    "unit": _escape_csv_cell(entry["unit"] or ""),
+                    "clinical_role": _escape_csv_cell(str(entry["clinical_role"])),
                     "value_labels": (
-                        json.dumps(vl_dict, ensure_ascii=False) if vl_dict else ""
+                        _escape_csv_cell(json.dumps(vl_dict, ensure_ascii=False))
+                        if vl_dict
+                        else ""
                     ),
                     "missing_codes": (
-                        json.dumps(mc_list, ensure_ascii=False) if mc_list else ""
+                        _escape_csv_cell(json.dumps(mc_list, ensure_ascii=False))
+                        if mc_list
+                        else ""
                     ),
-                    "description": entry["description"] or "",
+                    "description": _escape_csv_cell(entry["description"] or ""),
                     "total_count": entry["total_count"],
                     "non_null_count": entry["non_null_count"],
                     "missing_count": entry["missing_count"],
@@ -1328,21 +1511,27 @@ class CodebookService:
         safe_columns: List[Dict[str, Any]] = []
 
         if is_tabular and fpath is not None:
-            df = cls.read_tabular_for_profiling(fpath)
-            inferred_map = cls.extract_inferred_types(fpath, ds_file, df)
-            for idx, raw_col in enumerate(df.columns):
-                col_name = str(raw_col)
-                prof = cls._profile_column(
-                    dataset_id=dataset.id,
-                    file_id=ds_file.id,
-                    column_name=col_name,
-                    column_order=idx,
-                    inferred_data_type=inferred_map.get(col_name, "text"),
-                    overlay=overlay_by_col.get(col_name),
-                    series=df[raw_col],
-                )
-                safe_columns.append(cls._to_q2_redacted_column_dict(dataset, prof))
-            return safe_columns
+            try:
+                df = cls.read_tabular_for_profiling(fpath)
+                inferred_map = cls.extract_inferred_types(fpath, ds_file, df)
+            except (CodebookValidationError, HTTPException):
+                df = None
+                inferred_map = {}
+
+            if df is not None:
+                for idx, raw_col in enumerate(df.columns):
+                    col_name = str(raw_col)
+                    prof = cls._profile_column(
+                        dataset_id=dataset.id,
+                        file_id=ds_file.id,
+                        column_name=col_name,
+                        column_order=idx,
+                        inferred_data_type=inferred_map.get(col_name, "text"),
+                        overlay=overlay_by_col.get(col_name),
+                        series=df[raw_col],
+                    )
+                    safe_columns.append(cls._to_q2_redacted_column_dict(dataset, prof))
+                return safe_columns
 
         # Fallback if physical tabular file is absent (e.g. metadata-only synthetic fixture):
         # still merge overlay AND still strictly strip `sample_values` per Q2!
