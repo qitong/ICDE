@@ -19,6 +19,7 @@ from app.harness.events import HarnessEvent
 from app.harness.workspace_guard import ReadOnlyDatasetViolationError, WorkspaceGuard
 from app.models.dataset import Dataset, DatasetFile, DatasetLineage, DatasetType
 from app.models.script import Script
+from app.services.codebook_service import CodebookService
 from app.services.file_parser import FileParser
 from app.services.script_executor import ScriptExecutor
 
@@ -59,7 +60,9 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "name": "icde_inspect_dataset",
         "description": (
-            "Inspect column metadata (name, data_type, non_null_count, unique_count, sample_values) "
+            "Inspect clinical variable codebook metadata (name, label, effective_data_type, "
+            "clinical_role, unit, value_labels, missing_codes, non_null_count, missing_count, "
+            "missing_rate, unique_count; raw individual sample_values redacted per Q2) "
             "and upstream/downstream lineage summary of a dataset without mutating data."
         ),
         "inputSchema": {
@@ -307,23 +310,13 @@ class ICDEMCPTools:
         aggregated_columns: List[Dict[str, Any]] = []
 
         for ds_file in dataset.files:
-            columns: List[Dict[str, Any]] = []
+            columns = CodebookService.build_llm_safe_columns(self.db, dataset, ds_file)
             row_count = ds_file.row_count
             col_count = ds_file.column_count
-
-            if ds_file.column_info:
-                try:
-                    columns = json.loads(ds_file.column_info)
-                except json.JSONDecodeError:
-                    columns = []
-
-            if not columns and ds_file.file_path:
-                fpath = Path(ds_file.file_path)
-                if fpath.exists() and fpath.suffix.lower() in {".csv", ".xlsx", ".xls"}:
-                    parsed_rows, parsed_cols, col_objs, _ = FileParser.parse_file(fpath)
-                    row_count = row_count if row_count is not None else parsed_rows
-                    col_count = col_count if col_count is not None else parsed_cols
-                    columns = [c.model_dump() for c in col_objs]
+            if row_count is None and columns:
+                row_count = columns[0].get("total_count")
+            if col_count is None and columns:
+                col_count = len(columns)
 
             if not aggregated_columns and columns:
                 aggregated_columns = columns

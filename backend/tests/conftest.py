@@ -15,6 +15,7 @@ os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
 from app.models.base import Base
 # Import all models to ensure they're registered with Base.metadata
 from app.models.dataset import Dataset, DatasetFile, DatasetLineage, DatasetType  # noqa: F401
+from app.models.dataset_variable import DatasetVariable  # noqa: F401
 from app.models.script import Script  # noqa: F401
 from app.models.chat import Conversation, ChatMessage, LLMSetting  # noqa: F401
 from app.models.project import Project  # noqa: F401

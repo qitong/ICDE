@@ -1,13 +1,43 @@
-import { MousePointer, FileText, GitBranch } from 'lucide-react';
+import { BookOpen, MousePointer, FileText, GitBranch } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext';
 import { MetadataView } from '../lineage';
+import { isVariablesTabAvailable } from '../../utils/variablesCodebook';
 import { ScriptView } from './ScriptView';
 import { ScriptMetadataView } from './ScriptMetadataView';
 import { FilePreviewView } from './FilePreviewView';
+import { VariablesCodebookView } from './VariablesCodebookView';
 
 export function Canvas() {
   const { state } = useApp();
   const { activeTab, selectedScriptId, selectedFilePreview, selectedDatasetId } = state;
+
+  // Variables (Clinical Codebook) tab
+  if (activeTab === 'variables') {
+    if (isVariablesTabAvailable(state)) {
+      const codebookInstanceKey = [
+        state.currentProjectId ?? '',
+        selectedFilePreview?.datasetId ?? selectedDatasetId ?? '',
+        selectedFilePreview?.fileId ?? '',
+      ].join('::');
+      return <VariablesCodebookView key={codebookInstanceKey} />;
+    }
+
+    return (
+      <div className="flex-1 bg-surface flex items-center justify-center">
+        <div className="text-center animate-fade-in">
+          <div className="w-16 h-16 mx-auto mb-4 rounded-2xl bg-border/50 flex items-center justify-center">
+            <BookOpen size={32} className="text-muted" strokeWidth={1} />
+          </div>
+          <h3 className="font-display font-semibold text-lg text-foreground mb-2">
+            Clinical Variable Codebook
+          </h3>
+          <p className="text-sm text-muted max-w-xs mx-auto">
+            Select a dataset or tabular file from the sidebar to inspect and edit its clinical variable dictionary
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   // Content tab: render based on what's selected
   if (activeTab === 'content') {
@@ -77,7 +107,7 @@ export function Canvas() {
     );
   }
 
-  // Fallback (should not happen with current TabType)
+  // Fallback
   return (
     <div className="flex-1 bg-surface flex items-center justify-center">
       <div className="text-center">

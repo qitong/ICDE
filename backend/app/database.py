@@ -143,8 +143,41 @@ def migrate_sqlite_schema(target_engine: Optional[Engine] = None) -> bool:
     finally:
         raw_conn.close()
 
-    # Ensure partial unique indexes and project_id index exist whenever `scripts` exists
+    # Ensure partial unique indexes and project_id index exist whenever `scripts` exists,
+    # and upgrade any legacy `dataset_variables` draft table lacking S2 overlay columns.
     with active_engine.begin() as conn:
+        dv_exists = conn.execute(
+            text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dataset_variables'")
+        ).fetchone()
+        if dv_exists is not None:
+            dv_cols = {
+                row[1]
+                for row in conn.execute(text("PRAGMA table_info('dataset_variables')")).fetchall()
+            }
+            required_s2_cols = {"file_id", "column_name", "inferred_data_type", "effective_data_type"}
+            if not required_s2_cols.issubset(dv_cols):
+                conn.execute(text("DROP TABLE dataset_variables"))
+                migrated = True
+            else:
+                conn.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_dataset_variables_dataset_id "
+                        "ON dataset_variables (dataset_id)"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_dataset_variables_file_id "
+                        "ON dataset_variables (file_id)"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_dataset_file_column "
+                        "ON dataset_variables (dataset_id, file_id, column_name)"
+                    )
+                )
+
         tbl_exists = conn.execute(
             text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='scripts'")
         ).fetchone()
@@ -172,7 +205,7 @@ def init_db(target_engine: Optional[Engine] = None) -> None:
     """Initialize database tables and apply idempotent SQLite schema migrations."""
     active_engine = target_engine or engine
     from .models.base import Base
-    from .models import project, dataset, script, chat  # noqa: F401
+    from .models import project, dataset, dataset_variable, script, chat  # noqa: F401
 
     # Migrate legacy pre-S1 `scripts` table BEFORE `create_all` attempts partial index creation
     migrate_sqlite_schema(active_engine)

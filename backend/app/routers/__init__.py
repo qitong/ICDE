@@ -1,4 +1,5 @@
 from .datasets import router as datasets_router
+from .dataset_variables import router as dataset_variables_router
 from .projects import router as projects_router
 from .scripts import router as scripts_router
 from .chat import router as chat_router
@@ -7,6 +8,7 @@ from .harness import router as harness_router
 
 __all__ = [
     "datasets_router",
+    "dataset_variables_router",
     "projects_router",
     "scripts_router",
     "chat_router",

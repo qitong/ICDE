@@ -10,6 +10,7 @@ from .base import Base
 if TYPE_CHECKING:
     from .script import Script
     from .project import Project
+    from .dataset_variable import DatasetVariable
 
 
 def generate_uuid() -> str:
@@ -99,6 +100,12 @@ class Dataset(Base):
         cascade="all, delete-orphan"
     )
 
+    variables: Mapped[List["DatasetVariable"]] = relationship(
+        "DatasetVariable",
+        back_populates="dataset",
+        cascade="all, delete-orphan"
+    )
+
     parent_dataset: Mapped[Optional["Dataset"]] = relationship(
         "Dataset",
         remote_side=[id],
@@ -147,6 +154,11 @@ class DatasetFile(Base):
 
     # Relationship
     dataset: Mapped["Dataset"] = relationship("Dataset", back_populates="files")
+    variables: Mapped[List["DatasetVariable"]] = relationship(
+        "DatasetVariable",
+        back_populates="file",
+        cascade="all, delete-orphan"
+    )
 
 
 class DatasetLineage(Base):

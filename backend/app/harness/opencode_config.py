@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from app.config import DATABASE_URL, UPLOAD_DIR
 from app.models.chat import LLMSetting
 from app.schemas.chat import MentionRef
+from app.services.codebook_service import CodebookService
 from app.services.llm_service import LLMService
 from .workspace_guard import WorkspaceGuard
 
@@ -379,8 +380,11 @@ class OpenCodeConfigBuilder:
             for mf in context.mentioned_files:
                 lines.append(f"- **[{mf.type.upper()}] {mf.name}** (`{mf.path}`, id=`{mf.id}`)")
                 if mf.columns:
-                    col_preview = ", ".join(c.get("name", "?") for c in mf.columns[:15])
-                    lines.append(f"  - Columns: {col_preview}")
+                    lines.append("  - Clinical Variable Codebook (Q2 sample_values redacted):")
+                    for col in mf.columns[:50]:
+                        lines.append(f"    - {CodebookService.format_column_for_prompt(col)}")
+                    if len(mf.columns) > 50:
+                        lines.append(f"    - ... and {len(mf.columns) - 50} more columns")
                 if mf.description:
                     lines.append(f"  - Description: {mf.description}")
 

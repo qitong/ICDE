@@ -1,18 +1,30 @@
-import { FileText, GitBranch } from 'lucide-react';
+import { BookOpen, FileText, GitBranch } from 'lucide-react';
 import type { TabType } from '../../types';
 import { useApp } from '../../contexts/AppContext';
-
-const tabs: { type: TabType; label: string; icon: typeof FileText }[] = [
-  { type: 'content', label: 'Content', icon: FileText },
-  { type: 'metadata', label: 'Metadata', icon: GitBranch },
-];
+import { isVariablesTabAvailable } from '../../utils/variablesCodebook';
 
 export function TabBar() {
   const { state, setActiveTab } = useApp();
+  const showVariablesTab = isVariablesTabAvailable(state);
+
+  const visibleTabs: { type: TabType; label: string; title?: string; icon: typeof FileText }[] = [
+    { type: 'content', label: 'Content', icon: FileText },
+    ...(showVariablesTab
+      ? [
+          {
+            type: 'variables' as const,
+            label: 'Variables',
+            title: '临床变量字典 (Clinical Variable Codebook)',
+            icon: BookOpen,
+          },
+        ]
+      : []),
+    { type: 'metadata', label: 'Metadata', icon: GitBranch },
+  ];
 
   return (
     <div className="h-[44px] border-b border-border bg-background flex items-center px-2 gap-1">
-      {tabs.map((tab) => {
+      {visibleTabs.map((tab) => {
         const isActive = state.activeTab === tab.type;
         const TabIcon = tab.icon;
 
@@ -20,6 +32,7 @@ export function TabBar() {
           <button
             key={tab.type}
             onClick={() => setActiveTab(tab.type)}
+            title={tab.title || tab.label}
             className={`
               h-8 px-3 flex items-center gap-2 rounded-md text-sm font-medium
               transition-all duration-150

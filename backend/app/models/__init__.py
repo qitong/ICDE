@@ -1,5 +1,6 @@
 from .base import Base
 from .dataset import Dataset, DatasetFile, DatasetLineage, DatasetType
+from .dataset_variable import DatasetVariable
 from .project import Project
 from .script import Script
 from .chat import Conversation, ChatMessage, LLMSetting
@@ -10,6 +11,7 @@ __all__ = [
     "DatasetFile",
     "DatasetLineage",
     "DatasetType",
+    "DatasetVariable",
     "Project",
     "Script",
     "Conversation",

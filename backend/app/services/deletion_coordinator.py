@@ -59,6 +59,7 @@ from app.harness.approval_store import HarnessApprovalRecord
 from app.harness.workspace_guard import WorkspaceGuard
 from app.models.chat import ChatMessage, Conversation
 from app.models.dataset import Dataset, DatasetFile, DatasetLineage, DatasetType
+from app.models.dataset_variable import DatasetVariable
 from app.models.project import Project
 from app.models.script import Script
 
@@ -1022,6 +1023,11 @@ class DeletionCoordinator:
         if scope == "dataset":
             dataset = datasets[0]
             ds_id = dataset.id
+            bind = self.db.get_bind()
+            if sa_inspect(bind).has_table(DatasetVariable.__tablename__):
+                self.db.query(DatasetVariable).filter(
+                    DatasetVariable.dataset_id == ds_id
+                ).delete(synchronize_session="fetch")
             self.db.query(Dataset).filter(Dataset.parent_dataset_id == ds_id).update(
                 {Dataset.parent_dataset_id: None}, synchronize_session="fetch"
             )
@@ -1057,6 +1063,10 @@ class DeletionCoordinator:
                     DatasetLineage.child_id.in_(dataset_ids),
                 )
             ).delete(synchronize_session="fetch")
+            if sa_inspect(self.db.get_bind()).has_table(DatasetVariable.__tablename__):
+                self.db.query(DatasetVariable).filter(
+                    DatasetVariable.dataset_id.in_(dataset_ids)
+                ).delete(synchronize_session="fetch")
             self.db.query(DatasetFile).filter(DatasetFile.dataset_id.in_(dataset_ids)).delete(
                 synchronize_session="fetch"
             )
