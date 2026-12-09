@@ -236,7 +236,7 @@ class CodebookService:
             except OSError as exc:
                 raise CodebookValidationError(
                     code="MALFORMED_TABULAR_FILE",
-                    message=f"MALFORMED_TABULAR_FILE: Unable to read CSV file: {exc}",
+                    message="MALFORMED_TABULAR_FILE: Tabular CSV file is malformed or unreadable.",
                 ) from exc
 
             try:
@@ -244,22 +244,19 @@ class CodebookService:
             except UnicodeDecodeError as exc:
                 raise CodebookValidationError(
                     code="INVALID_CSV_ENCODING",
-                    message=(
-                        "INVALID_CSV_ENCODING: Tabular CSV file is not valid UTF-8; "
-                        "please re-save as UTF-8 encoded CSV"
-                    ),
+                    message="INVALID_CSV_ENCODING: Tabular CSV file is not valid UTF-8.",
                 ) from exc
 
             if "\x00" in decoded_text:
                 raise CodebookValidationError(
                     code="MALFORMED_TABULAR_FILE",
-                    message="MALFORMED_TABULAR_FILE: Binary NUL bytes are not permitted in CSV files",
+                    message="MALFORMED_TABULAR_FILE: Tabular CSV file is malformed or unreadable.",
                 )
 
             if not decoded_text.strip():
                 raise CodebookValidationError(
                     code="MALFORMED_TABULAR_FILE",
-                    message="MALFORMED_TABULAR_FILE: CSV file is empty and contains no header row",
+                    message="MALFORMED_TABULAR_FILE: Tabular CSV file is malformed or unreadable.",
                 )
 
             try:
@@ -268,10 +265,10 @@ class CodebookService:
                     keep_default_na=False,
                     na_values=STANDARD_NA_STRINGS,
                 )
-            except (pd.errors.ParserError, pd.errors.EmptyDataError, csv.Error, ValueError) as exc:
+            except (pd.errors.ParserError, pd.errors.EmptyDataError, csv.Error, ValueError, OSError) as exc:
                 raise CodebookValidationError(
                     code="MALFORMED_TABULAR_FILE",
-                    message=f"MALFORMED_TABULAR_FILE: Malformed CSV structure ({exc})",
+                    message="MALFORMED_TABULAR_FILE: Tabular CSV file is malformed or unreadable.",
                 ) from exc
 
         if suffix == ".xlsx":
@@ -286,7 +283,7 @@ class CodebookService:
             except Exception as exc:
                 raise CodebookValidationError(
                     code="MALFORMED_TABULAR_FILE",
-                    message=f"MALFORMED_TABULAR_FILE: Unable to parse Excel .xlsx file ({exc})",
+                    message="MALFORMED_TABULAR_FILE: Tabular Excel file is malformed or unreadable.",
                 ) from exc
 
         if suffix == ".xls":
@@ -301,7 +298,7 @@ class CodebookService:
             except Exception as exc:
                 raise CodebookValidationError(
                     code="MALFORMED_TABULAR_FILE",
-                    message=f"MALFORMED_TABULAR_FILE: Unable to parse Excel .xls file ({exc})",
+                    message="MALFORMED_TABULAR_FILE: Tabular Excel file is malformed or unreadable.",
                 ) from exc
 
         raise HTTPException(status_code=400, detail=f"Unsupported tabular file type: {suffix}")
@@ -777,28 +774,23 @@ class CodebookService:
         return deduped
 
     @classmethod
-    def _extract_file_column_names(cls, ds_file: DatasetFile) -> Set[str]:
-        """Return actual column names of `ds_file` (from disk when readable, else `column_info` metadata)."""
-        if ds_file.file_path:
-            fpath = Path(ds_file.file_path)
-            if fpath.exists():
-                try:
-                    df = cls.read_tabular_for_profiling(fpath)
-                    return {str(c) for c in df.columns}
-                except (CodebookValidationError, HTTPException):
-                    pass
-        if ds_file.column_info:
-            try:
-                parsed = json.loads(ds_file.column_info)
-                if isinstance(parsed, list):
-                    return {
-                        str(item["name"])
-                        for item in parsed
-                        if isinstance(item, dict) and "name" in item
-                    }
-            except json.JSONDecodeError:
-                pass
-        return set()
+    def _read_live_file_column_names(cls, ds_file: DatasetFile) -> Optional[Set[str]]:
+        """
+        Parse live column headers strictly from the physical tabular file on disk right now.
+        NEVER falls back to cached `DatasetFile.column_info` metadata and NEVER returns an empty
+        wildcard set — returns `None` if the physical file is missing, unreadable, malformed, or empty.
+        """
+        if not ds_file.file_path:
+            return None
+        fpath = Path(ds_file.file_path)
+        if not fpath.exists() or not fpath.is_file():
+            return None
+        try:
+            df = cls.read_tabular_for_profiling(fpath)
+        except Exception:
+            return None
+        live_cols = {str(c) for c in df.columns if str(c)}
+        return live_cols if live_cols else None
 
     @classmethod
     def _reconcile_dataset_patient_id_column(
@@ -809,11 +801,11 @@ class CodebookService:
         now: datetime,
     ) -> Optional[str]:
         """
-        Deterministically reconcile `dataset.patient_id_column` across ALL tabular files of `dataset`:
+        Deterministically reconcile `dataset.patient_id_column` across ALL live tabular files of `dataset`:
         - Scans tabular files in canonical `CodebookService` order (`canonical_tabular_files`).
-        - Picks the `column_name` of the first file in canonical order that has an active
-          `clinical_role == 'primary_key'` variable present in that file's columns.
-        - Sets `None` ONLY when zero tabular files in `dataset` have an active `primary_key`.
+        - Requires each candidate sibling file to exist and be readable on disk right now, with a non-empty
+          live column list explicitly containing `pk_var.column_name` (stale/missing/unreadable files are skipped).
+        - Sets `None` when zero live readable tabular files in `dataset` have a matching active `primary_key`.
         """
         ordered_files = cls.canonical_tabular_files(db, dataset)
         ordered_file_ids = [f.id for f in ordered_files]
@@ -841,9 +833,11 @@ class CodebookService:
                 candidates = pk_by_file.get(ds_file.id)
                 if not candidates:
                     continue
-                valid_cols = cls._extract_file_column_names(ds_file)
+                live_cols = cls._read_live_file_column_names(ds_file)
+                if not live_cols:
+                    continue
                 for cand in candidates:
-                    if not valid_cols or cand.column_name in valid_cols:
+                    if cand.column_name in live_cols:
                         resolved_pk = cand.column_name
                         break
                 if resolved_pk is not None:
@@ -1184,7 +1178,7 @@ class CodebookService:
             except json.JSONDecodeError as exc:
                 raise CodebookValidationError(
                     code="INVALID_IMPORT_FORMAT",
-                    message=f"INVALID_IMPORT_FORMAT: Malformed JSON codebook ({exc})",
+                    message="INVALID_IMPORT_FORMAT: Malformed JSON codebook syntax.",
                 ) from exc
 
             if isinstance(parsed, dict):
@@ -1300,8 +1294,8 @@ class CodebookService:
                                 raise CodebookValidationError(
                                     code="INVALID_VALUE_LABELS",
                                     message=(
-                                        f"INVALID_VALUE_LABELS: Malformed JSON value_labels on "
-                                        f"column '{col_name}' (CSV row {row_idx})"
+                                        f"INVALID_VALUE_LABELS: Malformed JSON value_labels "
+                                        f"(CSV row {row_idx})."
                                     ),
                                 ) from exc
                         else:
@@ -1314,8 +1308,8 @@ class CodebookService:
                                     raise CodebookValidationError(
                                         code="INVALID_VALUE_LABELS",
                                         message=(
-                                            f"INVALID_VALUE_LABELS: Invalid key=label pair '{seg}' "
-                                            f"on column '{col_name}' (CSV row {row_idx})"
+                                            f"INVALID_VALUE_LABELS: Malformed key=label pair in value_labels "
+                                            f"(CSV row {row_idx})."
                                         ),
                                     )
                                 k_part, v_part = seg.split("=", 1)
@@ -1333,8 +1327,8 @@ class CodebookService:
                                 raise CodebookValidationError(
                                     code="INVALID_MISSING_CODES",
                                     message=(
-                                        f"INVALID_MISSING_CODES: Malformed JSON missing_codes on "
-                                        f"column '{col_name}' (CSV row {row_idx})"
+                                        f"INVALID_MISSING_CODES: Malformed JSON missing_codes "
+                                        f"(CSV row {row_idx})."
                                     ),
                                 ) from exc
                         else:
@@ -1347,7 +1341,7 @@ class CodebookService:
             except csv.Error as exc:
                 raise CodebookValidationError(
                     code="INVALID_IMPORT_FORMAT",
-                    message=f"INVALID_IMPORT_FORMAT: Malformed CSV syntax ({exc})",
+                    message="INVALID_IMPORT_FORMAT: Malformed CSV codebook syntax.",
                 ) from exc
 
         raise CodebookValidationError(

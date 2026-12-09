@@ -10,8 +10,10 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import stat
 from typing import Dict, List, Tuple
+import zipfile
 
 from fastapi.testclient import TestClient
 import pandas as pd
@@ -1450,4 +1452,311 @@ class TestS2CodexRound1FixesAndEdgeCases:
         )
         assert bad_import_raw.status_code == 422
         assert bad_import_raw.json()["code"] == "INVALID_CSV_ENCODING"
+
+
+class TestS2CodexRound2Fixes:
+    """Regression suite for Codex Round 2 P1 blockers (P1-B, P1-C) and P2 non-disclosure hardening."""
+
+    def test_p1_c_malformed_xlsx_numeric_cell_error_never_discloses_raw_cell_canary(
+        self, s2_app_env
+    ):
+        client: TestClient = s2_app_env["client"]
+        canary = "SYN-XLSX-CANARY-9999"
+
+        # 1. Build a valid .xlsx workbook first, then rewrite cell B2 in sheet1.xml so
+        #    `<c r="B2" t="n"><v>SYN-XLSX-CANARY-9999</v></c>` triggers openpyxl ValueError containing the canary.
+        valid_buf = io.BytesIO()
+        with pd.ExcelWriter(valid_buf, engine="openpyxl") as writer:
+            pd.DataFrame({"SUBJID": ["SYN-SUBJ-01"], "LAB_VAL": [42.5]}).to_excel(
+                writer, sheet_name="Cohort", index=False
+            )
+
+        mutated_buf = io.BytesIO()
+        replaced_xml = False
+        with zipfile.ZipFile(io.BytesIO(valid_buf.getvalue()), "r") as zin:
+            with zipfile.ZipFile(mutated_buf, "w", zipfile.ZIP_DEFLATED) as zout:
+                for item in zin.infolist():
+                    data = zin.read(item.filename)
+                    if item.filename == "xl/worksheets/sheet1.xml":
+                        xml_text = data.decode("utf-8")
+                        xml_mutated, count = re.subn(
+                            r'<c r="B2"[^>]*>.*?</c>',
+                            f'<c r="B2" t="n"><v>{canary}</v></c>',
+                            xml_text,
+                            count=1,
+                            flags=re.DOTALL,
+                        )
+                        assert count == 1, f"Expected B2 cell in sheet1.xml, got: {xml_text}"
+                        data = xml_mutated.encode("utf-8")
+                        replaced_xml = True
+                    zout.writestr(item, data)
+        assert replaced_xml is True
+        malformed_xlsx_bytes = mutated_buf.getvalue()
+
+        # Verify openpyxl genuinely raises an exception whose str(exc) embeds the raw canary!
+        with pytest.raises(Exception) as raw_exc_info:
+            pd.read_excel(io.BytesIO(malformed_xlsx_bytes), sheet_name=0, engine="openpyxl")
+        assert canary in str(raw_exc_info.value)
+
+        # 2. Upload the malformed .xlsx into an isolated synthetic project/dataset
+        proj = client.post("/api/projects", json={"name": "SYN-PROJ-XLSX-CANARY"}).json()
+        pid = proj["id"]
+        ds = client.post(
+            "/api/datasets",
+            json={"name": "SYN_MALFORMED_XLSX_DS", "project_id": pid},
+        ).json()
+        ds_id = ds["id"]
+
+        up_resp = client.post(
+            f"/api/datasets/{ds_id}/files?project_id={pid}",
+            files=[
+                (
+                    "files",
+                    (
+                        "SYN_CORRUPT_CELL.xlsx",
+                        io.BytesIO(malformed_xlsx_bytes),
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    ),
+                )
+            ],
+        )
+        assert up_resp.status_code == 200, up_resp.text
+
+        # 3. Call GET, PATCH, POST /reset, and GET /export -> ALL return 422 MALFORMED_TABULAR_FILE
+        #    and ZERO responses disclose `SYN-XLSX-CANARY-9999`!
+        for method, path, kwargs in [
+            ("GET", f"/api/datasets/{ds_id}/variables?project_id={pid}", {}),
+            (
+                "PATCH",
+                f"/api/datasets/{ds_id}/variables?project_id={pid}",
+                {"json": {"variables": [{"column_name": "SUBJID", "label": "受试者"}]}},
+            ),
+            ("POST", f"/api/datasets/{ds_id}/variables/reset?project_id={pid}", {"json": {}}),
+            ("GET", f"/api/datasets/{ds_id}/variables/export?project_id={pid}&format=json", {}),
+            ("GET", f"/api/datasets/{ds_id}/variables/export?project_id={pid}&format=csv", {}),
+        ]:
+            resp = client.request(method, path, **kwargs)
+            assert resp.status_code == 422, f"{method} {path} -> {resp.status_code}: {resp.text}"
+            assert resp.json()["code"] == "MALFORMED_TABULAR_FILE"
+            assert canary not in resp.text, (
+                f"P1-C Leak: Raw cell canary '{canary}' leaked in {method} {path}: {resp.text}"
+            )
+
+    def test_p1_c_and_p2_malformed_csv_non_utf8_csv_and_import_errors_never_disclose_canaries(
+        self, s2_app_env
+    ):
+        client: TestClient = s2_app_env["client"]
+        csv_malformed_canary = "SYN-CSV-MALFORMED-7777"
+        csv_latin1_canary = "SYN-CSV-LATIN1-8888"
+        import_canary = "SYN-IMPORT-CANARY-6666"
+
+        proj = client.post("/api/projects", json={"name": "SYN-PROJ-CSV-NONDISCLOSURE"}).json()
+        pid = proj["id"]
+
+        # Case 1A: Genuinely malformed CSV triggering pandas ParserError (unclosed quote + extra fields)
+        ds_parser_err = client.post(
+            "/api/datasets",
+            json={"name": "SYN_CSV_PARSER_ERR_DS", "project_id": pid},
+        ).json()
+        malformed_quote_bytes = (
+            f'SUBJID,NOTE\nSYN-01,ok\n{csv_malformed_canary},"unclosed_quote_field,extra1,extra2\n'
+        ).encode("utf-8")
+        up1 = client.post(
+            f"/api/datasets/{ds_parser_err['id']}/files?project_id={pid}",
+            files=[("files", ("SYN_BROKEN_QUOTE.csv", io.BytesIO(malformed_quote_bytes), "text/csv"))],
+        )
+        assert up1.status_code == 200, up1.text
+
+        # Case 1B: Malformed CSV containing binary NUL byte + canary
+        ds_nul_err = client.post(
+            "/api/datasets",
+            json={"name": "SYN_CSV_NUL_ERR_DS", "project_id": pid},
+        ).json()
+        nul_csv_bytes = f"SUBJID,NOTE\n{csv_malformed_canary},\x00corrupt\n".encode("utf-8")
+        up2 = client.post(
+            f"/api/datasets/{ds_nul_err['id']}/files?project_id={pid}",
+            files=[("files", ("SYN_NUL.csv", io.BytesIO(nul_csv_bytes), "text/csv"))],
+        )
+        assert up2.status_code == 200, up2.text
+
+        for bad_ds_id in (ds_parser_err["id"], ds_nul_err["id"]):
+            for method, path, kwargs in [
+                ("GET", f"/api/datasets/{bad_ds_id}/variables?project_id={pid}", {}),
+                (
+                    "PATCH",
+                    f"/api/datasets/{bad_ds_id}/variables?project_id={pid}",
+                    {"json": {"variables": [{"column_name": "SUBJID", "label": "主键"}]}},
+                ),
+                ("GET", f"/api/datasets/{bad_ds_id}/variables/export?project_id={pid}&format=csv", {}),
+            ]:
+                resp = client.request(method, path, **kwargs)
+                assert resp.status_code == 422, resp.text
+                assert resp.json()["code"] == "MALFORMED_TABULAR_FILE"
+                assert csv_malformed_canary not in resp.text
+
+        # Case 2: Non-UTF8 (Latin-1 / invalid UTF-8) CSV containing `SYN-CSV-LATIN1-8888`
+        ds_latin1 = client.post(
+            "/api/datasets",
+            json={"name": "SYN_CSV_LATIN1_DS", "project_id": pid},
+        ).json()
+        latin1_bytes = f"SUBJID,NOTE\n{csv_latin1_canary},caf".encode("utf-8") + b"\xe9\xff\n"
+        up3 = client.post(
+            f"/api/datasets/{ds_latin1['id']}/files?project_id={pid}",
+            files=[("files", ("SYN_LATIN1.csv", io.BytesIO(latin1_bytes), "text/csv"))],
+        )
+        assert up3.status_code == 200, up3.text
+
+        for method, path, kwargs in [
+            ("GET", f"/api/datasets/{ds_latin1['id']}/variables?project_id={pid}", {}),
+            (
+                "PATCH",
+                f"/api/datasets/{ds_latin1['id']}/variables?project_id={pid}",
+                {"json": {"variables": [{"column_name": "SUBJID", "label": "主键"}]}},
+            ),
+            ("GET", f"/api/datasets/{ds_latin1['id']}/variables/export?project_id={pid}&format=json", {}),
+        ]:
+            resp = client.request(method, path, **kwargs)
+            assert resp.status_code == 422, resp.text
+            assert resp.json()["code"] == "INVALID_CSV_ENCODING"
+            assert csv_latin1_canary not in resp.text
+
+        # Case 3: Malformed import payloads (broken JSON & malformed CSV value_labels) never echo raw payload values
+        _, clean_ds, _ = _create_project_and_upload_csv(
+            client,
+            project_name="SYN-PROJ-IMPORT-SANITIZE",
+            dataset_name="SYN_CLEAN_TARGET",
+            filename="SYN_CLEAN_TARGET.csv",
+            csv_content="SUBJID,CNSR\nSYN-01,0\n",
+        )
+        clean_pid = clean_ds["project_id"]
+
+        bad_json_imp = client.post(
+            f"/api/datasets/{clean_ds['id']}/variables/import?project_id={clean_pid}&format=json",
+            content=f'{{"variables": ["{import_canary}"'.encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert bad_json_imp.status_code == 422
+        assert bad_json_imp.json()["code"] == "INVALID_IMPORT_FORMAT"
+        assert import_canary not in bad_json_imp.text
+
+        bad_vl_csv_imp = client.post(
+            f"/api/datasets/{clean_ds['id']}/variables/import?project_id={clean_pid}&format=csv",
+            content=f"column_name,value_labels\nCNSR,{import_canary}\n".encode("utf-8"),
+            headers={"Content-Type": "text/csv"},
+        )
+        assert bad_vl_csv_imp.status_code == 422
+        assert bad_vl_csv_imp.json()["code"] == "INVALID_VALUE_LABELS"
+        assert import_canary not in bad_vl_csv_imp.text
+
+    def test_p1_b_reconcile_patient_id_column_skips_missing_or_corrupt_sibling_file(
+        self, s2_app_env
+    ):
+        client: TestClient = s2_app_env["client"]
+
+        # 1. Create a 2-file SYN-* dataset (File A + File B)
+        project, dataset, file_a = _create_project_and_upload_csv(
+            client,
+            project_name="SYN-PROJ-STALE-SIBLING",
+            dataset_name="SYN_TWO_FILE_STALE_COHORT",
+            filename="SYN_FILE_A.csv",
+            csv_content="syn_pat_a,AGE\nSYN-01,58\nSYN-02,63\n",
+        )
+        pid = project["id"]
+        ds_id = dataset["id"]
+        file_a_id = file_a["id"]
+
+        up_b = client.post(
+            f"/api/datasets/{ds_id}/files?project_id={pid}",
+            files=[
+                (
+                    "files",
+                    (
+                        "SYN_FILE_B.csv",
+                        io.BytesIO(b"syn_pat_b,LAB_VAL\nSYN-01,12.4\nSYN-02,15.8\n"),
+                        "text/csv",
+                    ),
+                )
+            ],
+        )
+        assert up_b.status_code == 200, up_b.text
+        file_b_id = up_b.json()[0]["id"]
+
+        # 2. Set PK `syn_pat_a` on File A and PK `syn_pat_b` on File B
+        r1 = client.patch(
+            f"/api/datasets/{ds_id}/variables?project_id={pid}&file_id={file_a_id}",
+            json={"variables": [{"column_name": "syn_pat_a", "clinical_role": "primary_key"}]},
+        )
+        assert r1.status_code == 200, r1.text
+
+        r2 = client.patch(
+            f"/api/datasets/{ds_id}/variables?project_id={pid}&file_id={file_b_id}",
+            json={"variables": [{"column_name": "syn_pat_b", "clinical_role": "primary_key"}]},
+        )
+        assert r2.status_code == 200, r2.text
+        assert r2.json()["patient_id_column"] == "syn_pat_a"
+
+        # Locate File A's physical path on disk while verifying its DB row still caches `column_info`
+        with s2_app_env["SessionLocal"]() as db:
+            db_file_a = db.query(DatasetFile).filter(DatasetFile.id == file_a_id).one()
+            file_a_path = Path(db_file_a.file_path)
+            assert db_file_a.column_info and "syn_pat_a" in db_file_a.column_info
+            pk_var_a = (
+                db.query(DatasetVariable)
+                .filter(
+                    DatasetVariable.file_id == file_a_id,
+                    DatasetVariable.clinical_role == "primary_key",
+                )
+                .one()
+            )
+            assert pk_var_a.column_name == "syn_pat_a"
+
+        # 3A. Delete File A's physical file on disk while keeping File A's DatasetFile DB row
+        #     (with cached `column_info`) and DatasetVariable(clinical_role="primary_key") intact!
+        os.chmod(file_a_path.parent, stat.S_IRWXU)
+        os.chmod(file_a_path, stat.S_IRUSR | stat.S_IWUSR)
+        file_a_path.unlink()
+        os.chmod(
+            file_a_path.parent,
+            stat.S_IRUSR | stat.S_IXUSR | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH,
+        )
+        assert not file_a_path.exists()
+
+        # Run PATCH on File B -> reconciliation MUST skip missing File A and resolve `"syn_pat_b"`!
+        r3 = client.patch(
+            f"/api/datasets/{ds_id}/variables?project_id={pid}&file_id={file_b_id}",
+            json={"variables": [{"column_name": "LAB_VAL", "label": "合成检验值"}]},
+        )
+        assert r3.status_code == 200, r3.text
+        assert r3.json()["patient_id_column"] == "syn_pat_b"
+
+        # 3B. Also test an unreadable / corrupted File A on disk (exists on disk, cached `column_info`
+        #     still lists `syn_pat_a`, but file bytes are invalid UTF-8) -> still resolves `"syn_pat_b"`!
+        os.chmod(file_a_path.parent, stat.S_IRWXU)
+        file_a_path.write_bytes(b"syn_pat_a,AGE\n\xff\xfe\xfd\n")
+        os.chmod(file_a_path, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+        os.chmod(
+            file_a_path.parent,
+            stat.S_IRUSR | stat.S_IXUSR | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH,
+        )
+
+        r4 = client.patch(
+            f"/api/datasets/{ds_id}/variables?project_id={pid}&file_id={file_b_id}",
+            json={"variables": [{"column_name": "LAB_VAL", "unit": "mg/L"}]},
+        )
+        assert r4.status_code == 200, r4.text
+        assert r4.json()["patient_id_column"] == "syn_pat_b"
+
+        # 4. Reset File B (clearing File B's PK while File A remains unreadable/stale) ->
+        #    reconciliation MUST set `dataset.patient_id_column = None`!
+        r5 = client.post(
+            f"/api/datasets/{ds_id}/variables/reset?project_id={pid}&file_id={file_b_id}",
+            json={},
+        )
+        assert r5.status_code == 200, r5.text
+        assert r5.json()["patient_id_column"] is None
+
+        with s2_app_env["SessionLocal"]() as db:
+            ds_row = db.query(Dataset).filter(Dataset.id == ds_id).one()
+            assert ds_row.patient_id_column is None
+
 

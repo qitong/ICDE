@@ -272,6 +272,7 @@ describe('S2 Clinical Variable Codebook (F17): Tab Visibility, Draft State, Form
       datasetId: 'syn-ds-htn',
       fileId: 'syn-file-htn',
     };
+    guard.syncTarget(scopeHtn);
 
     const { promise: importPromise } = startGuardedCodebookFileImport({
       file: { name: 'syn_htn_codebook.csv' },
@@ -313,6 +314,7 @@ describe('S2 Clinical Variable Codebook (F17): Tab Visibility, Draft State, Form
       datasetId: 'syn-ds-cardio-2',
       fileId: 'syn-file-2',
     };
+    guard.syncTarget(scopeCardioDs1);
 
     let resolveSaveDs1: ((resp: DatasetVariablesResponse) => void) | null = null;
     const saveDs1Promise = runSaveVariablesCodebookFlow({
@@ -577,5 +579,375 @@ describe('S2 Clinical Variable Codebook (F17): Tab Visibility, Draft State, Form
     });
     assert.equal(mismatchedExport.committed, false);
     assert.equal(staleExportCommittedCount, 0);
+  });
+
+  it('rejects stale-file save/reset/import/export with 0 API calls while File B GET is pending and preserves File B commit (P1-A)', async () => {
+    const coordinator = new ProjectEpochCoordinator('syn-proj-nsclc');
+    const guard = new CodebookRequestGuard();
+
+    const scopeFileA = {
+      projectId: 'syn-proj-nsclc',
+      datasetId: 'syn-ds-multi',
+      fileId: 'syn-file-A',
+    };
+    const scopeFileB = {
+      projectId: 'syn-proj-nsclc',
+      datasetId: 'syn-ds-multi',
+      fileId: 'syn-file-B',
+    };
+
+    // 1. Load File A cleanly
+    const loadARes = await runLoadVariablesCodebookFlow({
+      scope: scopeFileA,
+      coordinator,
+      guard,
+      api: {
+        getDatasetVariables: async (dsId, pid, opts) =>
+          makeSyntheticCodebookResponse(pid, dsId, opts?.fileId ?? 'syn-file-A', [
+            makeSyntheticVariable({
+              dataset_id: dsId,
+              file_id: 'syn-file-A',
+              column_name: 'SYN_PAT_A',
+              clinical_role: 'primary_key',
+            }),
+          ]),
+      },
+      onLoading: () => {},
+      onError: () => {},
+      onResolved: () => {},
+    });
+    assert.equal(loadARes.committed, true);
+    assert.equal(guard.getActiveScope().fileId, 'syn-file-A');
+
+    // 2. Start loading File B and keep its GET promise pending
+    let resolveLoadB: ((resp: DatasetVariablesResponse) => void) | null = null;
+    let committedFileB: DatasetVariablesResponse | null = null;
+    const loadBPromise = runLoadVariablesCodebookFlow({
+      scope: scopeFileB,
+      coordinator,
+      guard,
+      api: {
+        getDatasetVariables: () =>
+          new Promise<DatasetVariablesResponse>((resolve) => {
+            resolveLoadB = resolve;
+          }),
+      },
+      onLoading: () => {},
+      onError: (err) => assert.equal(err, null),
+      onResolved: (resp) => {
+        committedFileB = resp;
+      },
+    });
+
+    // 3. While File B's GET is in flight, attempt save, reset, import, and export targeting stale File A
+    let apiCallsDuringFileSwitch = 0;
+    let fileReaderStartedCount = 0;
+
+    const staleSave = await runSaveVariablesCodebookFlow({
+      scope: scopeFileA,
+      updates: [{ column_name: 'SYN_PAT_A', label: 'STALE_EDIT_A' }],
+      coordinator,
+      guard,
+      api: {
+        updateDatasetVariables: async () => {
+          apiCallsDuringFileSwitch += 1;
+          throw new Error('updateDatasetVariables must not be called for stale File A');
+        },
+      },
+      onSaving: () => {},
+      onError: () => {},
+      onSaved: () => {
+        throw new Error('onSaved must not fire for stale File A');
+      },
+    });
+    assert.equal(staleSave.committed, false);
+
+    const staleReset = await runResetVariablesCodebookFlow({
+      scope: scopeFileA,
+      columnNames: ['SYN_PAT_A'],
+      resetTypeOnly: false,
+      coordinator,
+      guard,
+      api: {
+        resetDatasetVariables: async () => {
+          apiCallsDuringFileSwitch += 1;
+          throw new Error('resetDatasetVariables must not be called for stale File A');
+        },
+      },
+      onSaving: () => {},
+      onError: () => {},
+      onReset: () => {
+        throw new Error('onReset must not fire for stale File A');
+      },
+    });
+    assert.equal(staleReset.committed, false);
+
+    const { promise: staleImportPromise } = startGuardedCodebookFileImport({
+      file: { name: 'syn_stale_A_codebook.json' },
+      scope: scopeFileA,
+      mountedRef: { current: true },
+      coordinator,
+      guard,
+      createReader: () => ({
+        result: null,
+        onload: null,
+        onerror: null,
+        abort: () => {},
+        readAsText: () => {
+          fileReaderStartedCount += 1;
+        },
+      }),
+      api: {
+        importDatasetVariables: async () => {
+          apiCallsDuringFileSwitch += 1;
+          throw new Error('importDatasetVariables must not be called for stale File A');
+        },
+      },
+      onSaving: () => {},
+      onError: () => {},
+      onImported: () => {
+        throw new Error('onImported must not fire for stale File A');
+      },
+    });
+    const staleImport = await staleImportPromise;
+    assert.equal(staleImport.committed, false);
+
+    const staleExport = await runExportVariablesCodebookFlow({
+      scope: scopeFileA,
+      format: 'csv',
+      coordinator,
+      guard,
+      api: {
+        exportDatasetVariables: async () => {
+          apiCallsDuringFileSwitch += 1;
+          throw new Error('exportDatasetVariables must not be called for stale File A');
+        },
+      },
+      onExporting: () => {},
+      onError: () => {},
+      onExported: () => {
+        throw new Error('onExported must not fire for stale File A');
+      },
+    });
+    assert.equal(staleExport.committed, false);
+
+    assert.equal(apiCallsDuringFileSwitch, 0);
+    assert.equal(fileReaderStartedCount, 0);
+
+    // 4. Resolve File B's pending GET -> File B commits cleanly and becomes the active scope!
+    resolveLoadB!(
+      makeSyntheticCodebookResponse('syn-proj-nsclc', 'syn-ds-multi', 'syn-file-B', [
+        makeSyntheticVariable({
+          dataset_id: 'syn-ds-multi',
+          file_id: 'syn-file-B',
+          column_name: 'SYN_PAT_B',
+          clinical_role: 'primary_key',
+        }),
+      ])
+    );
+    const loadBRes = await loadBPromise;
+    assert.equal(loadBRes.committed, true);
+    assert.ok(committedFileB);
+    assert.equal((committedFileB as DatasetVariablesResponse).file_id, 'syn-file-B');
+    assert.deepEqual(guard.getActiveScope(), scopeFileB);
+    assert.equal(guard.isLoadInFlight(), false);
+  });
+
+  it('prevents stale default (fileId: undefined) load from canonicalizing over switched file/dataset/project, and commits save/reset/import after resolved default load (P2)', async () => {
+    const coordinator = new ProjectEpochCoordinator('syn-proj-nsclc');
+    const guard = new CodebookRequestGuard();
+
+    // Part 1A: Pending default load (fileId: undefined) switched to explicit 'syn-file-B' mid-flight
+    let resolveInitialDefaultLoad: ((resp: DatasetVariablesResponse) => void) | null = null;
+    let initialDefaultCommitted = false;
+
+    const initialDefaultPromise = runLoadVariablesCodebookFlow({
+      scope: {
+        projectId: 'syn-proj-nsclc',
+        datasetId: 'syn-ds-1',
+        fileId: undefined,
+      },
+      coordinator,
+      guard,
+      api: {
+        getDatasetVariables: () =>
+          new Promise<DatasetVariablesResponse>((resolve) => {
+            resolveInitialDefaultLoad = resolve;
+          }),
+      },
+      onLoading: () => {},
+      onError: () => {},
+      onResolved: () => {
+        initialDefaultCommitted = true;
+      },
+    });
+
+    // Switch explicitly to 'syn-file-B' while initial default load is still pending
+    const explicitFileBLoad = await runLoadVariablesCodebookFlow({
+      scope: {
+        projectId: 'syn-proj-nsclc',
+        datasetId: 'syn-ds-1',
+        fileId: 'syn-file-B',
+      },
+      coordinator,
+      guard,
+      api: {
+        getDatasetVariables: async (dsId, pid) =>
+          makeSyntheticCodebookResponse(pid, dsId, 'syn-file-B', []),
+      },
+      onLoading: () => {},
+      onError: () => {},
+      onResolved: () => {},
+    });
+    assert.equal(explicitFileBLoad.committed, true);
+    assert.equal(guard.getActiveScope().fileId, 'syn-file-B');
+
+    // Late resolution of initial default load ('syn-file-A') MUST NOT overwrite 'syn-file-B'
+    resolveInitialDefaultLoad!(
+      makeSyntheticCodebookResponse('syn-proj-nsclc', 'syn-ds-1', 'syn-file-A', [])
+    );
+    const staleDefaultRes = await initialDefaultPromise;
+    assert.equal(staleDefaultRes.committed, false);
+    assert.equal(initialDefaultCommitted, false);
+    assert.equal(guard.getActiveScope().fileId, 'syn-file-B');
+
+    // Part 1B: Pending default load switched to Dataset 2 / Project 2 mid-flight
+    let resolveDs1DefaultLoad: ((resp: DatasetVariablesResponse) => void) | null = null;
+    const ds1DefaultPromise = runLoadVariablesCodebookFlow({
+      scope: {
+        projectId: 'syn-proj-nsclc',
+        datasetId: 'syn-ds-1',
+        fileId: undefined,
+      },
+      coordinator,
+      guard,
+      api: {
+        getDatasetVariables: () =>
+          new Promise<DatasetVariablesResponse>((resolve) => {
+            resolveDs1DefaultLoad = resolve;
+          }),
+      },
+      onLoading: () => {},
+      onError: () => {},
+      onResolved: () => {
+        throw new Error('Stale default load across project switch must not commit');
+      },
+    });
+    coordinator.advanceEpoch('syn-proj-cardio');
+    guard.syncTarget({
+      projectId: 'syn-proj-cardio',
+      datasetId: 'syn-ds-2',
+      fileId: 'syn-cardio-file-1',
+    });
+    resolveDs1DefaultLoad!(
+      makeSyntheticCodebookResponse('syn-proj-nsclc', 'syn-ds-1', 'syn-file-1', [])
+    );
+    const staleCrossProjectDefaultRes = await ds1DefaultPromise;
+    assert.equal(staleCrossProjectDefaultRes.committed, false);
+    assert.deepEqual(guard.getActiveScope(), {
+      projectId: 'syn-proj-cardio',
+      datasetId: 'syn-ds-2',
+      fileId: 'syn-cardio-file-1',
+    });
+
+    // Part 2: Complete default load (`fileId: undefined` -> resolves `file_id: 'syn-file-1'`)
+    // and immediately execute `save`, `reset`, and `import` targeting `'syn-file-1'`.
+    const cleanDefaultLoad = await runLoadVariablesCodebookFlow({
+      scope: {
+        projectId: 'syn-proj-cardio',
+        datasetId: 'syn-ds-default-mut',
+        fileId: undefined,
+      },
+      coordinator,
+      guard,
+      api: {
+        getDatasetVariables: async (dsId, pid) =>
+          makeSyntheticCodebookResponse(pid, dsId, 'syn-file-1', [
+            makeSyntheticVariable({
+              dataset_id: dsId,
+              file_id: 'syn-file-1',
+              column_name: 'SBP',
+            }),
+          ]),
+      },
+      onLoading: () => {},
+      onError: (err) => assert.equal(err, null),
+      onResolved: () => {},
+    });
+    assert.equal(cleanDefaultLoad.committed, true);
+    assert.equal(guard.getActiveScope().fileId, 'syn-file-1');
+
+    const resolvedMutationScope = {
+      projectId: 'syn-proj-cardio',
+      datasetId: 'syn-ds-default-mut',
+      fileId: 'syn-file-1',
+    };
+
+    const saveAfterDefault = await runSaveVariablesCodebookFlow({
+      scope: resolvedMutationScope,
+      updates: [{ column_name: 'SBP', label: '收缩压', unit: 'mmHg' }],
+      coordinator,
+      guard,
+      api: {
+        updateDatasetVariables: async (dsId, _updates, pid, opts) => {
+          assert.equal(opts?.fileId, 'syn-file-1');
+          return makeSyntheticCodebookResponse(pid, dsId, 'syn-file-1', []);
+        },
+      },
+      onSaving: () => {},
+      onError: (err) => assert.equal(err, null),
+      onSaved: () => {},
+    });
+    assert.equal(saveAfterDefault.committed, true);
+
+    const resetAfterDefault = await runResetVariablesCodebookFlow({
+      scope: resolvedMutationScope,
+      columnNames: ['SBP'],
+      resetTypeOnly: true,
+      coordinator,
+      guard,
+      api: {
+        resetDatasetVariables: async (dsId, pid, opts) => {
+          assert.equal(opts?.fileId, 'syn-file-1');
+          return makeSyntheticCodebookResponse(pid, dsId, 'syn-file-1', []);
+        },
+      },
+      onSaving: () => {},
+      onError: (err) => assert.equal(err, null),
+      onReset: () => {},
+    });
+    assert.equal(resetAfterDefault.committed, true);
+
+    const immediateReader: CodebookFileReaderLike<{ name: string }> = {
+      result: '{"variables":[{"column_name":"SBP","label":"导入收缩压"}]}',
+      onload: null,
+      onerror: null,
+      abort: () => {},
+      readAsText: () => {
+        queueMicrotask(() => {
+          void immediateReader.onload?.();
+        });
+      },
+    };
+    const { promise: importAfterDefaultPromise } = startGuardedCodebookFileImport({
+      file: { name: 'syn_sbp_codebook.json' },
+      scope: resolvedMutationScope,
+      mountedRef: { current: true },
+      coordinator,
+      guard,
+      createReader: () => immediateReader,
+      api: {
+        importDatasetVariables: async (dsId, payload, pid, opts) => {
+          assert.equal(payload.format, 'json');
+          assert.equal(opts?.fileId, 'syn-file-1');
+          return makeSyntheticCodebookResponse(pid, dsId, 'syn-file-1', []);
+        },
+      },
+      onSaving: () => {},
+      onError: (err) => assert.equal(err, null),
+      onImported: () => {},
+    });
+    const importAfterDefault = await importAfterDefaultPromise;
+    assert.equal(importAfterDefault.committed, true);
   });
 });

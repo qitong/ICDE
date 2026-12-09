@@ -24,6 +24,7 @@ import type {
   CodebookExportFormat,
   DatasetVariableProfile,
   DatasetVariablesResponse,
+  TabularFileOption,
   VariableDataType,
 } from '../../types';
 import {
@@ -73,6 +74,8 @@ export function VariablesCodebookView() {
     target.preferredFileId
   );
   const [codebookData, setCodebookData] = useState<DatasetVariablesResponse | null>(null);
+  const [availableFiles, setAvailableFiles] = useState<TabularFileOption[]>([]);
+  const [datasetHeaderName, setDatasetHeaderName] = useState<string>('');
   const [drafts, setDrafts] = useState<Record<string, VariableDraftRow>>({});
   const [searchQuery, setSearchQuery] = useState('');
   const [loading, setLoading] = useState(false);
@@ -111,6 +114,8 @@ export function VariablesCodebookView() {
       lastCanonicalLoadedKeyRef.current = `${resp.project_id}::${resp.dataset_id}::${resp.file_id}`;
       setSelectedFileId(resp.file_id);
       setCodebookData(resp);
+      setAvailableFiles(resp.available_files);
+      setDatasetHeaderName(resp.dataset_name);
       setDrafts(buildDraftMapFromVariables(resp.variables));
       if (notice) {
         setSuccessBanner(notice);
@@ -148,18 +153,56 @@ export function VariablesCodebookView() {
     void loadCodebook();
   }, [effectiveScope, loadCodebook]);
 
+  const isScopeStaleOrLoading =
+    loading ||
+    !codebookData ||
+    Boolean(selectedFileId && codebookData.file_id !== selectedFileId);
+
   const dirtyUpdates = useMemo(
     () =>
-      codebookData ? buildDirtyUpdateItems(codebookData.variables, drafts) : [],
-    [codebookData, drafts]
+      !isScopeStaleOrLoading && codebookData
+        ? buildDirtyUpdateItems(codebookData.variables, drafts)
+        : [],
+    [codebookData, drafts, isScopeStaleOrLoading]
   );
 
   const filteredVariables = useMemo(
     () =>
-      codebookData
+      !isScopeStaleOrLoading && codebookData
         ? filterVariablesBySearch(codebookData.variables, drafts, searchQuery)
         : [],
-    [codebookData, drafts, searchQuery]
+    [codebookData, drafts, isScopeStaleOrLoading, searchQuery]
+  );
+
+  const handleFileSelectChange = useCallback(
+    (nextFileId: string) => {
+      if (!effectiveScope.projectId || !effectiveScope.datasetId) return;
+      if (nextFileId === selectedFileId && codebookData?.file_id === nextFileId) {
+        return;
+      }
+      // Immediately switch active guard target & purge stale File A payload/drafts
+      // BEFORE File B's GET settles so File A can never be mutated or exported!
+      guardRef.current.syncTarget({
+        projectId: effectiveScope.projectId,
+        datasetId: effectiveScope.datasetId,
+        fileId: nextFileId,
+      });
+      projectEpochCoordinator.abortKeys([
+        'datasetVariablesMutate',
+        'datasetVariablesExport',
+      ]);
+      lastCanonicalLoadedKeyRef.current = '';
+      setSelectedFileId(nextFileId);
+      setCodebookData(null);
+      setDrafts({});
+      setMissingCodeInputs({});
+      setValueLabelModal(null);
+      setSaving(false);
+      setExporting(false);
+      setErrorBanner(null);
+      setSuccessBanner(null);
+    },
+    [codebookData?.file_id, effectiveScope.datasetId, effectiveScope.projectId, projectEpochCoordinator, selectedFileId]
   );
 
   const updateRowDraft = useCallback(
@@ -178,7 +221,7 @@ export function VariablesCodebookView() {
   );
 
   const handleSaveChanges = async (onlyColumnName?: string) => {
-    if (!codebookData) return;
+    if (isScopeStaleOrLoading || !codebookData) return;
     const updates = buildDirtyUpdateItems(
       codebookData.variables,
       drafts,
@@ -219,7 +262,7 @@ export function VariablesCodebookView() {
   };
 
   const handleResetColumn = async (columnName: string, resetTypeOnly: boolean) => {
-    if (!codebookData) return;
+    if (isScopeStaleOrLoading || !codebookData) return;
     const activeScope = {
       projectId: effectiveScope.projectId,
       datasetId: effectiveScope.datasetId,
@@ -250,7 +293,7 @@ export function VariablesCodebookView() {
   };
 
   const handleExport = async (format: CodebookExportFormat) => {
-    if (!codebookData) return;
+    if (isScopeStaleOrLoading || !codebookData) return;
     const activeScope = {
       projectId: effectiveScope.projectId,
       datasetId: effectiveScope.datasetId,
@@ -283,9 +326,9 @@ export function VariablesCodebookView() {
   const handleImportFileSelected = (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     event.target.value = '';
-    if (!file || !codebookData) return;
+    if (!file || isScopeStaleOrLoading || !codebookData) return;
 
-    const activeScope = {
+    const capturedScope = {
       projectId: effectiveScope.projectId,
       datasetId: effectiveScope.datasetId,
       fileId: codebookData.file_id,
@@ -293,7 +336,7 @@ export function VariablesCodebookView() {
 
     const { promise } = startGuardedCodebookFileImport({
       file,
-      scope: activeScope,
+      scope: capturedScope,
       mountedRef,
       coordinator: projectEpochCoordinator,
       guard: guardRef.current,
@@ -385,7 +428,7 @@ export function VariablesCodebookView() {
     );
   }
 
-  if (loading && !codebookData) {
+  if (loading && !codebookData && availableFiles.length === 0) {
     return (
       <div className="flex-1 bg-background flex items-center justify-center">
         <div className="flex flex-col items-center gap-3">
@@ -414,21 +457,18 @@ export function VariablesCodebookView() {
             <div className="flex items-center gap-2">
               <BookOpen size={18} className="text-primary" />
               <span className="text-sm font-semibold text-foreground">
-                {codebookData?.dataset_name || '临床变量字典'}
+                {codebookData?.dataset_name || datasetHeaderName || '临床变量字典'}
               </span>
             </div>
 
-            {codebookData && codebookData.available_files.length > 1 ? (
+            {availableFiles.length > 1 ? (
               <select
-                value={codebookData.file_id}
-                onChange={(e) => {
-                  lastCanonicalLoadedKeyRef.current = '';
-                  setSelectedFileId(e.target.value);
-                }}
+                value={selectedFileId ?? codebookData?.file_id ?? availableFiles[0]?.id ?? ''}
+                onChange={(e) => handleFileSelectChange(e.target.value)}
                 aria-label="选择数据表文件"
                 className="text-xs px-2.5 py-1 rounded border border-border bg-background text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
               >
-                {codebookData.available_files.map((f) => (
+                {availableFiles.map((f) => (
                   <option key={f.id} value={f.id}>
                     {f.original_name} ({f.row_count ?? '?'} rows)
                   </option>
@@ -463,7 +503,7 @@ export function VariablesCodebookView() {
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              disabled={saving || !codebookData}
+              disabled={saving || isScopeStaleOrLoading}
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border border-border bg-background text-foreground hover:bg-gray-50 disabled:opacity-50 transition-colors"
             >
               <Upload size={13} />
@@ -473,7 +513,7 @@ export function VariablesCodebookView() {
             <button
               type="button"
               onClick={() => void handleExport('json')}
-              disabled={exporting || !codebookData}
+              disabled={exporting || saving || isScopeStaleOrLoading}
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border border-border bg-background text-foreground hover:bg-gray-50 disabled:opacity-50 transition-colors"
             >
               <Download size={13} />
@@ -483,7 +523,7 @@ export function VariablesCodebookView() {
             <button
               type="button"
               onClick={() => void handleExport('csv')}
-              disabled={exporting || !codebookData}
+              disabled={exporting || saving || isScopeStaleOrLoading}
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border border-border bg-background text-foreground hover:bg-gray-50 disabled:opacity-50 transition-colors"
             >
               <Download size={13} />
@@ -493,7 +533,7 @@ export function VariablesCodebookView() {
             <button
               type="button"
               onClick={() => void handleSaveChanges()}
-              disabled={saving || dirtyUpdates.length === 0}
+              disabled={saving || isScopeStaleOrLoading || dirtyUpdates.length === 0}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded transition-colors ${
                 dirtyUpdates.length > 0
                   ? 'bg-primary text-white hover:bg-primary/90 shadow-xs'
@@ -584,9 +624,18 @@ export function VariablesCodebookView() {
 
       {/* Variables Table */}
       <div className="flex-1 overflow-auto">
-        {!codebookData ? (
-          <div className="h-full flex items-center justify-center p-8 text-center text-xs text-muted">
-            暂无可展示的表格变量字典数据
+        {isScopeStaleOrLoading ? (
+          <div className="h-full flex items-center justify-center p-8 text-center">
+            {loading ? (
+              <div className="flex flex-col items-center gap-2.5">
+                <Loader2 className="w-6 h-6 text-primary animate-spin" />
+                <span className="text-xs text-muted">
+                  正在切换并计算数据表变量字典与缺失分布画像...
+                </span>
+              </div>
+            ) : (
+              <span className="text-xs text-muted">暂无可展示的表格变量字典数据</span>
+            )}
           </div>
         ) : filteredVariables.length === 0 ? (
           <div className="h-full flex items-center justify-center p-8 text-center text-xs text-muted">
@@ -667,7 +716,7 @@ export function VariablesCodebookView() {
                               onClick={() =>
                                 void handleResetColumn(profile.column_name, true)
                               }
-                              disabled={saving}
+                              disabled={saving || isScopeStaleOrLoading}
                               className="hover:text-amber-950 underline ml-0.5"
                               title={`一键恢复为初始推断类型 (${profile.inferred_data_type})`}
                             >
@@ -1012,7 +1061,7 @@ export function VariablesCodebookView() {
                             onClick={() =>
                               void handleSaveChanges(profile.column_name)
                             }
-                            disabled={saving}
+                            disabled={saving || isScopeStaleOrLoading}
                             className="p-1.5 rounded bg-primary text-white hover:bg-primary/90 disabled:opacity-50"
                             title={`保存 ${profile.column_name} 的修改`}
                           >
@@ -1024,7 +1073,7 @@ export function VariablesCodebookView() {
                           onClick={() =>
                             void handleResetColumn(profile.column_name, false)
                           }
-                          disabled={saving}
+                          disabled={saving || isScopeStaleOrLoading}
                           className="p-1.5 rounded border border-border text-muted hover:text-foreground hover:bg-gray-50 disabled:opacity-50"
                           title={`将 ${profile.column_name} 完全重置为初始推断状态`}
                         >
