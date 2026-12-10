@@ -14,6 +14,7 @@ from .database import get_db, init_db
 from .services.deletion_coordinator import reconcile_staged_deletions
 from .routers import (
     datasets_router,
+    dataset_variables_router,
     projects_router,
     scripts_router,
     chat_router,
@@ -80,6 +81,7 @@ def create_app(static_dir: Optional[Path] = None) -> FastAPI:
 
     # Include API routers
     application.include_router(datasets_router)
+    application.include_router(dataset_variables_router)
     application.include_router(projects_router)
     application.include_router(scripts_router)
     application.include_router(chat_router)

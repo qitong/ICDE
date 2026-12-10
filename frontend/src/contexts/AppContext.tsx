@@ -562,9 +562,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
 
     dispatch({ type: 'SET_SELECTED_SCRIPT', payload: null });
+    dispatch({ type: 'SET_SELECTED_FILE_PREVIEW', payload: null });
+    dispatch({ type: 'SET_FILE_PREVIEW_DATA', payload: null });
     dispatch({ type: 'SET_SELECTED_DATASET', payload: datasetId });
     dispatch({ type: 'SET_METADATA_LOADING', payload: true });
-    dispatch({ type: 'SET_ACTIVE_TAB', payload: 'metadata' });
+    if (state.activeTab !== 'variables') {
+      dispatch({ type: 'SET_ACTIVE_TAB', payload: 'metadata' });
+    }
 
     try {
       const metadataData = await api.getDatasetLineage(

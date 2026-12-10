@@ -66,7 +66,7 @@ export interface Message {
 }
 
 // Tab Types
-export type TabType = 'content' | 'metadata';
+export type TabType = 'content' | 'variables' | 'metadata';
 
 export interface Tab {
   id: string;
@@ -318,6 +318,104 @@ export interface FilePreview {
   column_count: number;
   columns: ColumnInfo[];
   sample_rows: Record<string, unknown>[];
+}
+
+// Clinical Variable Codebook Types (S2 / ICDE#17)
+export type VariableDataType =
+  | 'numeric'
+  | 'categorical'
+  | 'ordinal'
+  | 'date'
+  | 'text'
+  | 'identifier';
+
+export type ClinicalRole =
+  | 'primary_key'
+  | 'treatment_arm'
+  | 'baseline_covariate'
+  | 'endpoint'
+  | 'censoring'
+  | 'visit_time'
+  | 'general';
+
+export type CodebookExportFormat = 'json' | 'csv';
+
+export interface NumericQuantiles {
+  min: number;
+  p25: number;
+  median: number;
+  p75: number;
+  max: number;
+}
+
+export interface CategoryFrequency {
+  value: string;
+  label: string | null;
+  count: number;
+  rate: number;
+  total_rate: number;
+}
+
+export interface DatasetVariableProfile {
+  id: string;
+  dataset_id: string;
+  file_id: string;
+  column_name: string;
+  column_order: number;
+  inferred_data_type: VariableDataType;
+  effective_data_type: VariableDataType;
+  is_type_overridden: boolean;
+  label: string | null;
+  unit: string | null;
+  clinical_role: ClinicalRole;
+  value_labels: Record<string, string> | null;
+  missing_codes: string[];
+  description: string | null;
+  total_count: number;
+  non_null_count: number;
+  missing_count: number;
+  null_missing_count: number;
+  sentinel_missing_count: number;
+  missing_rate: number;
+  unique_count: number;
+  unparseable_count: number;
+  quantiles: NumericQuantiles | null;
+  frequencies: CategoryFrequency[] | null;
+  other_count: number;
+}
+
+export interface TabularFileOption {
+  id: string;
+  file_name: string;
+  original_name: string;
+  file_type: string;
+  row_count: number | null;
+  column_count: number | null;
+}
+
+export interface DatasetVariablesResponse {
+  dataset_id: string;
+  dataset_name: string;
+  project_id: string;
+  file_id: string;
+  filename: string;
+  row_count: number;
+  column_count: number;
+  patient_id_column: string | null;
+  available_files: TabularFileOption[];
+  governance_notice: string;
+  variables: DatasetVariableProfile[];
+}
+
+export interface DatasetVariableUpdateItem {
+  column_name: string;
+  effective_data_type?: VariableDataType;
+  label?: string | null;
+  unit?: string | null;
+  clinical_role?: ClinicalRole;
+  value_labels?: Record<string, string> | null;
+  missing_codes?: string[];
+  description?: string | null;
 }
 
 // Script Types

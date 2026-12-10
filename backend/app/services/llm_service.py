@@ -13,6 +13,7 @@ from app.config import BASE_DIR
 from app.models.chat import LLMSetting, Conversation, ChatMessage
 from app.models.dataset import Dataset, DatasetFile
 from app.models.script import Script
+from app.services.codebook_service import CodebookService
 from app.schemas.chat import (
     ChatContext,
     FileContext,
@@ -339,15 +340,18 @@ class LLMService:
             if dataset:
                 if dataset.project_id != normalized_project_id:
                     return None
-                # Get column info from first file
+                # Merge clinical codebook overlay and apply Q2 sample_values redaction
                 columns = None
-                if dataset.files:
-                    first_file = dataset.files[0]
-                    if first_file.column_info:
-                        try:
-                            columns = json.loads(first_file.column_info)
-                        except json.JSONDecodeError:
-                            pass
+                tabular_files = CodebookService.list_tabular_files(self.db, dataset)
+                target_file = tabular_files[0] if tabular_files else (
+                    dataset.files[0] if dataset.files else None
+                )
+                if target_file is not None:
+                    columns = CodebookService.build_llm_safe_columns(
+                        self.db,
+                        dataset,
+                        target_file,
+                    )
 
                 return FileContext(
                     type="dataset",
@@ -373,17 +377,16 @@ class LLMService:
             if file:
                 if not file.dataset or file.dataset.project_id != normalized_project_id:
                     return None
-                columns = None
-                if file.column_info:
-                    try:
-                        columns = json.loads(file.column_info)
-                    except json.JSONDecodeError:
-                        pass
+                columns = CodebookService.build_llm_safe_columns(
+                    self.db,
+                    file.dataset,
+                    file,
+                )
 
                 return FileContext(
                     type="file",
                     id=file.id,
-                    name=file.file_name,
+                    name=file.original_name or file.file_name,
                     path=mention.path,
                     row_count=file.row_count,
                     column_count=file.column_count,
@@ -442,10 +445,11 @@ class LLMService:
             for file in context.mentioned_files:
                 parts.append(f"\n  [{file.type.upper()}] {file.name}")
                 if file.columns:
-                    col_names = [c.get("name", "?") for c in file.columns[:10]]
-                    parts.append(f"    Columns: {', '.join(col_names)}")
-                    if len(file.columns) > 10:
-                        parts.append(f"    ... and {len(file.columns) - 10} more columns")
+                    parts.append("    Clinical Variable Codebook (Q2 sample_values redacted):")
+                    for col in file.columns[:50]:
+                        parts.append(f"      - {CodebookService.format_column_for_prompt(col)}")
+                    if len(file.columns) > 50:
+                        parts.append(f"      ... and {len(file.columns) - 50} more columns")
                 if file.description:
                     parts.append(f"    Description: {file.description}")
 

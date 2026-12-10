@@ -21,6 +21,9 @@ import type {
   LLMSettingsUpdate,
   ApiKeyValidation,
   MentionablesResponse,
+  CodebookExportFormat,
+  DatasetVariableUpdateItem,
+  DatasetVariablesResponse,
 } from '../types';
 
 const API_BASE_URL = ((import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '').replace(/\/$/, '');
@@ -362,6 +365,164 @@ export const api = {
       { signal }
     );
     return handleResponse<DatasetLineage>(response);
+  },
+
+  // Dataset Clinical Variable Codebook (S2 / ICDE#17)
+  async getDatasetVariables(
+    datasetId: string,
+    projectId: string,
+    options?: { fileId?: string },
+    signal?: AbortSignal
+  ): Promise<DatasetVariablesResponse> {
+    const scopedId = requireClientProjectScope(projectId, 'getDatasetVariables');
+    const params = new URLSearchParams({ project_id: scopedId });
+    if (options?.fileId) {
+      params.set('file_id', options.fileId);
+    }
+    const response = await fetch(
+      `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/variables?${params.toString()}`,
+      { signal }
+    );
+    return handleResponse<DatasetVariablesResponse>(response);
+  },
+
+  async updateDatasetVariables(
+    datasetId: string,
+    variables: DatasetVariableUpdateItem[],
+    projectId: string,
+    options?: { fileId?: string },
+    signal?: AbortSignal
+  ): Promise<DatasetVariablesResponse> {
+    const scopedId = requireClientProjectScope(projectId, 'updateDatasetVariables');
+    const params = new URLSearchParams({ project_id: scopedId });
+    if (options?.fileId) {
+      params.set('file_id', options.fileId);
+    }
+    const response = await fetch(
+      `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/variables?${params.toString()}`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ variables }),
+        signal,
+      }
+    );
+    return handleResponse<DatasetVariablesResponse>(response);
+  },
+
+  async resetDatasetVariables(
+    datasetId: string,
+    projectId: string,
+    options?: {
+      columnNames?: string[];
+      resetTypeOnly?: boolean;
+      fileId?: string;
+    },
+    signal?: AbortSignal
+  ): Promise<DatasetVariablesResponse> {
+    const scopedId = requireClientProjectScope(projectId, 'resetDatasetVariables');
+    const params = new URLSearchParams({ project_id: scopedId });
+    if (options?.fileId) {
+      params.set('file_id', options.fileId);
+    }
+    const bodyPayload: Record<string, unknown> = {
+      reset_type_only: Boolean(options?.resetTypeOnly),
+    };
+    if (options?.columnNames && options.columnNames.length > 0) {
+      bodyPayload.column_names = options.columnNames;
+    }
+    const response = await fetch(
+      `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/variables/reset?${params.toString()}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(bodyPayload),
+        signal,
+      }
+    );
+    return handleResponse<DatasetVariablesResponse>(response);
+  },
+
+  async importDatasetVariables(
+    datasetId: string,
+    payload: File | { format: CodebookExportFormat; content: string },
+    projectId: string,
+    options?: { fileId?: string },
+    signal?: AbortSignal
+  ): Promise<DatasetVariablesResponse> {
+    const scopedId = requireClientProjectScope(projectId, 'importDatasetVariables');
+    const params = new URLSearchParams({ project_id: scopedId });
+    if (options?.fileId) {
+      params.set('file_id', options.fileId);
+    }
+
+    let response: Response;
+    if (typeof File !== 'undefined' && payload instanceof File) {
+      const formData = new FormData();
+      formData.append('file', payload);
+      response = await fetch(
+        `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/variables/import?${params.toString()}`,
+        {
+          method: 'POST',
+          body: formData,
+          signal,
+        }
+      );
+    } else {
+      const textPayload = payload as { format: CodebookExportFormat; content: string };
+      params.set('format', textPayload.format);
+      response = await fetch(
+        `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/variables/import?${params.toString()}`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type':
+              textPayload.format === 'csv'
+                ? 'text/csv; charset=utf-8'
+                : 'application/json; charset=utf-8',
+          },
+          body: textPayload.content,
+          signal,
+        }
+      );
+    }
+    return handleResponse<DatasetVariablesResponse>(response);
+  },
+
+  async exportDatasetVariables(
+    datasetId: string,
+    format: CodebookExportFormat,
+    projectId: string,
+    options?: { fileId?: string },
+    signal?: AbortSignal
+  ): Promise<{ content: string; filename: string; contentType: string }> {
+    const scopedId = requireClientProjectScope(projectId, 'exportDatasetVariables');
+    const params = new URLSearchParams({
+      project_id: scopedId,
+      format,
+    });
+    if (options?.fileId) {
+      params.set('file_id', options.fileId);
+    }
+    const response = await fetch(
+      `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/variables/export?${params.toString()}`,
+      { signal }
+    );
+    if (!response.ok) {
+      await handleResponse<never>(response);
+    }
+    const content = await response.text();
+    const disposition = response.headers.get('Content-Disposition') || '';
+    const match = disposition.match(/filename="?([^";]+)"?/i);
+    const filename = match?.[1] || `${datasetId}_codebook.${format}`;
+    const contentType =
+      response.headers.get('Content-Type') ||
+      (format === 'csv' ? 'text/csv; charset=utf-8' : 'application/json; charset=utf-8');
+    return { content, filename, contentType };
   },
 
   // Scripts
