@@ -96,6 +96,7 @@ class ChatResponse(BaseModel):
 class StreamChunk(BaseModel):
     """Schema for streaming response chunks."""
     type: Literal[
+        "execution_mode",
         "content",
         "text_delta",
         "tool_call",
@@ -104,10 +105,13 @@ class StreamChunk(BaseModel):
         "done",
         "error",
     ]
+    execution_mode: Optional[Literal["opencode_harness", "direct_llm_fallback"]] = None
+    degraded_reason: Optional[str] = None
     content: Optional[str] = None
     conversation_id: Optional[str] = None
     message_id: Optional[str] = None
     error: Optional[str] = None
+    code: Optional[str] = None
 
 
 # ============== Conversation Types ==============

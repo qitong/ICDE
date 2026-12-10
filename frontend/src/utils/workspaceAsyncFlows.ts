@@ -16,6 +16,7 @@ import type {
   ProjectTree,
   Script,
   ScriptCreate,
+  SeedSyntheticDemoResponse,
   StreamChunk,
   ToolCallStatus,
   UnassignedAssets,
@@ -68,6 +69,68 @@ export type FetchMentionablesFn = (
   query?: string,
   signal?: AbortSignal
 ) => Promise<MentionablesResponse>;
+
+export class ChatStreamError extends Error {
+  code?: string;
+
+  constructor(message: string, code?: string) {
+    super(message);
+    this.name = 'ChatStreamError';
+    this.code = code;
+  }
+}
+
+export async function runSeedSyntheticDemoFlow(params: {
+  coordinator: ProjectEpochCoordinator;
+  dispatch: (action: AppAction) => void;
+  api: Pick<
+    ScopedWorkspaceApi,
+    | 'listProjects'
+    | 'listDatasets'
+    | 'listScripts'
+    | 'getProjectTree'
+    | 'listConversations'
+    | 'listUnassignedAssets'
+  > & {
+    seedSyntheticDemo: (signal?: AbortSignal) => Promise<SeedSyntheticDemoResponse>;
+  };
+  persistProjectId?: (projectId: string | null) => void;
+}): Promise<SeedSyntheticDemoResponse> {
+  const { coordinator, dispatch, api, persistProjectId } = params;
+  const op = coordinator.beginOperation('seedSyntheticDemo', coordinator.currentProjectId);
+  const createAbortError = () =>
+    typeof DOMException !== 'undefined'
+      ? new DOMException('The operation was aborted.', 'AbortError')
+      : Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+
+  let seeded: SeedSyntheticDemoResponse;
+  let projects: Project[];
+  try {
+    if (!op.isCurrent()) {
+      throw createAbortError();
+    }
+    seeded = await api.seedSyntheticDemo(op.signal);
+    if (!op.isCurrent()) {
+      throw createAbortError();
+    }
+    projects = await api.listProjects(op.signal);
+    if (!op.isCurrent()) {
+      throw createAbortError();
+    }
+  } finally {
+    op.release();
+  }
+
+  dispatch({ type: 'SET_PROJECTS', payload: projects });
+  await runSwitchProjectFlow({
+    projectId: seeded.project.id,
+    coordinator,
+    dispatch,
+    api,
+    persistProjectId,
+  });
+  return seeded;
+}
 
 export async function runSwitchProjectFlow(params: {
   projectId: string | null;
@@ -254,12 +317,15 @@ export async function runSendMessageStreamFlow(params: {
   } = params;
 
   if (!activeProjectId) {
+    const noticeText = '请先在顶栏选择或创建一个课题项目空间（Project）后再发起分析对话。';
     const systemNotice: Message = {
       id: Date.now().toString(),
       role: 'assistant',
-      content: '请先在顶栏选择或创建一个课题项目空间（Project）后再发起分析对话。',
+      content: noticeText,
       timestamp: new Date(),
       status: 'error',
+      errorCode: 'PROJECT_SCOPE_REQUIRED',
+      errorDetail: noticeText,
     };
     dispatch({ type: 'ADD_MESSAGE', payload: systemNotice });
     return;
@@ -317,6 +383,18 @@ export async function runSendMessageStreamFlow(params: {
       }
 
       if (
+        chunk.type === 'execution_mode' &&
+        (chunk.execution_mode === 'opencode_harness' ||
+          chunk.execution_mode === 'direct_llm_fallback')
+      ) {
+        dispatch({
+          type: 'SET_LAST_MESSAGE_EXECUTION_MODE',
+          payload: {
+            executionMode: chunk.execution_mode,
+            degradedReason: chunk.degraded_reason ?? null,
+          },
+        });
+      } else if (
         (chunk.type === 'content' || chunk.type === 'text_delta') &&
         (chunk.content || chunk.delta)
       ) {
@@ -422,7 +500,7 @@ export async function runSendMessageStreamFlow(params: {
         }
         dispatch({ type: 'COMPLETE_LAST_MESSAGE' });
       } else if (chunk.type === 'error') {
-        throw new Error(chunk.error || 'Streaming error');
+        throw new ChatStreamError(chunk.error || 'Streaming error', chunk.code);
       }
     }
 
@@ -439,17 +517,24 @@ export async function runSendMessageStreamFlow(params: {
     }
     const errorMessage =
       error instanceof Error ? error.message : 'An unexpected API error occurred';
+    const rawCode = (error as { code?: unknown } | null)?.code;
+    const errorCode = typeof rawCode === 'string' && rawCode.trim() ? rawCode.trim() : undefined;
 
     dispatch({
-      type: 'UPDATE_LAST_MESSAGE',
+      type: 'FAIL_LAST_MESSAGE',
       payload: {
         content:
           `Unable to complete AI assistant request: ${errorMessage}.\n\n` +
           `Zero-Mock Policy: ICDE never fabricates clinical trial statistics when the LLM service is unavailable. ` +
-          `Please configure a valid LLM API key in Settings (gear icon above) or execute deterministic Python transformation scripts directly in the Scripts workspace.`,
+          `Please configure a valid LLM API key in Settings or retry after checking connectivity.`,
+        errorCode,
+        errorDetail: errorMessage,
+        retryPayload: {
+          content,
+          mentions: [...mentions],
+        },
       },
     });
-    dispatch({ type: 'COMPLETE_LAST_MESSAGE' });
     dispatch({ type: 'SET_PROCESSING', payload: false });
     onTurnSettled?.(activeProjectId);
   } finally {

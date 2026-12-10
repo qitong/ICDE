@@ -541,10 +541,16 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
         for sid in list(self._active_leases.keys()):
             await self._release_lease(sid)
 
-    async def health_status(self, db: Session) -> HarnessStatus:
+    async def health_status(
+        self,
+        db: Session,
+        *,
+        project_id: Optional[str] = None,
+    ) -> HarnessStatus:
         mode, server_url, binary_path, transport = self._resolve_runtime_target()
         guard = WorkspaceGuard(db, workspace_root=self._upload_dir or UPLOAD_DIR)
-        raw_count = len(guard.list_raw_datasets())
+        scoped_pid = (project_id or "").strip() or None
+        raw_count = len(guard.list_raw_datasets(project_id=scoped_pid))
 
         configured_providers = [
             row.provider
@@ -579,6 +585,7 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
             mcp_tools=[tool["name"] for tool in TOOL_DEFINITIONS],
             raw_guard_enabled=True,
             protected_raw_datasets=raw_count,
+            scoped_project_id=scoped_pid,
             configured_providers=configured_providers,
             diagnostic=diagnostic,
         )

@@ -10,6 +10,7 @@ import type {
   Project,
   ProjectCreate,
   ProjectTree,
+  SeedSyntheticDemoResponse,
   UnassignedAssets,
   SetRelationshipRequest,
   ChatRequest,
@@ -169,6 +170,14 @@ export const api = {
       { signal }
     );
     return handleResponse<ProjectTree>(response);
+  },
+
+  async seedSyntheticDemo(signal?: AbortSignal): Promise<SeedSyntheticDemoResponse> {
+    const response = await fetch(`${API_BASE_URL}/api/projects/seed-synthetic-demo`, {
+      method: 'POST',
+      signal,
+    });
+    return handleResponse<SeedSyntheticDemoResponse>(response);
   },
 
   // Datasets
@@ -689,8 +698,13 @@ export const api = {
 
   // ============== Agent Harness ==============
 
-  async getHarnessStatus(): Promise<HarnessStatus> {
-    const response = await fetch(`${API_BASE_URL}/api/harness/status`);
+  async getHarnessStatus(
+    projectId?: string | null,
+    signal?: AbortSignal
+  ): Promise<HarnessStatus> {
+    const trimmed = (projectId ?? '').trim();
+    const query = trimmed ? `?project_id=${encodeURIComponent(trimmed)}` : '';
+    const response = await fetch(`${API_BASE_URL}/api/harness/status${query}`, { signal });
     return handleResponse<HarnessStatus>(response);
   },
 
@@ -742,7 +756,9 @@ export async function* streamChatMessage(
 
   if (!response.ok) {
     const errorData = (await response.json().catch(() => ({}))) as Record<string, unknown>;
-    throw new ApiError(response.status, formatErrorMessage(response.status, errorData));
+    throw new ApiError(response.status, formatErrorMessage(response.status, errorData), {
+      code: typeof errorData.code === 'string' ? errorData.code : undefined,
+    });
   }
 
   const reader = response.body?.getReader();

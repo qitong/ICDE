@@ -628,11 +628,11 @@ class LLMService:
         self.db.commit()
         self.db.refresh(assistant_msg)
 
-        # Get provider and stream
-        provider = self.get_provider(provider_name)
+        # Get provider and stream (inside try so missing-key / provider errors mark assistant_msg)
         full_content = ""
 
         try:
+            provider = self.get_provider(provider_name)
             async for chunk in provider.stream_chat(messages):
                 full_content += chunk
                 yield chunk, conversation.id, assistant_msg.id

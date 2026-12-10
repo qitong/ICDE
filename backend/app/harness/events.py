@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 
+ExecutionMode = Literal["opencode_harness", "direct_llm_fallback"]
+
 HarnessEventType = Literal[
+    "execution_mode",
     "content",
     "text_delta",
     "tool_call",
@@ -27,6 +31,29 @@ WorkspaceEventName = Literal[
     "lineage_updated",
     "canvas_updated",
 ]
+
+
+_SECRET_PATTERNS = (
+    re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{16,}\b"),
+    re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}"),
+    re.compile(
+        r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|password|secret)\s*([:=])\s*['\"]?[^\s,'\";]+['\"]?"
+    ),
+)
+
+
+def sanitize_diagnostic_message(raw: Optional[str], fallback: str = "Unexpected runtime error") -> str:
+    """Redact credential-like tokens from diagnostic or error strings before emitting over SSE."""
+    text = (raw or "").strip()
+    if not text:
+        return fallback
+    sanitized = text
+    sanitized = _SECRET_PATTERNS[0].sub("[REDACTED_API_KEY]", sanitized)
+    sanitized = _SECRET_PATTERNS[1].sub("[REDACTED_API_KEY]", sanitized)
+    sanitized = _SECRET_PATTERNS[2].sub(r"\1 [REDACTED]", sanitized)
+    sanitized = _SECRET_PATTERNS[3].sub(r"\1\2[REDACTED]", sanitized)
+    return sanitized
 
 
 def utc_now_iso() -> str:
@@ -69,6 +96,10 @@ class HarnessEvent(BaseModel):
     conversation_id: Optional[str] = None
     message_id: Optional[str] = None
 
+    # Execution mode status frame (execution_mode)
+    execution_mode: Optional[ExecutionMode] = None
+    degraded_reason: Optional[str] = None
+
     # Streaming text fields (content / text_delta)
     content: Optional[str] = None
     delta: Optional[str] = None
@@ -100,11 +131,36 @@ class HarnessEvent(BaseModel):
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize event into a compact JSON-ready dictionary."""
-        return self.model_dump(exclude_none=True)
+        data = self.model_dump(exclude_none=True)
+        if self.type == "execution_mode":
+            data["degraded_reason"] = self.degraded_reason
+        return data
 
     def to_sse(self) -> str:
         """Format event as an SSE `data:` frame."""
         return f"data: {json.dumps(self.to_dict(), ensure_ascii=False)}\n\n"
+
+    @classmethod
+    def execution_mode_event(
+        cls,
+        execution_mode: ExecutionMode,
+        *,
+        degraded_reason: Optional[str] = None,
+    ) -> "HarnessEvent":
+        """Create the stream-leading `execution_mode` status frame."""
+        cleaned_reason = (
+            None
+            if execution_mode == "opencode_harness" or degraded_reason is None
+            else sanitize_diagnostic_message(
+                degraded_reason,
+                fallback="OpenCode tool harness is unavailable; running in plain-text LLM fallback mode.",
+            )
+        )
+        return cls(
+            type="execution_mode",
+            execution_mode=execution_mode,
+            degraded_reason=cleaned_reason,
+        )
 
     @classmethod
     def content_chunk(

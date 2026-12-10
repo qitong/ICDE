@@ -49,6 +49,7 @@ class HarnessStatus(BaseModel):
     mcp_tools: List[str] = Field(default_factory=list)
     raw_guard_enabled: bool = True
     protected_raw_datasets: int = 0
+    scoped_project_id: Optional[str] = None
     configured_providers: List[str] = Field(default_factory=list)
     diagnostic: Optional[str] = None
 
@@ -101,5 +102,10 @@ class ICDEHarnessAdapter(ABC):
         """Resolve a pending Human-in-the-loop approval checkpoint within bound `project_id`."""
 
     @abstractmethod
-    async def health_status(self, db: Session) -> HarnessStatus:
+    async def health_status(
+        self,
+        db: Session,
+        *,
+        project_id: Optional[str] = None,
+    ) -> HarnessStatus:
         """Inspect active runtime connectivity, MCP tool registry, and guard state."""

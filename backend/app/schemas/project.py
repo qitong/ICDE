@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -46,6 +46,18 @@ class ProjectResponse(BaseModel):
     updated_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class SeedSyntheticDemoResponse(BaseModel):
+    """Idempotent `POST /api/projects/seed-synthetic-demo` response payload."""
+
+    status: Literal["seeded", "already_seeded"]
+    synthetic_badge: str = "[SYNTHETIC DEMO]"
+    project: ProjectResponse
+    raw_datasets: List[str] = Field(default_factory=list)
+    derived_datasets: List[str] = Field(default_factory=list)
+    scripts: List[str] = Field(default_factory=list)
+    locked_paths_count: int = 0
 
 
 class UnassignedAssetsResponse(BaseModel):

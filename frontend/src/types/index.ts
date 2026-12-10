@@ -40,6 +40,8 @@ export type WorkspaceEventName =
   | 'lineage_updated'
   | 'canvas_updated';
 
+export type ExecutionMode = 'opencode_harness' | 'direct_llm_fallback';
+
 export interface HarnessStatus {
   harness: string;
   available: boolean;
@@ -50,8 +52,14 @@ export interface HarnessStatus {
   mcp_tools: string[];
   raw_guard_enabled: boolean;
   protected_raw_datasets: number;
+  scoped_project_id?: string | null;
   configured_providers: string[];
   diagnostic?: string | null;
+}
+
+export interface MessageRetryPayload {
+  content: string;
+  mentions: MentionRef[];
 }
 
 // Message Types
@@ -63,6 +71,11 @@ export interface Message {
   status?: 'pending' | 'complete' | 'error';
   toolCalls?: ToolCallItem[];
   approvals?: ApprovalItem[];
+  executionMode?: ExecutionMode;
+  degradedReason?: string | null;
+  errorCode?: string;
+  errorDetail?: string;
+  retryPayload?: MessageRetryPayload;
 }
 
 // Tab Types
@@ -107,6 +120,7 @@ export interface AppState {
   conversations: Conversation[];
   conversationsLoading: boolean;
   historyDrawerOpen: boolean;
+  capabilitiesDrawerOpen: boolean;
 
   // Analysis
   analysisStatus: AnalysisStatus;
@@ -156,6 +170,19 @@ export type AppAction =
   | { type: 'ADD_MESSAGE'; payload: Message }
   | { type: 'UPDATE_LAST_MESSAGE'; payload: { content: string } }
   | { type: 'COMPLETE_LAST_MESSAGE' }
+  | {
+      type: 'SET_LAST_MESSAGE_EXECUTION_MODE';
+      payload: { executionMode: ExecutionMode; degradedReason: string | null };
+    }
+  | {
+      type: 'FAIL_LAST_MESSAGE';
+      payload: {
+        content: string;
+        errorCode?: string;
+        errorDetail: string;
+        retryPayload: MessageRetryPayload;
+      };
+    }
   | { type: 'UPSERT_LAST_MESSAGE_TOOL_CALL'; payload: ToolCallItem }
   | { type: 'UPSERT_LAST_MESSAGE_APPROVAL'; payload: ApprovalItem }
   | {
@@ -173,6 +200,7 @@ export type AppAction =
   | { type: 'SET_CONVERSATIONS'; payload: Conversation[] }
   | { type: 'SET_CONVERSATIONS_LOADING'; payload: boolean }
   | { type: 'SET_HISTORY_DRAWER_OPEN'; payload: boolean }
+  | { type: 'SET_CAPABILITIES_DRAWER_OPEN'; payload: boolean }
   | { type: 'RESTORE_CONVERSATION'; payload: { conversationId: string; messages: Message[] } }
   | { type: 'SET_ANALYSIS_STATUS'; payload: AnalysisStatus }
   | { type: 'SET_DATA_SOURCE'; payload: string }
@@ -211,6 +239,16 @@ export interface Project {
 export interface ProjectCreate {
   name: string;
   description?: string;
+}
+
+export interface SeedSyntheticDemoResponse {
+  status: 'seeded' | 'already_seeded';
+  synthetic_badge: string;
+  project: Project;
+  raw_datasets: string[];
+  derived_datasets: string[];
+  scripts: string[];
+  locked_paths_count: number;
 }
 
 export interface UnassignedAssets {
@@ -622,6 +660,7 @@ export interface ChatResponse {
 // Stream chunk from SSE (supports both standard chat and structured HarnessEvent frames)
 export interface StreamChunk {
   type:
+    | 'execution_mode'
     | 'content'
     | 'text_delta'
     | 'tool_call'
@@ -629,6 +668,8 @@ export interface StreamChunk {
     | 'workspace_event'
     | 'done'
     | 'error';
+  execution_mode?: ExecutionMode;
+  degraded_reason?: string | null;
   content?: string;
   delta?: string;
   conversation_id?: string;

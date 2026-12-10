@@ -11,6 +11,7 @@ function Header() {
   const activeProject = state.projects.find((p) => p.id === state.currentProjectId);
   const isSyntheticTrial = Boolean(
     activeProject?.name?.startsWith('SYN-') ||
+      activeProject?.description?.includes('[SYNTHETIC DEMO]') ||
       state.datasets.some(
         (d) =>
           (!state.currentProjectId || d.project_id === state.currentProjectId) &&
@@ -45,7 +46,7 @@ function Header() {
             title="All subjects, labs, and adverse events in this project are 100% deterministically generated synthetic records (SYN-*)."
           >
             <ShieldAlert size={13} className="text-amber-600 shrink-0" />
-            <span>100% Synthetic Trial Data (SYN-*) — No Real Patient Data</span>
+            <span>[SYNTHETIC DEMO] 100% Synthetic Trial Data (SYN-*) — No Real Patient Data</span>
           </div>
         )}
       </div>

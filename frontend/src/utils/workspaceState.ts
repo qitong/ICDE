@@ -39,6 +39,7 @@ export function createInitialAppState(options?: {
     conversations: [],
     conversationsLoading: false,
     historyDrawerOpen: false,
+    capabilitiesDrawerOpen: false,
     analysisStatus: 'idle',
     currentDataSource: '',
     uploadModalOpen: false,
@@ -66,6 +67,7 @@ export function mapApiChatMessagesToUiMessages(apiMessages: ChatMessage[]): Mess
     content: msg.content,
     timestamp: new Date(msg.created_at),
     status: msg.status === 'error' ? 'error' : 'complete',
+    errorDetail: msg.status === 'error' ? msg.error_message || msg.content : undefined,
   }));
 }
 
@@ -321,6 +323,34 @@ export function appReducer(state: AppState, action: AppAction): AppState {
       }
       return { ...state, messages };
     }
+    case 'SET_LAST_MESSAGE_EXECUTION_MODE': {
+      const messages = [...state.messages];
+      const lastMessage = messages[messages.length - 1];
+      if (lastMessage && lastMessage.role === 'assistant') {
+        messages[messages.length - 1] = {
+          ...lastMessage,
+          executionMode: action.payload.executionMode,
+          degradedReason: action.payload.degradedReason,
+        };
+      }
+      return { ...state, messages };
+    }
+    case 'FAIL_LAST_MESSAGE': {
+      const messages = [...state.messages];
+      const lastMessage = messages[messages.length - 1];
+      if (lastMessage && lastMessage.role === 'assistant') {
+        const prefix = lastMessage.content ? `${lastMessage.content}\n\n` : '';
+        messages[messages.length - 1] = {
+          ...lastMessage,
+          content: `${prefix}${action.payload.content}`,
+          status: 'error',
+          errorCode: action.payload.errorCode,
+          errorDetail: action.payload.errorDetail,
+          retryPayload: action.payload.retryPayload,
+        };
+      }
+      return { ...state, messages };
+    }
     case 'UPSERT_LAST_MESSAGE_TOOL_CALL': {
       const messages = [...state.messages];
       const lastMessage = messages[messages.length - 1];
@@ -394,7 +424,17 @@ export function appReducer(state: AppState, action: AppAction): AppState {
     case 'SET_CONVERSATIONS_LOADING':
       return { ...state, conversationsLoading: action.payload };
     case 'SET_HISTORY_DRAWER_OPEN':
-      return { ...state, historyDrawerOpen: action.payload };
+      return {
+        ...state,
+        historyDrawerOpen: action.payload,
+        capabilitiesDrawerOpen: action.payload ? false : state.capabilitiesDrawerOpen,
+      };
+    case 'SET_CAPABILITIES_DRAWER_OPEN':
+      return {
+        ...state,
+        capabilitiesDrawerOpen: action.payload,
+        historyDrawerOpen: action.payload ? false : state.historyDrawerOpen,
+      };
     case 'RESTORE_CONVERSATION':
       return {
         ...state,

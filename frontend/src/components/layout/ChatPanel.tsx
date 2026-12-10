@@ -1,9 +1,11 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { MessageList } from '../chat/MessageList';
 import { ChatInput } from '../chat/ChatInput';
+import { CapabilitiesDrawer } from '../chat/CapabilitiesDrawer';
 import { LLMSettingsModal } from '../modals/LLMSettingsModal';
 import {
   Bot,
+  Sparkles,
   Settings,
   RefreshCw,
   ShieldCheck,
@@ -15,38 +17,66 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext';
 import { api } from '../../services/api';
+import { isAbortError } from '../../utils/workspaceState';
 import { runTwoStepConversationDeleteDecision } from '../../utils/workspaceAsyncFlows';
 import type { HarnessStatus } from '../../types';
 
 export function ChatPanel() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [harnessStatus, setHarnessStatus] = useState<HarnessStatus | null>(null);
+  const [harnessStatusLoading, setHarnessStatusLoading] = useState(false);
   const [confirmDeleteConvId, setConfirmDeleteConvId] = useState<string | null>(null);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [busyConvId, setBusyConvId] = useState<string | null>(null);
+  const statusAbortRef = useRef<AbortController | null>(null);
 
   const {
     clearChat,
     state,
     setHistoryDrawerOpen,
+    setCapabilitiesDrawerOpen,
+    seedSyntheticDemoProject,
     restoreConversation,
     deleteConversationHistory,
   } = useApp();
 
-  useEffect(() => {
-    let mounted = true;
-    api
-      .getHarnessStatus()
-      .then((status) => {
-        if (mounted) setHarnessStatus(status);
+  const activeProject = state.projects.find((p) => p.id === state.currentProjectId);
+
+  const fetchHarnessStatus = useCallback((projectId: string | null) => {
+    statusAbortRef.current?.abort();
+    const controller = new AbortController();
+    statusAbortRef.current = controller;
+
+    void Promise.resolve()
+      .then(() => {
+        if (!controller.signal.aborted) {
+          setHarnessStatusLoading(true);
+        }
+        return api.getHarnessStatus(projectId, controller.signal);
       })
-      .catch(() => {
-        // Ignore status fetch failure when backend is offline
+      .then((status) => {
+        if (!controller.signal.aborted) {
+          setHarnessStatus(status);
+        }
+      })
+      .catch((err) => {
+        if (!isAbortError(err)) {
+          // Ignore status fetch failure when backend is offline
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setHarnessStatusLoading(false);
+        }
       });
-    return () => {
-      mounted = false;
-    };
   }, []);
+
+  useEffect(() => {
+    fetchHarnessStatus(state.currentProjectId);
+    return () => {
+      statusAbortRef.current?.abort();
+    };
+  }, [fetchHarnessStatus, state.currentProjectId, state.capabilitiesDrawerOpen]);
 
   // Reset pending delete confirmation when project switches or drawer closes
   useEffect(() => {
@@ -163,6 +193,20 @@ export function ChatPanel() {
           </button>
           <button
             type="button"
+            data-testid="toggle-capabilities-drawer-btn"
+            aria-label="Toggle capabilities drawer"
+            onClick={() => setCapabilitiesDrawerOpen(!state.capabilitiesDrawerOpen)}
+            title="Capabilities · 工具状态与合成演示 (SYN-*)"
+            className={`p-2 rounded-lg transition-colors ${
+              state.capabilitiesDrawerOpen
+                ? 'bg-primary/10 text-primary'
+                : 'text-muted hover:text-foreground hover:bg-surface'
+            }`}
+          >
+            <Sparkles size={16} />
+          </button>
+          <button
+            type="button"
             onClick={clearChat}
             className="p-2 text-muted hover:text-foreground hover:bg-surface rounded-lg transition-colors"
             title="新建对话 (New conversation)"
@@ -179,6 +223,17 @@ export function ChatPanel() {
           </button>
         </div>
       </div>
+
+      {/* Right-panel Capabilities & Synthetic Demo Drawer */}
+      <CapabilitiesDrawer
+        isOpen={state.capabilitiesDrawerOpen}
+        onClose={() => setCapabilitiesDrawerOpen(false)}
+        harnessStatus={harnessStatus}
+        statusLoading={harnessStatusLoading}
+        onRefreshStatus={() => fetchHarnessStatus(state.currentProjectId)}
+        onSeedSyntheticDemo={seedSyntheticDemoProject}
+        activeProject={activeProject}
+      />
 
       {/* Right-panel Conversation History Drawer */}
       {state.historyDrawerOpen && (
@@ -313,7 +368,7 @@ export function ChatPanel() {
       )}
 
       {/* Messages area */}
-      <MessageList />
+      <MessageList onOpenSettings={() => setSettingsOpen(true)} />
 
       {/* Input area */}
       <ChatInput onOpenSettings={() => setSettingsOpen(true)} />

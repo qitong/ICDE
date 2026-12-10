@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 from typing import Any, Dict, Optional
 
@@ -40,10 +41,15 @@ def get_harness_adapter() -> ICDEHarnessAdapter:
 
 @router.get("/status", response_model=HarnessStatus)
 async def get_harness_status(
+    project_id: Optional[str] = Query(None),
     db: Session = Depends(get_db),
     adapter: ICDEHarnessAdapter = Depends(get_harness_adapter),
 ) -> HarnessStatus:
     """Return active harness status, OpenCode server/binary health, MCP tools, and RAW guard state."""
+    scoped_pid = (project_id or "").strip() or None
+    sig = inspect.signature(adapter.health_status)
+    if "project_id" in sig.parameters:
+        return await adapter.health_status(db, project_id=scoped_pid)
     return await adapter.health_status(db)
 
 

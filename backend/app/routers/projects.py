@@ -1,3 +1,4 @@
+import asyncio
 from collections import defaultdict
 from pathlib import Path
 from typing import List
@@ -19,14 +20,17 @@ from ..schemas.project import (
     ProjectResponse,
     ProjectTree,
     ProjectUpdate,
+    SeedSyntheticDemoResponse,
     Study,
     StudyVersion,
     UnassignedAssetsResponse,
 )
 from ..schemas.script import ScriptResponse
 from ..services.deletion_coordinator import DeletionCoordinator, DeletionError
+from ..services.synthetic_demo_seeder import SYN_DEMO_BADGE, seed_synthetic_trial_data
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
+_ASYNC_SEED_LOCK = asyncio.Lock()
 
 
 def _resolve_active_upload_dir() -> Path:
@@ -83,6 +87,47 @@ async def list_projects(db: Session = Depends(get_db)):
     """List all project workspaces with accurate asset counts."""
     projects = db.query(Project).order_by(Project.updated_at.desc()).all()
     return [_build_project_response(db, p) for p in projects]
+
+
+@router.post("/seed-synthetic-demo", response_model=SeedSyntheticDemoResponse)
+async def seed_synthetic_demo_project(db: Session = Depends(get_db)):
+    """
+    Idempotently seed or return the 100% synthetic `[SYNTHETIC DEMO]` `SYN-ONCO-2026` project.
+
+    - Strictly non-destructive (`reset=False` hardcoded; never deletes existing projects).
+    - Re-asserts `0o444` file and `0o555` directory locks on all `RAW` datasets.
+    - Concurrency-safe across rapid double-clicks and parallel requests.
+    """
+    async with _ASYNC_SEED_LOCK:
+        upload_dir = _resolve_active_upload_dir()
+        try:
+            summary = seed_synthetic_trial_data(
+                db=db,
+                upload_dir=upload_dir,
+                reset=False,
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"SYNTHETIC_SEED_FAILED: {exc}",
+            ) from exc
+
+        project = db.query(Project).filter(Project.id == summary["project_id"]).first()
+        if not project:
+            raise HTTPException(
+                status_code=500,
+                detail="SYNTHETIC_SEED_FAILED: Seeded project record could not be loaded",
+            )
+
+        return SeedSyntheticDemoResponse(
+            status=summary["status"],
+            synthetic_badge=summary.get("synthetic_badge", SYN_DEMO_BADGE),
+            project=_build_project_response(db, project),
+            raw_datasets=list(summary.get("raw_datasets", [])),
+            derived_datasets=list(summary.get("derived_datasets", [])),
+            scripts=list(summary.get("scripts", [])),
+            locked_paths_count=int(summary.get("locked_paths_count", 0)),
+        )
 
 
 @router.get("/unassigned", response_model=UnassignedAssetsResponse)

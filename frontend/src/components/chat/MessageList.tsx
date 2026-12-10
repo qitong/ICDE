@@ -3,8 +3,12 @@ import { MessageBubble } from './MessageBubble';
 import { useApp } from '../../contexts/AppContext';
 import { Loader2 } from 'lucide-react';
 
-export function MessageList() {
-  const { state } = useApp();
+interface MessageListProps {
+  onOpenSettings?: () => void;
+}
+
+export function MessageList({ onOpenSettings }: MessageListProps) {
+  const { state, retryMessage } = useApp();
   const bottomRef = useRef<HTMLDivElement>(null);
 
   // Auto-scroll to bottom when new messages arrive
@@ -16,7 +20,15 @@ export function MessageList() {
     <div className="flex-1 overflow-y-auto">
       <div className="py-2">
         {state.messages.map((message) => (
-          <MessageBubble key={message.id} message={message} />
+          <MessageBubble
+            key={message.id}
+            message={message}
+            isProcessing={state.isProcessing}
+            onRetryMessage={(payload) => {
+              void retryMessage(payload);
+            }}
+            onOpenSettings={onOpenSettings}
+          />
         ))}
 
         {/* Typing indicator */}
