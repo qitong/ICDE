@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Optional, List, Dict, Any, Literal
 from pydantic import BaseModel, Field
 
-from app.harness.events import sanitize_diagnostic_message
+from app.harness.events import normalize_error_code, sanitize_diagnostic_message
 
 
 # ============== Mention/Reference Types ==============
@@ -72,6 +72,12 @@ class ChatMessageResponse(BaseModel):
             if raw_degraded and exec_mode == "direct_llm_fallback"
             else None
         )
+        raw_err_code = getattr(obj, "error_code", None)
+        safe_err_code = (
+            normalize_error_code(raw_err_code, default="OPENCODE_SESSION_ERROR")
+            if raw_err_code is not None
+            else None
+        )
         raw_err_msg = getattr(obj, "error_message", None)
         safe_err_msg = (
             sanitize_diagnostic_message(raw_err_msg)
@@ -94,7 +100,7 @@ class ChatMessageResponse(BaseModel):
             model=obj.model,
             tokens_used=obj.tokens_used,
             status=obj.status,
-            error_code=getattr(obj, "error_code", None),
+            error_code=safe_err_code,
             error_message=safe_err_msg,
             execution_mode=exec_mode,
             degraded_reason=safe_degraded,

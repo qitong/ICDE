@@ -77,9 +77,14 @@ _SEED_LOCK = threading.RLock()
 
 
 class SyntheticSeedConflictError(RuntimeError):
-    """Raised when a non-synthetic user project already occupies `SYN-ONCO-2026`."""
+    """Raised when a non-synthetic user project or user asset collides with synthetic demo identity."""
 
     code = "SYNTHETIC_PROJECT_NAME_CONFLICT"
+
+    def __init__(self, message: str, *, code: Optional[str] = None) -> None:
+        super().__init__(message)
+        if code is not None:
+            self.code = code
 
 
 @contextmanager
@@ -354,8 +359,8 @@ def _create_raw_csv_dataset(
     return dataset
 
 
-def _upsert_syn_scripts(db: Session, project_id: Optional[str] = None) -> Dict[str, Script]:
-    script_specs = [
+def _get_syn_script_specs() -> List[Dict[str, Any]]:
+    return [
         {
             "name": "syn_fas_population_filter",
             "display_name": "Synthetic FAS Population Filter",
@@ -537,15 +542,43 @@ def transform(df: pd.DataFrame) -> pd.DataFrame:
         },
     ]
 
+
+def _upsert_syn_scripts(
+    db: Session,
+    project_id: Optional[str] = None,
+    *,
+    manifest_script_ids: Optional[Dict[str, str]] = None,
+) -> Dict[str, Script]:
+    """
+    Upsert official `syn_*` scripts.
+
+    When `manifest_script_ids` is provided (always true for project seeding and repair),
+    looks up existing scripts strictly by their manifest-bound `Script.id` so user-created
+    scripts are never claimed or overwritten by name.
+    """
+    script_specs = _get_syn_script_specs()
     persisted: Dict[str, Script] = {}
     for spec in script_specs:
-        q = db.query(Script).filter(Script.name == spec["name"])
-        if project_id is not None:
-            q = q.filter(Script.project_id == project_id)
+        spec_name = spec["name"]
+        if manifest_script_ids is not None:
+            target_id = manifest_script_ids[spec_name]
+            q = db.query(Script).filter(Script.id == target_id)
+            if project_id is not None:
+                q = q.filter(Script.project_id == project_id)
+            else:
+                q = q.filter(Script.project_id.is_(None))
+            existing = q.first()
         else:
-            q = q.filter(Script.project_id.is_(None))
-        existing = q.first()
-        if existing:
+            target_id = str(uuid.uuid4())
+            q = db.query(Script).filter(Script.name == spec_name)
+            if project_id is not None:
+                q = q.filter(Script.project_id == project_id)
+            else:
+                q = q.filter(Script.project_id.is_(None))
+            existing = q.first()
+
+        if existing is not None:
+            existing.name = spec_name
             existing.display_name = spec["display_name"]
             existing.description = spec["description"]
             existing.code = spec["code"]
@@ -560,9 +593,9 @@ def transform(df: pd.DataFrame) -> pd.DataFrame:
             script_obj = existing
         else:
             script_obj = Script(
-                id=str(uuid.uuid4()),
+                id=target_id,
                 project_id=project_id,
-                name=spec["name"],
+                name=spec_name,
                 display_name=spec["display_name"],
                 description=spec["description"],
                 language="python",
@@ -580,7 +613,7 @@ def transform(df: pd.DataFrame) -> pd.DataFrame:
             )
             db.add(script_obj)
         db.flush()
-        persisted[spec["name"]] = script_obj
+        persisted[spec_name] = script_obj
 
     return persisted
 
@@ -588,9 +621,7 @@ def transform(df: pd.DataFrame) -> pd.DataFrame:
 def _purge_existing_syn_project(db: Session, project: Project, upload_dir: Path) -> None:
     """
     Safely unlock read-only RAW files and purge a seeder-owned (`SYN_SEED_KEY`) project.
-    Strictly reserved for explicit CLI `reset=True` or rolling back a brand-new uncommitted/failed
-    initial project created within the same request — NEVER called during `reset=False` repair of
-    an existing project that may contain user-added datasets, scripts, or conversations.
+    Strictly reserved for explicit CLI `reset=True` — NEVER called during HTTP `reset=False`.
     """
     if project.synthetic_seed_key != SYN_SEED_KEY:
         raise SyntheticSeedConflictError(
@@ -619,204 +650,618 @@ def _purge_existing_syn_project(db: Session, project: Project, upload_dir: Path)
     _cleanup_registered_folders(folders_to_clean, upload_dir)
 
 
-def _is_official_dataset_intact(ds: Optional[Dataset], expected_type: DatasetType) -> bool:
-    """Return True iff `ds` exists with expected type and a non-empty on-disk CSV inside its folder."""
-    if ds is None or ds.type != expected_type or not ds.files or not ds.folder_path:
+def _resolve_or_bootstrap_seed_manifest(
+    session: Session,
+    project: Project,
+) -> Dict[str, Any]:
+    """
+    Parse `project.synthetic_seed_manifest` into canonical ID mappings, or safely bootstrap
+    one ONLY for a legacy pre-manifest `SYN_SEED_KEY` project that has zero duplicate or
+    non-official rows colliding with reserved official names.
+
+    Raises `SyntheticSeedConflictError(code="SYNTHETIC_ASSET_CONFLICT")` on malformed manifest
+    or any unverified collision so user assets are never deleted, overwritten, or locked.
+    """
+    raw_manifest_str = (project.synthetic_seed_manifest or "").strip()
+    if raw_manifest_str:
+        try:
+            parsed = json.loads(raw_manifest_str)
+        except json.JSONDecodeError as exc:
+            raise SyntheticSeedConflictError(
+                f"SYNTHETIC_ASSET_CONFLICT: Corrupted synthetic_seed_manifest on project '{project.id}'",
+                code="SYNTHETIC_ASSET_CONFLICT",
+            ) from exc
+
+        if not isinstance(parsed, dict):
+            raise SyntheticSeedConflictError(
+                f"SYNTHETIC_ASSET_CONFLICT: Invalid synthetic_seed_manifest object on project '{project.id}'",
+                code="SYNTHETIC_ASSET_CONFLICT",
+            )
+
+        raw_map = parsed.get("raw")
+        script_map = parsed.get("scripts")
+        derived_map = parsed.get("derived")
+        sha_map = parsed.get("sha256") if isinstance(parsed.get("sha256"), dict) else {}
+
+        if (
+            not isinstance(raw_map, dict)
+            or not isinstance(script_map, dict)
+            or not isinstance(derived_map, dict)
+        ):
+            raise SyntheticSeedConflictError(
+                f"SYNTHETIC_ASSET_CONFLICT: Incomplete synthetic_seed_manifest sections on project '{project.id}'",
+                code="SYNTHETIC_ASSET_CONFLICT",
+            )
+
+        clean_raw: Dict[str, str] = {}
+        for name in EXPECTED_RAW_DATASETS:
+            val = raw_map.get(name)
+            if not isinstance(val, str) or not val.strip():
+                raise SyntheticSeedConflictError(
+                    f"SYNTHETIC_ASSET_CONFLICT: Missing RAW manifest ID for '{name}'",
+                    code="SYNTHETIC_ASSET_CONFLICT",
+                )
+            clean_raw[name] = val.strip()
+
+        clean_derived: Dict[str, str] = {}
+        for name in EXPECTED_DERIVED_DATASETS:
+            val = derived_map.get(name)
+            if not isinstance(val, str) or not val.strip():
+                raise SyntheticSeedConflictError(
+                    f"SYNTHETIC_ASSET_CONFLICT: Missing DERIVED manifest ID for '{name}'",
+                    code="SYNTHETIC_ASSET_CONFLICT",
+                )
+            clean_derived[name] = val.strip()
+
+        clean_scripts: Dict[str, str] = {}
+        for name in EXPECTED_SCRIPTS:
+            val = script_map.get(name)
+            if not isinstance(val, str) or not val.strip():
+                raise SyntheticSeedConflictError(
+                    f"SYNTHETIC_ASSET_CONFLICT: Missing script manifest ID for '{name}'",
+                    code="SYNTHETIC_ASSET_CONFLICT",
+                )
+            clean_scripts[name] = val.strip()
+
+        all_ds_ids = list(clean_raw.values()) + list(clean_derived.values())
+        if len(set(all_ds_ids)) != len(all_ds_ids) or len(set(clean_scripts.values())) != len(
+            clean_scripts
+        ):
+            raise SyntheticSeedConflictError(
+                "SYNTHETIC_ASSET_CONFLICT: Duplicate IDs detected in synthetic_seed_manifest",
+                code="SYNTHETIC_ASSET_CONFLICT",
+            )
+
+        clean_sha = {
+            str(k): str(v)
+            for k, v in sha_map.items()
+            if isinstance(k, str) and isinstance(v, str) and v.strip()
+        }
+        return {
+            "version": 1,
+            "raw": clean_raw,
+            "scripts": clean_scripts,
+            "derived": clean_derived,
+            "sha256": clean_sha,
+        }
+
+    # Legacy pre-manifest synthetic project: bootstrap ONLY if every matching row satisfies
+    # strict official provenance with zero ambiguity; otherwise fail closed with 409.
+    project_datasets = (
+        session.query(Dataset).filter(Dataset.project_id == project.id).all()
+    )
+    project_scripts = (
+        session.query(Script).filter(Script.project_id == project.id).all()
+    )
+    spec_map = {s["name"]: s for s in _get_syn_script_specs()}
+
+    boot_raw: Dict[str, str] = {}
+    for raw_name in EXPECTED_RAW_DATASETS:
+        matches = [d for d in project_datasets if d.name == raw_name]
+        if len(matches) > 1:
+            raise SyntheticSeedConflictError(
+                f"SYNTHETIC_ASSET_CONFLICT: Multiple datasets named '{raw_name}' exist without manifest",
+                code="SYNTHETIC_ASSET_CONFLICT",
+            )
+        if len(matches) == 1:
+            cand = matches[0]
+            if (
+                cand.type != DatasetType.RAW
+                or cand.study_name != SYN_STUDY_ID
+                or SYN_DEMO_BADGE not in (cand.description or "")
+            ):
+                raise SyntheticSeedConflictError(
+                    f"SYNTHETIC_ASSET_CONFLICT: Unverified dataset '{raw_name}' (id={cand.id}) "
+                    f"occupies reserved official synthetic dataset name",
+                    code="SYNTHETIC_ASSET_CONFLICT",
+                )
+            boot_raw[raw_name] = cand.id
+        else:
+            boot_raw[raw_name] = str(uuid.uuid4())
+
+    boot_derived: Dict[str, str] = {}
+    for derived_name in EXPECTED_DERIVED_DATASETS:
+        matches = [d for d in project_datasets if d.name == derived_name]
+        if len(matches) > 1:
+            raise SyntheticSeedConflictError(
+                f"SYNTHETIC_ASSET_CONFLICT: Multiple datasets named '{derived_name}' exist without manifest",
+                code="SYNTHETIC_ASSET_CONFLICT",
+            )
+        if len(matches) == 1:
+            cand = matches[0]
+            if (
+                cand.type != DatasetType.DERIVED
+                or cand.study_name != SYN_STUDY_ID
+                or "SYN_ADSL_v2" not in (cand.description or "")
+            ):
+                raise SyntheticSeedConflictError(
+                    f"SYNTHETIC_ASSET_CONFLICT: Unverified dataset '{derived_name}' (id={cand.id}) "
+                    f"occupies reserved official derived dataset name",
+                    code="SYNTHETIC_ASSET_CONFLICT",
+                )
+            boot_derived[derived_name] = cand.id
+        else:
+            boot_derived[derived_name] = str(uuid.uuid4())
+
+    boot_scripts: Dict[str, str] = {}
+    for sc_name in EXPECTED_SCRIPTS:
+        matches = [s for s in project_scripts if s.name == sc_name]
+        if len(matches) > 1:
+            raise SyntheticSeedConflictError(
+                f"SYNTHETIC_ASSET_CONFLICT: Multiple scripts named '{sc_name}' exist without manifest",
+                code="SYNTHETIC_ASSET_CONFLICT",
+            )
+        if len(matches) == 1:
+            cand = matches[0]
+            if (
+                cand.display_name != spec_map[sc_name]["display_name"]
+                or "SYNTHETIC" not in (cand.description or "").upper()
+            ):
+                raise SyntheticSeedConflictError(
+                    f"SYNTHETIC_ASSET_CONFLICT: Unverified script '{sc_name}' (id={cand.id}) "
+                    f"occupies reserved official script name",
+                    code="SYNTHETIC_ASSET_CONFLICT",
+                )
+            boot_scripts[sc_name] = cand.id
+        else:
+            boot_scripts[sc_name] = str(uuid.uuid4())
+
+    return {
+        "version": 1,
+        "raw": boot_raw,
+        "scripts": boot_scripts,
+        "derived": boot_derived,
+        "sha256": {},
+    }
+
+
+def _assert_no_unregistered_official_asset_collisions(
+    session: Session,
+    project_id: str,
+    manifest: Dict[str, Any],
+) -> None:
+    """
+    Fail closed (`SyntheticSeedConflictError`, HTTP 409) if any user-created dataset or script
+    (i.e. ID not registered in `manifest`) uses a reserved official `SYN_*` / `syn_*` name.
+    """
+    manifest_ds_ids = set(manifest["raw"].values()) | set(manifest["derived"].values())
+    reserved_ds_names = set(EXPECTED_RAW_DATASETS) | set(EXPECTED_DERIVED_DATASETS)
+
+    for ds in session.query(Dataset).filter(Dataset.project_id == project_id).all():
+        if ds.id not in manifest_ds_ids and ds.name in reserved_ds_names:
+            raise SyntheticSeedConflictError(
+                f"SYNTHETIC_ASSET_CONFLICT: User dataset '{ds.name}' (id={ds.id}) occupies a "
+                f"reserved official synthetic dataset name in project '{project_id}'. "
+                f"Refusing to delete, overwrite, or lock user dataset.",
+                code="SYNTHETIC_ASSET_CONFLICT",
+            )
+
+    manifest_script_ids = set(manifest["scripts"].values())
+    reserved_script_names = set(EXPECTED_SCRIPTS)
+
+    for sc in session.query(Script).filter(Script.project_id == project_id).all():
+        if sc.id not in manifest_script_ids and sc.name in reserved_script_names:
+            raise SyntheticSeedConflictError(
+                f"SYNTHETIC_ASSET_CONFLICT: User script '{sc.name}' (id={sc.id}) occupies a "
+                f"reserved official synthetic script name in project '{project_id}'. "
+                f"Refusing to overwrite user script.",
+                code="SYNTHETIC_ASSET_CONFLICT",
+            )
+
+
+def _is_official_dataset_intact(
+    ds: Optional[Dataset],
+    expected_type: DatasetType,
+    *,
+    expected_name: Optional[str] = None,
+    expected_folder: Optional[Path] = None,
+    expected_sha256: Optional[str] = None,
+) -> bool:
+    """
+    Return True iff `ds` exists with expected name/type/folder, has a non-empty non-symlink
+    on-disk CSV inside its folder, and matches `expected_sha256` when provided.
+    """
+    if ds is None or ds.type != expected_type or len(ds.files) != 1 or not ds.folder_path:
         return False
+    if expected_name is not None and ds.name != expected_name:
+        return False
+
     folder = Path(ds.folder_path)
     csv_file = Path(ds.files[0].file_path)
     if folder.is_symlink() or csv_file.is_symlink():
         return False
-    return folder.is_dir() and csv_file.is_file() and csv_file.stat().st_size > 0
+    if not folder.is_dir() or not csv_file.is_file() or csv_file.stat().st_size == 0:
+        return False
+
+    try:
+        resolved_folder = folder.resolve(strict=True)
+        resolved_csv = csv_file.resolve(strict=True)
+    except OSError:
+        return False
+
+    if expected_folder is not None and resolved_folder != expected_folder.resolve(strict=False):
+        return False
+    if resolved_csv.parent != resolved_folder:
+        return False
+
+    if expected_sha256 is not None:
+        try:
+            if WorkspaceGuard.compute_sha256(resolved_csv) != expected_sha256:
+                return False
+        except OSError:
+            return False
+
+    return True
 
 
-def _remove_single_damaged_official_dataset(
+def _seed_or_repair_syn_project_atomic(
     session: Session,
-    ds: Dataset,
+    *,
     upload_dir: Path,
-) -> None:
-    """
-    Remove ONLY a damaged official synthetic dataset record and its own directory while leaving
-    every other dataset (including user-created custom datasets) completely untouched.
-    """
-    official_names = set(EXPECTED_RAW_DATASETS) | set(EXPECTED_DERIVED_DATASETS)
-    if ds.name not in official_names:
-        raise RuntimeError(f"Refusing to touch non-official dataset '{ds.name}' during repair")
-
-    folder = Path(ds.folder_path) if ds.folder_path else None
-
-    # Detach any FK references from sibling datasets before deleting this row
-    session.query(Dataset).filter(Dataset.parent_dataset_id == ds.id).update(
-        {"parent_dataset_id": None}, synchronize_session=False
-    )
-    session.query(Dataset).filter(Dataset.source_dataset_id == ds.id).update(
-        {"source_dataset_id": None}, synchronize_session=False
-    )
-    session.query(DatasetVariable).filter(DatasetVariable.dataset_id == ds.id).delete(
-        synchronize_session=False
-    )
-    session.query(DatasetLineage).filter(
-        or_(DatasetLineage.parent_id == ds.id, DatasetLineage.child_id == ds.id)
-    ).delete(synchronize_session=False)
-
-    session.delete(ds)
-    session.flush()
-
-    if folder is not None:
-        _cleanup_registered_folders([folder], upload_dir)
-
-
-def _repair_existing_syn_project_in_place(
-    session: Session,
-    project: Project,
-    upload_dir: Path,
+    existing_project: Optional[Project] = None,
 ) -> Dict[str, Any]:
     """
-    Non-destructively repair missing or damaged official `SYN_*` assets in-place inside `project`.
+    Stage-first, ID-preserving, single-commit atomic seeding and in-place repair.
 
-    Preserves `project.id`, all user-created datasets (and their files), all user-created scripts,
-    and all conversation history.
+    1. Resolves manifest IDs and fails closed (`HTTP 409`) on any unregistered user name collision.
+    2. Stages & parses all new/repaired RAW CSVs and executes `SYN_ADSL_FAS_v2` derivation inside
+       an isolated OS temp staging directory (`commit=False`), touching zero files in `upload_dir`
+       and performing zero intermediate `db.commit()` calls during computation.
+    3. Preserves existing official `Dataset.id` and `DatasetFile.id` rows in place so user derived
+       datasets' `source_dataset_id` and `DatasetLineage` edges never break.
+    4. Atomically swaps staged directories into `upload_dir` (keeping backups until commit),
+       executes a single final `session.commit()`, and applies `0o444`/`0o555` locks to the 4
+       manifest RAW datasets. Rolls back DB and restores disk backups on any failure.
     """
-    if project.synthetic_seed_key != SYN_SEED_KEY:
+    if existing_project is not None and existing_project.synthetic_seed_key != SYN_SEED_KEY:
         raise SyntheticSeedConflictError(
-            f"{SyntheticSeedConflictError.code}: Refusing to repair non-synthetic project '{project.name}'"
+            f"{SyntheticSeedConflictError.code}: Refusing to repair non-synthetic project '{existing_project.name}'"
         )
 
-    rng = np.random.default_rng(SYN_SEED)
-    adsl_v2_df = _build_adsl_dataframe(rng, n_subjects=120)
-    adsl_v1_df = adsl_v2_df.iloc[:100].copy().reset_index(drop=True)
-    adae_v1_df = _build_adae_dataframe(rng, adsl_v2_df)
-    adlb_v1_df = _build_adlb_dataframe(rng, adsl_v2_df)
+    staging_root = Path(tempfile.mkdtemp(prefix="icde-syn-stage-"))
+    swapped_targets: List[Tuple[Path, Optional[Path]]] = []
+    pre_existing_intact_raw_ids: List[str] = []
 
-    t_v1 = datetime(2026, 5, 1, 9, 0, 0)
-    t_v2 = datetime(2026, 6, 15, 9, 0, 0)
-
-    raw_specs = [
-        (
-            "SYN_ADSL_v1",
-            "[SYNTHETIC DEMO] Subject-Level Analysis Dataset Interim Snapshot v1.0 (N=100)",
-            "v1.0",
-            adsl_v1_df,
-            None,
-            t_v1,
-        ),
-        (
-            "SYN_ADSL_v2",
-            "[SYNTHETIC DEMO] Subject-Level Analysis Dataset Full Snapshot v2.0 (N=120)",
-            "v2.0",
-            adsl_v2_df,
-            "SYN_ADSL_v1",
-            t_v2,
-        ),
-        (
-            "SYN_ADAE_v1",
-            "[SYNTHETIC DEMO] Adverse Events Analysis Dataset v1.0 linked to SYN-SUBJ-*",
-            "v1.0",
-            adae_v1_df,
-            None,
-            t_v2,
-        ),
-        (
-            "SYN_ADLB_v1",
-            "[SYNTHETIC DEMO] Laboratory Analysis Dataset v1.0 linked to SYN-SUBJ-*",
-            "v1.0",
-            adlb_v1_df,
-            None,
-            t_v2,
-        ),
-    ]
-
-    repair_created_folders: List[Path] = []
     try:
-        if SYN_DEMO_BADGE not in (project.description or ""):
-            project.description = SYN_PROJECT_DESCRIPTION
-
-        official_raw_by_name: Dict[str, Dataset] = {}
-        for name, desc, ver, df, parent_name, ts in raw_specs:
-            existing = (
-                session.query(Dataset)
-                .filter(Dataset.project_id == project.id, Dataset.name == name)
-                .first()
+        if existing_project is None:
+            project = Project(
+                id=str(uuid.uuid4()),
+                name=SYN_STUDY_ID,
+                description=SYN_PROJECT_DESCRIPTION,
+                synthetic_seed_key=SYN_SEED_KEY,
             )
-            parent_id = official_raw_by_name[parent_name].id if parent_name else None
+            session.add(project)
+            manifest: Dict[str, Any] = {
+                "version": 1,
+                "raw": {name: str(uuid.uuid4()) for name in EXPECTED_RAW_DATASETS},
+                "scripts": {name: str(uuid.uuid4()) for name in EXPECTED_SCRIPTS},
+                "derived": {name: str(uuid.uuid4()) for name in EXPECTED_DERIVED_DATASETS},
+                "sha256": {},
+            }
+        else:
+            project = existing_project
+            manifest = _resolve_or_bootstrap_seed_manifest(session, project)
+            _assert_no_unregistered_official_asset_collisions(session, project.id, manifest)
+            if SYN_DEMO_BADGE not in (project.description or ""):
+                project.description = SYN_PROJECT_DESCRIPTION
 
-            if _is_official_dataset_intact(existing, DatasetType.RAW):
-                assert existing is not None
-                if parent_id and existing.parent_dataset_id != parent_id:
-                    existing.parent_dataset_id = parent_id
-                    has_ver_edge = (
-                        session.query(DatasetLineage)
-                        .filter(
-                            DatasetLineage.parent_id == parent_id,
-                            DatasetLineage.child_id == existing.id,
-                            DatasetLineage.relationship == "VERSION_OF",
-                        )
-                        .first()
-                    )
-                    if has_ver_edge is None:
+        session.flush()
+
+        rng = np.random.default_rng(SYN_SEED)
+        adsl_v2_df = _build_adsl_dataframe(rng, n_subjects=120)
+        adsl_v1_df = adsl_v2_df.iloc[:100].copy().reset_index(drop=True)
+        adae_v1_df = _build_adae_dataframe(rng, adsl_v2_df)
+        adlb_v1_df = _build_adlb_dataframe(rng, adsl_v2_df)
+
+        t_v1 = datetime(2026, 5, 1, 9, 0, 0)
+        t_v2 = datetime(2026, 6, 15, 9, 0, 0)
+
+        raw_specs = [
+            (
+                "SYN_ADSL_v1",
+                "[SYNTHETIC DEMO] Subject-Level Analysis Dataset Interim Snapshot v1.0 (N=100)",
+                "v1.0",
+                adsl_v1_df,
+                None,
+                t_v1,
+            ),
+            (
+                "SYN_ADSL_v2",
+                "[SYNTHETIC DEMO] Subject-Level Analysis Dataset Full Snapshot v2.0 (N=120)",
+                "v2.0",
+                adsl_v2_df,
+                "SYN_ADSL_v1",
+                t_v2,
+            ),
+            (
+                "SYN_ADAE_v1",
+                "[SYNTHETIC DEMO] Adverse Events Analysis Dataset v1.0 linked to SYN-SUBJ-*",
+                "v1.0",
+                adae_v1_df,
+                None,
+                t_v2,
+            ),
+            (
+                "SYN_ADLB_v1",
+                "[SYNTHETIC DEMO] Laboratory Analysis Dataset v1.0 linked to SYN-SUBJ-*",
+                "v1.0",
+                adlb_v1_df,
+                None,
+                t_v2,
+            ),
+        ]
+
+        staged_swap_ids: List[str] = []
+        official_raw_by_name: Dict[str, Dataset] = {}
+
+        for name, desc, ver, df, parent_name, ts in raw_specs:
+            ds_id = manifest["raw"][name]
+            parent_id = manifest["raw"][parent_name] if parent_name else None
+            target_folder = upload_dir / ds_id
+            target_csv = target_folder / f"{name}.csv"
+
+            existing_ds = (
+                session.query(Dataset)
+                .filter(Dataset.id == ds_id, Dataset.project_id == project.id)
+                .first()
+                if existing_project is not None
+                else None
+            )
+            recorded_sha = manifest["sha256"].get(name)
+
+            if (
+                recorded_sha is not None
+                and _is_official_dataset_intact(
+                    existing_ds,
+                    DatasetType.RAW,
+                    expected_name=name,
+                    expected_folder=target_folder,
+                    expected_sha256=recorded_sha,
+                )
+            ):
+                assert existing_ds is not None
+                pre_existing_intact_raw_ids.append(ds_id)
+                existing_ds.description = desc
+                existing_ds.study_name = SYN_STUDY_ID
+                existing_ds.version_name = ver
+                existing_ds.crf_version = ver
+                existing_ds.parent_dataset_id = parent_id
+                existing_ds.patient_id_column = "SUBJID"
+                raw_ds_obj = existing_ds
+            else:
+                if existing_ds is not None and target_folder.exists():
+                    pre_existing_intact_raw_ids.append(ds_id)
+
+                staged_dir = staging_root / ds_id
+                staged_dir.mkdir(parents=True, exist_ok=True)
+                staged_csv = staged_dir / f"{name}.csv"
+                df.to_csv(staged_csv, index=False)
+
+                row_count, col_count, _, col_info_json = FileParser.parse_file(staged_csv)
+                file_size = staged_csv.stat().st_size
+                manifest["sha256"][name] = WorkspaceGuard.compute_sha256(staged_csv)
+                staged_swap_ids.append(ds_id)
+
+                if existing_ds is not None:
+                    existing_ds.name = name
+                    existing_ds.description = desc
+                    existing_ds.type = DatasetType.RAW
+                    existing_ds.project_id = project.id
+                    existing_ds.study_name = SYN_STUDY_ID
+                    existing_ds.version_name = ver
+                    existing_ds.crf_version = ver
+                    existing_ds.parent_dataset_id = parent_id
+                    existing_ds.patient_id_column = "SUBJID"
+                    existing_ds.row_count = row_count
+                    existing_ds.column_count = col_count
+                    existing_ds.folder_path = str(target_folder)
+                    existing_ds.file_count = 1
+                    existing_ds.total_size = file_size
+                    existing_ds.updated_at = datetime.utcnow()
+
+                    if existing_ds.files:
+                        primary_file = existing_ds.files[0]
+                        primary_file.file_name = f"{name}.csv"
+                        primary_file.original_name = f"{name}.csv"
+                        primary_file.file_path = str(target_csv)
+                        primary_file.file_type = "csv"
+                        primary_file.file_size = file_size
+                        primary_file.row_count = row_count
+                        primary_file.column_count = col_count
+                        primary_file.column_info = col_info_json
+                        primary_file.parse_status = "parsed"
+                        for extra_file in list(existing_ds.files[1:]):
+                            session.delete(extra_file)
+                    else:
                         session.add(
-                            DatasetLineage(
+                            DatasetFile(
                                 id=str(uuid.uuid4()),
-                                parent_id=parent_id,
-                                child_id=existing.id,
-                                relationship="VERSION_OF",
+                                dataset_id=ds_id,
+                                file_name=f"{name}.csv",
+                                original_name=f"{name}.csv",
+                                file_path=str(target_csv),
+                                file_type="csv",
+                                file_size=file_size,
+                                row_count=row_count,
+                                column_count=col_count,
+                                column_info=col_info_json,
+                                parse_status="parsed",
+                                created_at=ts,
                             )
                         )
-                official_raw_by_name[name] = existing
-            else:
-                if existing is not None:
-                    _remove_single_damaged_official_dataset(session, existing, upload_dir)
-                rebuilt = _create_raw_csv_dataset(
-                    session,
-                    upload_dir=upload_dir,
-                    project_id=project.id,
-                    name=name,
-                    description=desc,
-                    version_name=ver,
-                    df=df,
-                    created_folders=repair_created_folders,
-                    parent_dataset_id=parent_id,
-                    created_at=ts,
+                    raw_ds_obj = existing_ds
+                else:
+                    raw_ds_obj = Dataset(
+                        id=ds_id,
+                        name=name,
+                        description=desc,
+                        type=DatasetType.RAW,
+                        project_id=project.id,
+                        study_name=SYN_STUDY_ID,
+                        version_name=ver,
+                        crf_version=ver,
+                        parent_dataset_id=parent_id,
+                        patient_id_column="SUBJID",
+                        row_count=row_count,
+                        column_count=col_count,
+                        folder_path=str(target_folder),
+                        file_count=1,
+                        total_size=file_size,
+                        created_at=ts,
+                        updated_at=ts,
+                    )
+                    session.add(raw_ds_obj)
+                    session.add(
+                        DatasetFile(
+                            id=str(uuid.uuid4()),
+                            dataset_id=ds_id,
+                            file_name=f"{name}.csv",
+                            original_name=f"{name}.csv",
+                            file_path=str(target_csv),
+                            file_type="csv",
+                            file_size=file_size,
+                            row_count=row_count,
+                            column_count=col_count,
+                            column_info=col_info_json,
+                            parse_status="parsed",
+                            created_at=ts,
+                        )
+                    )
+
+            if parent_id is not None:
+                has_ver_edge = (
+                    session.query(DatasetLineage)
+                    .filter(
+                        DatasetLineage.parent_id == parent_id,
+                        DatasetLineage.child_id == ds_id,
+                        DatasetLineage.relationship == "VERSION_OF",
+                    )
+                    .first()
                 )
-                official_raw_by_name[name] = rebuilt
+                if has_ver_edge is None:
+                    session.add(
+                        DatasetLineage(
+                            id=str(uuid.uuid4()),
+                            parent_id=parent_id,
+                            child_id=ds_id,
+                            relationship="VERSION_OF",
+                        )
+                    )
 
-        scripts_by_name = _upsert_syn_scripts(session, project_id=project.id)
+            official_raw_by_name[name] = raw_ds_obj
+
+        session.flush()
+
+        scripts_by_name = _upsert_syn_scripts(
+            session,
+            project_id=project.id,
+            manifest_script_ids=manifest["scripts"],
+        )
+
+        adsl_v2_id = manifest["raw"]["SYN_ADSL_v2"]
+        adsl_v2_obj = official_raw_by_name["SYN_ADSL_v2"]
+        if adsl_v2_id in staged_swap_ids:
+            adsl_v2_input_csv = staging_root / adsl_v2_id / "SYN_ADSL_v2.csv"
+        else:
+            adsl_v2_input_csv = Path(adsl_v2_obj.files[0].file_path)
+
+        fas_id = manifest["derived"]["SYN_ADSL_FAS_v2"]
+        fas_target_folder = upload_dir / fas_id
+        existing_fas = (
+            session.query(Dataset)
+            .filter(Dataset.id == fas_id, Dataset.project_id == project.id)
+            .first()
+            if existing_project is not None
+            else None
+        )
+        recorded_fas_sha = manifest["sha256"].get("SYN_ADSL_FAS_v2")
+
+        needs_fas_rebuild = (
+            adsl_v2_id in staged_swap_ids
+            or recorded_fas_sha is None
+            or not _is_official_dataset_intact(
+                existing_fas,
+                DatasetType.DERIVED,
+                expected_name="SYN_ADSL_FAS_v2",
+                expected_folder=fas_target_folder,
+                expected_sha256=recorded_fas_sha,
+            )
+        )
+
+        if needs_fas_rebuild:
+            derive_result = ScriptExecutor().execute_and_save(
+                script=scripts_by_name["syn_fas_population_filter"],
+                source_dataset=adsl_v2_obj,
+                output_name="SYN_ADSL_FAS_v2",
+                output_dir=staging_root,
+                db=session,
+                dataset_id=fas_id,
+                existing_dataset=existing_fas,
+                input_path_override=adsl_v2_input_csv,
+                final_output_dir=upload_dir,
+                commit=False,
+            )
+            if not derive_result.success or derive_result.dataset is None:
+                phase = "repair" if existing_project is not None else "seeding"
+                raise RuntimeError(
+                    f"Failed to derive SYN_ADSL_FAS_v2 during {phase}: {derive_result.error}"
+                )
+            staged_fas_csv = staging_root / fas_id / f"{fas_id}.csv"
+            manifest["sha256"]["SYN_ADSL_FAS_v2"] = WorkspaceGuard.compute_sha256(
+                staged_fas_csv
+            )
+            staged_swap_ids.append(fas_id)
+
+        project.synthetic_seed_manifest = json.dumps(
+            manifest,
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        session.flush()
+
+        # All staging, CSV parsing, and script derivation succeeded — atomically swap folders
+        backup_root = staging_root / "_backups"
+        for ds_id in staged_swap_ids:
+            staged_dir = staging_root / ds_id
+            target_dir = upload_dir / ds_id
+            backup_dir: Optional[Path] = None
+            if target_dir.exists() or target_dir.is_symlink():
+                WorkspaceGuard.unlock_for_deletion(target_dir)
+                backup_root.mkdir(parents=True, exist_ok=True)
+                backup_dir = backup_root / ds_id
+                shutil.move(str(target_dir), str(backup_dir))
+            swapped_targets.append((target_dir, backup_dir))
+            shutil.move(str(staged_dir), str(target_dir))
+
+        # Single atomic SQLite commit
         session.commit()
-
-        syn_adsl_v2 = official_raw_by_name["SYN_ADSL_v2"]
-        session.refresh(syn_adsl_v2)
 
         guard = WorkspaceGuard(session, workspace_root=upload_dir)
         locked_paths: List[Path] = []
         for raw_name in EXPECTED_RAW_DATASETS:
             locked_paths.extend(
-                guard.lock_raw_dataset_files(dataset_id=official_raw_by_name[raw_name].id)
+                guard.lock_raw_dataset_files(dataset_id=manifest["raw"][raw_name])
             )
-
-        existing_fas = (
-            session.query(Dataset)
-            .filter(Dataset.project_id == project.id, Dataset.name == "SYN_ADSL_FAS_v2")
-            .first()
-        )
-        if not _is_official_dataset_intact(existing_fas, DatasetType.DERIVED):
-            if existing_fas is not None:
-                _remove_single_damaged_official_dataset(session, existing_fas, upload_dir)
-                session.commit()
-
-            derived_ds_id = str(uuid.uuid4())
-            repair_created_folders.append(upload_dir / derived_ds_id)
-            derive_result = ScriptExecutor().execute_and_save(
-                script=scripts_by_name["syn_fas_population_filter"],
-                source_dataset=syn_adsl_v2,
-                output_name="SYN_ADSL_FAS_v2",
-                output_dir=upload_dir,
-                db=session,
-                dataset_id=derived_ds_id,
-            )
-            if not derive_result.success or derive_result.dataset is None:
-                raise RuntimeError(
-                    f"Failed to derive SYN_ADSL_FAS_v2 during repair: {derive_result.error}"
-                )
 
         all_datasets = (
             session.query(Dataset)
@@ -846,8 +1291,19 @@ def _repair_existing_syn_project_in_place(
         }
     except Exception:
         session.rollback()
-        _cleanup_registered_folders(repair_created_folders, upload_dir)
+        for target_dir, backup_dir in reversed(swapped_targets):
+            _cleanup_registered_folders([target_dir], upload_dir)
+            if backup_dir is not None and (backup_dir.exists() or backup_dir.is_symlink()):
+                shutil.move(str(backup_dir), str(target_dir))
+        if existing_project is not None and pre_existing_intact_raw_ids:
+            restore_guard = WorkspaceGuard(session, workspace_root=upload_dir)
+            for raw_id in pre_existing_intact_raw_ids:
+                restore_guard.lock_raw_dataset_files(dataset_id=raw_id)
         raise
+    finally:
+        if staging_root.exists():
+            WorkspaceGuard.unlock_for_deletion(staging_root)
+            shutil.rmtree(staging_root, ignore_errors=True)
 
 
 def _verify_and_lock_complete_seed(
@@ -856,59 +1312,95 @@ def _verify_and_lock_complete_seed(
     upload_dir: Path,
 ) -> Optional[Dict[str, Any]]:
     """
-    Verify that `project` carries `synthetic_seed_key == SYN_SEED_KEY` and has 100% of
-    expected RAW datasets, DERIVED dataset (`SYN_ADSL_FAS_v2`), scripts, and on-disk CSVs.
-    When complete, re-asserts `0o444`/`0o555` RAW locks and returns the `already_seeded` summary;
-    returns `None` if any expected asset or file is missing/incomplete.
+    Verify that `project` carries `synthetic_seed_key == SYN_SEED_KEY` and that 100% of
+    manifest-bound official RAW datasets, DERIVED dataset (`SYN_ADSL_FAS_v2`), scripts, and
+    on-disk CSVs are intact (failing closed with HTTP 409 if any non-manifest user asset
+    collides with a reserved official name).
+
+    When complete, re-asserts `0o444`/`0o555` RAW locks strictly on the 4 manifest RAW IDs
+    and returns the `already_seeded` summary; returns `None` if any official asset needs repair.
     """
     if project.synthetic_seed_key != SYN_SEED_KEY:
         return None
 
-    datasets = (
-        session.query(Dataset)
-        .filter(Dataset.project_id == project.id)
-        .order_by(Dataset.created_at.asc())
-        .all()
-    )
-    by_name = {ds.name: ds for ds in datasets}
+    manifest = _resolve_or_bootstrap_seed_manifest(session, project)
+    _assert_no_unregistered_official_asset_collisions(session, project.id, manifest)
+
+    spec_map = {s["name"]: s for s in _get_syn_script_specs()}
+    official_raw_rows: Dict[str, Dataset] = {}
+    computed_shas: Dict[str, str] = {}
 
     for raw_name in EXPECTED_RAW_DATASETS:
-        ds = by_name.get(raw_name)
-        if ds is None or ds.type != DatasetType.RAW or not ds.files or not ds.folder_path:
+        raw_id = manifest["raw"][raw_name]
+        ds = (
+            session.query(Dataset)
+            .filter(Dataset.id == raw_id, Dataset.project_id == project.id)
+            .first()
+        )
+        expected_sha = manifest["sha256"].get(raw_name)
+        if not _is_official_dataset_intact(
+            ds,
+            DatasetType.RAW,
+            expected_name=raw_name,
+            expected_folder=upload_dir / raw_id,
+            expected_sha256=expected_sha,
+        ):
             return None
-        folder = Path(ds.folder_path)
-        csv_file = Path(ds.files[0].file_path)
-        if not folder.is_dir() or not csv_file.is_file() or csv_file.stat().st_size == 0:
-            return None
+        assert ds is not None
+        official_raw_rows[raw_name] = ds
+        computed_shas[raw_name] = WorkspaceGuard.compute_sha256(Path(ds.files[0].file_path))
 
     for derived_name in EXPECTED_DERIVED_DATASETS:
-        ds = by_name.get(derived_name)
-        if ds is None or ds.type != DatasetType.DERIVED or not ds.files or not ds.folder_path:
+        derived_id = manifest["derived"][derived_name]
+        ds = (
+            session.query(Dataset)
+            .filter(Dataset.id == derived_id, Dataset.project_id == project.id)
+            .first()
+        )
+        expected_sha = manifest["sha256"].get(derived_name)
+        if not _is_official_dataset_intact(
+            ds,
+            DatasetType.DERIVED,
+            expected_name=derived_name,
+            expected_folder=upload_dir / derived_id,
+            expected_sha256=expected_sha,
+        ):
             return None
-        folder = Path(ds.folder_path)
-        csv_file = Path(ds.files[0].file_path)
-        if not folder.is_dir() or not csv_file.is_file() or csv_file.stat().st_size == 0:
+        assert ds is not None
+        computed_shas[derived_name] = WorkspaceGuard.compute_sha256(
+            Path(ds.files[0].file_path)
+        )
+
+    for sc_name in EXPECTED_SCRIPTS:
+        sc_id = manifest["scripts"][sc_name]
+        sc = (
+            session.query(Script)
+            .filter(Script.id == sc_id, Script.project_id == project.id)
+            .first()
+        )
+        if sc is None or sc.name != sc_name or sc.code != spec_map[sc_name]["code"]:
             return None
 
-    scripts = (
-        session.query(Script)
-        .filter(Script.project_id == project.id)
-        .order_by(Script.created_at.asc())
-        .all()
-    )
-    script_names = {sc.name for sc in scripts}
-    if not set(EXPECTED_SCRIPTS).issubset(script_names):
-        return None
-
+    needs_project_update = False
     if SYN_DEMO_BADGE not in (project.description or ""):
         project.description = SYN_PROJECT_DESCRIPTION
+        needs_project_update = True
+    if not (project.synthetic_seed_manifest or "").strip() or manifest["sha256"] != computed_shas:
+        manifest["sha256"] = computed_shas
+        project.synthetic_seed_manifest = json.dumps(
+            manifest,
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        needs_project_update = True
+    if needs_project_update:
         session.commit()
         session.refresh(project)
 
     guard = WorkspaceGuard(session, workspace_root=upload_dir)
     locked_paths: List[Path] = []
     for raw_name in EXPECTED_RAW_DATASETS:
-        raw_ds = by_name[raw_name]
+        raw_ds = official_raw_rows[raw_name]
         locked_paths.extend(guard.lock_raw_dataset_files(dataset_id=raw_ds.id))
         csv_file = Path(raw_ds.files[0].file_path)
         folder = Path(raw_ds.folder_path)
@@ -917,6 +1409,19 @@ def _verify_and_lock_complete_seed(
         if stat.S_IMODE(folder.stat().st_mode) != 0o555:
             return None
 
+    datasets = (
+        session.query(Dataset)
+        .filter(Dataset.project_id == project.id)
+        .order_by(Dataset.created_at.asc())
+        .all()
+    )
+    scripts = (
+        session.query(Script)
+        .filter(Script.project_id == project.id)
+        .order_by(Script.created_at.asc())
+        .all()
+    )
+    script_names = {sc.name for sc in scripts}
     raw_list = [d.name for d in datasets if d.type == DatasetType.RAW]
     derived_list = [d.name for d in datasets if d.type != DatasetType.RAW]
     ordered_scripts = [name for name in EXPECTED_SCRIPTS if name in script_names] + [
@@ -986,154 +1491,22 @@ def _execute_seed_locked(
                 )
                 if verified is not None:
                     return verified
-                # Non-destructive targeted repair: preserves project.id and all user-added assets
-                return _repair_existing_syn_project_in_place(
-                    session, seeded_project, effective_upload_dir
+                # Stage-first, ID-preserving, single-commit atomic repair
+                return _seed_or_repair_syn_project_atomic(
+                    session,
+                    upload_dir=effective_upload_dir,
+                    existing_project=seeded_project,
                 )
 
             if seeded_project is not None and reset:
                 _purge_existing_syn_project(session, seeded_project, effective_upload_dir)
                 seeded_project = None
 
-            project = Project(
-                id=str(uuid.uuid4()),
-                name=SYN_STUDY_ID,
-                description=SYN_PROJECT_DESCRIPTION,
-                synthetic_seed_key=SYN_SEED_KEY,
+            return _seed_or_repair_syn_project_atomic(
+                session,
+                upload_dir=effective_upload_dir,
+                existing_project=None,
             )
-            created_project_id = project.id
-            created_folders: List[Path] = []
-
-            try:
-                session.add(project)
-                session.flush()
-
-                rng = np.random.default_rng(SYN_SEED)
-
-                # Generate deterministic v2 (N=120) and v1 (first N=100 snapshot: SYN-SUBJ-0001..0100)
-                adsl_v2_df = _build_adsl_dataframe(rng, n_subjects=120)
-                adsl_v1_df = adsl_v2_df.iloc[:100].copy().reset_index(drop=True)
-                adae_v1_df = _build_adae_dataframe(rng, adsl_v2_df)
-                adlb_v1_df = _build_adlb_dataframe(rng, adsl_v2_df)
-
-                t_v1 = datetime(2026, 5, 1, 9, 0, 0)
-                t_v2 = datetime(2026, 6, 15, 9, 0, 0)
-
-                syn_adsl_v1 = _create_raw_csv_dataset(
-                    session,
-                    upload_dir=effective_upload_dir,
-                    project_id=project.id,
-                    name="SYN_ADSL_v1",
-                    description="[SYNTHETIC DEMO] Subject-Level Analysis Dataset Interim Snapshot v1.0 (N=100)",
-                    version_name="v1.0",
-                    df=adsl_v1_df,
-                    created_folders=created_folders,
-                    created_at=t_v1,
-                )
-
-                syn_adsl_v2 = _create_raw_csv_dataset(
-                    session,
-                    upload_dir=effective_upload_dir,
-                    project_id=project.id,
-                    name="SYN_ADSL_v2",
-                    description="[SYNTHETIC DEMO] Subject-Level Analysis Dataset Full Snapshot v2.0 (N=120)",
-                    version_name="v2.0",
-                    df=adsl_v2_df,
-                    created_folders=created_folders,
-                    parent_dataset_id=syn_adsl_v1.id,
-                    created_at=t_v2,
-                )
-
-                syn_adae_v1 = _create_raw_csv_dataset(
-                    session,
-                    upload_dir=effective_upload_dir,
-                    project_id=project.id,
-                    name="SYN_ADAE_v1",
-                    description="[SYNTHETIC DEMO] Adverse Events Analysis Dataset v1.0 linked to SYN-SUBJ-*",
-                    version_name="v1.0",
-                    df=adae_v1_df,
-                    created_folders=created_folders,
-                    created_at=t_v2,
-                )
-
-                syn_adlb_v1 = _create_raw_csv_dataset(
-                    session,
-                    upload_dir=effective_upload_dir,
-                    project_id=project.id,
-                    name="SYN_ADLB_v1",
-                    description="[SYNTHETIC DEMO] Laboratory Analysis Dataset v1.0 linked to SYN-SUBJ-*",
-                    version_name="v1.0",
-                    df=adlb_v1_df,
-                    created_folders=created_folders,
-                    created_at=t_v2,
-                )
-
-                scripts_by_name = _upsert_syn_scripts(session, project_id=project.id)
-                session.commit()
-                session.refresh(syn_adsl_v2)
-
-                # Lock RAW dataset files (0o444) & directories (0o555) strictly scoped to this project
-                guard = WorkspaceGuard(session, workspace_root=effective_upload_dir)
-                locked_paths: List[Path] = []
-                for raw_ds in (syn_adsl_v1, syn_adsl_v2, syn_adae_v1, syn_adlb_v1):
-                    locked_paths.extend(guard.lock_raw_dataset_files(dataset_id=raw_ds.id))
-
-                # Pre-register derived folder BEFORE invoking ScriptExecutor subprocess
-                derived_ds_id = str(uuid.uuid4())
-                created_folders.append(effective_upload_dir / derived_ds_id)
-                fas_script = scripts_by_name["syn_fas_population_filter"]
-                derive_result = ScriptExecutor().execute_and_save(
-                    script=fas_script,
-                    source_dataset=syn_adsl_v2,
-                    output_name="SYN_ADSL_FAS_v2",
-                    output_dir=effective_upload_dir,
-                    db=session,
-                    dataset_id=derived_ds_id,
-                )
-                if not derive_result.success or derive_result.dataset is None:
-                    raise RuntimeError(
-                        f"Failed to derive SYN_ADSL_FAS_v2 during seeding: {derive_result.error}"
-                    )
-
-                raw_list = [
-                    syn_adsl_v1.name,
-                    syn_adsl_v2.name,
-                    syn_adae_v1.name,
-                    syn_adlb_v1.name,
-                ]
-                derived_list = [derive_result.dataset.name]
-
-                return {
-                    "status": "seeded",
-                    "synthetic_badge": SYN_DEMO_BADGE,
-                    "project_id": project.id,
-                    "project_name": project.name,
-                    "dataset_count": len(raw_list) + len(derived_list),
-                    "raw_datasets": raw_list,
-                    "derived_datasets": derived_list,
-                    "scripts": list(scripts_by_name.keys()),
-                    "locked_paths_count": len(locked_paths),
-                }
-            except (IntegrityError, OperationalError):
-                # Handled by outer contention retry block
-                session.rollback()
-                _cleanup_registered_folders(created_folders, effective_upload_dir)
-                raise
-            except Exception:
-                # Atomic cleanup of brand-new initial project `created_project_id` + pre-registered disk folders
-                session.rollback()
-                partial_proj = (
-                    session.query(Project)
-                    .filter(
-                        Project.id == created_project_id,
-                        Project.synthetic_seed_key == SYN_SEED_KEY,
-                    )
-                    .first()
-                )
-                if partial_proj is not None:
-                    _purge_existing_syn_project(session, partial_proj, effective_upload_dir)
-                _cleanup_registered_folders(created_folders, effective_upload_dir)
-                raise
 
         except (IntegrityError, OperationalError) as db_exc:
             last_db_err = db_exc

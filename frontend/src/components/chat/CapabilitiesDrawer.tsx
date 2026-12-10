@@ -74,9 +74,19 @@ export function CapabilitiesDrawer({
   onSeedSyntheticDemo,
   activeProject,
 }: CapabilitiesDrawerProps) {
+  const currentProjectId = activeProject?.id ?? null;
+  const [trackedProjectId, setTrackedProjectId] = useState<string | null>(currentProjectId);
   const [seeding, setSeeding] = useState(false);
   const [seedResult, setSeedResult] = useState<SeedSyntheticDemoResponse | null>(null);
   const [seedError, setSeedError] = useState<string | null>(null);
+
+  if (trackedProjectId !== currentProjectId) {
+    setTrackedProjectId(currentProjectId);
+    setSeedError(null);
+    if (seedResult !== null && seedResult.project.id !== currentProjectId) {
+      setSeedResult(null);
+    }
+  }
 
   if (!isOpen) {
     return null;
@@ -111,7 +121,9 @@ export function CapabilitiesDrawer({
   };
 
   const visibleSeedResult =
-    seedResult && (!activeProject || activeProject.id === seedResult.project.id)
+    Boolean(activeProject?.id) &&
+    seedResult !== null &&
+    activeProject?.id === seedResult.project.id
       ? seedResult
       : null;
 

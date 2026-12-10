@@ -211,6 +211,11 @@ def migrate_sqlite_schema(target_engine: Optional[Engine] = None) -> bool:
                     text("ALTER TABLE projects ADD COLUMN synthetic_seed_key VARCHAR(64)")
                 )
                 migrated = True
+            if "synthetic_seed_manifest" not in proj_cols:
+                conn.execute(
+                    text("ALTER TABLE projects ADD COLUMN synthetic_seed_manifest TEXT")
+                )
+                migrated = True
             conn.execute(
                 text(
                     "CREATE UNIQUE INDEX IF NOT EXISTS uq_projects_synthetic_seed_key "

@@ -56,7 +56,7 @@
 - `CapabilitiesDrawer.tsx` 展示三大分区：
   1. **执行底座与 `RAW 0o444` 守卫状态**：通过单调序号 + `AbortController` 防乱序协调器（`HarnessStatusRequestTracker`）与课题作用域绑定状态调用 `api.getHarnessStatus(state.currentProjectId)`；切换课题时立即清空上一课题旧状态，若状态请求失败（如 404 / 网络异常）则清空旧状态并在抽屉顶部展示显式错误告警条与一键重试按钮；成功时展示当前执行引擎状态（`OpenCode 就绪` vs `纯文本降级模式` + 白名单诊断说明）及 `WorkspaceGuard` `RAW 0o444` 只读锁状态（严格校验 `workspace_root` 目录包含、全路径零 symlink 且磁盘非可写权限位的受保护 RAW 数据集计数）。
   2. **6 个 `icde-mcp` 临床数据工具清单**：逐项展示 `icde_list_datasets`、`icde_inspect_dataset`、`icde_list_scripts`、`icde_save_script`、`icde_derive_dataset`、`icde_request_approval` 的就绪状态徽标与简洁双语用途说明。
-  3. **一键加载 `[SYNTHETIC DEMO]` 合成演示项目**：提供「加载合成演示项目（`SYN-*`）」按钮（含 `seeding` 防连点禁用态与错误提示条），调用 `POST /api/projects/seed-synthetic-demo` 后自动刷新项目列表、经 `switchProject(result.project.id)` 安全切入 `SYN-ONCO-2026` 并刷新 `HarnessStatus`。
+  3. **一键加载 `[SYNTHETIC DEMO]` 合成演示项目**：提供「加载合成演示项目（`SYN-*`）」按钮（含 `seeding` 防连点禁用态与课题绑定的结果/错误提示条，切换课题或切至无项目态时立即清空旧结果与旧错误），调用 `POST /api/projects/seed-synthetic-demo` 后自动刷新项目列表、经 `switchProject(result.project.id)` 安全切入 `SYN-ONCO-2026` 并刷新 `HarnessStatus`。
 
 ---
 
@@ -85,7 +85,7 @@
     - OpenCode 运行时异常 -> `code: "OPENCODE_UNAVAILABLE"` / `"RAW_DATASET_VIOLATION"` / `"HARNESS_STREAM_ERROR"`
     - 上游 LLM 流式调用异常 -> `code: "LLM_STREAM_ERROR"`
     - 前端 SSE 非 Abort 提前 EOF（未收到 `done` 或 `error` 终态帧） -> `code: "STREAM_TRUNCATED"`
-    - 对可识别异常类别优先返回白名单固定安全摘要，`sanitize_diagnostic_message` 在落库前与 `GET /api/chat/conversations/{id}` 读出时双重剥离任意带 scheme URL、userinfo（`user:pass@host`）、私网/回环 IPv4、方括号/裸 IPv6（如 `[fd00::1]:8080/internal`）、无 scheme 主机端口或内网后缀端点（如 `internal-api.local:8443/private`）、绝对文件路径（如 `/private/...`）、`Bearer`/`Basic` 头、`sk-*` 令牌及 `key=`/`api_key=`/`token=`/`secret=`/`password=` 等敏感键值。
+    - `normalize_error_code` 在适配器事件翻译、SSE 错误帧下发、落库写与历史会话读全链路严格校验错误 `code` 白名单（未知或未受信任的上游 `code` 统一规范化为 `OPENCODE_SESSION_ERROR`，彻底阻断错误码字段夹带凭据泄露）；对可识别异常类别优先返回白名单固定安全摘要，`sanitize_diagnostic_message` 在落库前与 `GET /api/chat/conversations/{id}` 读出时双重剥离任意带 scheme URL、userinfo（`user:pass@host`）、私网/回环 IPv4、方括号/裸 IPv6（如 `[fd00::1]:8080/internal`）、无 scheme 主机端口或内网后缀端点（如 `internal-api.local:8443/private`）、绝对文件路径（如 `/private/...`）、`Bearer`/`Basic` 头、`sk-*` 令牌及 `key=`/`api_key=`/`token=`/`secret=`/`password=` 等敏感键值。
   - `chat_messages` 表新增 `execution_mode`、`degraded_reason`、`error_code` 可空列（`init_db()` 自动兼容存量 SQLite 迁移），保证重开历史会话后降级横幅与错误码完整回放。
   - 向后兼容性：`backend/tests/test_opencode_harness.py` 全部既有 SSE 断言 100% 原样通过。
 
@@ -93,8 +93,8 @@
 - 共享服务 `backend/app/services/synthetic_demo_seeder.py`：
   - `SYN_STUDY_ID = "SYN-ONCO-2026"`，`SYN_SEED_KEY = "SYN-ONCO-2026-v1"`（持久化于 `projects.synthetic_seed_key` `UNIQUE` 列），`SYN_SEED = 20261204`。
   - `SYN_PROJECT_DESCRIPTION = "[SYNTHETIC DEMO] [100% SYNTHETIC TRIAL DATA — ZERO REAL PATIENT DATA] Synthetic NSCLC Cohort Demo (SYN-SUBJ-0001..SYN-SUBJ-0120)"`。
-  - **防劫持同名用户项目与保留字段保护**：仅按 `Project.synthetic_seed_key == "SYN-ONCO-2026-v1"` 识别官方合成项目；普通创建/更新接口（`ProjectCreate` / `ProjectUpdate`）开启 `extra="forbid"`，严禁客户端传入 `synthetic_seed_key`（违者返回 **`HTTP 422`**）；若数据库中已存在同名 `"SYN-ONCO-2026"` 但无该 `synthetic_seed_key` 的用户项目，立即返回 **`HTTP 409 Conflict`（`code: "SYNTHETIC_PROJECT_NAME_CONFLICT"`）**，绝不篡改用户项目描述或锁定用户文件。
-  - **全量资产完整性校验、零孤儿目录回滚与无损原位自愈**：首次建库在 `mkdir` 前登记全部待建磁盘目录，任一步骤（如 `FileParser.parse_file` 或 `ScriptExecutor`）抛错均解锁并彻底删除本次新建目录（零孤儿目录）；对已建成的官方合成项目，仅当 4 张官方 RAW 表（`SYN_ADSL_v1`/`SYN_ADSL_v2`/`SYN_ADAE_v1`/`SYN_ADLB_v1`）、1 张官方派生表（`SYN_ADSL_FAS_v2`）、3 个 `syn_*` 脚本及磁盘 CSV 文件与 `0o444`/`0o555` 权限全部完备时才返回 `status = "already_seeded"`；若后续官方资产部分缺失/损坏，再次调用执行**原位定向修复（in-place repair）**，保留原 `project_id` 及研究者在该项目内新增的自定义数据集、脚本与历史对话，绝不整库误删用户资产。
+  - **防劫持同名用户项目、官方资产清单绑定与保留字段保护**：基于 `Project.synthetic_seed_key == "SYN-ONCO-2026-v1"`（`UNIQUE`）与 `Project.synthetic_seed_manifest`（持久化 4 张官方 RAW 表、1 张官方派生表与 3 个官方脚本的精确 UUID 及 CSV SHA-256 指纹）识别官方合成项目与官方资产；普通创建/更新接口（`ProjectCreate` / `ProjectUpdate`）开启 `extra="forbid"`，严禁客户端传入 `synthetic_seed_key` 或 `synthetic_seed_manifest`（违者返回 **`HTTP 422`**）；若数据库中已存在同名 `"SYN-ONCO-2026"` 非合成用户项目，返回 **`HTTP 409 Conflict`（`code: "SYNTHETIC_PROJECT_NAME_CONFLICT"`）**；若官方合成项目内存在任何未登记于 `synthetic_seed_manifest` 但占用保留官方 `SYN_*` / `syn_*` 名称的用户自定义数据集或脚本，严格 Fail-Closed 返回 **`HTTP 409 Conflict`（`code: "SYNTHETIC_ASSET_CONFLICT"`）**，绝不按名称删除、覆写或锁定用户资产。
+  - **暂存先行、原位保留官方 ID、单事务原子建库与无损自愈**：首次建库与原位修复均先在系统临时暂存目录生成并经 `FileParser.parse_file` 校验全部待建/待修复官方 RAW CSV，并以 `commit=False` 暂存派生与校验 `SYN_ADSL_FAS_v2`；期间零改动 `UPLOAD_DIR`、零提前 `db.commit()`；修复已存在的损坏官方表时**原位保留其既有 `Dataset.id` 与 `DatasetFile.id`**（任何引用官方表的用户派生表 `source_dataset_id` 与 `DatasetLineage` 血缘 100% 不断裂）；仅当全部资产校验通过后才带备份原子切换目录并执行**唯一一次 `db.commit()`**（任一步失败即 `rollback()`、恢复备份并彻底清理暂存区，零孤儿目录）。仅当全部清单资产及 SHA-256 / `0o444` / `0o555` 完备时才返回 `status = "already_seeded"`。
   - **跨进程 + 进程内并发幂等**：结合系统临时目录跨进程 `fcntl.flock`（绝不在 `UPLOAD_DIR` / `backend/uploads` 遗留锁文件）、`threading.RLock` 与 `UNIQUE(synthetic_seed_key)` `IntegrityError`/busy 重读机制，多进程同时首次 POST 仅创建唯一项目且全部返回 `HTTP 200`。
   - **严格拒绝破坏性参数**：`POST /api/projects/seed-synthetic-demo` 对任何传入 `reset` query 参数或非空未知 JSON body（如 `{"reset": true}`）严格 Fail-Closed 返回 **`HTTP 422`**。
   - `GET /api/harness/status` 支持可选查询参数 `project_id: Optional[str] = Query(None)`：传入非空 `project_id` 时先校验项目存在性（不存在返回 **`HTTP 404`**），并严格校验该课题下位于 `workspace_root` 内、全路径零 symlink 且磁盘具备只读权限（非写权限位）的受保护 RAW 数据集数量；缺省参数时保持全局统计兼容行为。

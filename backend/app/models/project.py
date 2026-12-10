@@ -27,6 +27,10 @@ class Project(Base):
         nullable=True,
         unique=True,
     )
+    synthetic_seed_manifest: Mapped[Optional[str]] = mapped_column(
+        Text,
+        nullable=True,
+    )
 
     # Timestamps
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)

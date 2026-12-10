@@ -49,13 +49,14 @@ from sqlalchemy.pool import StaticPool
 
 import app.config as app_config
 from app.database import get_db, init_db
-from app.harness.events import sanitize_diagnostic_message
+from app.harness.approval_store import ApprovalStore
+from app.harness.events import normalize_error_code, sanitize_diagnostic_message
 from app.harness.opencode_adapter import OpenCodeHarnessAdapter
 from app.harness.workspace_guard import WorkspaceGuard
 from app.main import create_app
 from app.models.base import Base
 from app.models.chat import ChatMessage, Conversation
-from app.models.dataset import Dataset, DatasetFile, DatasetType
+from app.models.dataset import Dataset, DatasetFile, DatasetLineage, DatasetType
 from app.models.project import Project
 from app.models.script import Script
 import app.routers.datasets as datasets_router
@@ -795,7 +796,7 @@ class TestF20SyntheticDemoHardeningAndGuards:
                 proj_cols = {
                     row[1] for row in conn.execute(text("PRAGMA table_info('projects')")).fetchall()
                 }
-                assert "synthetic_seed_key" in proj_cols
+                assert {"synthetic_seed_key", "synthetic_seed_manifest"}.issubset(proj_cols)
 
                 cm_cols = {
                     row[1]
@@ -1236,6 +1237,13 @@ class TestF20SyntheticDemoHardeningAndGuards:
             json={"name": "ordinary", "synthetic_seed_key": SYN_SEED_KEY},
         )
         assert bad_create.status_code == 422
+        assert (
+            client.post(
+                "/api/projects",
+                json={"name": "ordinary", "synthetic_seed_manifest": "{}"},
+            ).status_code
+            == 422
+        )
         assert db.query(Project).count() == 0
 
         good_create = client.post(
@@ -1250,6 +1258,420 @@ class TestF20SyntheticDemoHardeningAndGuards:
             json={"name": "SYN-ORDINARY-UPDATED", "synthetic_seed_key": SYN_SEED_KEY},
         )
         assert bad_update.status_code == 422
+        assert (
+            client.put(
+                f"/api/projects/{proj_id}",
+                json={"name": "SYN-ORDINARY-UPDATED", "synthetic_seed_manifest": "{}"},
+            ).status_code
+            == 422
+        )
         db.expire_all()
         row = db.query(Project).filter(Project.id == proj_id).first()
-        assert row is not None and row.synthetic_seed_key is None
+        assert (
+            row is not None
+            and row.synthetic_seed_key is None
+            and row.synthetic_seed_manifest is None
+        )
+
+    def test_r3_p1_1_manifest_prevents_deleting_overwriting_or_locking_same_name_user_assets(
+        self, f20_env
+    ):
+        """
+        R3 P1-1: Reproduces Codex PoC — after official `SYN_ADAE_v1` (and/or official `syn_*` script)
+        is deleted and an investigator creates a custom dataset named `SYN_ADAE_v1` (with `user.csv`)
+        and custom script with an official name, `POST /api/projects/seed-synthetic-demo` MUST fail
+        closed with HTTP 409 (`SYNTHETIC_ASSET_CONFLICT`) leaving user dataset, `user.csv`, permissions,
+        and user script 100% untouched.
+        """
+        app = f20_env["app"]
+        db = f20_env["db"]
+        upload_dir = f20_env["upload_dir"]
+        client = TestClient(app)
+
+        # 1. Seed initial official synthetic project and verify persisted manifest
+        seed_resp = client.post("/api/projects/seed-synthetic-demo")
+        assert seed_resp.status_code == 200
+        proj_id = seed_resp.json()["project"]["id"]
+
+        db.expire_all()
+        proj_row = db.query(Project).filter(Project.id == proj_id).first()
+        assert proj_row is not None and proj_row.synthetic_seed_manifest
+        manifest = json.loads(proj_row.synthetic_seed_manifest)
+        official_adae_id = manifest["raw"]["SYN_ADAE_v1"]
+        official_script_id = manifest["scripts"]["syn_grade3_ae_listing"]
+
+        # 2. Delete official SYN_ADAE_v1 dataset & official syn_grade3_ae_listing script
+        del_ds = client.delete(f"/api/datasets/{official_adae_id}?project_id={proj_id}")
+        assert del_ds.status_code == 204
+        del_sc = client.delete(f"/api/scripts/{official_script_id}?project_id={proj_id}")
+        assert del_sc.status_code == 204
+
+        # 3. Investigator creates a custom DERIVED dataset named SYN_ADAE_v1 (with user.csv) and custom script
+        user_ds_dir = upload_dir / "user-custom-adae-folder"
+        user_ds_dir.mkdir(parents=True, exist_ok=True)
+        user_csv = user_ds_dir / "user.csv"
+        user_csv_bytes = b"SUBJID,CUSTOM_AE_FLAG\nSYN-USER-0001,1\nSYN-USER-0002,0\n"
+        user_csv.write_bytes(user_csv_bytes)
+        os.chmod(user_csv, 0o644)
+        user_csv_sha = WorkspaceGuard.compute_sha256(user_csv)
+
+        user_ds = Dataset(
+            name="SYN_ADAE_v1",
+            description="Investigator custom derived AE table",
+            type=DatasetType.DERIVED,
+            project_id=proj_id,
+            folder_path=str(user_ds_dir),
+            row_count=2,
+            column_count=2,
+            file_count=1,
+            total_size=len(user_csv_bytes),
+        )
+        db.add(user_ds)
+        db.flush()
+        user_ds_id = user_ds.id
+        db.add(
+            DatasetFile(
+                dataset_id=user_ds_id,
+                file_name="user.csv",
+                original_name="user.csv",
+                file_path=str(user_csv),
+                file_type="csv",
+                file_size=len(user_csv_bytes),
+                row_count=2,
+                column_count=2,
+                parse_status="parsed",
+            )
+        )
+        db.commit()
+
+        user_sc_resp = client.post(
+            "/api/scripts",
+            json={
+                "name": "syn_grade3_ae_listing",
+                "display_name": "Investigator Custom Grade 3 Script",
+                "description": "Custom investigator logic that must never be overwritten",
+                "language": "python",
+                "code": "def transform(df):\n    return df.head(1)\n",
+                "project_id": proj_id,
+            },
+        )
+        assert user_sc_resp.status_code == 201
+        user_sc_id = user_sc_resp.json()["id"]
+
+        # 4. Calling seed-synthetic-demo MUST fail closed with HTTP 409 and leave user assets untouched
+        conflict_resp = client.post("/api/projects/seed-synthetic-demo")
+        assert conflict_resp.status_code == 409
+        assert conflict_resp.json()["code"] == "SYNTHETIC_ASSET_CONFLICT"
+
+        db.expire_all()
+        surviving_ds = db.query(Dataset).filter(Dataset.id == user_ds_id).first()
+        assert surviving_ds is not None
+        assert surviving_ds.type == DatasetType.DERIVED
+        assert user_csv.exists()
+        assert WorkspaceGuard.compute_sha256(user_csv) == user_csv_sha
+        # Must NOT have been locked 0o444 by seeder
+        assert (user_csv.stat().st_mode & stat.S_IWUSR) != 0
+
+        surviving_sc = db.query(Script).filter(Script.id == user_sc_id).first()
+        assert surviving_sc is not None
+        assert "df.head(1)" in surviving_sc.code
+
+        # Even if user dataset conflict is resolved by renaming user dataset, script collision alone also 409s
+        surviving_ds.name = "USER_RENAMED_ADAE"
+        db.commit()
+        sc_conflict_resp = client.post("/api/projects/seed-synthetic-demo")
+        assert sc_conflict_resp.status_code == 409
+        assert sc_conflict_resp.json()["code"] == "SYNTHETIC_ASSET_CONFLICT"
+        db.expire_all()
+        surviving_sc_after = db.query(Script).filter(Script.id == user_sc_id).first()
+        assert surviving_sc_after is not None and "df.head(1)" in surviving_sc_after.code
+
+    def test_r3_p1_2_atomic_id_preserving_repair_keeps_user_lineage_on_both_failure_and_retry(
+        self, f20_env, monkeypatch: pytest.MonkeyPatch
+    ):
+        """
+        R3 P1-2: Reproduces Codex PoC — user derived dataset references official `SYN_ADLB_v1` via
+        `source_dataset_id` + `DatasetLineage`; `SYN_ADLB_v1` CSV is corrupted AND `SYN_ADSL_FAS_v2`
+        CSV is missing.
+        - Failure path (derivation error injected): single transaction rolls back with 0 premature
+          commits, `SYN_ADLB_v1.id` unchanged, user `source_dataset_id` & `DatasetLineage` intact,
+          and 0 orphan directories.
+        - Retry path (injection cleared): HTTP 200, `SYN_ADLB_v1.id` and `SYN_ADSL_FAS_v2.id` preserved
+          in place, user `source_dataset_id` & `DatasetLineage` 100% intact, `SYN_ADSL_FAS_v2` restored,
+          and `SYN_ADLB_v1` restored & locked `0o444`/`0o555`.
+        """
+        app = f20_env["app"]
+        db = f20_env["db"]
+        upload_dir = f20_env["upload_dir"]
+        client = TestClient(app)
+
+        seed_resp = client.post("/api/projects/seed-synthetic-demo")
+        assert seed_resp.status_code == 200
+        proj_id = seed_resp.json()["project"]["id"]
+
+        db.expire_all()
+        adlb_ds = (
+            db.query(Dataset)
+            .filter(Dataset.project_id == proj_id, Dataset.name == "SYN_ADLB_v1")
+            .first()
+        )
+        fas_ds = (
+            db.query(Dataset)
+            .filter(Dataset.project_id == proj_id, Dataset.name == "SYN_ADSL_FAS_v2")
+            .first()
+        )
+        assert adlb_ds is not None and fas_ds is not None
+        orig_adlb_id = adlb_ds.id
+        orig_adlb_file_path = Path(adlb_ds.files[0].file_path)
+        orig_adlb_sha = WorkspaceGuard.compute_sha256(orig_adlb_file_path)
+        orig_fas_id = fas_ds.id
+
+        # Investigator creates a custom script and derives a user dataset from official SYN_ADLB_v1
+        user_sc_resp = client.post(
+            "/api/scripts",
+            json={
+                "name": "user_high_alt_filter",
+                "display_name": "Investigator High ALT Filter",
+                "description": "Filter elevated synthetic ALT rows from SYN_ADLB_v1",
+                "language": "python",
+                "code": (
+                    "import pandas as pd\n"
+                    "def transform(df: pd.DataFrame) -> pd.DataFrame:\n"
+                    "    return df[df['LBTESTCD'] == 'ALT'].copy().reset_index(drop=True)\n"
+                ),
+                "project_id": proj_id,
+            },
+        )
+        assert user_sc_resp.status_code == 201
+        user_sc_obj = db.query(Script).filter(Script.id == user_sc_resp.json()["id"]).first()
+        assert user_sc_obj is not None
+
+        user_derive_res = ScriptExecutor().execute_and_save(
+            script=user_sc_obj,
+            source_dataset=adlb_ds,
+            output_name="USER_ALT_SUBSET",
+            output_dir=upload_dir,
+            db=db,
+        )
+        assert user_derive_res.success and user_derive_res.dataset is not None
+        user_derived_id = user_derive_res.dataset.id
+
+        # Damage official SYN_ADLB_v1 CSV (corrupt bytes on disk) AND delete SYN_ADSL_FAS_v2 CSV
+        WorkspaceGuard.unlock_for_deletion(adlb_ds)
+        orig_adlb_file_path.write_text("CORRUPTED,HEADER\nbroken_row\n", encoding="utf-8")
+        Path(fas_ds.files[0].file_path).unlink()
+
+        folders_before_failed_repair = {p.name for p in upload_dir.iterdir()}
+
+        # 1) Failure path: inject derivation failure during repair
+        real_execute_and_save = ScriptExecutor.execute_and_save
+        should_fail = {"flag": True}
+
+        def _failing_repair_derive(self, *args, **kwargs):
+            if should_fail["flag"]:
+                return ExecutionResult(
+                    success=False,
+                    error="Injected FAS derivation failure during repair",
+                )
+            return real_execute_and_save(self, *args, **kwargs)
+
+        monkeypatch.setattr(ScriptExecutor, "execute_and_save", _failing_repair_derive)
+
+        failing_client = TestClient(app, raise_server_exceptions=False)
+        fail_resp = failing_client.post("/api/projects/seed-synthetic-demo")
+        assert fail_resp.status_code == 500
+
+        db.expire_all()
+        adlb_after_fail = (
+            db.query(Dataset)
+            .filter(Dataset.project_id == proj_id, Dataset.name == "SYN_ADLB_v1")
+            .first()
+        )
+        fas_after_fail = (
+            db.query(Dataset)
+            .filter(Dataset.project_id == proj_id, Dataset.name == "SYN_ADSL_FAS_v2")
+            .first()
+        )
+        user_derived_after_fail = (
+            db.query(Dataset).filter(Dataset.id == user_derived_id).first()
+        )
+        lineage_after_fail = (
+            db.query(DatasetLineage)
+            .filter(
+                DatasetLineage.parent_id == orig_adlb_id,
+                DatasetLineage.child_id == user_derived_id,
+                DatasetLineage.relationship == "DERIVED_FROM",
+            )
+            .first()
+        )
+        assert adlb_after_fail is not None and adlb_after_fail.id == orig_adlb_id
+        assert fas_after_fail is not None and fas_after_fail.id == orig_fas_id
+        assert user_derived_after_fail is not None
+        assert user_derived_after_fail.source_dataset_id == orig_adlb_id
+        assert lineage_after_fail is not None
+        assert {p.name for p in upload_dir.iterdir()} == folders_before_failed_repair
+
+        # 2) Success path: clear failure injection and retry POST /api/projects/seed-synthetic-demo
+        should_fail["flag"] = False
+        ok_resp = client.post("/api/projects/seed-synthetic-demo")
+        assert ok_resp.status_code == 200
+        assert ok_resp.json()["status"] == "seeded"
+        assert "SYN_ADSL_FAS_v2" in ok_resp.json()["derived_datasets"]
+
+        db.expire_all()
+        adlb_repaired = (
+            db.query(Dataset)
+            .filter(Dataset.project_id == proj_id, Dataset.name == "SYN_ADLB_v1")
+            .first()
+        )
+        fas_repaired = (
+            db.query(Dataset)
+            .filter(Dataset.project_id == proj_id, Dataset.name == "SYN_ADSL_FAS_v2")
+            .first()
+        )
+        user_derived_repaired = (
+            db.query(Dataset).filter(Dataset.id == user_derived_id).first()
+        )
+        lineage_repaired = (
+            db.query(DatasetLineage)
+            .filter(
+                DatasetLineage.parent_id == orig_adlb_id,
+                DatasetLineage.child_id == user_derived_id,
+                DatasetLineage.relationship == "DERIVED_FROM",
+            )
+            .first()
+        )
+        assert adlb_repaired is not None and adlb_repaired.id == orig_adlb_id
+        assert fas_repaired is not None and fas_repaired.id == orig_fas_id
+        assert user_derived_repaired is not None
+        assert user_derived_repaired.source_dataset_id == orig_adlb_id
+        assert lineage_repaired is not None
+
+        repaired_adlb_csv = Path(adlb_repaired.files[0].file_path)
+        assert repaired_adlb_csv.exists()
+        assert WorkspaceGuard.compute_sha256(repaired_adlb_csv) == orig_adlb_sha
+        assert stat.S_IMODE(repaired_adlb_csv.stat().st_mode) == 0o444
+        assert stat.S_IMODE(Path(adlb_repaired.folder_path).stat().st_mode) == 0o555
+        assert Path(fas_repaired.files[0].file_path).exists()
+
+        # 3) Next call confirms already_seeded
+        verify_resp = client.post("/api/projects/seed-synthetic-demo")
+        assert verify_resp.status_code == 200
+        assert verify_resp.json()["status"] == "already_seeded"
+
+    def test_r3_p1_3_untrusted_opencode_error_code_is_whitelisted_across_event_sse_db_and_history(
+        self, f20_env
+    ):
+        """
+        R3 P1-3: Reproduces Codex PoC — malicious OpenCode `session.error` / `error` frame carrying
+        `{"code": "key=ghi789", "error": {"message": "Gateway failed: key=ghi789"}}` is normalized
+        to `OPENCODE_SESSION_ERROR` across `_translate_raw_event`, SSE frames, SQLite `chat_messages`,
+        and `GET /api/chat/conversations/{id}` (including pre-existing dirty DB rows).
+        """
+        assert normalize_error_code("key=ghi789") == "OPENCODE_SESSION_ERROR"
+        assert normalize_error_code("API_KEY_NOT_CONFIGURED") == "API_KEY_NOT_CONFIGURED"
+
+        app = f20_env["app"]
+        db = f20_env["db"]
+
+        class _MaliciousErrorCodeOpenCodeTransport(_MockAvailableOpenCodeTransport):
+            async def stream_prompt(
+                self,
+                *,
+                session_id: str,
+                prompt: str,
+                provider_id: str,
+                model_id: str,
+                directory: str,
+                env: Dict[str, str],
+            ) -> AsyncIterator[Dict[str, Any]]:
+                yield {
+                    "type": "session.error",
+                    "code": "key=ghi789",
+                    "properties": {
+                        "error": {
+                            "code": "Bearer sk-secret-999999",
+                            "message": "Gateway failed: key=ghi789",
+                        }
+                    },
+                }
+
+        malicious_adapter = OpenCodeHarnessAdapter(
+            transport=_MaliciousErrorCodeOpenCodeTransport(),
+            upload_dir=f20_env["upload_dir"],
+        )
+        app.dependency_overrides[get_harness_adapter] = lambda: malicious_adapter
+
+        # 1. Direct _translate_raw_event unit verification
+        direct_events = malicious_adapter._translate_raw_event(
+            {
+                "type": "error",
+                "code": "key=ghi789",
+                "error": {"message": "Gateway failed: key=ghi789"},
+            },
+            project_id="syn-proj-r3",
+            conversation_id="conv-r3",
+            message_id="msg-r3",
+            session_id="ses-r3",
+            approval_store=ApprovalStore(db),
+            seen_part_lengths={},
+            emitted_tool_states=set(),
+            emitted_side_events=set(),
+        )
+        assert len(direct_events) == 1
+        assert direct_events[0].code == "OPENCODE_SESSION_ERROR"
+        assert "ghi789" not in direct_events[0].to_sse()
+        assert "key=ghi789" not in direct_events[0].to_sse()
+
+        # 2. Full /api/chat/stream SSE + SQLite persistence verification
+        client = TestClient(app)
+        proj = client.post("/api/projects", json={"name": "SYN-PROJ-R3-CODE"}).json()
+        stream_resp = client.post(
+            "/api/chat/stream",
+            json={
+                "message": "Inspect synthetic dataset SYN_ADSL_v1",
+                "provider": "openai",
+                "project_id": proj["id"],
+                "mode": "harness",
+            },
+        )
+        assert stream_resp.status_code == 200
+        assert "ghi789" not in stream_resp.text
+        assert "sk-secret-999999" not in stream_resp.text
+        frames = _parse_sse_frames(stream_resp.text)
+        err_frame = next(f for f in frames if f["type"] == "error")
+        assert err_frame["code"] == "OPENCODE_SESSION_ERROR"
+
+        db.expire_all()
+        persisted_err_msgs = (
+            db.query(ChatMessage).filter(ChatMessage.role == "assistant").all()
+        )
+        assert len(persisted_err_msgs) == 1
+        assert persisted_err_msgs[0].error_code == "OPENCODE_SESSION_ERROR"
+        assert "ghi789" not in (persisted_err_msgs[0].error_message or "")
+
+        # 3. Legacy pre-patch dirty DB row with raw malicious error_code="key=ghi789"
+        dirty_conv = Conversation(project_id=proj["id"], title="SYN Dirty ErrorCode Conv")
+        db.add(dirty_conv)
+        db.commit()
+        db.refresh(dirty_conv)
+        db.add(
+            ChatMessage(
+                conversation_id=dirty_conv.id,
+                role="assistant",
+                content="Gateway failed: key=ghi789",
+                status="error",
+                error_code="key=ghi789",
+                error_message="Gateway failed: key=ghi789",
+                execution_mode="opencode_harness",
+            )
+        )
+        db.commit()
+
+        hist_resp = client.get(
+            f"/api/chat/conversations/{dirty_conv.id}?project_id={proj['id']}"
+        )
+        assert hist_resp.status_code == 200
+        assert "ghi789" not in hist_resp.text
+        hist_msg = hist_resp.json()["messages"][0]
+        assert hist_msg["error_code"] == "OPENCODE_SESSION_ERROR"

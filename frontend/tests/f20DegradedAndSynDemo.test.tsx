@@ -450,21 +450,28 @@ describe('PIS-F20 (ICDE#20) 100% SYN-* Degraded Mode, Error Recovery Card & Synt
         api: mockSeedApi,
       });
 
+    const renderDrawerWithHarnessProject = async () => {
+      const currentActive = harness
+        .getState()
+        .projects.find((p) => p.id === harness.getState().currentProjectId);
+      await act(async () => {
+        root!.render(
+          <CapabilitiesDrawer
+            isOpen={true}
+            onClose={() => {}}
+            harnessStatus={baseStatus}
+            statusLoading={false}
+            onRefreshStatus={onRefreshStatus}
+            onSeedSyntheticDemo={handleSeed}
+            activeProject={currentActive}
+          />
+        );
+      });
+    };
+
     expect(ICDE_MCP_TOOL_CATALOG).toHaveLength(6);
 
-    await act(async () => {
-      root!.render(
-        <CapabilitiesDrawer
-          isOpen={true}
-          onClose={() => {}}
-          harnessStatus={baseStatus}
-          statusLoading={false}
-          onRefreshStatus={onRefreshStatus}
-          onSeedSyntheticDemo={handleSeed}
-          activeProject={undefined}
-        />
-      );
-    });
+    await renderDrawerWithHarnessProject();
 
     for (const tool of ICDE_MCP_TOOL_CATALOG) {
       const toolRow = container.querySelector(`[data-testid="mcp-tool-item-${tool.name}"]`);
@@ -483,6 +490,7 @@ describe('PIS-F20 (ICDE#20) 100% SYN-* Degraded Mode, Error Recovery Card & Synt
     await act(async () => {
       seedBtn.click();
     });
+    await renderDrawerWithHarnessProject();
     expect(seedCallCount).toBe(1);
     expect(harness.getState().currentProjectId).toBe('syn-onco-2026-uuid');
     expect(
@@ -493,6 +501,7 @@ describe('PIS-F20 (ICDE#20) 100% SYN-* Degraded Mode, Error Recovery Card & Synt
     await act(async () => {
       seedBtn.click();
     });
+    await renderDrawerWithHarnessProject();
     expect(seedCallCount).toBe(2);
     expect(harness.getState().currentProjectId).toBe('syn-onco-2026-uuid');
     expect(
@@ -818,5 +827,102 @@ describe('PIS-F20 (ICDE#20) 100% SYN-* Degraded Mode, Error Recovery Card & Synt
       retryBtn!.click();
     });
     expect(onRefreshStatus).toHaveBeenCalledTimes(1);
+  });
+
+  it('R3 P2-1: clears stale seedResult and seedError when switching to no project (undefined) or another project', async () => {
+    const synProject: Project = {
+      id: 'syn-onco-2026-r3',
+      name: 'SYN-ONCO-2026',
+      description: '[SYNTHETIC DEMO]',
+      dataset_count: 5,
+      script_count: 3,
+      conversation_count: 0,
+      created_at: '2026-12-10T00:00:00Z',
+      updated_at: '2026-12-10T00:00:00Z',
+    };
+    const otherProject: Project = {
+      id: 'syn-other-proj-r3',
+      name: 'SYN-OTHER-STUDY',
+      description: 'Another synthetic workspace',
+      dataset_count: 1,
+      script_count: 0,
+      conversation_count: 0,
+      created_at: '2026-12-10T00:00:00Z',
+      updated_at: '2026-12-10T00:00:00Z',
+    };
+
+    let shouldFailSeed = false;
+    const onSeed = vi.fn(async (): Promise<SeedSyntheticDemoResponse> => {
+      if (shouldFailSeed) {
+        throw new Error('HTTP 409: SYNTHETIC_PROJECT_NAME_CONFLICT');
+      }
+      return {
+        status: 'seeded',
+        synthetic_badge: '[SYNTHETIC DEMO]',
+        project: synProject,
+        raw_datasets: ['SYN_ADSL_v1', 'SYN_ADSL_v2', 'SYN_ADAE_v1', 'SYN_ADLB_v1'],
+        derived_datasets: ['SYN_ADSL_FAS_v2'],
+        scripts: [
+          'syn_fas_population_filter',
+          'syn_elderly_arm_summary',
+          'syn_grade3_ae_listing',
+        ],
+        locked_paths_count: 8,
+      };
+    });
+
+    const renderWithActiveProject = async (proj: Project | undefined) => {
+      await act(async () => {
+        root!.render(
+          <CapabilitiesDrawer
+            isOpen={true}
+            onClose={() => {}}
+            harnessStatus={null}
+            statusLoading={false}
+            onRefreshStatus={() => {}}
+            onSeedSyntheticDemo={onSeed}
+            activeProject={proj}
+          />
+        );
+      });
+    };
+
+    // 1. Seed succeeds and workspace switches into synProject -> result banner is visible
+    await renderWithActiveProject(synProject);
+    const seedBtn = container.querySelector(
+      '[data-testid="seed-synthetic-demo-btn"]'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      seedBtn.click();
+    });
+    expect(container.querySelector('[data-testid="seed-synthetic-demo-result"]')).not.toBeNull();
+
+    // 2. Switch to NO project (activeProject = undefined) -> stale seedResult MUST disappear
+    await renderWithActiveProject(undefined);
+    expect(container.querySelector('[data-testid="seed-synthetic-demo-result"]')).toBeNull();
+
+    // Even switching back to synProject without re-seeding keeps old one-shot result cleared
+    await renderWithActiveProject(synProject);
+    expect(container.querySelector('[data-testid="seed-synthetic-demo-result"]')).toBeNull();
+
+    // 3. Seed again on synProject, then switch directly to otherProject -> stale seedResult MUST disappear
+    await act(async () => {
+      (container.querySelector('[data-testid="seed-synthetic-demo-btn"]') as HTMLButtonElement).click();
+    });
+    expect(container.querySelector('[data-testid="seed-synthetic-demo-result"]')).not.toBeNull();
+    await renderWithActiveProject(otherProject);
+    expect(container.querySelector('[data-testid="seed-synthetic-demo-result"]')).toBeNull();
+
+    // 4. Trigger seedError on otherProject -> error visible, then cleared upon switching to undefined
+    shouldFailSeed = true;
+    await act(async () => {
+      (container.querySelector('[data-testid="seed-synthetic-demo-btn"]') as HTMLButtonElement).click();
+    });
+    expect(
+      container.querySelector('[data-testid="seed-synthetic-demo-error"]')?.textContent
+    ).toContain('SYNTHETIC_PROJECT_NAME_CONFLICT');
+
+    await renderWithActiveProject(undefined);
+    expect(container.querySelector('[data-testid="seed-synthetic-demo-error"]')).toBeNull();
   });
 });

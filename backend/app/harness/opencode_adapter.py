@@ -45,6 +45,7 @@ from .events import (
     HarnessEvent,
     WHITELISTED_ERROR_SUMMARIES,
     classify_and_sanitize_chat_error,
+    normalize_error_code,
     sanitize_diagnostic_message,
 )
 from .opencode_config import OpenCodeConfigBuilder, OpenCodeRuntimeBundle
@@ -758,7 +759,10 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                         full_content_parts.append(translated.content)
                     elif translated.type == "error":
                         assistant_msg.status = "error"
-                        assistant_msg.error_code = translated.code or "HARNESS_STREAM_ERROR"
+                        assistant_msg.error_code = normalize_error_code(
+                            translated.code,
+                            default="OPENCODE_SESSION_ERROR",
+                        )
                         assistant_msg.error_message = sanitize_diagnostic_message(
                             translated.error,
                             fallback="OpenCode session execution error.",
@@ -1225,6 +1229,9 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
         # 4. OpenCode native `session.error` / `error`
         if ev_type in ("session.error", "error"):
             err_obj = props.get("error") or raw_event.get("error") or "Unknown OpenCode session error"
+            raw_code_obj = raw_event.get("code")
+            if raw_code_obj is None and isinstance(err_obj, dict):
+                raw_code_obj = err_obj.get("code")
             if isinstance(err_obj, dict):
                 err_msg = str(err_obj.get("message") or err_obj.get("name") or err_obj)
             else:
@@ -1233,10 +1240,14 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                 err_msg,
                 fallback="OpenCode session error.",
             )
+            safe_err_code = normalize_error_code(
+                str(raw_code_obj) if raw_code_obj is not None else None,
+                default="OPENCODE_SESSION_ERROR",
+            )
             out.append(
                 HarnessEvent.error_event(
                     safe_err_msg,
-                    code=str(raw_event.get("code") or "OPENCODE_SESSION_ERROR"),
+                    code=safe_err_code,
                     conversation_id=conversation_id,
                     message_id=message_id,
                 )

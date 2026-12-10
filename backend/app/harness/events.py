@@ -7,7 +7,7 @@ import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 ExecutionMode = Literal["opencode_harness", "direct_llm_fallback"]
@@ -128,10 +128,33 @@ WHITELISTED_ERROR_SUMMARIES: Dict[str, str] = {
     "HARNESS_STREAM_ERROR": (
         "OpenCode harness execution failed. Retry or check harness status."
     ),
+    "STREAM_EXCEPTION": (
+        "Unhandled harness stream error. Retry or check harness status."
+    ),
     "LLM_STREAM_ERROR": (
         "Upstream LLM provider request failed. Check provider configuration and retry."
     ),
 }
+
+
+def normalize_error_code(
+    raw_code: Optional[str],
+    default: str = "OPENCODE_SESSION_ERROR",
+) -> str:
+    """
+    Strictly normalize an error `code` against the trusted `WHITELISTED_ERROR_SUMMARIES` set.
+    Any unknown, untrusted, or credential-bearing upstream string maps deterministically to
+    `default` (falling back to `"OPENCODE_SESSION_ERROR"` if `default` is not whitelisted).
+    """
+    safe_default = (
+        default if default in WHITELISTED_ERROR_SUMMARIES else "OPENCODE_SESSION_ERROR"
+    )
+    if not isinstance(raw_code, str):
+        return safe_default
+    candidate = raw_code.strip()
+    if candidate in WHITELISTED_ERROR_SUMMARIES:
+        return candidate
+    return safe_default
 
 
 def sanitize_diagnostic_message(
@@ -187,14 +210,10 @@ def classify_and_sanitize_chat_error(
     elif isinstance(exc_or_msg, ValueError):
         code = "CONFIGURATION_ERROR"
     else:
-        code = default_code
+        code = normalize_error_code(default_code, default="LLM_STREAM_ERROR")
 
-    if code in WHITELISTED_ERROR_SUMMARIES:
-        return code, WHITELISTED_ERROR_SUMMARIES[code]
-    return code, sanitize_diagnostic_message(
-        raw_str,
-        fallback="Unable to complete AI assistant request.",
-    )
+    code = normalize_error_code(code, default="LLM_STREAM_ERROR")
+    return code, WHITELISTED_ERROR_SUMMARIES[code]
 
 
 def utc_now_iso() -> str:
@@ -269,6 +288,13 @@ class HarnessEvent(BaseModel):
     # Error diagnostics (error)
     error: Optional[str] = None
     code: Optional[str] = None
+
+    @field_validator("code")
+    @classmethod
+    def _enforce_whitelisted_code(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        return normalize_error_code(value, default="OPENCODE_SESSION_ERROR")
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize event into a compact JSON-ready dictionary."""
@@ -429,11 +455,16 @@ class HarnessEvent(BaseModel):
         conversation_id: Optional[str] = None,
         message_id: Optional[str] = None,
     ) -> "HarnessEvent":
-        """Create a structured error event."""
+        """Create a structured error event with a strictly whitelisted `code`."""
+        safe_code = (
+            normalize_error_code(code, default="OPENCODE_SESSION_ERROR")
+            if code is not None
+            else None
+        )
         return cls(
             type="error",
-            error=error,
-            code=code,
+            error=sanitize_diagnostic_message(error, fallback="OpenCode execution error."),
+            code=safe_code,
             conversation_id=conversation_id,
             message_id=message_id,
         )

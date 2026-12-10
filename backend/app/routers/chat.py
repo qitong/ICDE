@@ -13,6 +13,7 @@ from app.database import get_db
 from app.harness.events import (
     HarnessEvent,
     classify_and_sanitize_chat_error,
+    normalize_error_code,
     sanitize_diagnostic_message,
 )
 from app.harness.protocol import HarnessTurnRequest, ICDEHarnessAdapter
@@ -250,7 +251,10 @@ async def stream_message(
                                 event.error,
                                 fallback="OpenCode harness execution error.",
                             )
-                            safe_code = event.code or "HARNESS_STREAM_ERROR"
+                            safe_code = normalize_error_code(
+                                event.code,
+                                default="OPENCODE_SESSION_ERROR",
+                            )
                             yield HarnessEvent.error_event(
                                 safe_err,
                                 code=safe_code,
@@ -327,12 +331,14 @@ async def stream_message(
 
         except ValueError as e:
             code, safe_msg = classify_chat_stream_error(e)
-            error_data = {"type": "error", "code": code, "error": safe_msg}
+            safe_code = normalize_error_code(code, default="CONFIGURATION_ERROR")
+            error_data = {"type": "error", "code": safe_code, "error": safe_msg}
             yield f"data: {json.dumps(error_data, ensure_ascii=False)}\n\n"
         except Exception as e:
             code, safe_msg = classify_chat_stream_error(e)
-            logger.error("Streaming error (%s): %s", code, safe_msg)
-            error_data = {"type": "error", "code": code, "error": safe_msg}
+            safe_code = normalize_error_code(code, default="LLM_STREAM_ERROR")
+            logger.error("Streaming error (%s): %s", safe_code, safe_msg)
+            error_data = {"type": "error", "code": safe_code, "error": safe_msg}
             yield f"data: {json.dumps(error_data, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(
