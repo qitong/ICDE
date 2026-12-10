@@ -89,6 +89,7 @@ export class ChatStreamError extends Error {
 export class HarnessStatusRequestTracker {
   private seq = 0;
   private activeController: AbortController | null = null;
+  private lastProjectId: string | null | undefined = undefined;
 
   abortActive(): void {
     if (this.activeController) {
@@ -103,13 +104,24 @@ export class HarnessStatusRequestTracker {
     fetchStatus: (projectId: string | null, signal: AbortSignal) => Promise<HarnessStatus>;
     onLoading: (loading: boolean) => void;
     onResolved: (status: HarnessStatus) => void;
-    onError?: (error: unknown) => void;
+    onReset?: () => void;
+    onError?: (errorMessage: string | null) => void;
   }): Promise<void> {
-    const { projectId, getActiveProjectId, fetchStatus, onLoading, onResolved, onError } =
-      params;
+    const {
+      projectId,
+      getActiveProjectId,
+      fetchStatus,
+      onLoading,
+      onResolved,
+      onReset,
+      onError,
+    } = params;
     this.abortActive();
     this.seq += 1;
     const capturedSeq = this.seq;
+    const projectChanged =
+      this.lastProjectId !== undefined && this.lastProjectId !== projectId;
+    this.lastProjectId = projectId;
     const controller = new AbortController();
     this.activeController = controller;
 
@@ -122,6 +134,10 @@ export class HarnessStatusRequestTracker {
     if (!isLatest()) {
       return;
     }
+    if (projectChanged) {
+      onReset?.();
+    }
+    onError?.(null);
     onLoading(true);
 
     try {
@@ -129,12 +145,18 @@ export class HarnessStatusRequestTracker {
       if (!isLatest()) {
         return;
       }
+      onError?.(null);
       onResolved(status);
     } catch (error) {
       if (!isLatest() || isAbortError(error)) {
         return;
       }
-      onError?.(error);
+      onReset?.();
+      const message =
+        error instanceof Error && error.message.trim()
+          ? error.message.trim()
+          : '获取工具底座状态失败，请稍后重试';
+      onError?.(message);
     } finally {
       if (this.activeController === controller) {
         this.activeController = null;

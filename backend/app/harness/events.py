@@ -33,9 +33,26 @@ WorkspaceEventName = Literal[
 ]
 
 
-_URL_WITH_SCHEME_RE = re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s'\"<>)\]]+")
+_URL_WITH_SCHEME_RE = re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s'\"<>)\],;]+")
+_BRACKETED_IPV6_ENDPOINT_RE = re.compile(
+    r"\[[0-9a-fA-F:%]+\](?::\d{1,5})?(?:/[^\s'\"<>)\],;]*)?"
+)
 _BARE_USERINFO_ENDPOINT_RE = re.compile(
-    r"\b[^\s:@/'\"<>(\[]+:[^\s@/'\"<>)\]]+@[A-Za-z0-9.-]+(?::\d{1,5})?(?:/[^\s'\"<>)\]]*)?"
+    r"\b[^\s:@/'\"<>(\[]+:[^\s@/'\"<>)\]]+@[A-Za-z0-9.-]+(?::\d{1,5})?(?:/[^\s'\"<>)\],;]*)?"
+)
+_HOST_PORT_ENDPOINT_RE = re.compile(
+    r"(?i)(?:"
+    r"\b[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+:\d{1,5}(?:/[^\s'\"<>)\],;]*)?"
+    r"|\b[A-Za-z0-9][A-Za-z0-9._-]{0,62}:\d{2,5}/[^\s'\"<>)\],;]*"
+    r"|\blocalhost:\d{1,5}(?:/[^\s'\"<>)\],;]*)?"
+    r")"
+)
+_INTERNAL_TLD_HOST_RE = re.compile(
+    r"(?i)\b[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
+    r"\.(?:local|internal|corp|lan|intranet|home|localdomain|svc)"
+    r"(?::\d{1,5})?(?:/[^\s'\"<>)\],;]*)?"
 )
 _PRIVATE_HOST_OR_IP_RE = re.compile(
     r"(?i)\b(?:"
@@ -46,18 +63,75 @@ _PRIVATE_HOST_OR_IP_RE = re.compile(
     r"|169\.254\.\d{1,3}\.\d{1,3}"
     r"|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}"
     r"|localhost"
-    r")(?::\d{1,5})?(?:/[^\s'\"<>)\]]*)?"
+    r")(?::\d{1,5})?(?:/[^\s'\"<>)\],;]*)?"
+)
+_BARE_IPV6_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\b"
+    r"|(?<![:\w])(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6})?::[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6}(?![:\w])"
+    r"|(?<![:\w])[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6}::(?![:\w])"
+    r")(?:/[^\s'\"<>)\],;]*)?"
+)
+_WIN_ABS_PATH_RE = re.compile(r"\b[A-Za-z]:\\[^\s'\"<>|?*)\],;]+")
+_UNIX_ABS_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])(?:"
+    r"/(?:private|Users|home|etc|var|tmp|opt|app|usr|root|srv|mnt|Volumes|Library|proc|sys|dev|run)\b[^\s'\"<>)\],;:]*"
+    r"|/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+"
+    r")"
 )
 _AUTH_HEADER_RE = re.compile(
     r"(?i)\b(?:Authorization\s*[:=]\s*)?(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}"
 )
 _API_KEY_TOKEN_RE = re.compile(
-    r"\b(?:sk-[A-Za-z0-9_-]{6,}|AIza[0-9A-Za-z_-]{12,}|ant-[A-Za-z0-9_-]{6,})\b"
+    r"\b(?:sk-[A-Za-z0-9_-]{6,}|AIza[0-9A-Za-z_-]{12,}|ant-[A-Za-z0-9_-]{6,}|ghp_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,})\b"
 )
 _KEY_VALUE_SECRET_RE = re.compile(
-    r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|token|password|passwd|secret|pwd)"
-    r"\s*([:=])\s*['\"]?[^\s,'\";)\]]+['\"]?"
+    r"(?i)(['\"]?\b(?:api[_-]?key|x[_-]?api[_-]?key|key|access[_-]?token|refresh[_-]?token|"
+    r"auth[_-]?token|client[_-]?secret|token|password|passwd|secret|pwd|auth|credential|credentials)\b['\"]?)"
+    r"\s*([:=])\s*['\"]?[^\s,'\";)\]&}]+['\"]?"
 )
+
+WHITELISTED_ERROR_SUMMARIES: Dict[str, str] = {
+    "CONVERSATION_PROJECT_MISMATCH": (
+        "Conversation does not belong to the active project workspace."
+    ),
+    "PROJECT_SCOPE_REQUIRED": (
+        "An active project workspace is required for chat execution."
+    ),
+    "API_KEY_NOT_CONFIGURED": (
+        "API key is not configured for the selected LLM provider. "
+        "Open LLM Settings to configure a provider key."
+    ),
+    "PROVIDER_DISABLED": (
+        "The selected LLM provider is currently disabled. "
+        "Enable it in LLM Settings or switch providers."
+    ),
+    "UNKNOWN_PROVIDER": (
+        "The requested LLM provider is not recognized. "
+        "Select a supported provider in LLM Settings."
+    ),
+    "CONFIGURATION_ERROR": (
+        "Invalid LLM or workspace configuration. Review provider settings and retry."
+    ),
+    "RAW_DATASET_VIOLATION": (
+        "Operation blocked by WorkspaceGuard: read-only RAW datasets cannot be modified."
+    ),
+    "OPENCODE_UNAVAILABLE": (
+        "OpenCode tool harness is unavailable. Retry or check harness status."
+    ),
+    "OPENCODE_SESSION_ERROR": (
+        "OpenCode session execution failed. Retry or check harness status."
+    ),
+    "HARNESS_RUNTIME_ERROR": (
+        "OpenCode harness execution failed. Retry or check harness status."
+    ),
+    "HARNESS_STREAM_ERROR": (
+        "OpenCode harness execution failed. Retry or check harness status."
+    ),
+    "LLM_STREAM_ERROR": (
+        "Upstream LLM provider request failed. Check provider configuration and retry."
+    ),
+}
 
 
 def sanitize_diagnostic_message(
@@ -65,17 +139,24 @@ def sanitize_diagnostic_message(
     fallback: str = "Unexpected runtime error",
 ) -> str:
     """
-    Redact URLs (including userinfo credentials, private IPs, ports, and internal paths),
-    private/loopback hosts, Authorization headers, and API keys/secrets from diagnostic or
-    exception strings before persisting to SQLite or emitting over HTTP/SSE.
+    Redact URLs (including userinfo credentials, IPv4/IPv6 literals, scheme-less host:port
+    endpoints, internal TLD hosts, and paths), absolute filesystem paths, Authorization headers,
+    and sensitive key-value credentials (`key=`, `api_key=`, `token=`, `secret=`, `password=`, etc.)
+    before persisting to SQLite or emitting over HTTP/SSE.
     """
     text = (raw or "").strip()
     if not text:
         return fallback
     sanitized = text
     sanitized = _URL_WITH_SCHEME_RE.sub("[REDACTED_ENDPOINT]", sanitized)
+    sanitized = _BRACKETED_IPV6_ENDPOINT_RE.sub("[REDACTED_ENDPOINT]", sanitized)
     sanitized = _BARE_USERINFO_ENDPOINT_RE.sub("[REDACTED_ENDPOINT]", sanitized)
+    sanitized = _HOST_PORT_ENDPOINT_RE.sub("[REDACTED_ENDPOINT]", sanitized)
+    sanitized = _INTERNAL_TLD_HOST_RE.sub("[REDACTED_ENDPOINT]", sanitized)
     sanitized = _PRIVATE_HOST_OR_IP_RE.sub("[REDACTED_HOST]", sanitized)
+    sanitized = _BARE_IPV6_RE.sub("[REDACTED_HOST]", sanitized)
+    sanitized = _WIN_ABS_PATH_RE.sub("[REDACTED_PATH]", sanitized)
+    sanitized = _UNIX_ABS_PATH_RE.sub("[REDACTED_PATH]", sanitized)
     sanitized = _API_KEY_TOKEN_RE.sub("[REDACTED_API_KEY]", sanitized)
     sanitized = _AUTH_HEADER_RE.sub(r"\1 [REDACTED]", sanitized)
     sanitized = _KEY_VALUE_SECRET_RE.sub(r"\1\2[REDACTED]", sanitized)
@@ -89,27 +170,31 @@ def classify_and_sanitize_chat_error(
 ) -> Tuple[str, str]:
     """
     Map an exception or error string into a canonical structured error code and
-    fully sanitized message safe for persistence and client display.
+    a trusted whitelisted (or strictly sanitized) summary safe for persistence and client display.
     """
     raw_str = str(exc_or_msg)
-    clean_msg = sanitize_diagnostic_message(
+    lowered = raw_str.lower()
+    if isinstance(exc_or_msg, PermissionError) or "conversation_project_mismatch" in lowered:
+        code = "CONVERSATION_PROJECT_MISMATCH"
+    elif "project_scope_required" in lowered:
+        code = "PROJECT_SCOPE_REQUIRED"
+    elif "api key not configured" in lowered:
+        code = "API_KEY_NOT_CONFIGURED"
+    elif "provider is disabled" in lowered:
+        code = "PROVIDER_DISABLED"
+    elif "unknown provider" in lowered:
+        code = "UNKNOWN_PROVIDER"
+    elif isinstance(exc_or_msg, ValueError):
+        code = "CONFIGURATION_ERROR"
+    else:
+        code = default_code
+
+    if code in WHITELISTED_ERROR_SUMMARIES:
+        return code, WHITELISTED_ERROR_SUMMARIES[code]
+    return code, sanitize_diagnostic_message(
         raw_str,
         fallback="Unable to complete AI assistant request.",
     )
-    lowered = clean_msg.lower()
-    if isinstance(exc_or_msg, PermissionError) or "conversation_project_mismatch" in lowered:
-        return "CONVERSATION_PROJECT_MISMATCH", clean_msg
-    if "project_scope_required" in lowered:
-        return "PROJECT_SCOPE_REQUIRED", clean_msg
-    if "api key not configured" in lowered:
-        return "API_KEY_NOT_CONFIGURED", clean_msg
-    if "provider is disabled" in lowered:
-        return "PROVIDER_DISABLED", clean_msg
-    if "unknown provider" in lowered:
-        return "UNKNOWN_PROVIDER", clean_msg
-    if isinstance(exc_or_msg, ValueError):
-        return "CONFIGURATION_ERROR", clean_msg
-    return default_code, clean_msg
 
 
 def utc_now_iso() -> str:

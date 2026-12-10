@@ -470,6 +470,8 @@ class ScriptExecutor:
         output_name: str,
         output_dir: Path,
         db: Session,
+        *,
+        dataset_id: Optional[str] = None,
     ) -> ExecutionResult:
         """
         Execute a script and save the result as a new derived dataset with parsed `DatasetFile`
@@ -508,7 +510,7 @@ class ScriptExecutor:
                     error="SecurityPolicyError: Source RAW dataset file was modified during execution",
                 )
 
-        dataset_id = str(uuid.uuid4())
+        dataset_id = dataset_id or str(uuid.uuid4())
         dataset_dir = Path(output_dir) / dataset_id
         dataset_dir.mkdir(parents=True, exist_ok=True)
 
@@ -577,7 +579,9 @@ class ScriptExecutor:
             db.refresh(derived_dataset)
         except Exception as exc:
             db.rollback()
-            shutil.rmtree(dataset_dir, ignore_errors=True)
+            WorkspaceGuard.unlock_for_deletion(dataset_dir)
+            if dataset_dir.exists():
+                shutil.rmtree(dataset_dir)
             return ExecutionResult(
                 success=False,
                 error=f"{type(exc).__name__}: {exc}",

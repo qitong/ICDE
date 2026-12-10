@@ -43,6 +43,7 @@ from .approval_store import (
 from .events import (
     ApprovalCheckpoint,
     HarnessEvent,
+    WHITELISTED_ERROR_SUMMARIES,
     classify_and_sanitize_chat_error,
     sanitize_diagnostic_message,
 )
@@ -794,10 +795,11 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
             )
 
         except ReadOnlyDatasetViolationError as exc:
-            safe_err = sanitize_diagnostic_message(
-                str(exc),
-                fallback="Read-only RAW dataset immutability violation.",
+            logger.warning(
+                "RAW dataset violation blocked: %s",
+                sanitize_diagnostic_message(str(exc), fallback="Read-only RAW dataset violation."),
             )
+            safe_err = WHITELISTED_ERROR_SUMMARIES["RAW_DATASET_VIOLATION"]
             assistant_msg.status = "error"
             assistant_msg.error_code = "RAW_DATASET_VIOLATION"
             assistant_msg.error_message = safe_err
@@ -824,11 +826,12 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                 message_id=assistant_msg.id,
             )
         except Exception as exc:
-            safe_err = sanitize_diagnostic_message(
+            scrubbed_log = sanitize_diagnostic_message(
                 str(exc),
                 fallback="OpenCode harness runtime error.",
             )
-            logger.error("OpenCode harness stream error: %s", safe_err)
+            logger.error("OpenCode harness stream error: %s", scrubbed_log)
+            safe_err = WHITELISTED_ERROR_SUMMARIES["HARNESS_RUNTIME_ERROR"]
             assistant_msg.status = "error"
             assistant_msg.error_code = "HARNESS_RUNTIME_ERROR"
             assistant_msg.error_message = safe_err

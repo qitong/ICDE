@@ -25,7 +25,15 @@ import type { HarnessStatus } from '../../types';
 
 export function ChatPanel() {
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [harnessStatus, setHarnessStatus] = useState<HarnessStatus | null>(null);
+  const [harnessStatusEntry, setHarnessStatusEntry] = useState<{
+    projectId: string | null;
+    status: HarnessStatus | null;
+    error: string | null;
+  }>({
+    projectId: null,
+    status: null,
+    error: null,
+  });
   const [harnessStatusLoading, setHarnessStatusLoading] = useState(false);
   const [confirmDeleteConvId, setConfirmDeleteConvId] = useState<string | null>(null);
   const [historyError, setHistoryError] = useState<string | null>(null);
@@ -44,6 +52,9 @@ export function ChatPanel() {
   } = useApp();
 
   const activeProject = state.projects.find((p) => p.id === state.currentProjectId);
+  const isScopedToActiveProject = harnessStatusEntry.projectId === state.currentProjectId;
+  const harnessStatus = isScopedToActiveProject ? harnessStatusEntry.status : null;
+  const harnessStatusError = isScopedToActiveProject ? harnessStatusEntry.error : null;
 
   const fetchHarnessStatus = useCallback((projectId: string | null) => {
     activeProjectIdRef.current = projectId;
@@ -52,7 +63,24 @@ export function ChatPanel() {
       getActiveProjectId: () => activeProjectIdRef.current,
       fetchStatus: (pid, signal) => api.getHarnessStatus(pid, signal),
       onLoading: setHarnessStatusLoading,
-      onResolved: setHarnessStatus,
+      onReset: () =>
+        setHarnessStatusEntry({
+          projectId,
+          status: null,
+          error: null,
+        }),
+      onResolved: (status) =>
+        setHarnessStatusEntry({
+          projectId,
+          status,
+          error: null,
+        }),
+      onError: (errorMessage) =>
+        setHarnessStatusEntry((prev) => ({
+          projectId,
+          status: errorMessage ? null : prev.projectId === projectId ? prev.status : null,
+          error: errorMessage,
+        })),
     });
   }, []);
 
@@ -216,6 +244,7 @@ export function ChatPanel() {
         onClose={() => setCapabilitiesDrawerOpen(false)}
         harnessStatus={harnessStatus}
         statusLoading={harnessStatusLoading}
+        statusError={harnessStatusError}
         onRefreshStatus={() => fetchHarnessStatus(state.currentProjectId)}
         onSeedSyntheticDemo={seedSyntheticDemoProject}
         activeProject={activeProject}

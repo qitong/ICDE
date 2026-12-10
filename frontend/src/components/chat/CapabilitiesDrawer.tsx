@@ -58,6 +58,7 @@ interface CapabilitiesDrawerProps {
   onClose: () => void;
   harnessStatus: HarnessStatus | null;
   statusLoading: boolean;
+  statusError?: string | null;
   onRefreshStatus: () => void;
   onSeedSyntheticDemo: () => Promise<SeedSyntheticDemoResponse>;
   activeProject?: Project;
@@ -68,6 +69,7 @@ export function CapabilitiesDrawer({
   onClose,
   harnessStatus,
   statusLoading,
+  statusError = null,
   onRefreshStatus,
   onSeedSyntheticDemo,
   activeProject,
@@ -80,13 +82,14 @@ export function CapabilitiesDrawer({
     return null;
   }
 
+  const hasStatusError = Boolean(statusError);
   const toolsAvailable = Boolean(harnessStatus?.available);
   const registeredSet = new Set(
     harnessStatus?.mcp_tools && harnessStatus.mcp_tools.length > 0
       ? harnessStatus.mcp_tools
       : ICDE_MCP_TOOL_CATALOG.map((item) => item.name)
   );
-  const rawGuardActive = harnessStatus ? harnessStatus.raw_guard_enabled : true;
+  const rawGuardActive = Boolean(harnessStatus?.raw_guard_enabled);
   const protectedCount = harnessStatus?.protected_raw_datasets ?? 0;
 
   const handleLoadSyntheticDemo = async () => {
@@ -150,6 +153,32 @@ export function CapabilitiesDrawer({
 
       {/* Drawer body */}
       <div className="flex-1 overflow-y-auto p-3.5 space-y-3.5">
+        {hasStatusError && (
+          <div
+            role="alert"
+            data-testid="capabilities-status-error"
+            className="rounded-lg border border-red-200 bg-red-50 p-3 text-red-900 space-y-2"
+          >
+            <div className="flex items-start gap-2 text-xs">
+              <AlertCircle size={14} className="text-red-600 shrink-0 mt-0.5" />
+              <div className="space-y-0.5 min-w-0 flex-1">
+                <div className="font-semibold">无法获取当前课题工具底座状态</div>
+                <p className="text-[11px] text-red-800 break-words">{statusError}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="capabilities-status-retry-btn"
+              onClick={onRefreshStatus}
+              disabled={statusLoading}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-red-300 bg-white text-[11px] font-medium text-red-800 hover:bg-red-100 disabled:opacity-50"
+            >
+              <RefreshCw size={12} className={statusLoading ? 'animate-spin' : ''} />
+              <span>重试获取状态</span>
+            </button>
+          </div>
+        )}
+
         {/* 1. Runtime & RAW 0o444 Guard Summary */}
         <section className="rounded-lg border border-border bg-surface/50 p-3 space-y-2.5">
           <div className="flex items-center justify-between gap-2">
@@ -159,12 +188,26 @@ export function CapabilitiesDrawer({
             <span
               data-testid="capabilities-execution-mode-pill"
               className={`inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full font-medium ${
-                toolsAvailable
-                  ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-                  : 'bg-amber-50 text-amber-900 border border-amber-300'
+                hasStatusError && !harnessStatus
+                  ? 'bg-red-50 text-red-800 border border-red-200'
+                  : statusLoading && !harnessStatus
+                    ? 'bg-surface text-muted border border-border'
+                    : toolsAvailable
+                      ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                      : 'bg-amber-50 text-amber-900 border border-amber-300'
               }`}
             >
-              {toolsAvailable ? (
+              {hasStatusError && !harnessStatus ? (
+                <>
+                  <AlertCircle size={11} className="text-red-600" />
+                  <span>状态获取失败</span>
+                </>
+              ) : statusLoading && !harnessStatus ? (
+                <>
+                  <Loader2 size={11} className="animate-spin text-muted" />
+                  <span>状态检测中</span>
+                </>
+              ) : toolsAvailable ? (
                 <>
                   <CheckCircle2 size={11} className="text-emerald-600" />
                   <span>OpenCode 就绪</span>
@@ -179,7 +222,13 @@ export function CapabilitiesDrawer({
           </div>
 
           <div className="text-[11px] text-muted leading-relaxed">
-            {toolsAvailable ? (
+            {hasStatusError && !harnessStatus ? (
+              <span>
+                当前课题的工具底座与只读锁状态暂时不可用，已清空上一课题旧状态，请点击上方按钮重试。
+              </span>
+            ) : statusLoading && !harnessStatus ? (
+              <span>正在拉取当前课题的 OpenCode 工具底座与 RAW 只读锁状态...</span>
+            ) : toolsAvailable ? (
               <span>
                 已连接 OpenCode 工具底座（模式：<code className="font-mono">{harnessStatus?.mode}</code>
                 ），可调用下方 6 个确定性临床数据工具。
@@ -203,8 +252,22 @@ export function CapabilitiesDrawer({
               />
               <span>WorkspaceGuard RAW 0o444 只读锁</span>
             </div>
-            <span className="text-emerald-800 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded text-[10px] font-medium">
-              {rawGuardActive ? `已启用 · 保护 ${protectedCount} 张 RAW 表` : '未启用'}
+            <span
+              className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                rawGuardActive
+                  ? 'text-emerald-800 bg-emerald-50 border border-emerald-200'
+                  : 'text-muted bg-surface border border-border'
+              }`}
+            >
+              {!harnessStatus
+                ? hasStatusError
+                  ? '状态未知（请求失败）'
+                  : statusLoading
+                    ? '检测中...'
+                    : '未就绪'
+                : rawGuardActive
+                  ? `已启用 · 保护 ${protectedCount} 张 RAW 表`
+                  : '未启用'}
             </span>
           </div>
         </section>

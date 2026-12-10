@@ -690,4 +690,133 @@ describe('PIS-F20 (ICDE#20) 100% SYN-* Degraded Mode, Error Recovery Card & Synt
     await expect(slowSeedPromise).rejects.toSatisfy((err: unknown) => isAbortError(err));
     expect(raceHarness.getState().currentProjectId).toBe('syn-proj-b');
   });
+
+  it('F5: clears stale Project A harnessStatus on project switch and renders error banner when Project B status fails', async () => {
+    const tracker = new HarnessStatusRequestTracker();
+    let activePid: string | null = 'syn-proj-a';
+    let currentStatus: HarnessStatus | null = null;
+    let currentError: string | null = null;
+    let loading = false;
+
+    const statusProjectA: HarnessStatus = {
+      harness: 'opencode',
+      available: true,
+      mode: 'remote_server',
+      mcp_server: 'icde-mcp',
+      mcp_tools: ICDE_MCP_TOOL_CATALOG.map((t) => t.name),
+      raw_guard_enabled: true,
+      protected_raw_datasets: 4,
+      scoped_project_id: 'syn-proj-a',
+      configured_providers: ['openai'],
+      diagnostic: null,
+    };
+
+    await tracker.fetchLatest({
+      projectId: 'syn-proj-a',
+      getActiveProjectId: () => activePid,
+      fetchStatus: async () => statusProjectA,
+      onLoading: (val) => {
+        loading = val;
+      },
+      onReset: () => {
+        currentStatus = null;
+        currentError = null;
+      },
+      onResolved: (status) => {
+        currentStatus = status;
+      },
+      onError: (errMsg) => {
+        currentError = errMsg;
+      },
+    });
+
+    expect(currentStatus).not.toBeNull();
+    expect((currentStatus as unknown as HarnessStatus).protected_raw_datasets).toBe(4);
+    expect(currentError).toBeNull();
+
+    // Render Project A healthy status first
+    const onRefreshStatus = vi.fn();
+    await act(async () => {
+      root!.render(
+        <CapabilitiesDrawer
+          isOpen={true}
+          onClose={() => {}}
+          harnessStatus={currentStatus}
+          statusLoading={loading}
+          statusError={currentError}
+          onRefreshStatus={onRefreshStatus}
+          onSeedSyntheticDemo={vi.fn()}
+        />
+      );
+    });
+    expect(
+      container.querySelector('[data-testid="capabilities-execution-mode-pill"]')?.textContent
+    ).toContain('OpenCode 就绪');
+    expect(
+      container.querySelector('[data-testid="capabilities-raw-guard-row"]')?.textContent
+    ).toContain('保护 4 张 RAW 表');
+
+    // Switch to Project B where GET /api/harness/status fails (e.g. HTTP 404 or network error)
+    activePid = 'syn-proj-b';
+    await tracker.fetchLatest({
+      projectId: 'syn-proj-b',
+      getActiveProjectId: () => activePid,
+      fetchStatus: async () => {
+        throw new Error('HTTP 404: Project syn-proj-b not found');
+      },
+      onLoading: (val) => {
+        loading = val;
+      },
+      onReset: () => {
+        currentStatus = null;
+      },
+      onResolved: (status) => {
+        currentStatus = status;
+      },
+      onError: (errMsg) => {
+        currentError = errMsg;
+      },
+    });
+
+    // Project A's stale status MUST be cleared and Project B's error exposed
+    expect(currentStatus).toBeNull();
+    expect(currentError).toBe('HTTP 404: Project syn-proj-b not found');
+    expect(loading).toBe(false);
+
+    await act(async () => {
+      root!.render(
+        <CapabilitiesDrawer
+          isOpen={true}
+          onClose={() => {}}
+          harnessStatus={currentStatus}
+          statusLoading={loading}
+          statusError={currentError}
+          onRefreshStatus={onRefreshStatus}
+          onSeedSyntheticDemo={vi.fn()}
+        />
+      );
+    });
+
+    const errBanner = container.querySelector('[data-testid="capabilities-status-error"]');
+    expect(errBanner).not.toBeNull();
+    expect(errBanner?.textContent).toContain('HTTP 404: Project syn-proj-b not found');
+    expect(
+      container.querySelector('[data-testid="capabilities-execution-mode-pill"]')?.textContent
+    ).toContain('状态获取失败');
+    expect(
+      container.querySelector('[data-testid="capabilities-raw-guard-row"]')?.textContent
+    ).not.toContain('保护 4 张 RAW 表');
+    expect(
+      container.querySelector('[data-testid="capabilities-raw-guard-row"]')?.textContent
+    ).toContain('状态未知（请求失败）');
+
+    const retryBtn = container.querySelector(
+      '[data-testid="capabilities-status-retry-btn"]'
+    ) as HTMLButtonElement | null;
+    expect(retryBtn).not.toBeNull();
+    await act(async () => {
+      retryBtn!.click();
+    });
+    expect(onRefreshStatus).toHaveBeenCalledTimes(1);
+  });
 });

@@ -260,13 +260,17 @@ async def stream_message(
                         else:
                             yield event.to_sse()
                 except Exception as exc:
-                    safe_exc = sanitize_diagnostic_message(
+                    scrubbed_exc = sanitize_diagnostic_message(
                         str(exc),
                         fallback="OpenCode harness streaming failed.",
                     )
-                    logger.error("Harness streaming error: %s", safe_exc)
+                    logger.error("Harness streaming error: %s", scrubbed_exc)
+                    _, safe_summary = classify_chat_stream_error(
+                        exc,
+                        default_code="HARNESS_STREAM_ERROR",
+                    )
                     yield HarnessEvent.error_event(
-                        safe_exc,
+                        safe_summary,
                         code="HARNESS_STREAM_ERROR",
                     ).to_sse()
 

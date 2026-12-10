@@ -55,11 +55,13 @@ from app.harness.workspace_guard import WorkspaceGuard
 from app.main import create_app
 from app.models.base import Base
 from app.models.chat import ChatMessage, Conversation
-from app.models.dataset import Dataset, DatasetType
+from app.models.dataset import Dataset, DatasetFile, DatasetType
 from app.models.project import Project
+from app.models.script import Script
 import app.routers.datasets as datasets_router
 from app.routers.chat import get_llm_service
 from app.routers.harness import get_harness_adapter
+from app.services.file_parser import FileParser
 from app.services.llm_service import LLMService
 from app.services.script_executor import ExecutionResult, ScriptExecutor
 from app.services.synthetic_demo_seeder import SYN_DEMO_BADGE, SYN_SEED_KEY, SYN_STUDY_ID
@@ -802,3 +804,452 @@ class TestF20SyntheticDemoHardeningAndGuards:
                 assert {"error_code", "execution_mode", "degraded_reason"}.issubset(cm_cols)
         finally:
             legacy_engine.dispose()
+
+    def test_f1_initial_seed_parse_error_leaves_zero_orphan_directories(
+        self, f20_env, monkeypatch: pytest.MonkeyPatch
+    ):
+        """F1 (P1): Failure during initial CSV parsing rolls back DB and leaves 0 orphan directories."""
+        app = f20_env["app"]
+        db = f20_env["db"]
+        upload_dir = f20_env["upload_dir"]
+
+        def _failing_parse_file(file_path, sheet_name=None):
+            # Confirm directory & file were already created before parse_file is called
+            assert Path(file_path).exists()
+            raise RuntimeError("Simulated FileParser CSV corruption during initial seed")
+
+        monkeypatch.setattr(FileParser, "parse_file", staticmethod(_failing_parse_file))
+
+        failing_client = TestClient(app, raise_server_exceptions=False)
+        resp = failing_client.post("/api/projects/seed-synthetic-demo")
+        assert resp.status_code == 500
+
+        db.expire_all()
+        assert db.query(Project).count() == 0
+        assert db.query(Dataset).count() == 0
+        assert list(upload_dir.iterdir()) == [], (
+            f"Expected zero orphan directories in {upload_dir}, found {list(upload_dir.iterdir())}"
+        )
+
+    def test_f2_in_place_repair_preserves_user_added_datasets_scripts_and_conversations(
+        self, f20_env
+    ):
+        """
+        F2 (P1): Repairing a damaged synthetic project restores missing official assets in place
+        without purging `project_id`, user-added datasets/files, user scripts, or conversations.
+        """
+        app = f20_env["app"]
+        db = f20_env["db"]
+        client = TestClient(app)
+
+        # 1. Seed initial official synthetic project
+        seed1 = client.post("/api/projects/seed-synthetic-demo")
+        assert seed1.status_code == 200
+        assert seed1.json()["status"] == "seeded"
+        orig_project_id = seed1.json()["project"]["id"]
+
+        # 2. Investigator adds custom dataset + CSV file, custom script, and conversation inside SYN-ONCO-2026
+        ds_create = client.post(
+            "/api/datasets",
+            json={"name": "USER_CUSTOM", "project_id": orig_project_id},
+        )
+        assert ds_create.status_code == 201
+        user_ds_id = ds_create.json()["id"]
+
+        user_csv_bytes = b"SUBJID,BIOMARKER_SCORE\nSYN-SUBJ-0001,88.5\nSYN-SUBJ-0002,91.0\n"
+        up_resp = client.post(
+            f"/api/datasets/{user_ds_id}/files?project_id={orig_project_id}",
+            files={"files": ("user_custom.csv", io.BytesIO(user_csv_bytes), "text/csv")},
+        )
+        assert up_resp.status_code == 200
+
+        db.expire_all()
+        user_ds_row = db.query(Dataset).filter(Dataset.id == user_ds_id).first()
+        assert user_ds_row is not None
+        user_csv_path = Path(user_ds_row.files[0].file_path)
+        assert user_csv_path.exists()
+        user_csv_sha = WorkspaceGuard.compute_sha256(user_csv_path)
+
+        script_create = client.post(
+            "/api/scripts",
+            json={
+                "name": "user_custom_subgroup_check",
+                "display_name": "Investigator Custom Subgroup Check",
+                "description": "Custom investigator script inside synthetic demo workspace",
+                "language": "python",
+                "code": "output_df = input_df.copy()\n",
+                "project_id": orig_project_id,
+            },
+        )
+        assert script_create.status_code == 201
+        user_script_id = script_create.json()["id"]
+
+        user_conv = Conversation(
+            project_id=orig_project_id,
+            title="Investigator Exploratory Notes on SYN-ONCO-2026",
+        )
+        db.add(user_conv)
+        db.commit()
+        db.refresh(user_conv)
+        user_msg = ChatMessage(
+            conversation_id=user_conv.id,
+            role="user",
+            content="Bookmarking SYN-SUBJ-0001 biomarker subgroup hypothesis.",
+        )
+        db.add(user_msg)
+        db.commit()
+        user_conv_id = user_conv.id
+
+        # 3. Simulate missing official derived CSV (SYN_ADSL_FAS_v2) AND damaged official RAW CSV (SYN_ADLB_v1)
+        fas_ds = (
+            db.query(Dataset)
+            .filter(Dataset.project_id == orig_project_id, Dataset.name == "SYN_ADSL_FAS_v2")
+            .first()
+        )
+        assert fas_ds is not None
+        fas_csv_path = Path(fas_ds.files[0].file_path)
+        fas_csv_path.unlink()
+        assert not fas_csv_path.exists()
+
+        adlb_ds = (
+            db.query(Dataset)
+            .filter(Dataset.project_id == orig_project_id, Dataset.name == "SYN_ADLB_v1")
+            .first()
+        )
+        assert adlb_ds is not None
+        WorkspaceGuard.unlock_for_deletion(adlb_ds)
+        Path(adlb_ds.files[0].file_path).unlink()
+
+        # 4. Trigger POST /api/projects/seed-synthetic-demo -> in-place repair!
+        repair_resp = client.post("/api/projects/seed-synthetic-demo")
+        assert repair_resp.status_code == 200
+        repair_body = repair_resp.json()
+        assert repair_body["status"] == "seeded"
+        assert repair_body["project"]["id"] == orig_project_id
+        assert "SYN_ADSL_FAS_v2" in repair_body["derived_datasets"]
+        assert "SYN_ADLB_v1" in repair_body["raw_datasets"]
+
+        # 5. Verify official tables restored AND all user-added assets 100% intact
+        db.expire_all()
+        restored_fas = (
+            db.query(Dataset)
+            .filter(Dataset.project_id == orig_project_id, Dataset.name == "SYN_ADSL_FAS_v2")
+            .first()
+        )
+        assert restored_fas is not None and Path(restored_fas.files[0].file_path).exists()
+
+        restored_adlb = (
+            db.query(Dataset)
+            .filter(Dataset.project_id == orig_project_id, Dataset.name == "SYN_ADLB_v1")
+            .first()
+        )
+        assert restored_adlb is not None
+        restored_adlb_file = Path(restored_adlb.files[0].file_path)
+        assert restored_adlb_file.exists()
+        assert (restored_adlb_file.stat().st_mode & 0o777) == 0o444
+
+        surviving_user_ds = db.query(Dataset).filter(Dataset.id == user_ds_id).first()
+        assert surviving_user_ds is not None
+        assert user_csv_path.exists()
+        assert WorkspaceGuard.compute_sha256(user_csv_path) == user_csv_sha
+
+        surviving_user_script = db.query(Script).filter(Script.id == user_script_id).first()
+        assert surviving_user_script is not None
+
+        conv_check = client.get(
+            f"/api/chat/conversations/{user_conv_id}?project_id={orig_project_id}"
+        )
+        assert conv_check.status_code == 200
+        assert len(conv_check.json()["messages"]) == 1
+        assert "SYN-SUBJ-0001" in conv_check.json()["messages"][0]["content"]
+
+        # Subsequent call returns already_seeded on the exact same project_id
+        seed3 = client.post("/api/projects/seed-synthetic-demo")
+        assert seed3.status_code == 200
+        assert seed3.json()["status"] == "already_seeded"
+        assert seed3.json()["project"]["id"] == orig_project_id
+
+    def test_f3_zero_leak_for_key_param_ipv6_schemeless_internal_host_and_abs_paths(
+        self, f20_env, monkeypatch: pytest.MonkeyPatch
+    ):
+        """
+        F3 (P1): Whitelisted error summaries + hardened `sanitize_diagnostic_message` leave zero traces
+        of `key=ghi789`, `[fd00::1]:8080/internal`, `internal-api.local:8443/private`, or `/private/config/secrets.py`.
+        """
+        raw_leak = (
+            "Gateway error with key=ghi789 calling [fd00::1]:8080/internal "
+            "via internal-api.local:8443/private (bare fd00::1) from /private/config/secrets.py "
+            r"and C:\secrets\prod.env"
+        )
+        scrubbed = sanitize_diagnostic_message(raw_leak)
+        forbidden_fragments = (
+            "ghi789",
+            "fd00::1",
+            "8080",
+            "internal-api.local",
+            "8443",
+            "/private",
+            "secrets.py",
+            "prod.env",
+        )
+        for frag in forbidden_fragments:
+            assert frag not in scrubbed, f"Fragment {frag!r} leaked in {scrubbed!r}"
+
+        app = f20_env["app"]
+        db = f20_env["db"]
+        unavailable_adapter = OpenCodeHarnessAdapter(upload_dir=f20_env["upload_dir"])
+        monkeypatch.setattr(
+            unavailable_adapter,
+            "_is_local_binary_blocked_by_trial_mode",
+            lambda: True,
+        )
+        llm_svc = LLMService(db, secret_key_file=f20_env["secret_file"])
+        monkeypatch.setattr(
+            llm_svc,
+            "get_provider",
+            lambda provider_name=None: _FakeSyntheticLLMProvider(
+                error=RuntimeError(raw_leak)
+            ),
+        )
+        app.dependency_overrides[get_harness_adapter] = lambda: unavailable_adapter
+        app.dependency_overrides[get_llm_service] = lambda: llm_svc
+
+        client = TestClient(app)
+        proj = client.post("/api/projects", json={"name": "SYN-PROJ-F3"}).json()
+
+        stream_resp = client.post(
+            "/api/chat/stream",
+            json={
+                "message": "Summarize synthetic cohort SYN-ONCO-2026",
+                "provider": "openai",
+                "project_id": proj["id"],
+                "mode": "harness",
+            },
+        )
+        assert stream_resp.status_code == 200
+        for frag in forbidden_fragments:
+            assert frag not in stream_resp.text
+
+        frames = _parse_sse_frames(stream_resp.text)
+        err_frame = next(f for f in frames if f["type"] == "error")
+        assert err_frame["code"] == "LLM_STREAM_ERROR"
+
+        # Check persisted DB rows AND legacy pre-patch dirty DB rows via GET /api/chat/conversations/{id}
+        db.expire_all()
+        for row in db.query(ChatMessage).all():
+            combined = f"{row.content or ''} {row.error_message or ''} {row.degraded_reason or ''}"
+            for frag in forbidden_fragments:
+                assert frag not in combined
+
+        legacy_conv = Conversation(project_id=proj["id"], title="SYN Dirty F3 Conv")
+        db.add(legacy_conv)
+        db.commit()
+        db.refresh(legacy_conv)
+        db.add(
+            ChatMessage(
+                conversation_id=legacy_conv.id,
+                role="assistant",
+                content=raw_leak,
+                status="error",
+                error_code="LLM_STREAM_ERROR",
+                error_message=raw_leak,
+                execution_mode="direct_llm_fallback",
+                degraded_reason=raw_leak,
+            )
+        )
+        db.commit()
+
+        hist_resp = client.get(
+            f"/api/chat/conversations/{legacy_conv.id}?project_id={proj['id']}"
+        )
+        assert hist_resp.status_code == 200
+        for frag in forbidden_fragments:
+            assert frag not in hist_resp.text
+
+    def test_f4_protected_raw_count_enforces_workspace_root_confinement_and_no_symlink_components(
+        self, f20_env, tmp_path: Path
+    ):
+        """
+        F4 (P2): `count_verified_protected_raw_datasets` rejects external read-only files (`folder_path=None`
+        or outside `workspace_root`) and rejects symlinked parent/child directories.
+        """
+        app = f20_env["app"]
+        db = f20_env["db"]
+        upload_dir = f20_env["upload_dir"]
+        adapter = OpenCodeHarnessAdapter(upload_dir=upload_dir)
+        app.dependency_overrides[get_harness_adapter] = lambda: adapter
+
+        client = TestClient(app)
+        proj = client.post("/api/projects", json={"name": "SYN-PROJ-F4"}).json()
+        proj_id = proj["id"]
+
+        # Create an external read-only folder + file OUTSIDE upload_dir
+        outside_dir = tmp_path / "external_readonly_dir"
+        outside_dir.mkdir(parents=True, exist_ok=True)
+        outside_csv = outside_dir / "ext_raw.csv"
+        outside_csv.write_text("SUBJID,AGE\nSYN-EXT-01,50\n", encoding="utf-8")
+        os.chmod(outside_csv, 0o444)
+        os.chmod(outside_dir, 0o555)
+
+        # Create a genuine read-only folder INSIDE upload_dir, plus a symlink pointing to it
+        inside_real_dir = upload_dir / "real_locked_target"
+        inside_real_dir.mkdir(parents=True, exist_ok=True)
+        inside_real_csv = inside_real_dir / "inside.csv"
+        inside_real_csv.write_text("SUBJID,AGE\nSYN-IN-01,52\n", encoding="utf-8")
+        os.chmod(inside_real_csv, 0o444)
+        os.chmod(inside_real_dir, 0o555)
+
+        sym_to_outside = upload_dir / "sym_outside_dir"
+        sym_to_outside.symlink_to(outside_dir)
+
+        sym_parent_inside = upload_dir / "sym_inside_dir"
+        sym_parent_inside.symlink_to(inside_real_dir)
+
+        try:
+            # 1) folder_path=None pointing to external 0o444 file
+            ds_null_folder = Dataset(
+                name="SYN_BAD_NULL_FOLDER",
+                type=DatasetType.RAW,
+                project_id=proj_id,
+                folder_path=None,
+            )
+            db.add(ds_null_folder)
+            db.flush()
+            db.add(
+                DatasetFile(
+                    dataset_id=ds_null_folder.id,
+                    file_name="ext_raw.csv",
+                    original_name="ext_raw.csv",
+                    file_path=str(outside_csv),
+                    file_type="csv",
+                    file_size=26,
+                    parse_status="parsed",
+                )
+            )
+
+            # 2) folder_path outside upload_dir
+            ds_outside = Dataset(
+                name="SYN_BAD_OUTSIDE_FOLDER",
+                type=DatasetType.RAW,
+                project_id=proj_id,
+                folder_path=str(outside_dir),
+            )
+            db.add(ds_outside)
+            db.flush()
+            db.add(
+                DatasetFile(
+                    dataset_id=ds_outside.id,
+                    file_name="ext_raw.csv",
+                    original_name="ext_raw.csv",
+                    file_path=str(outside_csv),
+                    file_type="csv",
+                    file_size=26,
+                    parse_status="parsed",
+                )
+            )
+
+            # 3) Symlink inside upload_dir pointing outside
+            ds_sym_ext = Dataset(
+                name="SYN_BAD_SYM_EXT",
+                type=DatasetType.RAW,
+                project_id=proj_id,
+                folder_path=str(sym_to_outside),
+            )
+            db.add(ds_sym_ext)
+            db.flush()
+            db.add(
+                DatasetFile(
+                    dataset_id=ds_sym_ext.id,
+                    file_name="ext_raw.csv",
+                    original_name="ext_raw.csv",
+                    file_path=str(sym_to_outside / "ext_raw.csv"),
+                    file_type="csv",
+                    file_size=26,
+                    parse_status="parsed",
+                )
+            )
+
+            # 4) Symlink parent inside upload_dir pointing to another inside folder
+            ds_sym_int = Dataset(
+                name="SYN_BAD_SYM_INT",
+                type=DatasetType.RAW,
+                project_id=proj_id,
+                folder_path=str(sym_parent_inside),
+            )
+            db.add(ds_sym_int)
+            db.flush()
+            db.add(
+                DatasetFile(
+                    dataset_id=ds_sym_int.id,
+                    file_name="inside.csv",
+                    original_name="inside.csv",
+                    file_path=str(sym_parent_inside / "inside.csv"),
+                    file_type="csv",
+                    file_size=25,
+                    parse_status="parsed",
+                )
+            )
+            db.commit()
+
+            status_before = client.get(f"/api/harness/status?project_id={proj_id}")
+            assert status_before.status_code == 200
+            assert status_before.json()["protected_raw_datasets"] == 0
+
+            # Now upload 1 genuine confined non-symlink RAW dataset -> count becomes exactly 1
+            good_ds = client.post(
+                "/api/datasets",
+                json={"name": "SYN_GOOD_CONFINED_RAW", "project_id": proj_id},
+            )
+            assert good_ds.status_code == 201
+            good_up = client.post(
+                f"/api/datasets/{good_ds.json()['id']}/files?project_id={proj_id}",
+                files={
+                    "files": (
+                        "good.csv",
+                        io.BytesIO(b"SUBJID,AGE\nSYN-GOOD-01,61\n"),
+                        "text/csv",
+                    )
+                },
+            )
+            assert good_up.status_code == 200
+
+            status_after = client.get(f"/api/harness/status?project_id={proj_id}")
+            assert status_after.status_code == 200
+            assert status_after.json()["protected_raw_datasets"] == 1
+        finally:
+            if sym_to_outside.is_symlink():
+                sym_to_outside.unlink()
+            if sym_parent_inside.is_symlink():
+                sym_parent_inside.unlink()
+            WorkspaceGuard.unlock_for_deletion(outside_dir)
+            WorkspaceGuard.unlock_for_deletion(inside_real_dir)
+
+    def test_f6_project_create_and_update_reject_reserved_synthetic_seed_key_with_422(
+        self, f20_env
+    ):
+        """F6 (P2): `POST /api/projects` and `PUT /api/projects/{id}` reject `synthetic_seed_key` with HTTP 422."""
+        client = TestClient(f20_env["app"])
+        db = f20_env["db"]
+
+        bad_create = client.post(
+            "/api/projects",
+            json={"name": "ordinary", "synthetic_seed_key": SYN_SEED_KEY},
+        )
+        assert bad_create.status_code == 422
+        assert db.query(Project).count() == 0
+
+        good_create = client.post(
+            "/api/projects",
+            json={"name": "SYN-ORDINARY-CLEAN"},
+        )
+        assert good_create.status_code == 201
+        proj_id = good_create.json()["id"]
+
+        bad_update = client.put(
+            f"/api/projects/{proj_id}",
+            json={"name": "SYN-ORDINARY-UPDATED", "synthetic_seed_key": SYN_SEED_KEY},
+        )
+        assert bad_update.status_code == 422
+        db.expire_all()
+        row = db.query(Project).filter(Project.id == proj_id).first()
+        assert row is not None and row.synthetic_seed_key is None
