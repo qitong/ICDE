@@ -1,4 +1,10 @@
-import type { AppAction, AppState, ChatMessage, Message } from '../types';
+import type {
+  AppAction,
+  AppState,
+  ChatMessage,
+  Message,
+  MessageRetryPayload,
+} from '../types';
 import { buildProjectWorkspaceResetState } from './treeFilter';
 
 export const DEFAULT_SIDEBAR_WIDTH = 256;
@@ -61,14 +67,44 @@ export function createInitialAppState(options?: {
 }
 
 export function mapApiChatMessagesToUiMessages(apiMessages: ChatMessage[]): Message[] {
-  return apiMessages.map((msg) => ({
-    id: msg.id,
-    role: msg.role,
-    content: msg.content,
-    timestamp: new Date(msg.created_at),
-    status: msg.status === 'error' ? 'error' : 'complete',
-    errorDetail: msg.status === 'error' ? msg.error_message || msg.content : undefined,
-  }));
+  return apiMessages.map((msg, idx) => {
+    const isError = msg.status === 'error';
+    const executionMode =
+      msg.execution_mode === 'opencode_harness' ||
+      msg.execution_mode === 'direct_llm_fallback'
+        ? msg.execution_mode
+        : undefined;
+    const degradedReason =
+      executionMode === 'direct_llm_fallback'
+        ? (msg.degraded_reason ?? null)
+        : executionMode === 'opencode_harness'
+        ? null
+        : undefined;
+
+    let retryPayload: MessageRetryPayload | undefined;
+    if (isError && msg.role === 'assistant' && idx > 0) {
+      const prev = apiMessages[idx - 1];
+      if (prev && prev.role === 'user' && prev.content) {
+        retryPayload = {
+          content: prev.content,
+          mentions: prev.mentions ? [...prev.mentions] : [],
+        };
+      }
+    }
+
+    return {
+      id: msg.id,
+      role: msg.role,
+      content: msg.content,
+      timestamp: new Date(msg.created_at),
+      status: isError ? 'error' : 'complete',
+      executionMode,
+      degradedReason,
+      errorCode: msg.error_code || undefined,
+      errorDetail: isError ? msg.error_message || msg.content : undefined,
+      retryPayload,
+    };
+  });
 }
 
 export interface TwoStepDeleteOutcome<T> {

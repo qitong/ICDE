@@ -1,10 +1,13 @@
 import asyncio
 from collections import defaultdict
+import json
 from pathlib import Path
 from typing import List
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 import app.config as app_config
@@ -20,6 +23,7 @@ from ..schemas.project import (
     ProjectResponse,
     ProjectTree,
     ProjectUpdate,
+    SeedSyntheticDemoRequest,
     SeedSyntheticDemoResponse,
     Study,
     StudyVersion,
@@ -27,7 +31,11 @@ from ..schemas.project import (
 )
 from ..schemas.script import ScriptResponse
 from ..services.deletion_coordinator import DeletionCoordinator, DeletionError
-from ..services.synthetic_demo_seeder import SYN_DEMO_BADGE, seed_synthetic_trial_data
+from ..services.synthetic_demo_seeder import (
+    SYN_DEMO_BADGE,
+    SyntheticSeedConflictError,
+    seed_synthetic_trial_data,
+)
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 _ASYNC_SEED_LOCK = asyncio.Lock()
@@ -90,14 +98,59 @@ async def list_projects(db: Session = Depends(get_db)):
 
 
 @router.post("/seed-synthetic-demo", response_model=SeedSyntheticDemoResponse)
-async def seed_synthetic_demo_project(db: Session = Depends(get_db)):
+async def seed_synthetic_demo_project(
+    request: Request,
+    db: Session = Depends(get_db),
+):
     """
     Idempotently seed or return the 100% synthetic `[SYNTHETIC DEMO]` `SYN-ONCO-2026` project.
 
-    - Strictly non-destructive (`reset=False` hardcoded; never deletes existing projects).
+    - Strictly fails closed (`HTTP 422`) on any `reset` query parameter or unknown body fields.
+    - Fails closed (`HTTP 409`) without mutating user data if a non-synthetic project named
+      `SYN-ONCO-2026` already exists.
     - Re-asserts `0o444` file and `0o555` directory locks on all `RAW` datasets.
-    - Concurrency-safe across rapid double-clicks and parallel requests.
+    - Concurrency-safe across rapid double-clicks, parallel threads, and multiple worker processes.
     """
+    if request.query_params:
+        if "reset" in request.query_params:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "DESTRUCTIVE_RESET_FORBIDDEN: Parameter 'reset' is forbidden on "
+                    "POST /api/projects/seed-synthetic-demo"
+                ),
+            )
+        unexpected_params = ", ".join(sorted(request.query_params.keys()))
+        raise HTTPException(
+            status_code=422,
+            detail=f"UNEXPECTED_QUERY_PARAMS: Unsupported query parameters: {unexpected_params}",
+        )
+
+    raw_body = await request.body()
+    if raw_body and raw_body.strip():
+        try:
+            parsed_body = json.loads(raw_body)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail="INVALID_JSON_BODY: Request body must be empty or a valid JSON object",
+            ) from exc
+        if not isinstance(parsed_body, dict):
+            raise HTTPException(
+                status_code=422,
+                detail="INVALID_JSON_BODY: Request body must be a JSON object",
+            )
+        try:
+            SeedSyntheticDemoRequest.model_validate(parsed_body)
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "DESTRUCTIVE_RESET_FORBIDDEN: Unknown or forbidden fields in request body "
+                    "(e.g. 'reset' is not permitted)"
+                ),
+            ) from exc
+
     async with _ASYNC_SEED_LOCK:
         upload_dir = _resolve_active_upload_dir()
         try:
@@ -105,6 +158,14 @@ async def seed_synthetic_demo_project(db: Session = Depends(get_db)):
                 db=db,
                 upload_dir=upload_dir,
                 reset=False,
+            )
+        except SyntheticSeedConflictError as exc:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": str(exc),
+                    "code": exc.code,
+                },
             )
         except Exception as exc:
             raise HTTPException(

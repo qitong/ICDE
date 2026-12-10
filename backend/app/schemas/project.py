@@ -48,6 +48,12 @@ class ProjectResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class SeedSyntheticDemoRequest(BaseModel):
+    """Empty request contract for `POST /api/projects/seed-synthetic-demo`; rejects `reset` or unknown fields."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class SeedSyntheticDemoResponse(BaseModel):
     """Idempotent `POST /api/projects/seed-synthetic-demo` response payload."""
 

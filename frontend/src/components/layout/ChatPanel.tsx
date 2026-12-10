@@ -17,8 +17,10 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext';
 import { api } from '../../services/api';
-import { isAbortError } from '../../utils/workspaceState';
-import { runTwoStepConversationDeleteDecision } from '../../utils/workspaceAsyncFlows';
+import {
+  HarnessStatusRequestTracker,
+  runTwoStepConversationDeleteDecision,
+} from '../../utils/workspaceAsyncFlows';
 import type { HarnessStatus } from '../../types';
 
 export function ChatPanel() {
@@ -28,7 +30,8 @@ export function ChatPanel() {
   const [confirmDeleteConvId, setConfirmDeleteConvId] = useState<string | null>(null);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [busyConvId, setBusyConvId] = useState<string | null>(null);
-  const statusAbortRef = useRef<AbortController | null>(null);
+  const statusTrackerRef = useRef(new HarnessStatusRequestTracker());
+  const activeProjectIdRef = useRef<string | null>(null);
 
   const {
     clearChat,
@@ -43,38 +46,21 @@ export function ChatPanel() {
   const activeProject = state.projects.find((p) => p.id === state.currentProjectId);
 
   const fetchHarnessStatus = useCallback((projectId: string | null) => {
-    statusAbortRef.current?.abort();
-    const controller = new AbortController();
-    statusAbortRef.current = controller;
-
-    void Promise.resolve()
-      .then(() => {
-        if (!controller.signal.aborted) {
-          setHarnessStatusLoading(true);
-        }
-        return api.getHarnessStatus(projectId, controller.signal);
-      })
-      .then((status) => {
-        if (!controller.signal.aborted) {
-          setHarnessStatus(status);
-        }
-      })
-      .catch((err) => {
-        if (!isAbortError(err)) {
-          // Ignore status fetch failure when backend is offline
-        }
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) {
-          setHarnessStatusLoading(false);
-        }
-      });
+    activeProjectIdRef.current = projectId;
+    void statusTrackerRef.current.fetchLatest({
+      projectId,
+      getActiveProjectId: () => activeProjectIdRef.current,
+      fetchStatus: (pid, signal) => api.getHarnessStatus(pid, signal),
+      onLoading: setHarnessStatusLoading,
+      onResolved: setHarnessStatus,
+    });
   }, []);
 
   useEffect(() => {
+    const tracker = statusTrackerRef.current;
     fetchHarnessStatus(state.currentProjectId);
     return () => {
-      statusAbortRef.current?.abort();
+      tracker.abortActive();
     };
   }, [fetchHarnessStatus, state.currentProjectId, state.capabilitiesDrawerOpen]);
 

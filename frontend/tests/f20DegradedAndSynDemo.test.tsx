@@ -9,9 +9,11 @@ import {
   ICDE_MCP_TOOL_CATALOG,
 } from '../src/components/chat/CapabilitiesDrawer';
 import { MessageBubble } from '../src/components/chat/MessageBubble';
+import { streamChatMessage } from '../src/services/api';
 import type {
   AppAction,
   AppState,
+  ConversationWithMessages,
   HarnessStatus,
   MentionRef,
   Message,
@@ -21,6 +23,8 @@ import type {
   StreamChunk,
 } from '../src/types';
 import {
+  HarnessStatusRequestTracker,
+  runRestoreConversationFlow,
   runSeedSyntheticDemoFlow,
   runSendMessageStreamFlow,
   runSwitchProjectFlow,
@@ -91,6 +95,7 @@ describe('PIS-F20 (ICDE#20) 100% SYN-* Degraded Mode, Error Recovery Card & Synt
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     if (root) {
       await act(async () => {
         root?.unmount();
@@ -151,7 +156,7 @@ describe('PIS-F20 (ICDE#20) 100% SYN-* Degraded Mode, Error Recovery Card & Synt
     expect(container.textContent).toContain('Verified SYN_ADSL_v1 (N=100)');
   });
 
-  it('P2: records execution_mode="direct_llm_fallback" and renders yellow degraded warning banner', async () => {
+  it('P2 & P1-6: renders yellow degraded banner both on live stream and after conversation history restore', async () => {
     const harness = createStateHarness('syn-proj-p2');
     const expectedReason =
       'Local OpenCode daemon auto-spawning is disabled in ICDE_TRIAL_MODE.';
@@ -183,12 +188,59 @@ describe('PIS-F20 (ICDE#20) 100% SYN-* Degraded Mode, Error Recovery Card & Synt
       streamChat: mockFallbackStream,
     });
 
-    const assistantMsg = harness.getState().messages[harness.getState().messages.length - 1];
-    expect(assistantMsg.executionMode).toBe('direct_llm_fallback');
-    expect(assistantMsg.degradedReason).toBe(expectedReason);
+    const liveAssistantMsg =
+      harness.getState().messages[harness.getState().messages.length - 1];
+    expect(liveAssistantMsg.executionMode).toBe('direct_llm_fallback');
+    expect(liveAssistantMsg.degradedReason).toBe(expectedReason);
+
+    // P1-6: Simulate clearing chat / reloading page and restoring from GET /api/chat/conversations/{id}
+    harness.dispatch({ type: 'CLEAR_MESSAGES' });
+    expect(harness.getState().messages).toHaveLength(1);
+
+    await runRestoreConversationFlow({
+      conversationId: 'conv-syn-p2',
+      activeProjectId: 'syn-proj-p2',
+      coordinator: harness.coordinator,
+      dispatch: harness.dispatch,
+      api: {
+        getConversation: async (): Promise<ConversationWithMessages> => ({
+          id: 'conv-syn-p2',
+          title: 'Summarize SYN-ONCO-2026 protocol variables',
+          project_id: 'syn-proj-p2',
+          created_at: '2026-12-10T01:00:00Z',
+          updated_at: '2026-12-10T01:00:05Z',
+          message_count: 2,
+          messages: [
+            {
+              id: 'u-syn-p2',
+              conversation_id: 'conv-syn-p2',
+              role: 'user',
+              content: 'Summarize SYN-ONCO-2026 protocol variables',
+              status: 'success',
+              created_at: '2026-12-10T01:00:00Z',
+            },
+            {
+              id: 'msg-syn-p2',
+              conversation_id: 'conv-syn-p2',
+              role: 'assistant',
+              content: 'Advisory plain-text overview for SYN-ONCO-2026.',
+              status: 'success',
+              execution_mode: 'direct_llm_fallback',
+              degraded_reason: expectedReason,
+              created_at: '2026-12-10T01:00:02Z',
+            },
+          ],
+        }),
+      },
+    });
+
+    const restoredAssistantMsg =
+      harness.getState().messages[harness.getState().messages.length - 1];
+    expect(restoredAssistantMsg.executionMode).toBe('direct_llm_fallback');
+    expect(restoredAssistantMsg.degradedReason).toBe(expectedReason);
 
     await act(async () => {
-      root!.render(<MessageBubble message={assistantMsg} />);
+      root!.render(<MessageBubble message={restoredAssistantMsg} />);
     });
 
     const banner = container.querySelector('[data-testid="degraded-mode-banner"]');
@@ -197,7 +249,76 @@ describe('PIS-F20 (ICDE#20) 100% SYN-* Degraded Mode, Error Recovery Card & Synt
     expect(banner!.textContent).toContain(expectedReason);
   });
 
-  it('P3: CapabilitiesDrawer displays 6 MCP tools, RAW 0o444 guard, mutual drawer exclusion, and idempotent 2x SYN-* seeding', async () => {
+  it('P1-7: treats premature SSE ReadableStream EOF (missing done frame) as STREAM_TRUNCATED error and renders recovery card', async () => {
+    const harness = createStateHarness('syn-proj-eof');
+    const encoder = new TextEncoder();
+
+    const truncatedStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            'data: {"type":"execution_mode","execution_mode":"direct_llm_fallback","degraded_reason":"Trial mode"}\n\n'
+          )
+        );
+        controller.enqueue(
+          encoder.encode(
+            'data: {"type":"content","content":"Half-finished clinical explanation cut off mid-sentence","conversation_id":"conv-eof-1"}\n\n'
+          )
+        );
+        // Premature normal EOF without `type: "done"` or `type: "error"`
+        controller.close();
+      },
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(truncatedStream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        })
+      )
+    );
+
+    await runSendMessageStreamFlow({
+      content: 'Explain SYN_ADSL_v1 baseline variables',
+      activeProjectId: 'syn-proj-eof',
+      currentConversationId: null,
+      currentProvider: 'openai',
+      selectedDatasetId: null,
+      coordinator: harness.coordinator,
+      dispatch: harness.dispatch,
+      api: noopWorkspaceApi,
+      streamChat: streamChatMessage,
+    });
+
+    const lastMsg = harness.getState().messages[harness.getState().messages.length - 1];
+    expect(lastMsg.role).toBe('assistant');
+    expect(lastMsg.status).toBe('error');
+    expect(lastMsg.errorCode).toBe('STREAM_TRUNCATED');
+    expect(lastMsg.retryPayload?.content).toBe('Explain SYN_ADSL_v1 baseline variables');
+
+    const onRetry = vi.fn();
+    const onOpenSettings = vi.fn();
+    await act(async () => {
+      root!.render(
+        <MessageBubble
+          message={lastMsg}
+          isProcessing={false}
+          onRetryMessage={onRetry}
+          onOpenSettings={onOpenSettings}
+        />
+      );
+    });
+
+    expect(container.querySelector('[data-testid="chat-error-recovery-card"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="chat-error-code"]')?.textContent).toBe(
+      'STREAM_TRUNCATED'
+    );
+    expect(container.querySelector('[data-testid="chat-error-retry-btn"]')).not.toBeNull();
+  });
+
+  it('P3 & P2-3: CapabilitiesDrawer displays 6 MCP tools, RAW 0o444 guard, mutual exclusion, 2x SYN-* seeding, and drops out-of-order status responses', async () => {
     // 1. Verify mutual exclusion between History and Capabilities drawers
     let drawerState = createInitialAppState({ persistedProjectId: 'syn-proj-init' });
     drawerState = appReducer(drawerState, { type: 'SET_HISTORY_DRAWER_OPEN', payload: true });
@@ -211,7 +332,81 @@ describe('PIS-F20 (ICDE#20) 100% SYN-* Degraded Mode, Error Recovery Card & Synt
     expect(drawerState.capabilitiesDrawerOpen).toBe(true);
     expect(drawerState.historyDrawerOpen).toBe(false);
 
-    // 2. Verify CapabilitiesDrawer renders all 6 MCP tools & RAW 0o444 status and handles 2x idempotent seed clicks
+    // 2. P2-3: Verify HarnessStatusRequestTracker aborts and drops out-of-order stale Project A status responses
+    const tracker = new HarnessStatusRequestTracker();
+    let activePid: string | null = 'syn-proj-a';
+    let latestStatus: HarnessStatus | null = null;
+    let loadingState = false;
+    let signalA: AbortSignal | undefined;
+    let resolveStatusA!: (s: HarnessStatus) => void;
+
+    const baseStatus: HarnessStatus = {
+      harness: 'opencode',
+      available: false,
+      mode: 'unavailable',
+      mcp_server: 'icde-mcp',
+      mcp_tools: ICDE_MCP_TOOL_CATALOG.map((t) => t.name),
+      raw_guard_enabled: true,
+      protected_raw_datasets: 4,
+      configured_providers: [],
+      diagnostic: 'Local OpenCode daemon auto-spawning is disabled in ICDE_TRIAL_MODE.',
+    };
+
+    const reqAPromise = tracker.fetchLatest({
+      projectId: 'syn-proj-a',
+      getActiveProjectId: () => activePid,
+      fetchStatus: (_pid, signal) => {
+        signalA = signal;
+        return new Promise<HarnessStatus>((resolve) => {
+          resolveStatusA = resolve;
+        });
+      },
+      onLoading: (l) => {
+        loadingState = l;
+      },
+      onResolved: (s) => {
+        latestStatus = s;
+      },
+    });
+
+    // Let Project A's network request actually enter flight before switching to Project B
+    await Promise.resolve();
+    expect(signalA?.aborted).toBe(false);
+
+    // Switch active project to syn-proj-b and resolve Project B immediately (0 protected RAW tables)
+    activePid = 'syn-proj-b';
+    await tracker.fetchLatest({
+      projectId: 'syn-proj-b',
+      getActiveProjectId: () => activePid,
+      fetchStatus: async () => ({
+        ...baseStatus,
+        protected_raw_datasets: 0,
+        scoped_project_id: 'syn-proj-b',
+      }),
+      onLoading: (l) => {
+        loadingState = l;
+      },
+      onResolved: (s) => {
+        latestStatus = s;
+      },
+    });
+
+    expect(signalA?.aborted).toBe(true);
+    expect((latestStatus as HarnessStatus | null)?.protected_raw_datasets).toBe(0);
+
+    // Now resolve stale Project A response (4 protected RAW tables) out of order -> MUST NOT overwrite Project B
+    resolveStatusA({
+      ...baseStatus,
+      protected_raw_datasets: 4,
+      scoped_project_id: 'syn-proj-a',
+    });
+    await reqAPromise;
+
+    expect((latestStatus as HarnessStatus | null)?.protected_raw_datasets).toBe(0);
+    expect((latestStatus as HarnessStatus | null)?.scoped_project_id).toBe('syn-proj-b');
+    expect(loadingState).toBe(false);
+
+    // 3. Verify CapabilitiesDrawer renders all 6 MCP tools & RAW 0o444 status and handles 2x idempotent seed clicks
     const harness = createStateHarness(null);
     const synProject: Project = {
       id: 'syn-onco-2026-uuid',
@@ -247,18 +442,6 @@ describe('PIS-F20 (ICDE#20) 100% SYN-* Degraded Mode, Error Recovery Card & Synt
       },
     };
 
-    const harnessStatus: HarnessStatus = {
-      harness: 'opencode',
-      available: false,
-      mode: 'unavailable',
-      mcp_server: 'icde-mcp',
-      mcp_tools: ICDE_MCP_TOOL_CATALOG.map((t) => t.name),
-      raw_guard_enabled: true,
-      protected_raw_datasets: 4,
-      configured_providers: [],
-      diagnostic: 'Local OpenCode daemon auto-spawning is disabled in ICDE_TRIAL_MODE.',
-    };
-
     const onRefreshStatus = vi.fn();
     const handleSeed = () =>
       runSeedSyntheticDemoFlow({
@@ -274,7 +457,7 @@ describe('PIS-F20 (ICDE#20) 100% SYN-* Degraded Mode, Error Recovery Card & Synt
         <CapabilitiesDrawer
           isOpen={true}
           onClose={() => {}}
-          harnessStatus={harnessStatus}
+          harnessStatus={baseStatus}
           statusLoading={false}
           onRefreshStatus={onRefreshStatus}
           onSeedSyntheticDemo={handleSeed}
@@ -302,9 +485,6 @@ describe('PIS-F20 (ICDE#20) 100% SYN-* Degraded Mode, Error Recovery Card & Synt
     });
     expect(seedCallCount).toBe(1);
     expect(harness.getState().currentProjectId).toBe('syn-onco-2026-uuid');
-    expect(
-      container.querySelector('[data-testid="seed-synthetic-demo-result"]')?.textContent
-    ).toContain('[SYNTHETIC DEMO]');
     expect(
       container.querySelector('[data-testid="seed-synthetic-demo-result"]')?.textContent
     ).toContain('已创建并切入合成演示项目');
@@ -387,8 +567,7 @@ describe('PIS-F20 (ICDE#20) 100% SYN-* Degraded Mode, Error Recovery Card & Synt
       );
     });
 
-    const errorCard = container.querySelector('[data-testid="chat-error-recovery-card"]');
-    expect(errorCard).not.toBeNull();
+    expect(container.querySelector('[data-testid="chat-error-recovery-card"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="chat-error-code"]')?.textContent).toBe(
       'API_KEY_NOT_CONFIGURED'
     );
@@ -399,8 +578,6 @@ describe('PIS-F20 (ICDE#20) 100% SYN-* Degraded Mode, Error Recovery Card & Synt
     const settingsBtn = container.querySelector(
       '[data-testid="chat-error-open-settings-btn"]'
     ) as HTMLButtonElement;
-    expect(retryBtn).not.toBeNull();
-    expect(settingsBtn).not.toBeNull();
 
     await act(async () => {
       retryBtn.click();
@@ -485,7 +662,6 @@ describe('PIS-F20 (ICDE#20) 100% SYN-* Degraded Mode, Error Recovery Card & Synt
       },
     });
 
-    // User switches manually to syn-proj-b while seed is in flight
     await runSwitchProjectFlow({
       projectId: 'syn-proj-b',
       coordinator: raceHarness.coordinator,

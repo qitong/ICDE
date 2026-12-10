@@ -70,6 +70,56 @@ class WorkspaceGuard:
             query = query.filter(Dataset.project_id == project_id)
         return query.all()
 
+    def count_verified_protected_raw_datasets(self, project_id: Optional[str] = None) -> int:
+        """
+        Count `DatasetType.RAW` datasets whose underlying files exist on disk without symlinks
+        and actually enforce POSIX read-only permissions (zero write bits, e.g. `0o444`/`0o555`).
+        """
+        write_bits = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH  # 0o222
+        verified = 0
+        for ds in self.list_raw_datasets(project_id=project_id):
+            candidate_files: List[Path] = []
+            for ds_file in ds.files:
+                if ds_file.file_path:
+                    candidate_files.append(Path(ds_file.file_path).expanduser())
+
+            folder: Optional[Path] = (
+                Path(ds.folder_path).expanduser() if ds.folder_path else None
+            )
+            if folder is not None:
+                if not folder.exists() or not folder.is_dir() or folder.is_symlink():
+                    continue
+                if (folder.stat().st_mode & write_bits) != 0:
+                    continue
+                for root_str, subdirs, files in os.walk(folder):
+                    root_path = Path(root_str)
+                    for dname in subdirs:
+                        dpath = root_path / dname
+                        if dpath.is_symlink() or (dpath.stat().st_mode & write_bits) != 0:
+                            candidate_files = []
+                            break
+                    for fname in files:
+                        fpath = root_path / fname
+                        if fpath not in candidate_files:
+                            candidate_files.append(fpath)
+
+            if not candidate_files:
+                continue
+
+            all_readonly = True
+            for fpath in candidate_files:
+                if not fpath.exists() or not fpath.is_file() or fpath.is_symlink():
+                    all_readonly = False
+                    break
+                if (fpath.stat().st_mode & write_bits) != 0:
+                    all_readonly = False
+                    break
+
+            if all_readonly:
+                verified += 1
+
+        return verified
+
     def get_protected_raw_roots(self) -> List[Tuple[str, Path]]:
         """
         Return `(dataset_id, canonical_path)` pairs for every `RAW` dataset folder and file.

@@ -4,6 +4,8 @@ from datetime import datetime
 from typing import Optional, List, Dict, Any, Literal
 from pydantic import BaseModel, Field
 
+from app.harness.events import sanitize_diagnostic_message
+
 
 # ============== Mention/Reference Types ==============
 
@@ -38,7 +40,10 @@ class ChatMessageResponse(BaseModel):
     model: Optional[str] = None
     tokens_used: Optional[int] = None
     status: str = "success"
+    error_code: Optional[str] = None
     error_message: Optional[str] = None
+    execution_mode: Optional[Literal["opencode_harness", "direct_llm_fallback"]] = None
+    degraded_reason: Optional[str] = None
     created_at: datetime
 
     class Config:
@@ -46,7 +51,7 @@ class ChatMessageResponse(BaseModel):
 
     @classmethod
     def from_orm(cls, obj):
-        """Convert ORM object to response, parsing JSON fields."""
+        """Convert ORM object to response, parsing JSON fields and defensively scrubbing diagnostics."""
         import json
         mentions = None
         if obj.mentions:
@@ -55,17 +60,44 @@ class ChatMessageResponse(BaseModel):
             except json.JSONDecodeError:
                 mentions = None
 
+        raw_exec_mode = getattr(obj, "execution_mode", None)
+        exec_mode = (
+            raw_exec_mode
+            if raw_exec_mode in ("opencode_harness", "direct_llm_fallback")
+            else None
+        )
+        raw_degraded = getattr(obj, "degraded_reason", None)
+        safe_degraded = (
+            sanitize_diagnostic_message(raw_degraded)
+            if raw_degraded and exec_mode == "direct_llm_fallback"
+            else None
+        )
+        raw_err_msg = getattr(obj, "error_message", None)
+        safe_err_msg = (
+            sanitize_diagnostic_message(raw_err_msg)
+            if raw_err_msg
+            else None
+        )
+        safe_content = (
+            sanitize_diagnostic_message(obj.content, fallback="")
+            if obj.status == "error" and obj.content
+            else obj.content
+        )
+
         return cls(
             id=obj.id,
             conversation_id=obj.conversation_id,
             role=obj.role,
-            content=obj.content,
+            content=safe_content,
             mentions=mentions,
             provider=obj.provider,
             model=obj.model,
             tokens_used=obj.tokens_used,
             status=obj.status,
-            error_message=obj.error_message,
+            error_code=getattr(obj, "error_code", None),
+            error_message=safe_err_msg,
+            execution_mode=exec_mode,
+            degraded_reason=safe_degraded,
             created_at=obj.created_at,
         )
 

@@ -35,7 +35,10 @@ class ChatMessage(Base):
     model = Column(String(100), nullable=True)  # Specific model used
     tokens_used = Column(Integer, nullable=True)  # Token usage for billing tracking
     status = Column(String(20), default="success")  # "success" | "error"
+    error_code = Column(String(64), nullable=True)
     error_message = Column(Text, nullable=True)
+    execution_mode = Column(String(64), nullable=True)  # "opencode_harness" | "direct_llm_fallback"
+    degraded_reason = Column(Text, nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
     # Relationships

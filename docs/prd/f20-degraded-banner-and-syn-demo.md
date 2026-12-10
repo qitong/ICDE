@@ -38,31 +38,31 @@
 ### 3.1 功能 Feature（研究者可直接感知的产品能力：`F20-1` .. `F20-3`）
 
 #### `F20-1` — 无工具纯文本降级警示横幅（Degraded Plain-LLM Warning Banner）
-- 当助手消息收到 `execution_mode === 'direct_llm_fallback'` 时，在 `MessageBubble.tsx` 助手气泡顶部固定展示醒目琥珀色/黄色警示横幅：
+- 当助手消息收到 `execution_mode === 'direct_llm_fallback'` 时，在 `MessageBubble.tsx` 助手气泡顶部固定展示醒目琥珀色/黄色警示横幅，并将 `execution_mode` 与脱敏后的 `degraded_reason` 持久化写入 `chat_messages` 表，确保刷新页面或从历史会话抽屉重开会话（`GET /api/chat/conversations/{id}`）后黄色降级警示条完整保留回放：
   - 主提示文案明确告知：**「无工具纯文本降级模式（Direct LLM Fallback）：当前未连接 OpenCode 确定性工具底座，纯文本回答仅供参考，不可替代 Scripts 确定性脚本计算的临床统计结论。」**
-  - 副文案展示后端下发的脱敏 `degraded_reason`（如 `ICDE_TRIAL_MODE` 禁用本地守护进程或 OpenCode 服务未启动）。
+  - 副文案展示后端下发的白名单/脱敏 `degraded_reason`（严禁拼接 `OPENCODE_SERVER_URL` 原文、URL userinfo 或私网 IP/端口）。
 - 当 `execution_mode === 'opencode_harness'` 时不展示降级横幅，正常展示工具调用徽标与审批卡。
 
 #### `F20-2` — 对话失败结构化诊断与一键恢复操作卡（Zero-Mock Error Recovery Card）
-- 当 `/api/chat/stream` 返回 HTTP 非 200、SSE `error` 帧或网络中断时：
-  - 助手消息状态设为 `status: 'error'`（绝不置为 `'complete'`），记录可读错误摘要、`errorCode`（如 `API_KEY_NOT_CONFIGURED`、`PROVIDER_DISABLED`、`LLM_STREAM_ERROR`）以及该轮原始 `retryPayload: { content, mentions }`。
-  - `MessageBubble.tsx` 渲染红色/琥珀色结构化诊断卡：
-    1. 清晰展示错误原因与 Zero-Mock 科研诚信声明（零伪造统计词条）；
+- 当 `/api/chat/stream` 返回 HTTP 非 200、SSE `error` 帧、或 SSE 流在未收到 `done` 帧前意外提前 EOF（`STREAM_TRUNCATED`）时：
+  - 助手消息状态设为 `status: 'error'`（绝不置为 `'complete'`），记录经脱敏的可读错误摘要、`errorCode`（如 `API_KEY_NOT_CONFIGURED`、`PROVIDER_DISABLED`、`UNKNOWN_PROVIDER`、`CONFIGURATION_ERROR`、`LLM_STREAM_ERROR`、`STREAM_TRUNCATED`）以及该轮原始 `retryPayload: { content, mentions }`。
+  - `MessageBubble.tsx` 渲染红色结构化诊断卡：
+    1. 清晰展示错误原因与 Zero-Mock 科研诚信声明（零伪造统计词条、零凭据/内网 URL 泄露）；
     2. **「重试（Retry）」** 按钮：受 `state.isProcessing` 与 `ProjectEpochCoordinator` 保护，点击后在当前课题作用域下重新发起该轮 `content + mentions` 请求；
     3. **「打开模型设置（Open LLM Settings）」** 按钮：直接触发 `ChatPanel` 打开 `LLMSettingsModal`。
 
 #### `F20-3` — 右栏 `Capabilities` 抽屉与一键加载 `[SYNTHETIC DEMO]` `SYN-*` 合成演示项目
 - `ChatPanel.tsx` 顶栏新增 `Capabilities` 按钮（`Sparkles` 图标，`aria-label="Toggle capabilities drawer"`），与 `History` 历史会话抽屉严格互斥（打开其中一个自动关闭另一个）。
 - `CapabilitiesDrawer.tsx` 展示三大分区：
-  1. **执行底座与 `RAW 0o444` 守卫状态**：实时调用 `api.getHarnessStatus(state.currentProjectId)`，展示当前执行引擎状态（`OpenCode Harness Ready` vs `Direct LLM Fallback (No Tools)` + 诊断说明）及 `WorkspaceGuard` `RAW 0o444` 只读锁状态（受保护的 RAW 数据集计数）。
-  2. **6 个 `icde-mcp` 临床数据工具清单**：逐项展示 `icde_list_datasets`、`icde_inspect_dataset`、`icde_list_scripts`、`icde_save_script`、`icde_derive_dataset`、`icde_request_approval` 的就绪状态徽标（OpenCode 就绪时为 `Ready`，否则为 `Fallback / Offline`）与简洁双语用途说明。
+  1. **执行底座与 `RAW 0o444` 守卫状态**：通过单调序号 + `AbortController` 防乱序协调器（`HarnessStatusRequestTracker`）调用 `api.getHarnessStatus(state.currentProjectId)`，展示当前执行引擎状态（`OpenCode 就绪` vs `纯文本降级模式` + 白名单诊断说明）及 `WorkspaceGuard` `RAW 0o444` 只读锁状态（实测核验磁盘非可写权限位的受保护 RAW 数据集计数）。
+  2. **6 个 `icde-mcp` 临床数据工具清单**：逐项展示 `icde_list_datasets`、`icde_inspect_dataset`、`icde_list_scripts`、`icde_save_script`、`icde_derive_dataset`、`icde_request_approval` 的就绪状态徽标与简洁双语用途说明。
   3. **一键加载 `[SYNTHETIC DEMO]` 合成演示项目**：提供「加载合成演示项目（`SYN-*`）」按钮（含 `seeding` 防连点禁用态与错误提示条），调用 `POST /api/projects/seed-synthetic-demo` 后自动刷新项目列表、经 `switchProject(result.project.id)` 安全切入 `SYN-ONCO-2026` 并刷新 `HarnessStatus`。
 
 ---
 
 ### 3.2 性能 / Web Service 与工程验收子项（契约、幂等、隔离与测试门禁：`F20-4` .. `F20-6`）
 
-#### `F20-4` — `/api/chat/stream` 执行模式首帧与结构化错误码 SSE 契约
+#### `F20-4` — `/api/chat/stream` 执行模式首帧、持久化回放、提前 EOF 拒止与全链路脱敏错误码契约
 - 请求 `POST /api/chat/stream`：
   - 先执行既有 S1 `validate_chat_project_scope`（缺省/空白 `project_id` 立即 Fail-Closed 返回 `HTTP 422 PROJECT_SCOPE_REQUIRED`）。
   - 当 `request.mode == "harness"` 时：
@@ -73,26 +73,31 @@
       随后流式输出 `adapter.stream_turn(...)` 的既有事件（`tool_call`、`workspace_event`、`approval_required`、`content`、`done` / `error`）。
     - 若 `HarnessStatus.available == False`：SSE 第一帧固定为：
       ```json
-      {"type": "execution_mode", "execution_mode": "direct_llm_fallback", "degraded_reason": "<sanitized reason>"}
+      {"type": "execution_mode", "execution_mode": "direct_llm_fallback", "degraded_reason": "<whitelisted/sanitized reason>"}
       ```
       随后回退至 `llm_service.stream_chat(...)`。
-  - 直接 LLM 流失败时，将异常分类映射为结构化错误码并清洗潜在密钥片段：
+  - **统一结构化错误码与全链路脱敏（落库写 + 历史接口读 + SSE 帧）**：
     - 未配置 API Key -> `code: "API_KEY_NOT_CONFIGURED"`
     - Provider 被禁用 -> `code: "PROVIDER_DISABLED"`
-    - 未知 Provider / 参数校验错误 -> `code: "INVALID_PROVIDER_CONFIG"`
-    - 跨项目/权限错误 -> `code: "CONVERSATION_PROJECT_MISMATCH"`
-    - 上游流式调用异常 -> `code: "LLM_STREAM_ERROR"`
+    - 未知 Provider -> `code: "UNKNOWN_PROVIDER"`
+    - 其他配置参数校验异常 -> `code: "CONFIGURATION_ERROR"`
+    - 跨项目/权限错误 -> `code: "CONVERSATION_PROJECT_MISMATCH"` / `"PROJECT_SCOPE_REQUIRED"`
+    - OpenCode 运行时异常 -> `code: "OPENCODE_UNAVAILABLE"` / `"RAW_DATASET_VIOLATION"` / `"HARNESS_STREAM_ERROR"`
+    - 上游 LLM 流式调用异常 -> `code: "LLM_STREAM_ERROR"`
+    - 前端 SSE 非 Abort 提前 EOF（未收到 `done` 或 `error` 终态帧） -> `code: "STREAM_TRUNCATED"`
+    - `sanitize_diagnostic_message` 在落库前与 `GET /api/chat/conversations/{id}` 读出时双重剥离任意带 scheme URL、userinfo（`user:pass@host`）、私网/回环 IP 与端口（`10.x`、`172.16-31.x`、`192.168.x`、`127.x`、`100.64-127.x`、`localhost`）、`Bearer`/`Basic` 头与 `sk-*` 等密钥。
+  - `chat_messages` 表新增 `execution_mode`、`degraded_reason`、`error_code` 可空列（`init_db()` 自动兼容存量 SQLite 迁移），保证重开历史会话后降级横幅与错误码完整回放。
   - 向后兼容性：`backend/tests/test_opencode_harness.py` 全部既有 SSE 断言 100% 原样通过。
 
-#### `F20-5` — 幂等无损合成演示种子接口 `POST /api/projects/seed-synthetic-demo` 与 `?project_id=` 状态扩展
+#### `F20-5` — 幂等无损、防同名劫持、跨进程安全合成种子接口 `POST /api/projects/seed-synthetic-demo` 与 `?project_id=` 状态扩展
 - 共享服务 `backend/app/services/synthetic_demo_seeder.py`：
-  - `SYN_STUDY_ID = "SYN-ONCO-2026"`，`SYN_SEED = 20261204`。
-  - `SYN_PROJECT_DESCRIPTION = "[SYNTHETIC DEMO] [100% SYNTHETIC TRIAL DATA — ZERO REAL PATIENT DATA] Synthetic NSCLC Cohort Demo (SYN-SUBJ-0001..SYN-SUBJ-0120)"`（显式包含 `[SYNTHETIC DEMO]` 水印）。
-  - 进程内线程锁 `_SEED_LOCK` + 数据库存在性检查保证并发/连点幂等：
-    - 首次创建返回 `status = "seeded"`，生成 4 张 RAW 表（`SYN_ADSL_v1` `N=100` `SYN-SUBJ-0001..0100`、`SYN_ADSL_v2` `N=120`、`SYN_ADAE_v1`、`SYN_ADLB_v1`）、3 个 `syn_*` 转换脚本、1 张派生表 `SYN_ADSL_FAS_v2`，并对所有 RAW 文件施加 `0o444`、目录施加 `0o555` 只读锁。
-    - 重复或并发调用返回 `status = "already_seeded"` 与完全相同的 `project_id`，同时确保项目描述包含 `[SYNTHETIC DEMO]` 并重申 `WorkspaceGuard.lock_raw_dataset_files()` `0o444` / `0o555` 只读锁。
-  - HTTP 接口 `POST /api/projects/seed-synthetic-demo` **绝不接受** `reset` 参数，防止任何线上误删风险；严格使用 `projects.py:_resolve_active_upload_dir()` 与 `TrialAuthMiddleware` 统一鉴权。
-  - `GET /api/harness/status` 新增可选查询参数 `project_id: Optional[str] = Query(None)`：传入非空 `project_id` 时，`protected_raw_datasets` 统计该课题下的 RAW 数据集数量；未传时保持全局统计行为 100% 向后兼容。
+  - `SYN_STUDY_ID = "SYN-ONCO-2026"`，`SYN_SEED_KEY = "SYN-ONCO-2026-v1"`（持久化于 `projects.synthetic_seed_key` `UNIQUE` 列），`SYN_SEED = 20261204`。
+  - `SYN_PROJECT_DESCRIPTION = "[SYNTHETIC DEMO] [100% SYNTHETIC TRIAL DATA — ZERO REAL PATIENT DATA] Synthetic NSCLC Cohort Demo (SYN-SUBJ-0001..SYN-SUBJ-0120)"`。
+  - **防劫持同名用户项目**：仅按 `Project.synthetic_seed_key == "SYN-ONCO-2026-v1"` 识别官方合成项目；若数据库中已存在同名 `"SYN-ONCO-2026"` 但无该 `synthetic_seed_key` 的用户项目，立即返回 **`HTTP 409 Conflict`（`code: "SYNTHETIC_PROJECT_NAME_CONFLICT"`）**，绝不篡改用户项目描述或锁定用户文件。
+  - **全量资产完整性校验与半成品自愈**：仅当 4 张预期 RAW 表（`SYN_ADSL_v1`/`SYN_ADSL_v2`/`SYN_ADAE_v1`/`SYN_ADLB_v1`）、1 张预期派生表（`SYN_ADSL_FAS_v2`）、3 个 `syn_*` 脚本及磁盘 CSV 文件与 `0o444`/`0o555` 权限全部完备时才返回 `status = "already_seeded"`；若中途步骤（如 `ScriptExecutor`）失败，首次原子清理半成品并报错，下次重试完整自愈重建。
+  - **跨进程 + 进程内并发幂等**：结合系统临时目录跨进程 `fcntl.flock`（绝不在 `UPLOAD_DIR` / `backend/uploads` 遗留锁文件）、`threading.RLock` 与 `UNIQUE(synthetic_seed_key)` `IntegrityError`/busy 重读机制，多进程同时首次 POST 仅创建唯一项目且全部返回 `HTTP 200`。
+  - **严格拒绝破坏性参数**：`POST /api/projects/seed-synthetic-demo` 对任何传入 `reset` query 参数或非空未知 JSON body（如 `{"reset": true}`）严格 Fail-Closed 返回 **`HTTP 422`**。
+  - `GET /api/harness/status` 支持可选查询参数 `project_id: Optional[str] = Query(None)`：传入非空 `project_id` 时先校验项目存在性（不存在返回 **`HTTP 404`**），并实测核验该课题下磁盘文件具备只读权限（非写权限位）的受保护 RAW 数据集数量；缺省参数时保持全局统计兼容行为。
 
 #### `F20-6` — 前端 `vitest` 运行器接入与双端零伪造自动化回归门禁
 - `frontend/package.json` 接入 `vitest`（配合轻量渲染/DOM 断言），`npm test` 串联执行既有 `tsc + node --test` 套件与 `vitest run`，使 `.github/workflows/ci.yml` 中的 `npm test` 自动执行双套件验证且既有 S1/S2 单测与 1000-node 基准零退化。

@@ -725,7 +725,10 @@ export interface ChatMessage {
   model?: string;
   tokens_used?: number;
   status: string;
+  error_code?: string | null;
   error_message?: string;
+  execution_mode?: ExecutionMode | null;
+  degraded_reason?: string | null;
   created_at: string;
 }
 

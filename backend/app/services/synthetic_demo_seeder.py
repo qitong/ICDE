@@ -2,44 +2,57 @@
 Shared deterministic, idempotent 100% Synthetic (`SYN-*`) Oncology Trial Seeder service.
 
 Used by:
-- HTTP endpoint `POST /api/projects/seed-synthetic-demo` (`reset=False` strictly enforced)
+- HTTP endpoint `POST /api/projects/seed-synthetic-demo` (`reset=False` strictly enforced;
+  any `reset` query/body input is rejected with HTTP 422 at the router boundary)
 - CLI tool `python -m scripts.seed_syn_trial_data` (`--reset` supported for local/dev CLI only)
 
-Guarantees:
-- Fixed seed `np.random.default_rng(20261204)` — zero real patient data.
-- Explicit `[SYNTHETIC DEMO]` marker in project description.
-- Subject identifiers strictly match `SYN-SUBJ-0001` .. `SYN-SUBJ-0120`
-  (`SYN_ADSL_v1` contains `SYN-SUBJ-0001` .. `SYN-SUBJ-0100`, `N=100`).
-- Thread-safe (`_SEED_LOCK`) and idempotent across repeated or concurrent invocations.
-- Enforces and re-asserts `WorkspaceGuard` POSIX read-only locks (`0o444` files / `0o555` dirs)
-  on every `DatasetType.RAW` dataset.
+Security & Reliability Guarantees:
+- Database-backed unforgeable marker `Project.synthetic_seed_key == "SYN-ONCO-2026-v1"` (`UNIQUE`):
+  never hijacks, relabels, or locks a user-created non-synthetic project that happens to share
+  the display name `"SYN-ONCO-2026"` (raises `SyntheticSeedConflictError` -> HTTP 409).
+- Complete asset & POSIX `0o444`/`0o555` verification before returning `status="already_seeded"`:
+  all 4 expected `RAW` datasets, 1 expected `DERIVED` dataset (`SYN_ADSL_FAS_v2`), and 3 `syn_*`
+  scripts must exist in SQLite and on disk. Mid-seed failures atomically clean up partial artifacts
+  so subsequent calls self-heal cleanly instead of returning a half-baked `already_seeded`.
+- Cross-process (`fcntl.flock` in OS temp dir, never polluting `UPLOAD_DIR`) + in-process
+  (`threading.RLock`) serialization plus `IntegrityError` / SQLite busy retry-reread.
 """
 
 from __future__ import annotations
 
-import json
-import shutil
-import threading
-import uuid
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
+import fcntl
+import hashlib
+import json
+import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+import shutil
+import stat
+import tempfile
+import threading
+import time
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+import uuid
 
 import numpy as np
 import pandas as pd
 from sqlalchemy import or_
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 import app.config as app_config
 from app.database import SessionLocal, init_db
 from app.harness.workspace_guard import WorkspaceGuard
 from app.models.dataset import Dataset, DatasetFile, DatasetLineage, DatasetType
+from app.models.dataset_variable import DatasetVariable
 from app.models.project import Project
 from app.models.script import Script
 from app.services.file_parser import FileParser
 from app.services.script_executor import ScriptExecutor
 
 SYN_STUDY_ID = "SYN-ONCO-2026"
+SYN_SEED_KEY = "SYN-ONCO-2026-v1"
 SYN_DEMO_BADGE = "[SYNTHETIC DEMO]"
 SYN_PROJECT_DESCRIPTION = (
     "[SYNTHETIC DEMO] [100% SYNTHETIC TRIAL DATA — ZERO REAL PATIENT DATA] "
@@ -47,7 +60,49 @@ SYN_PROJECT_DESCRIPTION = (
 )
 SYN_SEED = 20261204
 
+EXPECTED_RAW_DATASETS: Tuple[str, ...] = (
+    "SYN_ADSL_v1",
+    "SYN_ADSL_v2",
+    "SYN_ADAE_v1",
+    "SYN_ADLB_v1",
+)
+EXPECTED_DERIVED_DATASETS: Tuple[str, ...] = ("SYN_ADSL_FAS_v2",)
+EXPECTED_SCRIPTS: Tuple[str, ...] = (
+    "syn_fas_population_filter",
+    "syn_elderly_arm_summary",
+    "syn_grade3_ae_listing",
+)
+
 _SEED_LOCK = threading.RLock()
+
+
+class SyntheticSeedConflictError(RuntimeError):
+    """Raised when a non-synthetic user project already occupies `SYN-ONCO-2026`."""
+
+    code = "SYNTHETIC_PROJECT_NAME_CONFLICT"
+
+
+@contextmanager
+def _cross_process_seed_lock(upload_dir: Path, session: Session) -> Iterator[None]:
+    """
+    Acquire an exclusive cross-process POSIX file lock in the OS temp directory
+    (never creating lockfiles inside `UPLOAD_DIR` / `backend/uploads`).
+    """
+    bind = session.get_bind()
+    db_ident = str(getattr(bind, "url", "")) if bind is not None else ""
+    digest = hashlib.sha256(
+        f"{upload_dir.resolve()}::{db_ident}".encode("utf-8")
+    ).hexdigest()[:20]
+    lock_path = Path(tempfile.gettempdir()) / f"icde-syn-seed-{digest}.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def _build_adsl_dataframe(rng: np.random.Generator, n_subjects: int) -> pd.DataFrame:
@@ -508,9 +563,15 @@ def transform(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _purge_existing_syn_project(db: Session, project: Project, upload_dir: Path) -> None:
-    """Safely unlock read-only RAW files and purge existing `SYN-ONCO-2026` datasets on CLI `--reset`."""
-    dataset_ids = [ds.id for ds in project.datasets]
-    for ds in list(project.datasets):
+    """Safely unlock read-only RAW files and purge a seeder-owned (`SYN_SEED_KEY`) project."""
+    if project.synthetic_seed_key != SYN_SEED_KEY:
+        raise SyntheticSeedConflictError(
+            f"{SyntheticSeedConflictError.code}: Refusing to purge non-synthetic project '{project.name}'"
+        )
+
+    datasets = db.query(Dataset).filter(Dataset.project_id == project.id).all()
+    dataset_ids = [ds.id for ds in datasets]
+    for ds in datasets:
         WorkspaceGuard.unlock_for_deletion(ds)
         if ds.folder_path:
             folder = Path(ds.folder_path)
@@ -518,6 +579,9 @@ def _purge_existing_syn_project(db: Session, project: Project, upload_dir: Path)
                 shutil.rmtree(folder, ignore_errors=True)
 
     if dataset_ids:
+        db.query(DatasetVariable).filter(
+            DatasetVariable.dataset_id.in_(dataset_ids)
+        ).delete(synchronize_session=False)
         db.query(DatasetLineage).filter(
             or_(
                 DatasetLineage.parent_id.in_(dataset_ids),
@@ -527,6 +591,317 @@ def _purge_existing_syn_project(db: Session, project: Project, upload_dir: Path)
 
     db.delete(project)
     db.commit()
+
+
+def _verify_and_lock_complete_seed(
+    session: Session,
+    project: Project,
+    upload_dir: Path,
+) -> Optional[Dict[str, Any]]:
+    """
+    Verify that `project` carries `synthetic_seed_key == SYN_SEED_KEY` and has 100% of
+    expected RAW datasets, DERIVED dataset (`SYN_ADSL_FAS_v2`), scripts, and on-disk CSVs.
+    When complete, re-asserts `0o444`/`0o555` RAW locks and returns the `already_seeded` summary;
+    returns `None` if any expected asset or file is missing/incomplete.
+    """
+    if project.synthetic_seed_key != SYN_SEED_KEY:
+        return None
+
+    datasets = (
+        session.query(Dataset)
+        .filter(Dataset.project_id == project.id)
+        .order_by(Dataset.created_at.asc())
+        .all()
+    )
+    by_name = {ds.name: ds for ds in datasets}
+
+    for raw_name in EXPECTED_RAW_DATASETS:
+        ds = by_name.get(raw_name)
+        if ds is None or ds.type != DatasetType.RAW or not ds.files or not ds.folder_path:
+            return None
+        folder = Path(ds.folder_path)
+        csv_file = Path(ds.files[0].file_path)
+        if not folder.is_dir() or not csv_file.is_file() or csv_file.stat().st_size == 0:
+            return None
+
+    for derived_name in EXPECTED_DERIVED_DATASETS:
+        ds = by_name.get(derived_name)
+        if ds is None or ds.type != DatasetType.DERIVED or not ds.files or not ds.folder_path:
+            return None
+        folder = Path(ds.folder_path)
+        csv_file = Path(ds.files[0].file_path)
+        if not folder.is_dir() or not csv_file.is_file() or csv_file.stat().st_size == 0:
+            return None
+
+    scripts = (
+        session.query(Script)
+        .filter(Script.project_id == project.id)
+        .order_by(Script.created_at.asc())
+        .all()
+    )
+    script_names = {sc.name for sc in scripts}
+    if not set(EXPECTED_SCRIPTS).issubset(script_names):
+        return None
+
+    if SYN_DEMO_BADGE not in (project.description or ""):
+        project.description = SYN_PROJECT_DESCRIPTION
+        session.commit()
+        session.refresh(project)
+
+    guard = WorkspaceGuard(session, workspace_root=upload_dir)
+    locked_paths: List[Path] = []
+    for raw_name in EXPECTED_RAW_DATASETS:
+        raw_ds = by_name[raw_name]
+        locked_paths.extend(guard.lock_raw_dataset_files(dataset_id=raw_ds.id))
+        csv_file = Path(raw_ds.files[0].file_path)
+        folder = Path(raw_ds.folder_path)
+        if stat.S_IMODE(csv_file.stat().st_mode) != 0o444:
+            return None
+        if stat.S_IMODE(folder.stat().st_mode) != 0o555:
+            return None
+
+    raw_list = [d.name for d in datasets if d.type == DatasetType.RAW]
+    derived_list = [d.name for d in datasets if d.type != DatasetType.RAW]
+    ordered_scripts = [name for name in EXPECTED_SCRIPTS if name in script_names] + [
+        sc.name for sc in scripts if sc.name not in EXPECTED_SCRIPTS
+    ]
+
+    return {
+        "status": "already_seeded",
+        "synthetic_badge": SYN_DEMO_BADGE,
+        "project_id": project.id,
+        "project_name": project.name,
+        "dataset_count": len(datasets),
+        "raw_datasets": raw_list,
+        "derived_datasets": derived_list,
+        "scripts": ordered_scripts,
+        "locked_paths_count": len(locked_paths),
+    }
+
+
+def _assert_no_non_synthetic_name_conflict(session: Session) -> None:
+    """
+    Fail closed (`SyntheticSeedConflictError`) if any existing project uses the display name
+    `SYN-ONCO-2026` without carrying the authentic `SYN_SEED_KEY`.
+    Never modifies or locks the conflicting user project.
+    """
+    conflict = (
+        session.query(Project)
+        .filter(
+            Project.name == SYN_STUDY_ID,
+            or_(
+                Project.synthetic_seed_key.is_(None),
+                Project.synthetic_seed_key != SYN_SEED_KEY,
+            ),
+        )
+        .first()
+    )
+    if conflict is not None:
+        raise SyntheticSeedConflictError(
+            f"{SyntheticSeedConflictError.code}: An existing non-synthetic project named "
+            f"'{SYN_STUDY_ID}' (id={conflict.id}) already exists. Refusing to overwrite, "
+            f"relabel, or lock user project assets."
+        )
+
+
+def _execute_seed_locked(
+    session: Session,
+    effective_upload_dir: Path,
+    reset: bool,
+) -> Dict[str, Any]:
+    """Run inside `_SEED_LOCK` + `_cross_process_seed_lock` with retry-on-contention."""
+    last_db_err: Optional[Exception] = None
+
+    for attempt in range(4):
+        try:
+            session.expire_all()
+            _assert_no_non_synthetic_name_conflict(session)
+
+            seeded_project = (
+                session.query(Project)
+                .filter(Project.synthetic_seed_key == SYN_SEED_KEY)
+                .first()
+            )
+
+            if seeded_project is not None and not reset:
+                verified = _verify_and_lock_complete_seed(
+                    session, seeded_project, effective_upload_dir
+                )
+                if verified is not None:
+                    return verified
+                # Partial/interrupted prior seed with authentic SYN_SEED_KEY: purge cleanly to self-heal
+                _purge_existing_syn_project(session, seeded_project, effective_upload_dir)
+                seeded_project = None
+
+            if seeded_project is not None and reset:
+                _purge_existing_syn_project(session, seeded_project, effective_upload_dir)
+                seeded_project = None
+
+            project = Project(
+                id=str(uuid.uuid4()),
+                name=SYN_STUDY_ID,
+                description=SYN_PROJECT_DESCRIPTION,
+                synthetic_seed_key=SYN_SEED_KEY,
+            )
+            created_project_id = project.id
+            created_folders: List[Path] = []
+
+            try:
+                session.add(project)
+                session.flush()
+
+                rng = np.random.default_rng(SYN_SEED)
+
+                # Generate deterministic v2 (N=120) and v1 (first N=100 snapshot: SYN-SUBJ-0001..0100)
+                adsl_v2_df = _build_adsl_dataframe(rng, n_subjects=120)
+                adsl_v1_df = adsl_v2_df.iloc[:100].copy().reset_index(drop=True)
+                adae_v1_df = _build_adae_dataframe(rng, adsl_v2_df)
+                adlb_v1_df = _build_adlb_dataframe(rng, adsl_v2_df)
+
+                t_v1 = datetime(2026, 5, 1, 9, 0, 0)
+                t_v2 = datetime(2026, 6, 15, 9, 0, 0)
+
+                syn_adsl_v1 = _create_raw_csv_dataset(
+                    session,
+                    upload_dir=effective_upload_dir,
+                    project_id=project.id,
+                    name="SYN_ADSL_v1",
+                    description="[SYNTHETIC DEMO] Subject-Level Analysis Dataset Interim Snapshot v1.0 (N=100)",
+                    version_name="v1.0",
+                    df=adsl_v1_df,
+                    created_at=t_v1,
+                )
+                created_folders.append(Path(syn_adsl_v1.folder_path))
+
+                syn_adsl_v2 = _create_raw_csv_dataset(
+                    session,
+                    upload_dir=effective_upload_dir,
+                    project_id=project.id,
+                    name="SYN_ADSL_v2",
+                    description="[SYNTHETIC DEMO] Subject-Level Analysis Dataset Full Snapshot v2.0 (N=120)",
+                    version_name="v2.0",
+                    df=adsl_v2_df,
+                    parent_dataset_id=syn_adsl_v1.id,
+                    created_at=t_v2,
+                )
+                created_folders.append(Path(syn_adsl_v2.folder_path))
+
+                syn_adae_v1 = _create_raw_csv_dataset(
+                    session,
+                    upload_dir=effective_upload_dir,
+                    project_id=project.id,
+                    name="SYN_ADAE_v1",
+                    description="[SYNTHETIC DEMO] Adverse Events Analysis Dataset v1.0 linked to SYN-SUBJ-*",
+                    version_name="v1.0",
+                    df=adae_v1_df,
+                    created_at=t_v2,
+                )
+                created_folders.append(Path(syn_adae_v1.folder_path))
+
+                syn_adlb_v1 = _create_raw_csv_dataset(
+                    session,
+                    upload_dir=effective_upload_dir,
+                    project_id=project.id,
+                    name="SYN_ADLB_v1",
+                    description="[SYNTHETIC DEMO] Laboratory Analysis Dataset v1.0 linked to SYN-SUBJ-*",
+                    version_name="v1.0",
+                    df=adlb_v1_df,
+                    created_at=t_v2,
+                )
+                created_folders.append(Path(syn_adlb_v1.folder_path))
+
+                scripts_by_name = _upsert_syn_scripts(session, project_id=project.id)
+                session.commit()
+                session.refresh(syn_adsl_v2)
+
+                # Lock RAW dataset files (0o444) & directories (0o555) strictly scoped to this project
+                guard = WorkspaceGuard(session, workspace_root=effective_upload_dir)
+                locked_paths: List[Path] = []
+                for raw_ds in (syn_adsl_v1, syn_adsl_v2, syn_adae_v1, syn_adlb_v1):
+                    locked_paths.extend(guard.lock_raw_dataset_files(dataset_id=raw_ds.id))
+
+                # Pre-derive SYN_ADSL_FAS_v2 via isolated ScriptExecutor subprocess
+                fas_script = scripts_by_name["syn_fas_population_filter"]
+                derive_result = ScriptExecutor().execute_and_save(
+                    script=fas_script,
+                    source_dataset=syn_adsl_v2,
+                    output_name="SYN_ADSL_FAS_v2",
+                    output_dir=effective_upload_dir,
+                    db=session,
+                )
+                if not derive_result.success or derive_result.dataset is None:
+                    raise RuntimeError(
+                        f"Failed to derive SYN_ADSL_FAS_v2 during seeding: {derive_result.error}"
+                    )
+                if derive_result.dataset.folder_path:
+                    created_folders.append(Path(derive_result.dataset.folder_path))
+
+                raw_list = [
+                    syn_adsl_v1.name,
+                    syn_adsl_v2.name,
+                    syn_adae_v1.name,
+                    syn_adlb_v1.name,
+                ]
+                derived_list = [derive_result.dataset.name]
+
+                return {
+                    "status": "seeded",
+                    "synthetic_badge": SYN_DEMO_BADGE,
+                    "project_id": project.id,
+                    "project_name": project.name,
+                    "dataset_count": len(raw_list) + len(derived_list),
+                    "raw_datasets": raw_list,
+                    "derived_datasets": derived_list,
+                    "scripts": list(scripts_by_name.keys()),
+                    "locked_paths_count": len(locked_paths),
+                }
+            except (IntegrityError, OperationalError):
+                # Handled by outer contention retry block
+                session.rollback()
+                for folder in created_folders:
+                    WorkspaceGuard.unlock_for_deletion(folder)
+                    if folder.exists() and folder.resolve() != effective_upload_dir.resolve():
+                        shutil.rmtree(folder, ignore_errors=True)
+                raise
+            except Exception:
+                # Atomic cleanup of any partially committed `created_project_id` + disk folders
+                session.rollback()
+                partial_proj = (
+                    session.query(Project)
+                    .filter(
+                        Project.id == created_project_id,
+                        Project.synthetic_seed_key == SYN_SEED_KEY,
+                    )
+                    .first()
+                )
+                if partial_proj is not None:
+                    _purge_existing_syn_project(session, partial_proj, effective_upload_dir)
+                for folder in created_folders:
+                    WorkspaceGuard.unlock_for_deletion(folder)
+                    if folder.exists() and folder.resolve() != effective_upload_dir.resolve():
+                        shutil.rmtree(folder, ignore_errors=True)
+                raise
+
+        except (IntegrityError, OperationalError) as db_exc:
+            last_db_err = db_exc
+            session.rollback()
+            time.sleep(0.05 * (attempt + 1))
+            session.expire_all()
+            winner = (
+                session.query(Project)
+                .filter(Project.synthetic_seed_key == SYN_SEED_KEY)
+                .first()
+            )
+            if winner is not None and not reset:
+                verified = _verify_and_lock_complete_seed(
+                    session, winner, effective_upload_dir
+                )
+                if verified is not None:
+                    return verified
+
+    if last_db_err is not None:
+        raise last_db_err
+    raise RuntimeError("Failed to seed synthetic demo project after retries")
 
 
 def seed_synthetic_trial_data(
@@ -548,163 +923,14 @@ def seed_synthetic_trial_data(
         else:
             session = db
 
-        effective_upload_dir = Path(upload_dir if upload_dir is not None else app_config.UPLOAD_DIR)
+        effective_upload_dir = Path(
+            upload_dir if upload_dir is not None else app_config.UPLOAD_DIR
+        )
         effective_upload_dir.mkdir(parents=True, exist_ok=True)
 
         try:
-            existing_project = (
-                session.query(Project)
-                .filter(Project.name == SYN_STUDY_ID)
-                .order_by(Project.created_at.asc())
-                .first()
-            )
-            if existing_project and not reset:
-                desc = existing_project.description or ""
-                if SYN_DEMO_BADGE not in desc:
-                    existing_project.description = SYN_PROJECT_DESCRIPTION
-                    session.commit()
-                    session.refresh(existing_project)
-
-                existing_datasets = (
-                    session.query(Dataset)
-                    .filter(Dataset.project_id == existing_project.id)
-                    .order_by(Dataset.created_at.asc())
-                    .all()
-                )
-                if len(existing_datasets) > 0:
-                    scripts_by_name = _upsert_syn_scripts(session, project_id=existing_project.id)
-                    session.commit()
-                    guard = WorkspaceGuard(session, workspace_root=effective_upload_dir)
-                    locked_paths: List[Path] = []
-                    for ds in existing_datasets:
-                        if ds.type == DatasetType.RAW:
-                            locked_paths.extend(guard.lock_raw_dataset_files(dataset_id=ds.id))
-                    raw_names = [
-                        d.name for d in existing_datasets if d.type == DatasetType.RAW
-                    ]
-                    derived_names = [
-                        d.name for d in existing_datasets if d.type != DatasetType.RAW
-                    ]
-                    return {
-                        "status": "already_seeded",
-                        "synthetic_badge": SYN_DEMO_BADGE,
-                        "project_id": existing_project.id,
-                        "project_name": existing_project.name,
-                        "dataset_count": len(existing_datasets),
-                        "raw_datasets": raw_names,
-                        "derived_datasets": derived_names,
-                        "scripts": list(scripts_by_name.keys()),
-                        "locked_paths_count": len(locked_paths),
-                    }
-                project = existing_project
-            else:
-                if existing_project and reset:
-                    _purge_existing_syn_project(session, existing_project, effective_upload_dir)
-
-                project = Project(
-                    id=str(uuid.uuid4()),
-                    name=SYN_STUDY_ID,
-                    description=SYN_PROJECT_DESCRIPTION,
-                )
-                session.add(project)
-                session.flush()
-
-            rng = np.random.default_rng(SYN_SEED)
-
-            # Generate deterministic v2 (N=120) and v1 (first N=100 snapshot: SYN-SUBJ-0001..0100)
-            adsl_v2_df = _build_adsl_dataframe(rng, n_subjects=120)
-            adsl_v1_df = adsl_v2_df.iloc[:100].copy().reset_index(drop=True)
-            adae_v1_df = _build_adae_dataframe(rng, adsl_v2_df)
-            adlb_v1_df = _build_adlb_dataframe(rng, adsl_v2_df)
-
-            t_v1 = datetime(2026, 5, 1, 9, 0, 0)
-            t_v2 = datetime(2026, 6, 15, 9, 0, 0)
-
-            syn_adsl_v1 = _create_raw_csv_dataset(
-                session,
-                upload_dir=effective_upload_dir,
-                project_id=project.id,
-                name="SYN_ADSL_v1",
-                description="[SYNTHETIC DEMO] Subject-Level Analysis Dataset Interim Snapshot v1.0 (N=100)",
-                version_name="v1.0",
-                df=adsl_v1_df,
-                created_at=t_v1,
-            )
-            syn_adsl_v2 = _create_raw_csv_dataset(
-                session,
-                upload_dir=effective_upload_dir,
-                project_id=project.id,
-                name="SYN_ADSL_v2",
-                description="[SYNTHETIC DEMO] Subject-Level Analysis Dataset Full Snapshot v2.0 (N=120)",
-                version_name="v2.0",
-                df=adsl_v2_df,
-                parent_dataset_id=syn_adsl_v1.id,
-                created_at=t_v2,
-            )
-            syn_adae_v1 = _create_raw_csv_dataset(
-                session,
-                upload_dir=effective_upload_dir,
-                project_id=project.id,
-                name="SYN_ADAE_v1",
-                description="[SYNTHETIC DEMO] Adverse Events Analysis Dataset v1.0 linked to SYN-SUBJ-*",
-                version_name="v1.0",
-                df=adae_v1_df,
-                created_at=t_v2,
-            )
-            syn_adlb_v1 = _create_raw_csv_dataset(
-                session,
-                upload_dir=effective_upload_dir,
-                project_id=project.id,
-                name="SYN_ADLB_v1",
-                description="[SYNTHETIC DEMO] Laboratory Analysis Dataset v1.0 linked to SYN-SUBJ-*",
-                version_name="v1.0",
-                df=adlb_v1_df,
-                created_at=t_v2,
-            )
-
-            scripts_by_name = _upsert_syn_scripts(session, project_id=project.id)
-            session.commit()
-            session.refresh(syn_adsl_v2)
-
-            # Lock RAW dataset files (0o444) & directories (0o555) strictly scoped to this project
-            guard = WorkspaceGuard(session, workspace_root=effective_upload_dir)
-            locked_paths = []
-            for raw_ds in (syn_adsl_v1, syn_adsl_v2, syn_adae_v1, syn_adlb_v1):
-                locked_paths.extend(guard.lock_raw_dataset_files(dataset_id=raw_ds.id))
-
-            # Pre-derive SYN_ADSL_FAS_v2 via isolated ScriptExecutor subprocess
-            fas_script = scripts_by_name["syn_fas_population_filter"]
-            derive_result = ScriptExecutor().execute_and_save(
-                script=fas_script,
-                source_dataset=syn_adsl_v2,
-                output_name="SYN_ADSL_FAS_v2",
-                output_dir=effective_upload_dir,
-                db=session,
-            )
-            if not derive_result.success or derive_result.dataset is None:
-                raise RuntimeError(
-                    f"Failed to derive SYN_ADSL_FAS_v2 during seeding: {derive_result.error}"
-                )
-
-            raw_list = [
-                syn_adsl_v1.name,
-                syn_adsl_v2.name,
-                syn_adae_v1.name,
-                syn_adlb_v1.name,
-            ]
-            derived_list = [derive_result.dataset.name]
-
-            return {
-                "status": "seeded",
-                "synthetic_badge": SYN_DEMO_BADGE,
-                "project_id": project.id,
-                "project_name": project.name,
-                "dataset_count": len(raw_list) + len(derived_list),
-                "raw_datasets": raw_list,
-                "derived_datasets": derived_list,
-                "scripts": list(scripts_by_name.keys()),
-                "locked_paths_count": len(locked_paths),
-            }
+            with _cross_process_seed_lock(effective_upload_dir, session):
+                return _execute_seed_locked(session, effective_upload_dir, reset)
         finally:
             if owns_session:
                 session.close()

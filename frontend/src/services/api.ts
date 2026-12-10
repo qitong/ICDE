@@ -773,6 +773,33 @@ export async function* streamChatMessage(
 
   const decoder = new TextDecoder();
   let buffer = '';
+  let receivedTerminalFrame = false;
+
+  const parseSseLine = (rawLine: string): StreamChunk | null => {
+    const line = rawLine.replace(/\r$/, '');
+    if (!line || line.startsWith(':')) {
+      return null;
+    }
+    if (!line.startsWith('data:')) {
+      return null;
+    }
+    const data = line.slice(5).trim();
+    if (!data) {
+      return null;
+    }
+    try {
+      return JSON.parse(data) as StreamChunk;
+    } catch {
+      if (signal?.aborted) {
+        return null;
+      }
+      throw new ApiError(
+        502,
+        'SSE stream terminated with malformed or truncated data frame before completion.',
+        { code: 'STREAM_TRUNCATED' }
+      );
+    }
+  };
 
   try {
     while (true) {
@@ -780,7 +807,29 @@ export async function* streamChatMessage(
         return;
       }
       const { done, value } = await reader.read();
-      if (done || signal?.aborted) break;
+      if (signal?.aborted) {
+        return;
+      }
+      if (done) {
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          const trailingLines = buffer.split('\n');
+          buffer = '';
+          for (const trailingLine of trailingLines) {
+            if (signal?.aborted) {
+              return;
+            }
+            const chunk = parseSseLine(trailingLine);
+            if (chunk) {
+              if (chunk.type === 'done' || chunk.type === 'error') {
+                receivedTerminalFrame = true;
+              }
+              yield chunk;
+            }
+          }
+        }
+        break;
+      }
 
       buffer += decoder.decode(value, { stream: true });
 
@@ -791,21 +840,25 @@ export async function* streamChatMessage(
         if (signal?.aborted) {
           return;
         }
-        if (line.startsWith('data: ')) {
-          const data = line.slice(6).trim();
-          if (data) {
-            try {
-              const chunk = JSON.parse(data) as StreamChunk;
-              if (signal?.aborted) {
-                return;
-              }
-              yield chunk;
-            } catch (e) {
-              console.error('Failed to parse SSE data:', data, e);
-            }
+        const chunk = parseSseLine(line);
+        if (chunk) {
+          if (signal?.aborted) {
+            return;
           }
+          if (chunk.type === 'done' || chunk.type === 'error') {
+            receivedTerminalFrame = true;
+          }
+          yield chunk;
         }
       }
+    }
+
+    if (!signal?.aborted && !receivedTerminalFrame) {
+      throw new ApiError(
+        502,
+        'SSE stream closed unexpectedly before receiving completion frame (response may be truncated).',
+        { code: 'STREAM_TRUNCATED' }
+      );
     }
   } finally {
     signal?.removeEventListener('abort', onAbort);

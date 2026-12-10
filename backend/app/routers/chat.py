@@ -10,7 +10,11 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.harness.events import HarnessEvent, sanitize_diagnostic_message
+from app.harness.events import (
+    HarnessEvent,
+    classify_and_sanitize_chat_error,
+    sanitize_diagnostic_message,
+)
 from app.harness.protocol import HarnessTurnRequest, ICDEHarnessAdapter
 from app.models.chat import Conversation
 from app.models.dataset import Dataset, DatasetFile
@@ -159,7 +163,10 @@ async def send_message(
         )
 
         if response.error:
-            raise HTTPException(status_code=500, detail=response.error)
+            raise HTTPException(
+                status_code=500,
+                detail=sanitize_diagnostic_message(response.error),
+            )
 
         return ChatResponse(
             message=response.content,
@@ -171,36 +178,26 @@ async def send_message(
         )
 
     except PermissionError as e:
-        raise HTTPException(status_code=422, detail=str(e))
+        raise HTTPException(
+            status_code=422,
+            detail=sanitize_diagnostic_message(str(e)),
+        )
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(
+            status_code=400,
+            detail=sanitize_diagnostic_message(str(e)),
+        )
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Chat error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        safe_err = sanitize_diagnostic_message(str(e))
+        logger.error("Chat error: %s", safe_err)
+        raise HTTPException(status_code=500, detail=safe_err)
 
 
 def classify_chat_stream_error(exc: Exception) -> Tuple[str, str]:
     """Map an exception into a structured error code and credential-redacted message."""
-    clean_msg = sanitize_diagnostic_message(
-        str(exc),
-        fallback="Unable to complete LLM streaming request.",
-    )
-    lowered = clean_msg.lower()
-    if isinstance(exc, PermissionError) or "conversation_project_mismatch" in lowered:
-        return "CONVERSATION_PROJECT_MISMATCH", clean_msg
-    if "project_scope_required" in lowered:
-        return "PROJECT_SCOPE_REQUIRED", clean_msg
-    if isinstance(exc, ValueError):
-        if "api key not configured" in lowered:
-            return "API_KEY_NOT_CONFIGURED", clean_msg
-        if "provider is disabled" in lowered:
-            return "PROVIDER_DISABLED", clean_msg
-        if "unknown provider" in lowered:
-            return "UNKNOWN_PROVIDER", clean_msg
-        return "CONFIGURATION_ERROR", clean_msg
-    return "LLM_STREAM_ERROR", clean_msg
+    return classify_and_sanitize_chat_error(exc, default_code="LLM_STREAM_ERROR")
 
 
 @router.post("/stream")
@@ -263,12 +260,13 @@ async def stream_message(
                         else:
                             yield event.to_sse()
                 except Exception as exc:
-                    logger.error(f"Harness streaming error: {exc}")
+                    safe_exc = sanitize_diagnostic_message(
+                        str(exc),
+                        fallback="OpenCode harness streaming failed.",
+                    )
+                    logger.error("Harness streaming error: %s", safe_exc)
                     yield HarnessEvent.error_event(
-                        sanitize_diagnostic_message(
-                            str(exc),
-                            fallback="OpenCode harness streaming failed.",
-                        ),
+                        safe_exc,
                         code="HARNESS_STREAM_ERROR",
                     ).to_sse()
 
@@ -295,6 +293,12 @@ async def stream_message(
         )
 
     async def generate():
+        active_exec_mode = (
+            leading_mode_event.execution_mode if leading_mode_event is not None else None
+        )
+        active_degraded_reason = (
+            leading_mode_event.degraded_reason if leading_mode_event is not None else None
+        )
         if leading_mode_event is not None:
             yield leading_mode_event.to_sse()
         try:
@@ -304,6 +308,8 @@ async def stream_message(
                 project_id=required_project_id,
                 mentions=request.mentions,
                 provider_name=request.provider,
+                execution_mode=active_exec_mode,
+                degraded_reason=active_degraded_reason,
             ):
                 data = {
                     "type": "content",
@@ -320,8 +326,8 @@ async def stream_message(
             error_data = {"type": "error", "code": code, "error": safe_msg}
             yield f"data: {json.dumps(error_data, ensure_ascii=False)}\n\n"
         except Exception as e:
-            logger.error(f"Streaming error: {e}")
             code, safe_msg = classify_chat_stream_error(e)
+            logger.error("Streaming error (%s): %s", code, safe_msg)
             error_data = {"type": "error", "code": code, "error": safe_msg}
             yield f"data: {json.dumps(error_data, ensure_ascii=False)}\n\n"
 

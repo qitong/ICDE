@@ -10,6 +10,10 @@ from cryptography.fernet import Fernet
 from sqlalchemy.orm import Session
 
 from app.config import BASE_DIR
+from app.harness.events import (
+    classify_and_sanitize_chat_error,
+    sanitize_diagnostic_message,
+)
 from app.models.chat import LLMSetting, Conversation, ChatMessage
 from app.models.dataset import Dataset, DatasetFile
 from app.models.script import Script
@@ -466,6 +470,9 @@ class LLMService:
         project_id: Optional[str] = None,
         mentions: List[MentionRef] = None,
         provider_name: Optional[str] = None,
+        *,
+        execution_mode: Optional[str] = None,
+        degraded_reason: Optional[str] = None,
     ) -> tuple[LLMResponse, str, str]:
         """
         Send a chat message and get a response.
@@ -523,10 +530,42 @@ class LLMService:
             mentions=json.dumps([m.dict() for m in mentions]) if mentions else None,
         )
         self.db.add(user_msg)
+        self.db.commit()
 
-        # Get provider and make request
-        provider = self.get_provider(provider_name)
-        response = await provider.chat(messages)
+        safe_degraded_reason = (
+            sanitize_diagnostic_message(degraded_reason)
+            if degraded_reason
+            else None
+        )
+
+        # Get provider and make request; sanitize any error before persisting
+        try:
+            provider = self.get_provider(provider_name)
+            response = await provider.chat(messages)
+        except Exception as exc:
+            err_code, safe_err = classify_and_sanitize_chat_error(exc)
+            failed_msg = ChatMessage(
+                conversation_id=conversation.id,
+                role="assistant",
+                content="",
+                provider=provider_name,
+                status="error",
+                error_code=err_code,
+                error_message=safe_err,
+                execution_mode=execution_mode,
+                degraded_reason=safe_degraded_reason,
+            )
+            self.db.add(failed_msg)
+            self.db.commit()
+            raise
+
+        sanitized_resp_err: Optional[str] = None
+        resp_err_code: Optional[str] = None
+        if response.error:
+            resp_err_code, sanitized_resp_err = classify_and_sanitize_chat_error(
+                response.error
+            )
+            response.error = sanitized_resp_err
 
         # Save assistant message
         assistant_msg = ChatMessage(
@@ -536,8 +575,11 @@ class LLMService:
             provider=response.provider,
             model=response.model,
             tokens_used=response.usage.get("total_tokens") if response.usage else None,
-            status="error" if response.error else "success",
-            error_message=response.error,
+            status="error" if sanitized_resp_err else "success",
+            error_code=resp_err_code,
+            error_message=sanitized_resp_err,
+            execution_mode=execution_mode,
+            degraded_reason=safe_degraded_reason,
         )
         self.db.add(assistant_msg)
 
@@ -558,6 +600,9 @@ class LLMService:
         project_id: Optional[str] = None,
         mentions: List[MentionRef] = None,
         provider_name: Optional[str] = None,
+        *,
+        execution_mode: Optional[str] = None,
+        degraded_reason: Optional[str] = None,
     ) -> AsyncIterator[tuple[str, str, str]]:
         """
         Stream a chat response.
@@ -617,12 +662,20 @@ class LLMService:
         self.db.add(user_msg)
         self.db.commit()
 
+        safe_degraded_reason = (
+            sanitize_diagnostic_message(degraded_reason)
+            if degraded_reason
+            else None
+        )
+
         # Create placeholder for assistant message
         assistant_msg = ChatMessage(
             conversation_id=conversation.id,
             role="assistant",
             content="",
             provider=provider_name,
+            execution_mode=execution_mode,
+            degraded_reason=safe_degraded_reason,
         )
         self.db.add(assistant_msg)
         self.db.commit()
@@ -650,8 +703,10 @@ class LLMService:
             self.db.commit()
 
         except Exception as e:
+            err_code, safe_err = classify_and_sanitize_chat_error(e)
             assistant_msg.status = "error"
-            assistant_msg.error_message = str(e)
+            assistant_msg.error_code = err_code
+            assistant_msg.error_message = safe_err
             self.db.commit()
             raise
 

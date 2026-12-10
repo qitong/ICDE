@@ -6,7 +6,7 @@ import json
 import re
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -33,27 +33,83 @@ WorkspaceEventName = Literal[
 ]
 
 
-_SECRET_PATTERNS = (
-    re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{16,}\b"),
-    re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}"),
-    re.compile(
-        r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|password|secret)\s*([:=])\s*['\"]?[^\s,'\";]+['\"]?"
-    ),
+_URL_WITH_SCHEME_RE = re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s'\"<>)\]]+")
+_BARE_USERINFO_ENDPOINT_RE = re.compile(
+    r"\b[^\s:@/'\"<>(\[]+:[^\s@/'\"<>)\]]+@[A-Za-z0-9.-]+(?::\d{1,5})?(?:/[^\s'\"<>)\]]*)?"
+)
+_PRIVATE_HOST_OR_IP_RE = re.compile(
+    r"(?i)\b(?:"
+    r"10\.\d{1,3}\.\d{1,3}\.\d{1,3}"
+    r"|127\.\d{1,3}\.\d{1,3}\.\d{1,3}"
+    r"|192\.168\.\d{1,3}\.\d{1,3}"
+    r"|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}"
+    r"|169\.254\.\d{1,3}\.\d{1,3}"
+    r"|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}"
+    r"|localhost"
+    r")(?::\d{1,5})?(?:/[^\s'\"<>)\]]*)?"
+)
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)\b(?:Authorization\s*[:=]\s*)?(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}"
+)
+_API_KEY_TOKEN_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{6,}|AIza[0-9A-Za-z_-]{12,}|ant-[A-Za-z0-9_-]{6,})\b"
+)
+_KEY_VALUE_SECRET_RE = re.compile(
+    r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|token|password|passwd|secret|pwd)"
+    r"\s*([:=])\s*['\"]?[^\s,'\";)\]]+['\"]?"
 )
 
 
-def sanitize_diagnostic_message(raw: Optional[str], fallback: str = "Unexpected runtime error") -> str:
-    """Redact credential-like tokens from diagnostic or error strings before emitting over SSE."""
+def sanitize_diagnostic_message(
+    raw: Optional[str],
+    fallback: str = "Unexpected runtime error",
+) -> str:
+    """
+    Redact URLs (including userinfo credentials, private IPs, ports, and internal paths),
+    private/loopback hosts, Authorization headers, and API keys/secrets from diagnostic or
+    exception strings before persisting to SQLite or emitting over HTTP/SSE.
+    """
     text = (raw or "").strip()
     if not text:
         return fallback
     sanitized = text
-    sanitized = _SECRET_PATTERNS[0].sub("[REDACTED_API_KEY]", sanitized)
-    sanitized = _SECRET_PATTERNS[1].sub("[REDACTED_API_KEY]", sanitized)
-    sanitized = _SECRET_PATTERNS[2].sub(r"\1 [REDACTED]", sanitized)
-    sanitized = _SECRET_PATTERNS[3].sub(r"\1\2[REDACTED]", sanitized)
+    sanitized = _URL_WITH_SCHEME_RE.sub("[REDACTED_ENDPOINT]", sanitized)
+    sanitized = _BARE_USERINFO_ENDPOINT_RE.sub("[REDACTED_ENDPOINT]", sanitized)
+    sanitized = _PRIVATE_HOST_OR_IP_RE.sub("[REDACTED_HOST]", sanitized)
+    sanitized = _API_KEY_TOKEN_RE.sub("[REDACTED_API_KEY]", sanitized)
+    sanitized = _AUTH_HEADER_RE.sub(r"\1 [REDACTED]", sanitized)
+    sanitized = _KEY_VALUE_SECRET_RE.sub(r"\1\2[REDACTED]", sanitized)
     return sanitized
+
+
+def classify_and_sanitize_chat_error(
+    exc_or_msg: Union[Exception, str],
+    *,
+    default_code: str = "LLM_STREAM_ERROR",
+) -> Tuple[str, str]:
+    """
+    Map an exception or error string into a canonical structured error code and
+    fully sanitized message safe for persistence and client display.
+    """
+    raw_str = str(exc_or_msg)
+    clean_msg = sanitize_diagnostic_message(
+        raw_str,
+        fallback="Unable to complete AI assistant request.",
+    )
+    lowered = clean_msg.lower()
+    if isinstance(exc_or_msg, PermissionError) or "conversation_project_mismatch" in lowered:
+        return "CONVERSATION_PROJECT_MISMATCH", clean_msg
+    if "project_scope_required" in lowered:
+        return "PROJECT_SCOPE_REQUIRED", clean_msg
+    if "api key not configured" in lowered:
+        return "API_KEY_NOT_CONFIGURED", clean_msg
+    if "provider is disabled" in lowered:
+        return "PROVIDER_DISABLED", clean_msg
+    if "unknown provider" in lowered:
+        return "UNKNOWN_PROVIDER", clean_msg
+    if isinstance(exc_or_msg, ValueError):
+        return "CONFIGURATION_ERROR", clean_msg
+    return default_code, clean_msg
 
 
 def utc_now_iso() -> str:

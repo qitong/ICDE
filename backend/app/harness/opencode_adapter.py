@@ -40,7 +40,12 @@ from .approval_store import (
     ApprovalStore,
     CrossProjectApprovalAccessError,
 )
-from .events import ApprovalCheckpoint, HarnessEvent
+from .events import (
+    ApprovalCheckpoint,
+    HarnessEvent,
+    classify_and_sanitize_chat_error,
+    sanitize_diagnostic_message,
+)
 from .opencode_config import OpenCodeConfigBuilder, OpenCodeRuntimeBundle
 from .protocol import (
     ApprovalDecisionRequest,
@@ -550,7 +555,7 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
         mode, server_url, binary_path, transport = self._resolve_runtime_target()
         guard = WorkspaceGuard(db, workspace_root=self._upload_dir or UPLOAD_DIR)
         scoped_pid = (project_id or "").strip() or None
-        raw_count = len(guard.list_raw_datasets(project_id=scoped_pid))
+        raw_count = guard.count_verified_protected_raw_datasets(project_id=scoped_pid)
 
         configured_providers = [
             row.provider
@@ -563,7 +568,7 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
         if transport is not None:
             available = await transport.check_health()
             if not available and mode == "remote_server":
-                diagnostic = f"OpenCode server at {server_url} is unreachable."
+                diagnostic = "Configured remote OpenCode server is unreachable."
         elif self._is_local_binary_blocked_by_trial_mode():
             diagnostic = (
                 "Local OpenCode daemon auto-spawning is disabled in ICDE_TRIAL_MODE. "
@@ -575,12 +580,15 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                 "Start 'opencode serve' and set OPENCODE_SERVER_URL, or install the OpenCode CLI."
             )
 
+        safe_server_url = "[configured]" if server_url else None
+        safe_binary_path = Path(binary_path).name if binary_path else None
+
         return HarnessStatus(
             harness="opencode",
             available=available,
             mode=mode,  # type: ignore[arg-type]
-            server_url=server_url,
-            binary_path=binary_path,
+            server_url=safe_server_url,
+            binary_path=safe_binary_path,
             mcp_server=MCP_SERVER_NAME,
             mcp_tools=[tool["name"] for tool in TOOL_DEFINITIONS],
             raw_guard_enabled=True,
@@ -660,6 +668,8 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
             role="assistant",
             content="",
             provider=request.provider,
+            execution_mode="opencode_harness",
+            degraded_reason=None,
         )
         db.add(assistant_msg)
         db.commit()
@@ -678,10 +688,11 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                     "OPENCODE_SERVER_URL is not configured."
                 )
             assistant_msg.status = "error"
-            assistant_msg.error_message = diag
+            assistant_msg.error_code = "OPENCODE_UNAVAILABLE"
+            assistant_msg.error_message = sanitize_diagnostic_message(diag)
             db.commit()
             yield HarnessEvent.error_event(
-                diag,
+                assistant_msg.error_message,
                 code="OPENCODE_UNAVAILABLE",
                 conversation_id=conversation.id,
                 message_id=assistant_msg.id,
@@ -744,13 +755,21 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                 ):
                     if translated.type in ("content", "text_delta") and translated.content:
                         full_content_parts.append(translated.content)
+                    elif translated.type == "error":
+                        assistant_msg.status = "error"
+                        assistant_msg.error_code = translated.code or "HARNESS_STREAM_ERROR"
+                        assistant_msg.error_message = sanitize_diagnostic_message(
+                            translated.error,
+                            fallback="OpenCode session execution error.",
+                        )
                     yield translated
 
             # 3. Verify post-turn RAW dataset immutability
             guard.verify_raw_files_unchanged(raw_snapshot)
 
             assistant_msg.content = "".join(full_content_parts)
-            assistant_msg.status = "success"
+            if assistant_msg.status != "error":
+                assistant_msg.status = "success"
             if not conversation.title and existing_msg_count == 0:
                 conversation.title = request.message[:50] + (
                     "..." if len(request.message) > 50 else ""
@@ -775,32 +794,47 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
             )
 
         except ReadOnlyDatasetViolationError as exc:
+            safe_err = sanitize_diagnostic_message(
+                str(exc),
+                fallback="Read-only RAW dataset immutability violation.",
+            )
             assistant_msg.status = "error"
-            assistant_msg.error_message = str(exc)
+            assistant_msg.error_code = "RAW_DATASET_VIOLATION"
+            assistant_msg.error_message = safe_err
             db.commit()
             yield HarnessEvent.error_event(
-                str(exc),
+                safe_err,
                 code="RAW_DATASET_VIOLATION",
                 conversation_id=conversation.id,
                 message_id=assistant_msg.id,
             )
         except ValueError as exc:
+            err_code, safe_err = classify_and_sanitize_chat_error(
+                exc,
+                default_code="CONFIGURATION_ERROR",
+            )
             assistant_msg.status = "error"
-            assistant_msg.error_message = str(exc)
+            assistant_msg.error_code = err_code
+            assistant_msg.error_message = safe_err
             db.commit()
             yield HarnessEvent.error_event(
-                str(exc),
-                code="CONFIGURATION_ERROR",
+                safe_err,
+                code=err_code,
                 conversation_id=conversation.id,
                 message_id=assistant_msg.id,
             )
         except Exception as exc:
-            logger.error("OpenCode harness stream error: %s", exc)
+            safe_err = sanitize_diagnostic_message(
+                str(exc),
+                fallback="OpenCode harness runtime error.",
+            )
+            logger.error("OpenCode harness stream error: %s", safe_err)
             assistant_msg.status = "error"
-            assistant_msg.error_message = str(exc)
+            assistant_msg.error_code = "HARNESS_RUNTIME_ERROR"
+            assistant_msg.error_message = safe_err
             db.commit()
             yield HarnessEvent.error_event(
-                str(exc),
+                safe_err,
                 code="HARNESS_RUNTIME_ERROR",
                 conversation_id=conversation.id,
                 message_id=assistant_msg.id,
@@ -1192,9 +1226,13 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                 err_msg = str(err_obj.get("message") or err_obj.get("name") or err_obj)
             else:
                 err_msg = str(err_obj)
+            safe_err_msg = sanitize_diagnostic_message(
+                err_msg,
+                fallback="OpenCode session error.",
+            )
             out.append(
                 HarnessEvent.error_event(
-                    err_msg,
+                    safe_err_msg,
                     code=str(raw_event.get("code") or "OPENCODE_SESSION_ERROR"),
                     conversation_id=conversation_id,
                     message_id=message_id,

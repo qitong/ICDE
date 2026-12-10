@@ -7,7 +7,7 @@ from .config import DATABASE_URL
 
 engine = create_engine(
     DATABASE_URL,
-    connect_args={"check_same_thread": False}  # SQLite specific
+    connect_args={"check_same_thread": False, "timeout": 30},  # SQLite specific
 )
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
@@ -197,6 +197,45 @@ def migrate_sqlite_schema(target_engine: Optional[Engine] = None) -> bool:
                     "ON scripts (name) WHERE project_id IS NULL"
                 )
             )
+
+        proj_exists = conn.execute(
+            text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects'")
+        ).fetchone()
+        if proj_exists is not None:
+            proj_cols = {
+                row[1]
+                for row in conn.execute(text("PRAGMA table_info('projects')")).fetchall()
+            }
+            if "synthetic_seed_key" not in proj_cols:
+                conn.execute(
+                    text("ALTER TABLE projects ADD COLUMN synthetic_seed_key VARCHAR(64)")
+                )
+                migrated = True
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_projects_synthetic_seed_key "
+                    "ON projects (synthetic_seed_key) WHERE synthetic_seed_key IS NOT NULL"
+                )
+            )
+
+        cm_exists = conn.execute(
+            text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_messages'")
+        ).fetchone()
+        if cm_exists is not None:
+            cm_cols = {
+                row[1]
+                for row in conn.execute(text("PRAGMA table_info('chat_messages')")).fetchall()
+            }
+            for col_name, col_ddl in (
+                ("error_code", "VARCHAR(64)"),
+                ("execution_mode", "VARCHAR(64)"),
+                ("degraded_reason", "TEXT"),
+            ):
+                if col_name not in cm_cols:
+                    conn.execute(
+                        text(f"ALTER TABLE chat_messages ADD COLUMN {col_name} {col_ddl}")
+                    )
+                    migrated = True
 
     return migrated
 

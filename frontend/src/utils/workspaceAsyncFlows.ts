@@ -8,6 +8,7 @@ import type {
   DatasetFile,
   DatasetLineage,
   FilePreview,
+  HarnessStatus,
   MentionableItem,
   MentionablesResponse,
   MentionRef,
@@ -77,6 +78,71 @@ export class ChatStreamError extends Error {
     super(message);
     this.name = 'ChatStreamError';
     this.code = code;
+  }
+}
+
+/**
+ * Monotonic sequence + `AbortController` coordinator for `GET /api/harness/status`
+ * ensuring out-of-order / stale responses from Project A never overwrite Project B's
+ * `CapabilitiesDrawer` or header harness state after a project switch.
+ */
+export class HarnessStatusRequestTracker {
+  private seq = 0;
+  private activeController: AbortController | null = null;
+
+  abortActive(): void {
+    if (this.activeController) {
+      this.activeController.abort();
+      this.activeController = null;
+    }
+  }
+
+  async fetchLatest(params: {
+    projectId: string | null;
+    getActiveProjectId: () => string | null;
+    fetchStatus: (projectId: string | null, signal: AbortSignal) => Promise<HarnessStatus>;
+    onLoading: (loading: boolean) => void;
+    onResolved: (status: HarnessStatus) => void;
+    onError?: (error: unknown) => void;
+  }): Promise<void> {
+    const { projectId, getActiveProjectId, fetchStatus, onLoading, onResolved, onError } =
+      params;
+    this.abortActive();
+    this.seq += 1;
+    const capturedSeq = this.seq;
+    const controller = new AbortController();
+    this.activeController = controller;
+
+    const isLatest = () =>
+      !controller.signal.aborted &&
+      this.seq === capturedSeq &&
+      getActiveProjectId() === projectId;
+
+    await Promise.resolve();
+    if (!isLatest()) {
+      return;
+    }
+    onLoading(true);
+
+    try {
+      const status = await fetchStatus(projectId, controller.signal);
+      if (!isLatest()) {
+        return;
+      }
+      onResolved(status);
+    } catch (error) {
+      if (!isLatest() || isAbortError(error)) {
+        return;
+      }
+      onError?.(error);
+    } finally {
+      if (this.activeController === controller) {
+        this.activeController = null;
+      }
+      if (this.seq === capturedSeq && getActiveProjectId() === projectId) {
+        onLoading(false);
+      }
+    }
   }
 }
 
@@ -371,6 +437,7 @@ export async function runSendMessageStreamFlow(params: {
     );
 
     let resolvedConversationId = currentConversationId;
+    let receivedDoneFrame = false;
 
     for await (const chunk of stream) {
       if (!op.isCurrent()) {
@@ -494,6 +561,7 @@ export async function runSendMessageStreamFlow(params: {
             .finally(() => scSubOp.release());
         }
       } else if (chunk.type === 'done') {
+        receivedDoneFrame = true;
         if (chunk.conversation_id && !resolvedConversationId) {
           resolvedConversationId = chunk.conversation_id;
           dispatch({ type: 'SET_CONVERSATION_ID', payload: chunk.conversation_id });
@@ -506,6 +574,13 @@ export async function runSendMessageStreamFlow(params: {
 
     if (!op.isCurrent()) {
       return;
+    }
+
+    if (!receivedDoneFrame) {
+      throw new ChatStreamError(
+        'SSE stream closed unexpectedly before receiving completion frame (response may be truncated).',
+        'STREAM_TRUNCATED'
+      );
     }
 
     dispatch({ type: 'COMPLETE_LAST_MESSAGE' });
