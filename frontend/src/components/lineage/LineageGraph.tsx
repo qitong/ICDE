@@ -1,256 +1,179 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
+import { RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
 import { LineageNode } from './LineageNode';
 import { LineageEdge } from './LineageEdge';
-import type { DatasetLineage, DatasetType, Dataset } from '../../types';
+import { computeLineageLayout } from '../../utils/lineageLayout';
+import type { Dataset, DatasetLineage, ProjectLineageGraph } from '../../types';
 
 interface LineageGraphProps {
-  lineageData: DatasetLineage;
+  lineageData?: DatasetLineage | null;
+  projectGraph?: ProjectLineageGraph | null;
+  focusDatasetId?: string | null;
   datasets: Dataset[];
   onNodeClick: (id: string) => void;
 }
 
-interface PositionedNode {
-  id: string;
-  name: string;
-  type: DatasetType;
-  x: number;
-  y: number;
-  isFocused: boolean;
-  isStale: boolean;
-}
+const MIN_ZOOM = 0.65;
+const MAX_ZOOM = 1.85;
+const ZOOM_STEP = 0.2;
 
-interface PositionedEdge {
-  id: string;
-  fromX: number;
-  fromY: number;
-  toX: number;
-  toY: number;
-  relationship: 'version_parent' | 'version_child' | 'derivation_source' | 'derived';
-}
+export function LineageGraph({
+  lineageData,
+  projectGraph,
+  focusDatasetId,
+  datasets,
+  onNodeClick,
+}: LineageGraphProps) {
+  const [zoom, setZoom] = useState(1);
 
-const NODE_WIDTH = 140;
-const NODE_HEIGHT = 50;
-const HORIZONTAL_GAP = 80;
-const VERTICAL_GAP = 60;
-const CENTER_X = 400;
-const CENTER_Y = 200;
+  const layout = useMemo(
+    () =>
+      computeLineageLayout({
+        lineageData,
+        projectGraph,
+        focusDatasetId,
+        datasets,
+      }),
+    [lineageData, projectGraph, focusDatasetId, datasets]
+  );
 
-export function LineageGraph({ lineageData, datasets, onNodeClick }: LineageGraphProps) {
-  // Calculate node positions
-  const { nodes, edges } = useMemo(() => {
-    const getDatasetStale = (id: string): boolean => {
-      const ds = datasets.find((d) => d.id === id);
-      return ds?.is_stale ?? false;
-    };
-
-    const positionedNodes: PositionedNode[] = [];
-    const positionedEdges: PositionedEdge[] = [];
-
-    // Center node (current dataset)
-    positionedNodes.push({
-      id: lineageData.dataset.id,
-      name: lineageData.dataset.name,
-      type: lineageData.dataset.type,
-      x: CENTER_X,
-      y: CENTER_Y,
-      isFocused: true,
-      isStale: getDatasetStale(lineageData.dataset.id),
-    });
-
-    // Separate ancestors by relationship type
-    const versionParents = lineageData.ancestors.filter(a => a.relationship === 'version_parent');
-    const derivationSources = lineageData.ancestors.filter(a => a.relationship === 'derivation_source');
-
-    // Separate descendants by relationship type
-    const versionChildren = lineageData.descendants.filter(d => d.relationship === 'version_child');
-    const derivedDatasets = lineageData.descendants.filter(d => d.relationship === 'derived');
-
-    // Position version parents (above center)
-    versionParents.forEach((ancestor, index) => {
-      const x = CENTER_X;
-      const y = CENTER_Y - (index + 1) * (NODE_HEIGHT + VERTICAL_GAP);
-      positionedNodes.push({
-        id: ancestor.id,
-        name: ancestor.name,
-        type: ancestor.type,
-        x,
-        y,
-        isFocused: false,
-        isStale: getDatasetStale(ancestor.id),
-      });
-      positionedEdges.push({
-        id: `edge-${ancestor.id}-to-center`,
-        fromX: x,
-        fromY: y + NODE_HEIGHT / 2,
-        toX: CENTER_X,
-        toY: CENTER_Y - NODE_HEIGHT / 2,
-        relationship: 'version_parent',
-      });
-    });
-
-    // Position derivation sources (left of center)
-    derivationSources.forEach((ancestor, index) => {
-      const x = CENTER_X - (NODE_WIDTH + HORIZONTAL_GAP);
-      const y = CENTER_Y + index * (NODE_HEIGHT + VERTICAL_GAP / 2);
-      positionedNodes.push({
-        id: ancestor.id,
-        name: ancestor.name,
-        type: ancestor.type,
-        x,
-        y,
-        isFocused: false,
-        isStale: getDatasetStale(ancestor.id),
-      });
-      positionedEdges.push({
-        id: `edge-${ancestor.id}-to-center`,
-        fromX: x + NODE_WIDTH / 2,
-        fromY: y,
-        toX: CENTER_X - NODE_WIDTH / 2,
-        toY: CENTER_Y,
-        relationship: 'derivation_source',
-      });
-    });
-
-    // Position version children (below center)
-    versionChildren.forEach((descendant, index) => {
-      const x = CENTER_X;
-      const y = CENTER_Y + (index + 1) * (NODE_HEIGHT + VERTICAL_GAP);
-      positionedNodes.push({
-        id: descendant.id,
-        name: descendant.name,
-        type: descendant.type,
-        x,
-        y,
-        isFocused: false,
-        isStale: getDatasetStale(descendant.id),
-      });
-      positionedEdges.push({
-        id: `edge-center-to-${descendant.id}`,
-        fromX: CENTER_X,
-        fromY: CENTER_Y + NODE_HEIGHT / 2,
-        toX: x,
-        toY: y - NODE_HEIGHT / 2,
-        relationship: 'version_child',
-      });
-    });
-
-    // Position derived datasets (right of center, spread vertically)
-    const derivedStartY = CENTER_Y - ((derivedDatasets.length - 1) * (NODE_HEIGHT + VERTICAL_GAP / 2)) / 2;
-    derivedDatasets.forEach((descendant, index) => {
-      const x = CENTER_X + NODE_WIDTH + HORIZONTAL_GAP;
-      const y = derivedStartY + index * (NODE_HEIGHT + VERTICAL_GAP / 2);
-      positionedNodes.push({
-        id: descendant.id,
-        name: descendant.name,
-        type: descendant.type,
-        x,
-        y,
-        isFocused: false,
-        isStale: getDatasetStale(descendant.id),
-      });
-      positionedEdges.push({
-        id: `edge-center-to-${descendant.id}`,
-        fromX: CENTER_X + NODE_WIDTH / 2,
-        fromY: CENTER_Y,
-        toX: x - NODE_WIDTH / 2,
-        toY: y,
-        relationship: 'derived',
-      });
-    });
-
-    return { nodes: positionedNodes, edges: positionedEdges };
-  }, [lineageData, datasets]);
-
-  // Calculate viewBox based on node positions
   const viewBox = useMemo(() => {
-    if (nodes.length === 0) return '0 0 800 400';
+    const { minX, minY, width, height } = layout.bounds;
+    const centerX = minX + width / 2;
+    const centerY = minY + height / 2;
+    const scaledWidth = width / zoom;
+    const scaledHeight = height / zoom;
+    return `${centerX - scaledWidth / 2} ${
+      centerY - scaledHeight / 2
+    } ${scaledWidth} ${scaledHeight}`;
+  }, [layout.bounds, zoom]);
 
-    const padding = 60;
-    const xs = nodes.map(n => n.x);
-    const ys = nodes.map(n => n.y);
-    const minX = Math.min(...xs) - NODE_WIDTH / 2 - padding;
-    const maxX = Math.max(...xs) + NODE_WIDTH / 2 + padding;
-    const minY = Math.min(...ys) - NODE_HEIGHT / 2 - padding;
-    const maxY = Math.max(...ys) + NODE_HEIGHT / 2 + padding;
-
-    return `${minX} ${minY} ${maxX - minX} ${maxY - minY}`;
-  }, [nodes]);
-
-  if (nodes.length === 0) {
+  if (layout.nodes.length === 0) {
     return (
-      <div className="flex items-center justify-center h-full text-muted">
+      <div className="flex items-center justify-center h-full text-muted text-sm">
         No lineage data available
       </div>
     );
   }
 
+  const handleZoomIn = () =>
+    setZoom((z) => Math.min(MAX_ZOOM, Math.round((z + ZOOM_STEP) * 100) / 100));
+  const handleZoomOut = () =>
+    setZoom((z) => Math.max(MIN_ZOOM, Math.round((z - ZOOM_STEP) * 100) / 100));
+  const handleZoomReset = () => setZoom(1);
+
   return (
-    <svg
-      viewBox={viewBox}
-      className="w-full h-full"
-      style={{ minHeight: '300px' }}
-    >
-      {/* Background grid pattern */}
-      <defs>
-        <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
-          <path
-            d="M 40 0 L 0 0 0 40"
-            fill="none"
-            stroke="#F3F4F6"
-            strokeWidth="0.5"
+    <div className="relative w-full h-full select-none">
+      <svg
+        viewBox={viewBox}
+        preserveAspectRatio="xMidYMid meet"
+        className="w-full h-full"
+        style={{ minHeight: '320px' }}
+      >
+        <defs>
+          <pattern id="lineage-grid" width="36" height="36" patternUnits="userSpaceOnUse">
+            <path
+              d="M 36 0 L 0 0 0 36"
+              fill="none"
+              stroke="#F3F4F6"
+              strokeWidth="0.75"
+            />
+          </pattern>
+        </defs>
+        <rect
+          x={layout.bounds.minX - 600}
+          y={layout.bounds.minY - 600}
+          width={layout.bounds.width + 1200}
+          height={layout.bounds.height + 1200}
+          fill="url(#lineage-grid)"
+        />
+
+        {/* Hop-by-hop directed edges (rendered behind nodes) */}
+        {layout.edges.map((edge) => (
+          <LineageEdge
+            key={edge.id}
+            id={edge.id}
+            fromX={edge.fromX}
+            fromY={edge.fromY}
+            toX={edge.toX}
+            toY={edge.toY}
+            relationship={edge.relationship}
+            scriptName={edge.scriptName}
+            orientation={edge.orientation}
           />
-        </pattern>
-      </defs>
-      <rect width="100%" height="100%" fill="url(#grid)" />
+        ))}
 
-      {/* Edges (render first, behind nodes) */}
-      {edges.map(edge => (
-        <LineageEdge
-          key={edge.id}
-          fromX={edge.fromX}
-          fromY={edge.fromY}
-          toX={edge.toX}
-          toY={edge.toY}
-          relationship={edge.relationship}
-        />
-      ))}
+        {/* Layered DAG dataset nodes */}
+        {layout.nodes.map((node) => (
+          <LineageNode
+            key={node.id}
+            id={node.id}
+            name={node.name}
+            type={node.type}
+            version={node.version}
+            rowCount={node.rowCount}
+            columnCount={node.columnCount}
+            scriptName={node.scriptName}
+            isFocused={node.isFocused}
+            isStale={node.isStale}
+            x={node.x}
+            y={node.y}
+            onClick={onNodeClick}
+          />
+        ))}
+      </svg>
 
-      {/* Nodes */}
-      {nodes.map(node => (
-        <LineageNode
-          key={node.id}
-          id={node.id}
-          name={node.name}
-          type={node.type}
-          isFocused={node.isFocused}
-          isStale={node.isStale}
-          x={node.x}
-          y={node.y}
-          onClick={onNodeClick}
-        />
-      ))}
+      {/* Bottom-left Legend overlay (fixed in viewport, never clipped by viewBox zoom) */}
+      <div className="absolute left-3 bottom-3 bg-white/95 backdrop-blur-sm border border-border rounded-lg px-3 py-2 shadow-sm text-xs text-muted flex flex-wrap items-center gap-x-4 gap-y-1.5 pointer-events-none">
+        <span className="font-semibold text-foreground">Legend</span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="w-3 h-3 rounded-full bg-blue-50 border border-blue-500 inline-block" />
+          <span>RAW (0o444)</span>
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="w-3 h-3 rounded-sm bg-orange-50 border border-orange-500 inline-block" />
+          <span>DERIVED</span>
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="w-4 border-t-2 border-dashed border-indigo-500 inline-block" />
+          <span>version_of</span>
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="w-4 border-t-2 border-orange-600 inline-block" />
+          <span>derived_from (script)</span>
+        </span>
+      </div>
 
-      {/* Legend */}
-      <g transform="translate(20, 20)">
-        <rect width="160" height="80" rx="4" fill="white" stroke="#E8E8E8" />
-        <text x="10" y="18" fontSize="10" fontWeight="600" fill="#0D0D0D">Legend</text>
-
-        {/* RAW */}
-        <rect x="10" y="28" width="12" height="12" rx="6" fill="#EFF6FF" stroke="#3B82F6" />
-        <text x="28" y="38" fontSize="9" fill="#6B7280">RAW Dataset</text>
-
-        {/* DERIVED */}
-        <rect x="10" y="46" width="12" height="12" rx="2" fill="#FFF7ED" stroke="#F97316" />
-        <text x="28" y="56" fontSize="9" fill="#6B7280">DERIVED Dataset</text>
-
-        {/* Version line */}
-        <line x1="10" y1="68" x2="22" y2="68" stroke="#9CA3AF" strokeDasharray="4 2" />
-        <text x="28" y="71" fontSize="9" fill="#6B7280">Version</text>
-
-        {/* Derive line */}
-        <line x1="85" y1="68" x2="97" y2="68" stroke="#6B7280" />
-        <text x="103" y="71" fontSize="9" fill="#6B7280">Derived</text>
-      </g>
-    </svg>
+      {/* Bottom-right Zoom & Fit controls */}
+      <div className="absolute right-3 bottom-3 bg-white/95 backdrop-blur-sm border border-border rounded-lg p-1 shadow-sm flex items-center gap-1">
+        <button
+          type="button"
+          onClick={handleZoomOut}
+          disabled={zoom <= MIN_ZOOM}
+          title="缩小视图 (Zoom Out)"
+          className="p-1.5 rounded hover:bg-surface text-muted hover:text-foreground disabled:opacity-40 cursor-pointer"
+        >
+          <ZoomOut size={14} />
+        </button>
+        <button
+          type="button"
+          onClick={handleZoomReset}
+          title="重置自适应视图 (Fit View)"
+          className="px-2 py-1 rounded hover:bg-surface text-xs font-mono text-foreground flex items-center gap-1 cursor-pointer"
+        >
+          <RotateCcw size={12} />
+          <span>{Math.round(zoom * 100)}%</span>
+        </button>
+        <button
+          type="button"
+          onClick={handleZoomIn}
+          disabled={zoom >= MAX_ZOOM}
+          title="放大视图 (Zoom In)"
+          className="p-1.5 rounded hover:bg-surface text-muted hover:text-foreground disabled:opacity-40 cursor-pointer"
+        >
+          <ZoomIn size={14} />
+        </button>
+      </div>
+    </div>
   );
 }

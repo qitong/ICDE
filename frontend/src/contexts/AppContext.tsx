@@ -1,4 +1,4 @@
-import { createContext, useContext, useReducer, useEffect, useCallback, useRef } from 'react';
+import { createContext, useContext, useReducer, useEffect, useCallback, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import type {
   AppState,
@@ -7,8 +7,13 @@ import type {
   MentionRef,
   Script,
   ScriptCreate,
+  SeedLineageDemoResponse,
 } from '../types';
-import { api, streamChatMessage } from '../services/api';
+import { api, projectsApi, streamChatMessage } from '../services/api';
+import {
+  runLoadSyntheticLineageDemoFlow,
+  type LineageDemoLoadGuardRefs,
+} from '../utils/lineageLayout';
 import {
   appReducer,
   createInitialAppState,
@@ -97,7 +102,11 @@ interface AppContextValue {
   loadUnassignedAssets: () => Promise<void>;
   assignDatasetToCurrentProject: (datasetId: string) => Promise<void>;
   assignScriptToCurrentProject: (scriptId: string) => Promise<void>;
-  viewDatasetMetadata: (datasetId: string) => Promise<void>;
+  viewDatasetMetadata: (datasetId: string, projectIdOverride?: string | null) => Promise<void>;
+  lineageDemoLoading: boolean;
+  lineageDemoError: string | null;
+  clearLineageDemoError: () => void;
+  loadSyntheticLineageDemo: () => Promise<SeedLineageDemoResponse | null>;
   loadScripts: (projectIdOverride?: string | null) => Promise<void>;
   viewScript: (scriptId: string) => void;
   updateScript: (scriptId: string, data: Partial<ScriptCreate>) => Promise<void>;
@@ -113,6 +122,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const projectEpochRef = useRef(
     new ProjectEpochCoordinator(initialState.currentProjectId)
   );
+  const lineageDemoGuardRef = useRef<LineageDemoLoadGuardRefs>({
+    inFlight: false,
+    seq: 0,
+  });
+  const [lineageDemoLoading, setLineageDemoLoading] = useState(false);
+  const [lineageDemoError, setLineageDemoError] = useState<string | null>(null);
+
+  const clearLineageDemoError = useCallback(() => {
+    setLineageDemoError(null);
+  }, []);
 
   const beginScopedOperation = useCallback(
     (key?: string, expectedProjectId?: string | null): ScopedOperationHandle =>
@@ -305,6 +324,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   ]);
 
   const switchProject = useCallback(async (projectId: string | null) => {
+    setLineageDemoError(null);
     await runSwitchProjectFlow({
       projectId,
       coordinator: projectEpochRef.current,
@@ -551,44 +571,68 @@ export function AppProvider({ children }: { children: ReactNode }) {
     dispatch({ type: 'SET_UPLOAD_MODAL_OPEN', payload: false });
   };
 
-  const viewDatasetMetadata = async (datasetId: string) => {
-    const activeProjectId = state.currentProjectId;
-    if (!activeProjectId) return;
+  const viewDatasetMetadata = useCallback(
+    async (datasetId: string, projectIdOverride?: string | null) => {
+      const activeProjectId =
+        projectIdOverride !== undefined ? projectIdOverride : state.currentProjectId;
+      if (!activeProjectId) return;
 
-    const op = projectEpochRef.current.beginOperation('metadata', activeProjectId);
-    if (!op.isCurrent()) {
-      op.release();
-      return;
-    }
-
-    dispatch({ type: 'SET_SELECTED_SCRIPT', payload: null });
-    dispatch({ type: 'SET_SELECTED_FILE_PREVIEW', payload: null });
-    dispatch({ type: 'SET_FILE_PREVIEW_DATA', payload: null });
-    dispatch({ type: 'SET_SELECTED_DATASET', payload: datasetId });
-    dispatch({ type: 'SET_METADATA_LOADING', payload: true });
-    if (state.activeTab !== 'variables') {
-      dispatch({ type: 'SET_ACTIVE_TAB', payload: 'metadata' });
-    }
-
-    try {
-      const metadataData = await api.getDatasetLineage(
-        datasetId,
-        activeProjectId,
-        op.signal
-      );
-      if (!op.isCurrent()) return;
-      dispatch({ type: 'SET_METADATA_DATA', payload: metadataData });
-    } catch (error) {
-      if (!op.isCurrent() || isAbortError(error)) return;
-      console.error('Failed to load metadata:', error);
-      dispatch({ type: 'SET_METADATA_DATA', payload: null });
-    } finally {
-      if (op.isCurrent()) {
-        dispatch({ type: 'SET_METADATA_LOADING', payload: false });
+      const op = projectEpochRef.current.beginOperation('metadata', activeProjectId);
+      if (!op.isCurrent()) {
+        op.release();
+        return;
       }
-      op.release();
-    }
-  };
+
+      dispatch({ type: 'SET_SELECTED_SCRIPT', payload: null });
+      dispatch({ type: 'SET_SELECTED_FILE_PREVIEW', payload: null });
+      dispatch({ type: 'SET_FILE_PREVIEW_DATA', payload: null });
+      dispatch({ type: 'SET_SELECTED_DATASET', payload: datasetId });
+      dispatch({ type: 'SET_METADATA_LOADING', payload: true });
+      if (projectIdOverride !== undefined || state.activeTab !== 'variables') {
+        dispatch({ type: 'SET_ACTIVE_TAB', payload: 'metadata' });
+      }
+
+      try {
+        const metadataData = await api.getDatasetLineage(
+          datasetId,
+          activeProjectId,
+          op.signal
+        );
+        if (!op.isCurrent()) return;
+        dispatch({ type: 'SET_METADATA_DATA', payload: metadataData });
+      } catch (error) {
+        if (!op.isCurrent() || isAbortError(error)) return;
+        console.error('Failed to load metadata:', error);
+        dispatch({ type: 'SET_METADATA_DATA', payload: null });
+      } finally {
+        if (op.isCurrent()) {
+          dispatch({ type: 'SET_METADATA_LOADING', payload: false });
+        }
+        op.release();
+      }
+    },
+    [state.currentProjectId, state.activeTab]
+  );
+
+  const loadSyntheticLineageDemo = useCallback(async () => {
+    return runLoadSyntheticLineageDemoFlow({
+      refs: lineageDemoGuardRef.current,
+      seedLineageDemo: () => projectsApi.seedLineageDemo(),
+      listProjects: () => api.listProjects(),
+      onProjectsLoaded: (projects) => {
+        dispatch({ type: 'SET_PROJECTS', payload: projects });
+      },
+      switchProject: (projectId) => switchProject(projectId),
+      isProjectStillActive: (projectId) =>
+        projectEpochRef.current.currentProjectId === projectId,
+      focusDatasetLineage: async (datasetId, projectId) => {
+        dispatch({ type: 'SET_ACTIVE_TAB', payload: 'metadata' });
+        await viewDatasetMetadata(datasetId, projectId);
+      },
+      onLoading: setLineageDemoLoading,
+      onError: setLineageDemoError,
+    });
+  }, [switchProject, viewDatasetMetadata]);
 
   const viewScript = (scriptId: string) => {
     dispatch({ type: 'SET_SELECTED_FILE_PREVIEW', payload: null });
@@ -770,6 +814,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
         assignDatasetToCurrentProject,
         assignScriptToCurrentProject,
         viewDatasetMetadata,
+        lineageDemoLoading,
+        lineageDemoError,
+        clearLineageDemoError,
+        loadSyntheticLineageDemo,
         loadScripts,
         viewScript,
         updateScript,

@@ -1,93 +1,405 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  GitBranch,
+  Loader2,
+  Network,
+  Sparkles,
+  X,
+} from 'lucide-react';
 import { useApp } from '../../contexts/AppContext';
+import { projectsApi } from '../../services/api';
+import type { ProjectLineageGraph } from '../../types';
+import type { ScopedOperationHandle } from '../../utils/workspaceState';
+import { isAbortError } from '../../utils/workspaceState';
 import { LineageGraph } from './LineageGraph';
 import { DatasetMetaPanel } from './DatasetMetaPanel';
-import { GitBranch } from 'lucide-react';
 
 export function MetadataView() {
-  const { state, viewDatasetMetadata } = useApp();
-  const { metadataData, metadataLoading, selectedDatasetId, datasets } = state;
+  const {
+    state,
+    viewDatasetMetadata,
+    beginScopedOperation,
+    lineageDemoLoading,
+    lineageDemoError,
+    clearLineageDemoError,
+    loadSyntheticLineageDemo,
+  } = useApp();
+  const {
+    metadataData,
+    metadataLoading,
+    selectedDatasetId,
+    selectedFilePreview,
+    datasets,
+    scripts,
+    projects,
+    currentProjectId,
+  } = state;
 
-  // Find the selected dataset for the meta panel
-  const selectedDataset = datasets.find(d => d.id === selectedDatasetId) ?? null;
+  const effectiveDatasetId =
+    selectedDatasetId ?? selectedFilePreview?.datasetId ?? null;
+  const selectedDataset =
+    datasets.find((d) => d.id === effectiveDatasetId) ?? null;
+  const currentProject =
+    projects.find((p) => p.id === currentProjectId) ?? null;
 
-  // Handle node click in the graph - navigate to that dataset's metadata
+  const isSyntheticDemoProject = Boolean(
+    currentProject &&
+      (currentProject.name === 'SYN-LINEAGE-DEMO' ||
+        currentProject.name.startsWith('SYN-') ||
+        (currentProject.description ?? '').includes('SYNTHETIC'))
+  );
+
+  const [scopeMode, setScopeMode] = useState<'connected' | 'project'>('connected');
+  const [projectGraphState, setProjectGraphState] = useState<{
+    projectId: string;
+    graph: ProjectLineageGraph;
+  } | null>(null);
+  const [projectGraphLoading, setProjectGraphLoading] = useState(false);
+  const [projectGraphError, setProjectGraphError] = useState<string | null>(null);
+  const projectGraphReqSeqRef = useRef(0);
+  const activeProjectGraphOpRef = useRef<ScopedOperationHandle | null>(null);
+
+  const projectGraph =
+    projectGraphState && projectGraphState.projectId === currentProjectId
+      ? projectGraphState.graph
+      : null;
+
+  // Abort any in-flight project lineage fetch on unmount or project remount
+  useEffect(() => {
+    return () => {
+      activeProjectGraphOpRef.current?.abort();
+    };
+  }, []);
+
+  const fetchFullProjectGraph = useCallback(
+    (targetProjectId: string, focusId: string | null) => {
+      activeProjectGraphOpRef.current?.abort();
+      const reqSeq = ++projectGraphReqSeqRef.current;
+      const op = beginScopedOperation('projectLineageGraph', targetProjectId);
+      activeProjectGraphOpRef.current = op;
+      if (!op.isCurrent()) {
+        op.release();
+        return;
+      }
+
+      setProjectGraphLoading(true);
+      setProjectGraphError(null);
+
+      void projectsApi
+        .getLineage(targetProjectId, focusId, op.signal)
+        .then((graph) => {
+          if (!op.isCurrent() || projectGraphReqSeqRef.current !== reqSeq) return;
+          setProjectGraphState({ projectId: targetProjectId, graph });
+        })
+        .catch((err) => {
+          if (
+            !op.isCurrent() ||
+            isAbortError(err) ||
+            projectGraphReqSeqRef.current !== reqSeq
+          ) {
+            return;
+          }
+          setProjectGraphError(
+            err instanceof Error ? err.message : '加载项目血缘全图失败'
+          );
+        })
+        .finally(() => {
+          if (op.isCurrent() && projectGraphReqSeqRef.current === reqSeq) {
+            setProjectGraphLoading(false);
+          }
+          op.release();
+        });
+    },
+    [beginScopedOperation]
+  );
+
+  const handleSelectConnectedScope = () => {
+    activeProjectGraphOpRef.current?.abort();
+    projectGraphReqSeqRef.current += 1;
+    setProjectGraphLoading(false);
+    setProjectGraphError(null);
+    setScopeMode('connected');
+  };
+
+  const handleSelectProjectScope = () => {
+    if (!currentProjectId) return;
+    setScopeMode('project');
+    fetchFullProjectGraph(currentProjectId, effectiveDatasetId);
+  };
+
+  // If a tabular file was selected prior to opening Metadata tab, ensure its dataset lineage is loaded
+  useEffect(() => {
+    if (
+      !selectedDatasetId &&
+      selectedFilePreview?.datasetId &&
+      !metadataLoading &&
+      metadataData?.dataset.id !== selectedFilePreview.datasetId
+    ) {
+      void viewDatasetMetadata(selectedFilePreview.datasetId);
+    }
+  }, [
+    selectedDatasetId,
+    selectedFilePreview?.datasetId,
+    metadataLoading,
+    metadataData?.dataset.id,
+    viewDatasetMetadata,
+  ]);
+
   const handleNodeClick = (datasetId: string) => {
-    if (datasetId !== selectedDatasetId) {
-      viewDatasetMetadata(datasetId);
+    if (datasetId !== effectiveDatasetId) {
+      void viewDatasetMetadata(datasetId);
     }
   };
 
-  // Empty state when no dataset is selected
-  if (!selectedDatasetId && !metadataLoading) {
-    return (
-      <div className="h-full flex flex-col items-center justify-center bg-surface text-center p-8">
-        <div className="w-16 h-16 rounded-full bg-gray-100 flex items-center justify-center mb-4">
-          <GitBranch className="w-8 h-8 text-muted" />
-        </div>
-        <h3 className="text-lg font-semibold text-primary mb-2">No Dataset Selected</h3>
-        <p className="text-muted text-sm max-w-md">
-          Select a dataset from the sidebar to view its metadata and explore relationships
-          between datasets.
-        </p>
-      </div>
-    );
-  }
+  const handleSeedDemoClick = () => {
+    if (lineageDemoLoading) return;
+    void loadSyntheticLineageDemo();
+  };
 
-  // Loading state
-  if (metadataLoading) {
+  const activeError = lineageDemoError || projectGraphError;
+
+  const renderTopBar = () => (
+    <div className="h-11 px-4 border-b border-border bg-white flex items-center justify-between gap-3 flex-shrink-0">
+      <div className="flex items-center gap-2 min-w-0">
+        <GitBranch className="w-4 h-4 text-primary flex-shrink-0" />
+        <span className="text-xs font-semibold text-foreground truncate">
+          Dataset Lineage DAG
+        </span>
+        <span
+          className={`text-[10px] font-mono font-semibold px-2 py-0.5 rounded border flex-shrink-0 ${
+            isSyntheticDemoProject
+              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+              : 'bg-amber-50 text-amber-700 border-amber-200'
+          }`}
+          title="100% Synthetic Data Only — Zero Real Patient Data"
+        >
+          [SYNTHETIC DEMO]
+        </span>
+      </div>
+
+      <div className="flex items-center gap-2 flex-shrink-0">
+        {currentProjectId && datasets.length > 0 && (
+          <div className="inline-flex rounded-md border border-border bg-surface p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={handleSelectConnectedScope}
+              className={`px-2 py-1 rounded transition-colors cursor-pointer ${
+                scopeMode === 'connected'
+                  ? 'bg-white text-foreground font-medium shadow-xs'
+                  : 'text-muted hover:text-foreground'
+              }`}
+            >
+              连通血缘
+            </button>
+            <button
+              type="button"
+              onClick={handleSelectProjectScope}
+              className={`px-2 py-1 rounded flex items-center gap-1 transition-colors cursor-pointer ${
+                scopeMode === 'project'
+                  ? 'bg-white text-foreground font-medium shadow-xs'
+                  : 'text-muted hover:text-foreground'
+              }`}
+            >
+              <Network className="w-3 h-3" />
+              <span>项目全图</span>
+            </button>
+          </div>
+        )}
+
+        <button
+          type="button"
+          onClick={handleSeedDemoClick}
+          disabled={lineageDemoLoading}
+          className="h-7 px-3 rounded-md bg-primary text-white text-xs font-medium hover:opacity-90 disabled:opacity-50 inline-flex items-center gap-1.5 transition-opacity cursor-pointer"
+        >
+          {lineageDemoLoading ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          ) : (
+            <Sparkles className="w-3.5 h-3.5" />
+          )}
+          <span>
+            {lineageDemoLoading
+              ? '正在加载合成血缘 Demo...'
+              : '加载合成血缘 Demo（SYN-*）'}
+          </span>
+        </button>
+      </div>
+    </div>
+  );
+
+  const renderErrorBanner = () => {
+    if (!activeError) return null;
     return (
-      <div className="h-full flex">
-        {/* Graph loading skeleton */}
-        <div className="flex-1 bg-surface flex items-center justify-center">
-          <div className="text-center">
-            <div className="animate-spin w-8 h-8 border-2 border-primary border-t-transparent rounded-full mx-auto mb-4" />
-            <p className="text-muted text-sm">Loading metadata...</p>
+      <div
+        role="alert"
+        className="mx-4 mt-3 px-3 py-2.5 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs flex items-start justify-between gap-3 flex-shrink-0"
+      >
+        <div className="flex items-start gap-2">
+          <AlertCircle className="w-4 h-4 text-red-600 flex-shrink-0 mt-0.5" />
+          <div>
+            <p className="font-semibold">合成血缘操作提示</p>
+            <p className="mt-0.5 break-all">{activeError}</p>
           </div>
         </div>
-        {/* Meta panel loading skeleton */}
-        <div className="w-80">
-          <DatasetMetaPanel dataset={null} loading={true} />
+        <button
+          type="button"
+          onClick={() => {
+            clearLineageDemoError();
+            setProjectGraphError(null);
+          }}
+          className="text-red-500 hover:text-red-700 p-0.5 cursor-pointer"
+          aria-label="Dismiss error"
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+      </div>
+    );
+  };
+
+  // Empty state when no dataset is selected (and not in full-project graph mode)
+  if (!effectiveDatasetId && !metadataLoading && scopeMode !== 'project') {
+    return (
+      <div className="h-full flex flex-col bg-surface">
+        {renderTopBar()}
+        {renderErrorBanner()}
+        <div className="flex-1 flex flex-col items-center justify-center text-center p-8">
+          <div className="w-16 h-16 rounded-2xl bg-white border border-border flex items-center justify-center mb-4 shadow-xs">
+            <GitBranch className="w-8 h-8 text-primary" />
+          </div>
+          <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-mono font-medium mb-3">
+            [SYNTHETIC DEMO — ZERO REAL PATIENT DATA]
+          </div>
+          <h3 className="text-lg font-semibold text-foreground mb-2">
+            选择数据集或体验多跳合成血缘依赖图
+          </h3>
+          <p className="text-muted text-sm max-w-md mb-6">
+            从左侧边栏选择任意数据集查看其版本演进与脚本派生血缘，或一键加载预置的{' '}
+            <span className="font-mono text-xs text-foreground">SYN-LINEAGE-DEMO</span>{' '}
+            项目（6 个 100% 合成表、双父汇聚与 3 跳派生链）。
+          </p>
+          <div className="flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={handleSeedDemoClick}
+              disabled={lineageDemoLoading}
+              className="h-9 px-4 rounded-lg bg-primary text-white text-sm font-medium hover:opacity-90 disabled:opacity-50 inline-flex items-center gap-2 shadow-xs transition-opacity cursor-pointer"
+            >
+              {lineageDemoLoading ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Sparkles className="w-4 h-4" />
+              )}
+              <span>
+                {lineageDemoLoading
+                  ? '正在加载合成血缘 Demo...'
+                  : '加载合成血缘 Demo（SYN-*）'}
+              </span>
+            </button>
+
+            {currentProjectId && datasets.length > 0 && (
+              <button
+                type="button"
+                onClick={handleSelectProjectScope}
+                className="h-9 px-4 rounded-lg bg-white border border-border text-foreground text-sm font-medium hover:bg-gray-50 inline-flex items-center gap-2 transition-colors cursor-pointer"
+              >
+                <Network className="w-4 h-4 text-muted" />
+                <span>查看当前项目血缘全图</span>
+              </button>
+            )}
+          </div>
         </div>
       </div>
     );
   }
 
-  // Error state when metadata failed to load
-  if (!metadataData) {
+  const isGraphLoading =
+    scopeMode === 'project' ? projectGraphLoading : metadataLoading;
+
+  if (isGraphLoading) {
     return (
-      <div className="h-full flex">
-        <div className="flex-1 bg-surface flex items-center justify-center">
-          <div className="text-center p-8">
-            <div className="w-16 h-16 rounded-full bg-red-50 flex items-center justify-center mx-auto mb-4">
-              <GitBranch className="w-8 h-8 text-red-400" />
+      <div className="h-full flex flex-col bg-surface">
+        {renderTopBar()}
+        {renderErrorBanner()}
+        <div className="flex-1 flex min-h-0">
+          <div className="flex-1 bg-surface flex items-center justify-center">
+            <div className="text-center">
+              <div className="animate-spin w-8 h-8 border-2 border-primary border-t-transparent rounded-full mx-auto mb-4" />
+              <p className="text-muted text-sm">Loading lineage graph...</p>
             </div>
-            <h3 className="text-lg font-semibold text-primary mb-2">Failed to Load Metadata</h3>
-            <p className="text-muted text-sm max-w-md">
-              Unable to retrieve metadata for this dataset. Please try again.
-            </p>
           </div>
-        </div>
-        <div className="w-80">
-          <DatasetMetaPanel dataset={selectedDataset} />
+          <div className="w-80 flex-shrink-0">
+            <DatasetMetaPanel dataset={null} loading={true} />
+          </div>
         </div>
       </div>
     );
   }
+
+  if (scopeMode === 'connected' && !metadataData) {
+    return (
+      <div className="h-full flex flex-col bg-surface">
+        {renderTopBar()}
+        {renderErrorBanner()}
+        <div className="flex-1 flex min-h-0">
+          <div className="flex-1 bg-surface flex items-center justify-center">
+            <div className="text-center p-8">
+              <div className="w-16 h-16 rounded-full bg-red-50 flex items-center justify-center mx-auto mb-4">
+                <GitBranch className="w-8 h-8 text-red-400" />
+              </div>
+              <h3 className="text-lg font-semibold text-foreground mb-2">
+                Failed to Load Lineage Metadata
+              </h3>
+              <p className="text-muted text-sm max-w-md">
+                Unable to retrieve lineage relationships for this dataset. Please try again.
+              </p>
+            </div>
+          </div>
+          <div className="w-80 flex-shrink-0">
+            <DatasetMetaPanel
+              dataset={selectedDataset}
+              datasets={datasets}
+              scripts={scripts}
+            />
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const activeNodes =
+    scopeMode === 'project'
+      ? projectGraph?.nodes ?? []
+      : metadataData?.nodes ?? [];
+  const activeEdges =
+    scopeMode === 'project'
+      ? projectGraph?.edges ?? []
+      : metadataData?.edges ?? [];
 
   return (
-    <div className="h-full flex">
-      {/* Relationship Graph - takes remaining space */}
-      <div className="flex-1 bg-surface overflow-hidden">
-        <LineageGraph
-          lineageData={metadataData}
-          datasets={datasets}
-          onNodeClick={handleNodeClick}
-        />
-      </div>
+    <div className="h-full flex flex-col bg-surface">
+      {renderTopBar()}
+      {renderErrorBanner()}
+      <div className="flex-1 flex min-h-0">
+        <div className="flex-1 bg-surface overflow-hidden">
+          <LineageGraph
+            lineageData={scopeMode === 'connected' ? metadataData : null}
+            projectGraph={scopeMode === 'project' ? projectGraph : null}
+            focusDatasetId={effectiveDatasetId}
+            datasets={datasets}
+            onNodeClick={handleNodeClick}
+          />
+        </div>
 
-      {/* Meta Panel - fixed width sidebar */}
-      <div className="w-80 flex-shrink-0">
-        <DatasetMetaPanel dataset={selectedDataset} />
+        <div className="w-80 flex-shrink-0">
+          <DatasetMetaPanel
+            dataset={selectedDataset}
+            datasets={datasets}
+            scripts={scripts}
+            lineageNodes={activeNodes}
+            lineageEdges={activeEdges}
+          />
+        </div>
       </div>
     </div>
   );

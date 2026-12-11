@@ -1,0 +1,648 @@
+"""
+Automated 100% `SYN-*` positive (P1..P3) and negative (N1..N4) verification suite for
+`qitong/ICDE#22` (2026-12-11 minimal sub-scope: synthetic lineage demo project & multi-hop graph).
+
+All tests run strictly inside `tmp_path` (`isolate_upload_and_secret_paths` autouse fixture) so
+`backend/uploads/` remains 100% untouched.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import stat
+from typing import Dict
+
+from fastapi.testclient import TestClient
+import pandas as pd
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+import app.config as app_config
+from app.database import get_db
+from app.harness.workspace_guard import ReadOnlyDatasetViolationError, WorkspaceGuard
+from app.main import create_app
+from app.models.base import Base
+from app.models.dataset import Dataset, DatasetFile, DatasetLineage
+from app.models.script import Script
+import app.routers.datasets as datasets_router
+from app.services.synthetic_lineage_demo_seeder import (
+    EXPECTED_DATASET_ORDER,
+    EXPECTED_RAW_DATASETS,
+    LINEAGE_DEMO_MANIFEST_FILENAME,
+    SYN_LINEAGE_DEMO_MARKER,
+    SYN_LINEAGE_DEMO_PROJECT_NAME,
+)
+
+SUBJID_PATTERN = re.compile(r"^SYN-SUBJ-\d{4}$")
+
+
+@pytest.fixture
+def f22_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Create an isolated file-backed SQLite DB + isolated tmp upload_dir with clean teardown."""
+    upload_dir = tmp_path / "f22_uploads"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    db_file = tmp_path / "f22_test.sqlite"
+
+    monkeypatch.setattr(app_config, "UPLOAD_DIR", upload_dir)
+    monkeypatch.setattr(datasets_router, "UPLOAD_DIR", upload_dir)
+    monkeypatch.delenv("ICDE_TRIAL_MODE", raising=False)
+    monkeypatch.delenv("ICDE_AUTH_ENABLED", raising=False)
+    monkeypatch.delenv("ICDE_AUTH_PASSWORD", raising=False)
+    monkeypatch.delenv("ICDE_AUTH_TOKEN", raising=False)
+
+    engine = create_engine(
+        f"sqlite:///{db_file}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(bind=engine)
+    SessionFactory = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+    application = create_app()
+
+    def override_get_db():
+        db = SessionFactory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    application.dependency_overrides[get_db] = override_get_db
+
+    with TestClient(application) as client:
+        yield {
+            "client": client,
+            "upload_dir": upload_dir,
+            "db_file": db_file,
+            "SessionFactory": SessionFactory,
+            "engine": engine,
+        }
+
+    application.dependency_overrides.clear()
+    engine.dispose()
+
+    # Unlock any remaining 0o444/0o555 files in tmp_path so pytest tmp cleanup succeeds cleanly
+    if upload_dir.exists():
+        WorkspaceGuard.unlock_for_deletion(upload_dir)
+
+
+class TestF22SyntheticLineageDemoPositive:
+    """Positive acceptance tests P1..P3 (`100% SYN-*` synthetic data)."""
+
+    def test_p1_seed_idempotency_subjects_and_raw_locks(self, f22_env):
+        """
+        P1: First `POST /api/projects/seed-lineage-demo` returns `seeded`, second returns
+        `already_seeded` with identical `project_id`; description contains `[SYNTHETIC DEMO]`;
+        6 datasets + 3 scripts + previews work; 100% `^SYN-SUBJ-\\d{4}$`; RAW locked `0o444`/`0o555`.
+        """
+        client: TestClient = f22_env["client"]
+
+        first_resp = client.post("/api/projects/seed-lineage-demo")
+        assert first_resp.status_code == 200
+        first = first_resp.json()
+        assert first["status"] == "seeded"
+        assert first["project_name"] == SYN_LINEAGE_DEMO_PROJECT_NAME
+        assert SYN_LINEAGE_DEMO_MARKER in first["description"]
+        assert first["dataset_count"] == 6
+        assert first["script_count"] == 3
+        assert first["edge_count"] == 5
+
+        project_id = first["project_id"]
+        focus_dataset_id = first["focus_dataset_id"]
+
+        # Second invocation is strictly idempotent
+        second_resp = client.post("/api/projects/seed-lineage-demo")
+        assert second_resp.status_code == 200
+        second = second_resp.json()
+        assert second["status"] == "already_seeded"
+        assert second["project_id"] == project_id
+        assert second["focus_dataset_id"] == focus_dataset_id
+        assert second["dataset_count"] == 6
+        assert second["edge_count"] == 5
+
+        # Verify 3 transformation scripts exist in project scope
+        scripts_resp = client.get(f"/api/scripts?project_id={project_id}")
+        assert scripts_resp.status_code == 200
+        script_names = {s["name"] for s in scripts_resp.json()}
+        assert script_names == {
+            "syn_build_fas",
+            "syn_build_safety",
+            "syn_build_subgrp",
+        }
+
+        # Verify all 6 datasets, CSV previews, variable codebooks, SUBJID regex, and RAW locks
+        ds_list_resp = client.get(f"/api/datasets?project_id={project_id}")
+        assert ds_list_resp.status_code == 200
+        datasets = ds_list_resp.json()
+        assert {d["name"] for d in datasets} == set(EXPECTED_DATASET_ORDER)
+
+        with f22_env["SessionFactory"]() as db:
+            for ds_meta in datasets:
+                ds_id = ds_meta["id"]
+                ds_name = ds_meta["name"]
+                assert len(ds_meta["files"]) == 1
+                file_meta = ds_meta["files"][0]
+                assert file_meta["parse_status"] == "parsed"
+
+                # Preview endpoint works out of the box
+                preview_resp = client.get(
+                    f"/api/datasets/{ds_id}/files/{file_meta['id']}/preview?project_id={project_id}"
+                )
+                assert preview_resp.status_code == 200
+                preview = preview_resp.json()
+                assert preview["row_count"] > 0
+                assert preview["column_count"] >= 7
+
+                # Variables codebook endpoint works out of the box
+                vars_resp = client.get(
+                    f"/api/datasets/{ds_id}/variables?project_id={project_id}"
+                )
+                assert vars_resp.status_code == 200
+
+                # Inspect CSV on disk: 100% `^SYN-SUBJ-\d{4}$` and RAW `0o444`/`0o555`
+                orm_ds = db.query(Dataset).filter(Dataset.id == ds_id).one()
+                orm_file = (
+                    db.query(DatasetFile).filter(DatasetFile.dataset_id == ds_id).one()
+                )
+                folder_path = Path(orm_ds.folder_path)
+                csv_path = Path(orm_file.file_path)
+
+                df = pd.read_csv(csv_path)
+                assert "SUBJID" in df.columns
+                assert len(df) == preview["row_count"]
+                for subjid in df["SUBJID"].astype(str).tolist():
+                    assert SUBJID_PATTERN.fullmatch(subjid), (
+                        f"Invalid SUBJID '{subjid}' in {ds_name}"
+                    )
+
+                if ds_name in EXPECTED_RAW_DATASETS:
+                    assert len(df) == 60
+                    assert stat.S_IMODE(os.lstat(csv_path).st_mode) == 0o444
+                    assert stat.S_IMODE(os.lstat(folder_path).st_mode) == 0o555
+
+    def test_p2_multihop_convergent_lineage_graph_and_legacy_compat(self, f22_env):
+        """
+        P2: `GET /api/datasets/{subgrp_id}/lineage` returns all 6 connected nodes and exact 5
+        hop-by-hop edges (including dual-parent `DM_V2 -> SAFETY` and `LAB_V1 -> SAFETY`), with
+        ZERO `DM_V1 -> SUBGRP` or `DM_V2 -> SUBGRP` shortcut edges, while preserving legacy
+        `dataset`/`ancestors`/`descendants` fields; `GET /api/projects/{id}/lineage` returns
+        full project lineage graph.
+        """
+        client: TestClient = f22_env["client"]
+        seeded = client.post("/api/projects/seed-lineage-demo").json()
+        project_id = seeded["project_id"]
+        id_by_name: Dict[str, str] = {
+            d["name"]: d["id"] for d in seeded["datasets"]
+        }
+        name_by_id: Dict[str, str] = {v: k for k, v in id_by_name.items()}
+
+        subgrp_id = id_by_name["SYN_SUBGRP_DERIVED"]
+        assert seeded["focus_dataset_id"] == subgrp_id
+
+        lin_resp = client.get(
+            f"/api/datasets/{subgrp_id}/lineage?project_id={project_id}"
+        )
+        assert lin_resp.status_code == 200
+        lin = lin_resp.json()
+
+        # Legacy fields remain intact
+        assert lin["dataset"]["id"] == subgrp_id
+        assert lin["dataset"]["name"] == "SYN_SUBGRP_DERIVED"
+        assert lin["dataset"]["type"] == "DERIVED"
+        assert isinstance(lin["ancestors"], list)
+        assert isinstance(lin["descendants"], list)
+        ancestor_names = {a["name"] for a in lin["ancestors"]}
+        assert ancestor_names == {
+            "SYN_FAS_DERIVED",
+            "SYN_DM_RAW_V1",
+            "SYN_DM_RAW_V2",
+        }
+
+        # Explicit multi-hop connected component nodes & hop distances
+        nodes = lin["nodes"]
+        assert len(nodes) == 6
+        nodes_by_name = {n["name"]: n for n in nodes}
+        assert set(nodes_by_name.keys()) == set(EXPECTED_DATASET_ORDER)
+        assert nodes_by_name["SYN_SUBGRP_DERIVED"]["is_focused"] is True
+        assert nodes_by_name["SYN_SUBGRP_DERIVED"]["hop_distance"] == 0
+        assert nodes_by_name["SYN_FAS_DERIVED"]["hop_distance"] == 1
+        assert nodes_by_name["SYN_DM_RAW_V2"]["hop_distance"] == 2
+        assert nodes_by_name["SYN_DM_RAW_V1"]["hop_distance"] == 3
+        assert nodes_by_name["SYN_SAFETY_DERIVED"]["hop_distance"] == 3
+        assert nodes_by_name["SYN_LAB_RAW_V1"]["hop_distance"] == 4
+
+        # Exact 5 hop-by-hop directed edges — zero shortcut edges!
+        edges = lin["edges"]
+        assert len(edges) == 5
+        edge_tuples = {
+            (
+                name_by_id[e["source_id"]],
+                name_by_id[e["target_id"]],
+                e["relationship"],
+                e["script_name"],
+            )
+            for e in edges
+        }
+        assert edge_tuples == {
+            ("SYN_DM_RAW_V1", "SYN_DM_RAW_V2", "version_of", None),
+            ("SYN_DM_RAW_V2", "SYN_FAS_DERIVED", "derived_from", "syn_build_fas.py"),
+            ("SYN_DM_RAW_V2", "SYN_SAFETY_DERIVED", "derived_from", "syn_build_safety.py"),
+            ("SYN_LAB_RAW_V1", "SYN_SAFETY_DERIVED", "derived_from", "syn_build_safety.py"),
+            ("SYN_FAS_DERIVED", "SYN_SUBGRP_DERIVED", "derived_from", "syn_build_subgrp.py"),
+        }
+        shortcut_pairs = {
+            ("SYN_DM_RAW_V1", "SYN_SUBGRP_DERIVED"),
+            ("SYN_DM_RAW_V2", "SYN_SUBGRP_DERIVED"),
+            ("SYN_DM_RAW_V1", "SYN_FAS_DERIVED"),
+            ("SYN_DM_RAW_V1", "SYN_SAFETY_DERIVED"),
+        }
+        actual_pairs = {(name_by_id[e["source_id"]], name_by_id[e["target_id"]]) for e in edges}
+        assert actual_pairs.isdisjoint(shortcut_pairs)
+
+        # Project-wide read-only lineage endpoint returns identical 6 nodes & 5 edges
+        proj_lin_resp = client.get(
+            f"/api/projects/{project_id}/lineage?focus_dataset_id={subgrp_id}"
+        )
+        assert proj_lin_resp.status_code == 200
+        proj_lin = proj_lin_resp.json()
+        assert proj_lin["project_id"] == project_id
+        assert proj_lin["dataset_count"] == 6
+        assert proj_lin["edge_count"] == 5
+        assert len(proj_lin["nodes"]) == 6
+        assert len(proj_lin["edges"]) == 5
+
+        missing_proj_resp = client.get("/api/projects/non-existent-project/lineage")
+        assert missing_proj_resp.status_code == 404
+
+    def test_p3_restart_persistence_tamper_detection_and_clean_reseed(self, f22_env):
+        """
+        P3: Across simulated server/DB restart, valid manifest returns `already_seeded`.
+        Tampering with CSV bytes, manifest SHA-256, RAW file lock modes, or deleting an official
+        table fails closed with `HTTP 409 LINEAGE_DEMO_INTEGRITY_ERROR` (never falsely reporting
+        `already_seeded`). Deleting the project via `DeletionCoordinator` leaves zero files in
+        `upload_dir` and permits a clean re-seed.
+        """
+        client: TestClient = f22_env["client"]
+        upload_dir: Path = f22_env["upload_dir"]
+        db_file: Path = f22_env["db_file"]
+
+        seeded = client.post("/api/projects/seed-lineage-demo").json()
+        assert seeded["status"] == "seeded"
+        project_id = seeded["project_id"]
+        id_by_name = {d["name"]: d["id"] for d in seeded["datasets"]}
+
+        # 1. Simulate cold process restart with a brand-new SQLAlchemy engine & FastAPI app
+        restarted_engine = create_engine(
+            f"sqlite:///{db_file}",
+            connect_args={"check_same_thread": False},
+        )
+        RestartSession = sessionmaker(
+            autocommit=False, autoflush=False, bind=restarted_engine
+        )
+        restarted_app = create_app()
+
+        def override_restart_db():
+            db = RestartSession()
+            try:
+                yield db
+            finally:
+                db.close()
+
+        restarted_app.dependency_overrides[get_db] = override_restart_db
+        try:
+            with TestClient(restarted_app) as restarted_client:
+                after_restart = restarted_client.post("/api/projects/seed-lineage-demo")
+                assert after_restart.status_code == 200
+                assert after_restart.json()["status"] == "already_seeded"
+                assert after_restart.json()["project_id"] == project_id
+        finally:
+            restarted_app.dependency_overrides.clear()
+            restarted_engine.dispose()
+
+        # 2. Tamper derived CSV file bytes -> SHA-256 mismatch -> HTTP 409 (not already_seeded)
+        fas_dir = upload_dir / id_by_name["SYN_FAS_DERIVED"]
+        fas_csv = fas_dir / "SYN_FAS_DERIVED.csv"
+        original_fas_bytes = fas_csv.read_bytes()
+        fas_csv.write_bytes(original_fas_bytes + b"\nTAMPERED_ROW\n")
+
+        tamper_csv_resp = client.post("/api/projects/seed-lineage-demo")
+        assert tamper_csv_resp.status_code == 409
+        assert tamper_csv_resp.json()["code"] == "LINEAGE_DEMO_INTEGRITY_ERROR"
+        fas_csv.write_bytes(original_fas_bytes)
+
+        # 3. Corrupt manifest SHA-256 string -> HTTP 409
+        fas_manifest = fas_dir / LINEAGE_DEMO_MANIFEST_FILENAME
+        original_manifest_bytes = fas_manifest.read_bytes()
+        corrupted_manifest = json.loads(original_manifest_bytes.decode("utf-8"))
+        corrupted_manifest["datasets"]["SYN_FAS_DERIVED"]["sha256"] = "0" * 64
+        fas_manifest.write_text(json.dumps(corrupted_manifest), encoding="utf-8")
+
+        tamper_manifest_resp = client.post("/api/projects/seed-lineage-demo")
+        assert tamper_manifest_resp.status_code == 409
+        assert tamper_manifest_resp.json()["code"] == "LINEAGE_DEMO_INTEGRITY_ERROR"
+        fas_manifest.write_bytes(original_manifest_bytes)
+
+        # 4. Loosen RAW file mode from 0o444 to 0o644 -> HTTP 409
+        raw_v1_csv = upload_dir / id_by_name["SYN_DM_RAW_V1"] / "SYN_DM_RAW_V1.csv"
+        os.chmod(raw_v1_csv, 0o644)
+        tamper_mode_resp = client.post("/api/projects/seed-lineage-demo")
+        assert tamper_mode_resp.status_code == 409
+        assert tamper_mode_resp.json()["code"] == "LINEAGE_DEMO_INTEGRITY_ERROR"
+        os.chmod(raw_v1_csv, 0o444)
+
+        # Verify restored project passes integrity check again
+        restored_resp = client.post("/api/projects/seed-lineage-demo")
+        assert restored_resp.status_code == 200
+        assert restored_resp.json()["status"] == "already_seeded"
+
+        # 5. Manually delete one official dataset -> HTTP 409 (never misreports already_seeded)
+        del_ds_resp = client.delete(
+            f"/api/datasets/{id_by_name['SYN_SUBGRP_DERIVED']}?project_id={project_id}"
+        )
+        assert del_ds_resp.status_code == 204
+
+        missing_table_resp = client.post("/api/projects/seed-lineage-demo")
+        assert missing_table_resp.status_code == 409
+        assert missing_table_resp.json()["code"] == "LINEAGE_DEMO_INTEGRITY_ERROR"
+
+        # 6. Delete entire project via 3-phase DeletionCoordinator -> 0 residue -> clean re-seed
+        del_proj_resp = client.delete(f"/api/projects/{project_id}")
+        assert del_proj_resp.status_code == 204
+        assert list(upload_dir.iterdir()) == []
+
+        reseed_resp = client.post("/api/projects/seed-lineage-demo")
+        assert reseed_resp.status_code == 200
+        assert reseed_resp.json()["status"] == "seeded"
+        assert reseed_resp.json()["project_id"] != project_id
+
+
+class TestF22SyntheticLineageDemoNegative:
+    """Negative security, isolation, immutability, and cycle-termination tests N1..N4."""
+
+    def test_n1_trial_mode_unauthenticated_401_zero_disk_writes(
+        self, f22_env, monkeypatch: pytest.MonkeyPatch
+    ):
+        """
+        N1: With `ICDE_TRIAL_MODE=1` and auth token configured, unauthenticated calls to
+        `POST /api/projects/seed-lineage-demo` and `GET /api/projects/{id}/lineage` return
+        `HTTP 401` and write zero DB rows or disk files.
+        """
+        client: TestClient = f22_env["client"]
+        upload_dir: Path = f22_env["upload_dir"]
+
+        monkeypatch.setenv("ICDE_TRIAL_MODE", "1")
+        monkeypatch.setenv("ICDE_AUTH_TOKEN", "syn-f22-trial-token-2026")
+
+        unauth_seed = client.post("/api/projects/seed-lineage-demo")
+        assert unauth_seed.status_code == 401
+        assert list(upload_dir.iterdir()) == []
+
+        wrong_token_seed = client.post(
+            "/api/projects/seed-lineage-demo",
+            headers={"Authorization": "Bearer wrong-token"},
+        )
+        assert wrong_token_seed.status_code == 401
+        assert list(upload_dir.iterdir()) == []
+
+        unauth_proj_lin = client.get("/api/projects/any-project-id/lineage")
+        assert unauth_proj_lin.status_code == 401
+
+        # Authenticated request succeeds cleanly
+        auth_headers = {"Authorization": "Bearer syn-f22-trial-token-2026"}
+        auth_seed = client.post(
+            "/api/projects/seed-lineage-demo", headers=auth_headers
+        )
+        assert auth_seed.status_code == 200
+        project_id = auth_seed.json()["project_id"]
+
+        # Unauthenticated read against real project_id still blocked with 401
+        assert client.get(f"/api/projects/{project_id}/lineage").status_code == 401
+        assert (
+            client.get(
+                f"/api/projects/{project_id}/lineage", headers=auth_headers
+            ).status_code
+            == 200
+        )
+
+    def test_n2_cross_project_404_and_same_name_non_manifest_409(self, f22_env):
+        """
+        N2: User-created same-name `SYN-LINEAGE-DEMO` project without bound manifest triggers
+        fail-closed `HTTP 409 LINEAGE_DEMO_NAME_CONFLICT` with zero mutation to user project;
+        cross-project dataset lineage queries return `HTTP 404` and never leak cross-project
+        nodes or script names.
+        """
+        client: TestClient = f22_env["client"]
+
+        # 1. User manually creates a project named `SYN-LINEAGE-DEMO` (even mimicking marker text)
+        user_proj_resp = client.post(
+            "/api/projects",
+            json={
+                "name": SYN_LINEAGE_DEMO_PROJECT_NAME,
+                "description": f"{SYN_LINEAGE_DEMO_MARKER} User custom project",
+            },
+        )
+        assert user_proj_resp.status_code == 201
+        user_proj_id = user_proj_resp.json()["id"]
+
+        user_ds_resp = client.post(
+            "/api/datasets",
+            json={"name": "SYN_USER_CUSTOM_TABLE", "project_id": user_proj_id},
+        )
+        assert user_ds_resp.status_code == 201
+        user_ds_id = user_ds_resp.json()["id"]
+
+        conflict_resp = client.post("/api/projects/seed-lineage-demo")
+        assert conflict_resp.status_code == 409
+        conflict_body = conflict_resp.json()
+        assert conflict_body["code"] == "LINEAGE_DEMO_NAME_CONFLICT"
+
+        # Verify user's project and dataset remain completely unmodified
+        check_datasets = client.get(f"/api/datasets?project_id={user_proj_id}").json()
+        assert [d["id"] for d in check_datasets] == [user_ds_id]
+
+        # Delete user project, then seed official demo + a separate sibling project
+        assert client.delete(f"/api/projects/{user_proj_id}").status_code == 204
+
+        seeded = client.post("/api/projects/seed-lineage-demo").json()
+        demo_proj_id = seeded["project_id"]
+        demo_focus_id = seeded["focus_dataset_id"]
+
+        other_proj = client.post(
+            "/api/projects",
+            json={"name": "SYN-OTHER-ISOLATED-PROJ", "description": "Isolated project"},
+        ).json()
+        other_proj_id = other_proj["id"]
+        other_ds = client.post(
+            "/api/datasets",
+            json={"name": "SYN_SECRET_OTHER_DS", "project_id": other_proj_id},
+        ).json()
+        other_script = client.post(
+            "/api/scripts",
+            json={
+                "project_id": other_proj_id,
+                "name": "syn_secret_other_script",
+                "display_name": "Secret Other Script",
+                "description": "Cross-project script",
+                "code": "def transform(df): return df",
+            },
+        ).json()
+
+        # Cross-project lineage access fails closed with 404
+        cross_resp = client.get(
+            f"/api/datasets/{demo_focus_id}/lineage?project_id={other_proj_id}"
+        )
+        assert cross_resp.status_code == 404
+
+        # Even if a dirty SQLite row links across projects, graph service strips cross-project nodes & script names
+        with f22_env["SessionFactory"]() as db:
+            db.add(
+                DatasetLineage(
+                    parent_id=other_ds["id"],
+                    child_id=demo_focus_id,
+                    relationship="DERIVED_FROM",
+                    script_id=other_script["id"],
+                )
+            )
+            db.commit()
+
+        isolated_lin = client.get(
+            f"/api/datasets/{demo_focus_id}/lineage?project_id={demo_proj_id}"
+        ).json()
+        node_ids = {n["id"] for n in isolated_lin["nodes"]}
+        assert other_ds["id"] not in node_ids
+        serialized = json.dumps(isolated_lin)
+        assert "SYN_SECRET_OTHER_DS" not in serialized
+        assert "syn_secret_other_script" not in serialized
+
+    def test_n3_raw_files_immutable_permission_error(self, f22_env):
+        """
+        N3: Attempting to modify or unlink locked `RAW` files (`SYN_DM_RAW_V1`, `SYN_DM_RAW_V2`,
+        `SYN_LAB_RAW_V1`) raises `PermissionError` and `WorkspaceGuard` blocks writes.
+        """
+        client: TestClient = f22_env["client"]
+        upload_dir: Path = f22_env["upload_dir"]
+
+        seeded = client.post("/api/projects/seed-lineage-demo").json()
+        id_by_name = {d["name"]: d["id"] for d in seeded["datasets"]}
+
+        with f22_env["SessionFactory"]() as db:
+            guard = WorkspaceGuard(db, workspace_root=upload_dir)
+            snapshot = guard.snapshot_raw_files()
+
+            for raw_name in EXPECTED_RAW_DATASETS:
+                raw_dir = upload_dir / id_by_name[raw_name]
+                raw_csv = raw_dir / f"{raw_name}.csv"
+
+                with pytest.raises(ReadOnlyDatasetViolationError):
+                    guard.assert_writable(raw_csv)
+                with pytest.raises(ReadOnlyDatasetViolationError):
+                    guard.assert_writable(raw_dir / "injected.csv")
+
+                if hasattr(os, "geteuid") and os.geteuid() != 0:
+                    with pytest.raises(PermissionError):
+                        raw_csv.write_text("MUTATED\n", encoding="utf-8")
+                    with pytest.raises(PermissionError):
+                        raw_csv.unlink()
+                    with pytest.raises(PermissionError):
+                        (raw_dir / "injected.csv").write_text("X", encoding="utf-8")
+
+            assert guard.verify_raw_files_unchanged(snapshot) is True
+
+    def test_n4_sqlite_injected_self_and_two_hop_cycles_terminate_safely(self, f22_env):
+        """
+        N4: Directly injecting a self-loop (`A -> A`) and a 2-hop cycle (`A <-> B`) with
+        duplicate `DatasetLineage` rows into SQLite terminates in finite steps with accurate
+        edge deduplication and zero infinite recursion.
+        """
+        client: TestClient = f22_env["client"]
+
+        proj = client.post(
+            "/api/projects",
+            json={"name": "SYN-CYCLE-SAFETY-PROJ", "description": "Cycle test"},
+        ).json()
+        proj_id = proj["id"]
+
+        ds_a = client.post(
+            "/api/datasets",
+            json={"name": "SYN_CYCLE_NODE_A", "project_id": proj_id},
+        ).json()
+        ds_b = client.post(
+            "/api/datasets",
+            json={"name": "SYN_CYCLE_NODE_B", "project_id": proj_id},
+        ).json()
+
+        with f22_env["SessionFactory"]() as db:
+            orm_a = db.query(Dataset).filter(Dataset.id == ds_a["id"]).one()
+            orm_b = db.query(Dataset).filter(Dataset.id == ds_b["id"]).one()
+            sc = Script(
+                project_id=proj_id,
+                name="syn_cycle_step",
+                display_name="Cycle Step",
+                description="Synthetic cycle script",
+                language="python",
+                code="def transform(df): return df",
+            )
+            db.add(sc)
+            db.flush()
+
+            # Self-loop on A (`parent_dataset_id` + duplicate `DatasetLineage`)
+            orm_a.parent_dataset_id = orm_a.id
+            # Two-hop cycle A <-> B (`source_dataset_id` + duplicate `DatasetLineage` rows)
+            orm_a.source_dataset_id = orm_b.id
+            orm_a.script_id = sc.id
+            orm_b.source_dataset_id = orm_a.id
+            orm_b.script_id = sc.id
+
+            db.add_all(
+                [
+                    DatasetLineage(
+                        parent_id=orm_a.id,
+                        child_id=orm_a.id,
+                        relationship="VERSION_OF",
+                    ),
+                    DatasetLineage(
+                        parent_id=orm_a.id,
+                        child_id=orm_b.id,
+                        relationship="DERIVED_FROM",
+                        script_id=sc.id,
+                    ),
+                    DatasetLineage(
+                        parent_id=orm_a.id,
+                        child_id=orm_b.id,
+                        relationship="DERIVED_FROM",
+                        script_id=None,
+                    ),
+                    DatasetLineage(
+                        parent_id=orm_b.id,
+                        child_id=orm_a.id,
+                        relationship="DERIVED_FROM",
+                        script_id=sc.id,
+                    ),
+                ]
+            )
+            db.commit()
+
+        resp = client.get(
+            f"/api/datasets/{ds_a['id']}/lineage?project_id={proj_id}"
+        )
+        assert resp.status_code == 200
+        payload = resp.json()
+
+        assert len(payload["nodes"]) == 2
+        # Self-loop A->A (version_of) + A->B (derived_from) + B->A (derived_from), zero duplicates
+        assert len(payload["edges"]) == 3
+        edge_set = {
+            (e["source_id"], e["target_id"], e["relationship"], e["script_name"])
+            for e in payload["edges"]
+        }
+        assert edge_set == {
+            (ds_a["id"], ds_a["id"], "version_of", None),
+            (ds_a["id"], ds_b["id"], "derived_from", "syn_cycle_step.py"),
+            (ds_b["id"], ds_a["id"], "derived_from", "syn_cycle_step.py"),
+        }
+        # Legacy ancestors/descendants never include `ds_a` itself
+        assert all(a["id"] != ds_a["id"] for a in payload["ancestors"])
+        assert all(d["id"] != ds_a["id"] for d in payload["descendants"])

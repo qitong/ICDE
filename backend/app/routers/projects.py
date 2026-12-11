@@ -205,3 +205,51 @@ async def get_project_tree(project_id: str, db: Session = Depends(get_db)):
         project_name=project.name,
         studies=studies,
     )
+
+
+@router.post("/seed-lineage-demo")
+async def seed_lineage_demo_project(db: Session = Depends(get_db)):
+    """
+    Idempotently seed or verify the 100% synthetic `SYN-LINEAGE-DEMO` project and its
+    multi-hop clinical dataset lineage graph (zero real patient data, fail-closed 409 on conflict).
+    """
+    from ..services.synthetic_lineage_demo_seeder import (
+        LineageDemoConflictError,
+        seed_synthetic_lineage_demo,
+    )
+
+    try:
+        return seed_synthetic_lineage_demo(
+            db=db,
+            upload_dir=_resolve_active_upload_dir(),
+        )
+    except LineageDemoConflictError as exc:
+        return exc.to_json_response()
+
+
+@router.get("/{project_id}/lineage")
+async def get_project_lineage(
+    project_id: str,
+    focus_dataset_id: str | None = None,
+    db: Session = Depends(get_db),
+):
+    """Return read-only full project dataset lineage nodes and hop-by-hop directed edges."""
+    from ..services.lineage_graph_service import build_full_project_lineage_graph
+
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    nodes, edges = build_full_project_lineage_graph(
+        db,
+        bound_project_id=project.id,
+        focus_dataset_id=focus_dataset_id,
+    )
+    return {
+        "project_id": project.id,
+        "project_name": project.name,
+        "dataset_count": len(nodes),
+        "edge_count": len(edges),
+        "nodes": nodes,
+        "edges": edges,
+    }

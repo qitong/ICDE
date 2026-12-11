@@ -1,10 +1,18 @@
 import { Database, FunctionSquare, AlertTriangle } from 'lucide-react';
 import type { DatasetType } from '../../types';
+import {
+  LINEAGE_NODE_HEIGHT,
+  LINEAGE_NODE_WIDTH,
+} from '../../utils/lineageLayout';
 
 interface LineageNodeProps {
   id: string;
   name: string;
   type: DatasetType;
+  version?: string | null;
+  rowCount?: number | null;
+  columnCount?: number | null;
+  scriptName?: string | null;
   isFocused: boolean;
   isStale?: boolean;
   x: number;
@@ -12,13 +20,14 @@ interface LineageNodeProps {
   onClick: (id: string) => void;
 }
 
-const NODE_WIDTH = 140;
-const NODE_HEIGHT = 50;
-
 export function LineageNode({
   id,
   name,
   type,
+  version,
+  rowCount,
+  columnCount,
+  scriptName,
   isFocused,
   isStale,
   x,
@@ -27,42 +36,77 @@ export function LineageNode({
 }: LineageNodeProps) {
   const isRaw = type === 'RAW';
 
-  // Colors based on type and state
   const getFillColor = () => {
-    if (isFocused) return '#E42313'; // primary color
-    return isRaw ? '#EFF6FF' : '#FFF7ED'; // blue-50 or orange-50
+    if (isFocused) return '#E42313';
+    return isRaw ? '#EFF6FF' : '#FFF7ED';
   };
 
   const getStrokeColor = () => {
-    if (isFocused) return '#E42313';
-    if (isStale) return '#F59E0B'; // amber-500
-    return isRaw ? '#3B82F6' : '#F97316'; // blue-500 or orange-500
-  };
-
-  const getTextColor = () => {
-    if (isFocused) return '#FFFFFF';
-    return '#0D0D0D';
-  };
-
-  const getIconColor = () => {
-    if (isFocused) return '#FFFFFF';
+    if (isFocused) return '#B91C1C';
+    if (isStale) return '#F59E0B';
     return isRaw ? '#3B82F6' : '#F97316';
   };
 
-  // Truncate long names
-  const displayName = name.length > 16 ? name.slice(0, 14) + '...' : name;
+  const getTextColor = () => (isFocused ? '#FFFFFF' : '#111827');
+  const getSubTextColor = () => (isFocused ? 'rgba(255,255,255,0.88)' : '#6B7280');
+  const getIconColor = () => {
+    if (isFocused) return '#FFFFFF';
+    return isRaw ? '#2563EB' : '#EA580C';
+  };
+
+  const displayName = name.length > 23 ? `${name.slice(0, 21)}...` : name;
+
+  const metaParts: string[] = [];
+  if (version) metaParts.push(version);
+  if (typeof rowCount === 'number') metaParts.push(`N=${rowCount}`);
+  if (typeof columnCount === 'number') metaParts.push(`${columnCount} cols`);
+  const subtitle =
+    metaParts.length > 0
+      ? metaParts.join(' · ')
+      : isRaw
+      ? 'Locked RAW source'
+      : 'Derived dataset';
+
+  const tooltipLines = [
+    `${name} (${type})`,
+    subtitle,
+    scriptName ? `Script: ${scriptName}` : null,
+    isStale ? 'Status: Stale' : null,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const badgeWidth = isRaw ? 34 : 50;
 
   return (
     <g
-      className="cursor-pointer transition-transform hover:scale-105"
-      transform={`translate(${x - NODE_WIDTH / 2}, ${y - NODE_HEIGHT / 2})`}
+      className="cursor-pointer"
+      transform={`translate(${x - LINEAGE_NODE_WIDTH / 2}, ${y - LINEAGE_NODE_HEIGHT / 2})`}
       onClick={() => onClick(id)}
+      role="button"
+      aria-label={`Dataset node ${name}`}
     >
-      {/* Node shape */}
+      <title>{tooltipLines}</title>
+
+      {/* Focus outer halo */}
+      {isFocused && (
+        <rect
+          x={-4}
+          y={-4}
+          width={LINEAGE_NODE_WIDTH + 8}
+          height={LINEAGE_NODE_HEIGHT + 8}
+          rx={isRaw ? 24 : 14}
+          fill="none"
+          stroke="#FCA5A5"
+          strokeWidth={2}
+        />
+      )}
+
+      {/* Node card */}
       <rect
-        width={NODE_WIDTH}
-        height={NODE_HEIGHT}
-        rx={isRaw ? 25 : 8}
+        width={LINEAGE_NODE_WIDTH}
+        height={LINEAGE_NODE_HEIGHT}
+        rx={isRaw ? 20 : 10}
         fill={getFillColor()}
         stroke={getStrokeColor()}
         strokeWidth={isFocused ? 2.5 : 1.5}
@@ -70,49 +114,70 @@ export function LineageNode({
       />
 
       {/* Icon */}
-      <g transform="translate(12, 13)">
+      <g transform="translate(12, 14)">
         {isRaw ? (
-          <Database size={24} color={getIconColor()} />
+          <Database size={18} color={getIconColor()} />
         ) : (
-          <FunctionSquare size={24} color={getIconColor()} />
+          <FunctionSquare size={18} color={getIconColor()} />
         )}
       </g>
 
-      {/* Name */}
+      {/* Full readable dataset name */}
       <text
-        x={44}
-        y={NODE_HEIGHT / 2 + 5}
+        x={36}
+        y={26}
         fill={getTextColor()}
-        fontSize={12}
-        fontFamily="Inter, sans-serif"
-        fontWeight={isFocused ? 600 : 400}
+        fontSize={11.5}
+        fontFamily="Inter, system-ui, sans-serif"
+        fontWeight={isFocused ? 700 : 600}
       >
         {displayName}
       </text>
 
-      {/* Stale indicator */}
+      {/* Subtitle: version + row/col summary */}
+      <text
+        x={36}
+        y={46}
+        fill={getSubTextColor()}
+        fontSize={9.5}
+        fontFamily="Inter, system-ui, sans-serif"
+      >
+        {subtitle}
+      </text>
+
+      {/* Stale warning icon */}
       {isStale && (
-        <g transform={`translate(${NODE_WIDTH - 20}, 4)`}>
-          <AlertTriangle size={14} color="#F59E0B" />
+        <g transform={`translate(${LINEAGE_NODE_WIDTH - 20}, 6)`}>
+          <AlertTriangle size={13} color={isFocused ? '#FEF3C7' : '#F59E0B'} />
         </g>
       )}
 
-      {/* Type badge */}
-      <g transform={`translate(${NODE_WIDTH - 36}, ${NODE_HEIGHT - 16})`}>
+      {/* RAW / DERIVED pill badge */}
+      <g
+        transform={`translate(${LINEAGE_NODE_WIDTH - badgeWidth - 10}, ${
+          LINEAGE_NODE_HEIGHT - 20
+        })`}
+      >
         <rect
-          width={28}
-          height={12}
-          rx={2}
-          fill={isFocused ? 'rgba(255,255,255,0.2)' : 'rgba(0,0,0,0.05)'}
+          width={badgeWidth}
+          height={14}
+          rx={4}
+          fill={
+            isFocused
+              ? 'rgba(255,255,255,0.22)'
+              : isRaw
+              ? '#DBEAFE'
+              : '#FFEDD5'
+          }
         />
         <text
-          x={14}
-          y={9}
-          fill={getTextColor()}
+          x={badgeWidth / 2}
+          y={10}
+          fill={isFocused ? '#FFFFFF' : isRaw ? '#1D4ED8' : '#C2410C'}
           fontSize={8}
-          fontFamily="Inter, sans-serif"
+          fontWeight={600}
+          fontFamily="Inter, system-ui, sans-serif"
           textAnchor="middle"
-          opacity={0.7}
         >
           {type}
         </text>
