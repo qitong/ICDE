@@ -35,7 +35,7 @@
 ### 2.1 `[用户可见功能]`（Researcher-Facing Capabilities）
 
 1. **`F22-1` — 一键加载 `SYN-LINEAGE-DEMO` 完全合成多跳血缘项目**:
-   - 研究者在 `Metadata`（血缘视图）空态或顶栏点击 **「加载合成血缘 Demo（SYN-*）」**，即可一键初始化并切换至 `SYN-LINEAGE-DEMO` 项目（显示 `[SYNTHETIC DEMO]` 徽标），自动聚焦下游节点 `SYN_SUBGRP_DERIVED` 打开完整 6 节点 5 边血缘依赖图。
+   - 研究者在 `Metadata`（血缘视图）空态或顶栏点击 **「加载合成血缘 Demo（SYN-*）」**，即可一键初始化并切换至 `SYN-LINEAGE-DEMO` 项目（仅在已识别的官方 `SYN-LINEAGE-DEMO` 项目下展示 `[SYNTHETIC DEMO]` 徽标与零真实患者数据提示，普通项目不展示该徽标），自动聚焦下游节点 `SYN_SUBGRP_DERIVED` 打开完整 6 节点 5 边血缘依赖图；在途播种期间若用户切换/删除/重置项目或组件卸载，自动递增代际令牌并 `abort()` 在途请求，静默丢弃迟到成功与迟到错误且立即复位按钮加载态。
    - 项目内预置 6 个可预览（`Content`）、可查临床变量字典（`Variables`）、可看血缘（`Metadata`）的 100% 合成数据集（`N=60`，`SYN-SUBJ-0001` .. `SYN-SUBJ-0060`）：
      1. `SYN_DM_RAW_V1`（`RAW`，基线人口学表 V1，60 例）
      2. `SYN_DM_RAW_V2`（`RAW`，数据清理锁库修订版 V2，60 例，`VERSION_OF` 自 `SYN_DM_RAW_V1`）
@@ -56,8 +56,9 @@
 
 3. **`F22-3` — 确定性合成构建、清单绑定幂等性、同名防误接管（Fail-Closed `409`）与原子加锁**:
    - 固定随机种子 `SYN_LINEAGE_SEED = 20261211`，纯 `numpy`/`pandas` 内存确定性生成并写入真实 CSV、通过 `FileParser.parse_file` 解析列元数据（绝不调用任意脚本沙箱）。
-   - **专属清单校验（`.lineage_demo_manifest.json`）**：在项目受管派生表目录持久化绑定 `project_id`、6 个官方数据集 ID/文件名/64-hex SHA-256 及 3 个官方脚本 ID 的清单（无需修改 `Project` SQLite 表结构，且 `DeletionCoordinator.delete_project` 删除项目时天然一并物理清理，零残留）。
-   - **同名碰撞 Fail-Closed（`HTTP 409`）**：若库中已存在名为 `SYN-LINEAGE-DEMO` 的项目但缺少与该 `project.id` 绑定的有效官方清单（如用户手工自建同名项目），直接返回 `HTTP 409`（`code="LINEAGE_DEMO_NAME_CONFLICT"`），严禁启发式接管或覆盖；若官方项目被人工删表、篡改 CSV SHA-256、破坏清单或松动 `RAW` 权限，同样返回 `HTTP 409`（`code="LINEAGE_DEMO_INTEGRITY_ERROR"`），绝不误报 `already_seeded`。
+   - **跨请求/跨进程串行化互斥锁**：结合进程内 `threading.Lock` 与基于 `UPLOAD_DIR` 的跨进程 `fcntl.flock` 文件锁，进入临界区后通过 `session.expire_all()` 读取最新已提交状态，确保并发双重播种确定性收敛为 1 次 `seeded` + 1 次 `already_seeded`（无需修改 `Project` 表结构，且若历史库存在多个同名项目则 Fail-Closed 返回 `HTTP 409`）。
+   - **专属清单精确集合相等校验（`.lineage_demo_manifest.json`）**：在项目受管派生表目录持久化绑定 `project_id`、6 个官方数据集 ID/文件名/64-hex SHA-256、3 个官方脚本 ID 及 5 条有向血缘边的清单（无需修改 `Project` SQLite 表结构，且 `DeletionCoordinator.delete_project` 删除项目时天然一并物理清理，零残留）；二次幂等校验严格要求数据集集合、脚本集合及项目全图有向边集合（综合 `DatasetLineage` 与 `Dataset.parent_dataset_id`/`source_dataset_id`）与官方 5 条边精确相等（`actual_edges == expected_edges`）。
+   - **同名碰撞与漂移篡改 Fail-Closed（`HTTP 409`）**：若库中已存在名为 `SYN-LINEAGE-DEMO` 的项目但缺少与该 `project.id` 绑定的有效官方清单（如用户手工自建同名项目或多个同名项目），直接返回 `HTTP 409`（`code="LINEAGE_DEMO_NAME_CONFLICT"`），严禁启发式接管或覆盖；若官方项目存在额外脏边、人工删表/增表、脚本数量或代码漂移、篡改 CSV SHA-256、破坏清单或松动 `RAW` 权限，一律返回 `HTTP 409`（`code="LINEAGE_DEMO_INTEGRITY_ERROR"`），绝不误报 `already_seeded`。
    - **事务与磁盘原子性**：`WorkspaceGuard.lock_raw_dataset_files`（`0o444` 文件 / `0o555` 目录）严格在最终 `session.commit()` 之前执行；提交前任何异常均回滚 DB 并解锁清理本次新建目录（`uploads/` 零残留）；`committed=True` 后严禁回滚磁盘文件避免 DB/磁盘分叉。
 
 4. **`F22-4` — `TrialAuthMiddleware` 认证保护、`project_id` 严格隔离与脏环安全终止**:
@@ -71,9 +72,9 @@
 
 | 用例编号 | 类型 | 验收场景与输入 | 预期输出与判定标准 |
 |---|---|---|---|
-| **P1** | 正向 | 首次与二次调用 `POST /api/projects/seed-lineage-demo`；核验数据集、脚本、受试者 ID 与 `RAW` 锁 | 首次返回 `200` (`status="seeded"`)，二次返回 `200` (`status="already_seeded"`) 且 `project_id` 一致；描述含 `[SYNTHETIC DEMO — ZERO REAL PATIENT DATA]`；6 个数据集 CSV 全部可经 `FileParser` 预览、3 个脚本落库；所有 `SUBJID` 100% 匹配 `^SYN-SUBJ-\d{4}$`；3 个 `RAW` 表文件 `0o444`、目录 `0o555`。 |
+| **P1** | 正向 | 首次、二次及双线程并发调用 `POST /api/projects/seed-lineage-demo`；核验数据集、脚本、受试者 ID 与 `RAW` 锁 | 首次返回 `200` (`status="seeded"`)，二次返回 `200` (`status="already_seeded"`) 且 `project_id` 一致；并发双请求严格串行化为 1 次 `seeded` + 1 次 `already_seeded`（仅 1 个项目、6 个数据集与 6 个磁盘目录）；描述含 `[SYNTHETIC DEMO — ZERO REAL PATIENT DATA]`；6 个数据集 CSV 全部可经 `FileParser` 预览、3 个脚本落库；所有 `SUBJID` 100% 匹配 `^SYN-SUBJ-\d{4}$`；3 个 `RAW` 表文件 `0o444`、目录 `0o555`。 |
 | **P2** | 正向 | 调用 `GET /api/datasets/{subgrp_id}/lineage?project_id=...` 与 `GET /api/projects/{project_id}/lineage` | 返回 6 个 `nodes` 与精确 5 条逐跳有向 `edges`（`DM_V1→DM_V2`, `DM_V2→FAS`, `DM_V2→SAFETY`, `LAB_V1→SAFETY`, `FAS→SUBGRP`）；**零** `DM_V1→SUBGRP` 或 `DM_V2→SUBGRP` 伪直连边；衍生边携带 `syn_build_fas.py` / `syn_build_safety.py` / `syn_build_subgrp.py`；旧版 `dataset`/`ancestors`/`descendants` 完整保留，既有 `test_api.py` 零改动全绿。 |
-| **P3** | 正向/恢复 | 新建独立 DB Session 模拟服务重启后重调播种接口；随后模拟人工删表、篡改 CSV 内容或破坏清单 SHA-256 后重调；以及经 `DeletionCoordinator` 删除项目后重调 | 重启后清单与 SHA-256 完整时返回 `already_seeded`；人工删表、篡改文件 SHA、破坏清单或松动 `RAW` 权限时拒绝误报 `already_seeded` 并返回结构化 `HTTP 409`；正常删除项目后 `uploads/` 零残留且再次播种成功返回 `seeded`。 |
+| **P3** | 正向/恢复 | 新建独立 DB Session 模拟服务重启后重调播种接口；随后模拟追加额外脏边、脚本漂移、人工删表、篡改 CSV 内容、破坏清单 SHA-256 或 `commit()` 前抛异常；以及经 `DeletionCoordinator` 删除项目后重调 | 重启后清单与 SHA-256 完整时返回 `already_seeded`；追加额外脏边（`SYN_DM_RAW_V1→SYN_SUBGRP_DERIVED`）、脚本/数据集漂移、人工删表、篡改文件 SHA、破坏清单或松动 `RAW` 权限时拒绝误报 `already_seeded` 并返回结构化 `HTTP 409`；`commit()` 前故障回滚 DB 且清理暂存目录零残留并支持重试成功；正常删除项目后 `uploads/` 零残留且再次播种成功返回 `seeded`。 |
 | **N1** | 负向 | `ICDE_TRIAL_MODE=1` 配置认证密码/Token 时，未携带凭证调用 `POST /api/projects/seed-lineage-demo` 与 `GET /api/projects/{id}/lineage` | 均返回 `HTTP 401`，数据库零新增项目/数据集，`uploads/` 目录零文件落盘。 |
 | **N2** | 负向 | 跨项目 `project_id` 请求 `GET /api/datasets/{id}/lineage`；或用户先手工自建同名项目 `SYN-LINEAGE-DEMO` 后调用 `POST /api/projects/seed-lineage-demo` | 跨项目访问返回 `HTTP 404`；手工同名非清单项目碰撞返回 `HTTP 409` (`LINEAGE_DEMO_NAME_CONFLICT`)，用户原项目描述、数据集与文件零改动。 |
 | **N3** | 负向 | 尝试覆盖写入或 `unlink` 删除 `SYN_DM_RAW_V1` / `SYN_DM_RAW_V2` / `SYN_LAB_RAW_V1` 磁盘文件，以及 `WorkspaceGuard.assert_writable` 检查 | 操作系统层触发 `PermissionError`，`WorkspaceGuard.assert_writable` 抛出 `ReadOnlyDatasetViolationError`，文件 SHA-256 100% 不变。 |

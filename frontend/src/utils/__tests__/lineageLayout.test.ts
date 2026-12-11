@@ -10,12 +10,15 @@ import type {
 } from '../../types';
 import {
   computeLineageLayout,
+  invalidateLineageDemoLoad,
+  isSyntheticLineageDemoProject,
   LINEAGE_NODE_HEIGHT,
   LINEAGE_NODE_WIDTH,
   runLoadSyntheticLineageDemoFlow,
   type LineageDemoLoadGuardRefs,
   type PositionedLineageNode,
 } from '../lineageLayout';
+import { ProjectEpochCoordinator } from '../workspaceState';
 
 function assertZeroBoundingBoxOverlap(nodes: PositionedLineageNode[]): void {
   for (let i = 0; i < nodes.length; i++) {
@@ -432,5 +435,230 @@ describe('F22 Multi-Hop Synthetic Lineage DAG Layout & Demo Loader Guards', () =
     assert.equal(loadingState, false);
     assert.equal(refs.inFlight, false);
     assert.ok(String(latestError).includes('LINEAGE_DEMO_NAME_CONFLICT'));
+  });
+
+  it('aborts and discards delayed seedLineageDemo success and non-abort 409/500 errors when user switches from Project A to Project B or unmounts', async () => {
+    // 1. Delayed SUCCESS after switching from Project A -> Project B must NEVER hijack Project B
+    const coordinatorSuccess = new ProjectEpochCoordinator('syn-proj-a');
+    const refsSuccess: LineageDemoLoadGuardRefs = { inFlight: false, seq: 0 };
+    let activeProjectId: string | null = 'syn-proj-a';
+    let loadingState = false;
+    let errorOnActiveProject: string | null = null;
+    let listProjectsCalls = 0;
+    let switchProjectCalls = 0;
+    let focusedTarget: { datasetId: string; projectId: string } | null = null;
+    let capturedSeedSignal: AbortSignal | undefined;
+    let resolveDelayedSeed!: (resp: SeedLineageDemoResponse) => void;
+
+    const inFlightSuccessPromise = runLoadSyntheticLineageDemoFlow({
+      refs: refsSuccess,
+      coordinator: coordinatorSuccess,
+      seedLineageDemo: (signal) => {
+        capturedSeedSignal = signal;
+        return new Promise<SeedLineageDemoResponse>((resolve) => {
+          resolveDelayedSeed = resolve;
+        });
+      },
+      listProjects: async () => {
+        listProjectsCalls += 1;
+        return [];
+      },
+      onProjectsLoaded: () => {},
+      switchProject: async (pid) => {
+        switchProjectCalls += 1;
+        coordinatorSuccess.advanceEpoch(pid);
+        activeProjectId = pid;
+      },
+      isProjectStillActive: (pid) => activeProjectId === pid,
+      focusDatasetLineage: async (datasetId, projectId) => {
+        focusedTarget = { datasetId, projectId };
+      },
+      onLoading: (l) => {
+        loadingState = l;
+      },
+      onError: (e) => {
+        errorOnActiveProject = e;
+      },
+    });
+
+    assert.equal(loadingState, true);
+    assert.equal(capturedSeedSignal?.aborted, false);
+
+    // User switches from Project A -> Project B while seedLineageDemo is still in flight
+    invalidateLineageDemoLoad(refsSuccess, {
+      onLoading: (l) => {
+        loadingState = l;
+      },
+      onError: (e) => {
+        errorOnActiveProject = e;
+      },
+    });
+    coordinatorSuccess.advanceEpoch('syn-proj-b');
+    activeProjectId = 'syn-proj-b';
+
+    // Signal aborted and loading immediately reset (button never stuck on Project B)
+    assert.equal(capturedSeedSignal?.aborted, true);
+    assert.equal(loadingState, false);
+    assert.equal(refsSuccess.inFlight, false);
+
+    // Now delayed seedLineageDemo resolves with SYN-LINEAGE-DEMO
+    resolveDelayedSeed({
+      status: 'seeded',
+      project_id: 'syn-demo-proj',
+      project_name: 'SYN-LINEAGE-DEMO',
+      description: '[SYNTHETIC DEMO — ZERO REAL PATIENT DATA]',
+      dataset_count: 6,
+      edge_count: 5,
+      focus_dataset_id: 'syn-subgrp-id',
+      datasets: [],
+    });
+
+    const staleSuccessResult = await inFlightSuccessPromise;
+    assert.equal(staleSuccessResult, null);
+    assert.equal(activeProjectId, 'syn-proj-b');
+    assert.equal(listProjectsCalls, 0);
+    assert.equal(switchProjectCalls, 0);
+    assert.equal(focusedTarget, null);
+    assert.equal(errorOnActiveProject, null);
+    assert.equal(loadingState, false);
+
+    // 2. Delayed FAILURE (non-Abort HTTP 409 / 500) after switching Project A -> Project B must NEVER pollute Project B
+    const coordinatorError = new ProjectEpochCoordinator('syn-proj-a');
+    const refsError: LineageDemoLoadGuardRefs = { inFlight: false, seq: 0 };
+    let projBError: string | null = null;
+    let projBLoading = false;
+    let currentProj: string | null = 'syn-proj-a';
+    let capturedErrSignal: AbortSignal | undefined;
+    let rejectDelayedSeed!: (err: Error) => void;
+
+    const inFlightErrorPromise = runLoadSyntheticLineageDemoFlow({
+      refs: refsError,
+      coordinator: coordinatorError,
+      seedLineageDemo: (signal) => {
+        capturedErrSignal = signal;
+        return new Promise<SeedLineageDemoResponse>((_resolve, reject) => {
+          rejectDelayedSeed = reject;
+        });
+      },
+      listProjects: async () => [],
+      onProjectsLoaded: () => {},
+      switchProject: async (pid) => {
+        coordinatorError.advanceEpoch(pid);
+        currentProj = pid;
+      },
+      isProjectStillActive: (pid) => currentProj === pid,
+      focusDatasetLineage: async () => {},
+      onLoading: (l) => {
+        projBLoading = l;
+      },
+      onError: (e) => {
+        projBError = e;
+      },
+    });
+
+    assert.equal(projBLoading, true);
+
+    // Simulate project switch purely via ProjectEpochCoordinator.advanceEpoch('syn-proj-b')
+    coordinatorError.advanceEpoch('syn-proj-b');
+    currentProj = 'syn-proj-b';
+
+    assert.equal(capturedErrSignal?.aborted, true);
+    assert.equal(projBLoading, false);
+
+    // Reject delayed request with non-Abort HTTP 409 / 500 error
+    rejectDelayedSeed(
+      new Error('LINEAGE_DEMO_INTEGRITY_ERROR: HTTP 409 dirty edge detected')
+    );
+
+    const staleErrorResult = await inFlightErrorPromise;
+    assert.equal(staleErrorResult, null);
+    assert.equal(currentProj, 'syn-proj-b');
+    assert.equal(projBError, null);
+    assert.equal(projBLoading, false);
+    assert.equal(refsError.inFlight, false);
+
+    // 3. Unmount mid-flight suppresses late 500 error and avoids state updates after unmount
+    let mounted = true;
+    const refsUnmount: LineageDemoLoadGuardRefs = { inFlight: false, seq: 0 };
+    let postUnmountErrorCalls = 0;
+    let postUnmountLoadingCalls = 0;
+    let rejectUnmountSeed!: (err: Error) => void;
+
+    const unmountPromise = runLoadSyntheticLineageDemoFlow({
+      refs: refsUnmount,
+      isMounted: () => mounted,
+      seedLineageDemo: () =>
+        new Promise<SeedLineageDemoResponse>((_resolve, reject) => {
+          rejectUnmountSeed = reject;
+        }),
+      listProjects: async () => [],
+      onProjectsLoaded: () => {},
+      switchProject: async () => {},
+      isProjectStillActive: () => true,
+      focusDatasetLineage: async () => {},
+      onLoading: () => {
+        if (!mounted) postUnmountLoadingCalls += 1;
+      },
+      onError: () => {
+        if (!mounted) postUnmountErrorCalls += 1;
+      },
+    });
+
+    mounted = false;
+    invalidateLineageDemoLoad(refsUnmount);
+    rejectUnmountSeed(new Error('HTTP 500 Internal Server Error'));
+
+    assert.equal(await unmountPromise, null);
+    assert.equal(postUnmountErrorCalls, 0);
+    assert.equal(postUnmountLoadingCalls, 0);
+  });
+
+  it('identifies official SYN-LINEAGE-DEMO project strictly via isSyntheticLineageDemoProject', () => {
+    assert.equal(isSyntheticLineageDemoProject(null), false);
+    assert.equal(isSyntheticLineageDemoProject(undefined), false);
+
+    // Ordinary user clinical projects return false
+    assert.equal(
+      isSyntheticLineageDemoProject({
+        name: 'NSCLC-PHASE3-COHORT',
+        description: 'Phase III oncology efficacy analysis',
+      }),
+      false
+    );
+
+    // Projects casually starting with SYN- or mentioning SYNTHETIC without official name + marker return false
+    assert.equal(
+      isSyntheticLineageDemoProject({
+        name: 'SYN-CUSTOM-USER-PROJ',
+        description: 'Custom simulation workspace',
+      }),
+      false
+    );
+    assert.equal(
+      isSyntheticLineageDemoProject({
+        name: 'CARDIO-TRIAL-2026',
+        description: 'Includes SYNTHETIC external control arm notes',
+      }),
+      false
+    );
+
+    // User-created same-name project without official `[SYNTHETIC DEMO` marker returns false
+    assert.equal(
+      isSyntheticLineageDemoProject({
+        name: 'SYN-LINEAGE-DEMO',
+        description: 'Manually created user project without demo marker',
+      }),
+      false
+    );
+
+    // Official seeded SYN-LINEAGE-DEMO project returns true
+    assert.equal(
+      isSyntheticLineageDemoProject({
+        name: 'SYN-LINEAGE-DEMO',
+        description:
+          '[SYNTHETIC DEMO — ZERO REAL PATIENT DATA] Multi-Hop Clinical Dataset & Derivation Lineage Demo (SYN-*)',
+      }),
+      true
+    );
   });
 });

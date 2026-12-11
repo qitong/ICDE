@@ -11,6 +11,7 @@ import type {
 } from '../types';
 import { api, projectsApi, streamChatMessage } from '../services/api';
 import {
+  invalidateLineageDemoLoad,
   runLoadSyntheticLineageDemoFlow,
   type LineageDemoLoadGuardRefs,
 } from '../utils/lineageLayout';
@@ -119,15 +120,33 @@ const AppContext = createContext<AppContextValue | null>(null);
 
 export function AppProvider({ children }: { children: ReactNode }) {
   const [state, dispatch] = useReducer(appReducer, initialState);
+  const isMountedRef = useRef(true);
   const projectEpochRef = useRef(
     new ProjectEpochCoordinator(initialState.currentProjectId)
   );
   const lineageDemoGuardRef = useRef<LineageDemoLoadGuardRefs>({
     inFlight: false,
     seq: 0,
+    controller: null,
+    isStillCurrent: null,
   });
   const [lineageDemoLoading, setLineageDemoLoading] = useState(false);
   const [lineageDemoError, setLineageDemoError] = useState<string | null>(null);
+
+  const cancelInFlightLineageDemoLoad = useCallback(() => {
+    invalidateLineageDemoLoad(lineageDemoGuardRef.current, {
+      onLoading: (loading) => {
+        if (isMountedRef.current) {
+          setLineageDemoLoading(loading);
+        }
+      },
+      onError: (err) => {
+        if (isMountedRef.current) {
+          setLineageDemoError(err);
+        }
+      },
+    });
+  }, []);
 
   const clearLineageDemoError = useCallback(() => {
     setLineageDemoError(null);
@@ -323,8 +342,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
     state.currentProjectId,
   ]);
 
-  const switchProject = useCallback(async (projectId: string | null) => {
-    setLineageDemoError(null);
+  const performSwitchProject = useCallback(async (projectId: string | null) => {
+    if (isMountedRef.current) {
+      setLineageDemoError(null);
+    }
     await runSwitchProjectFlow({
       projectId,
       coordinator: projectEpochRef.current,
@@ -343,6 +364,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
       },
     });
   }, []);
+
+  const switchProject = useCallback(
+    async (projectId: string | null) => {
+      cancelInFlightLineageDemoLoad();
+      await performSwitchProject(projectId);
+    },
+    [cancelInFlightLineageDemoLoad, performSwitchProject]
+  );
 
   const loadProjects = useCallback(async () => {
     try {
@@ -387,6 +416,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         projectEpochRef.current.currentProjectId === projectId;
 
       if (deletingActiveProject) {
+        cancelInFlightLineageDemoLoad();
         // Immediately increment epoch & abort all in-flight operations for the deleted project
         projectEpochRef.current.advanceEpoch(null);
       }
@@ -397,7 +427,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         await switchProject(nextProject);
       }
     },
-    [refreshProjectsListOnly, state.currentProjectId, switchProject]
+    [cancelInFlightLineageDemoLoad, refreshProjectsListOnly, state.currentProjectId, switchProject]
   );
 
   const assignDatasetToCurrentProject = useCallback(
@@ -617,22 +647,41 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const loadSyntheticLineageDemo = useCallback(async () => {
     return runLoadSyntheticLineageDemoFlow({
       refs: lineageDemoGuardRef.current,
-      seedLineageDemo: () => projectsApi.seedLineageDemo(),
-      listProjects: () => api.listProjects(),
+      coordinator: projectEpochRef.current,
+      isMounted: () => isMountedRef.current,
+      seedLineageDemo: (signal) => projectsApi.seedLineageDemo(signal),
+      listProjects: (signal) => api.listProjects(signal),
       onProjectsLoaded: (projects) => {
-        dispatch({ type: 'SET_PROJECTS', payload: projects });
+        if (isMountedRef.current) {
+          dispatch({ type: 'SET_PROJECTS', payload: projects });
+        }
       },
-      switchProject: (projectId) => switchProject(projectId),
+      switchProject: (projectId) => performSwitchProject(projectId),
       isProjectStillActive: (projectId) =>
+        isMountedRef.current &&
         projectEpochRef.current.currentProjectId === projectId,
       focusDatasetLineage: async (datasetId, projectId) => {
+        if (
+          !isMountedRef.current ||
+          projectEpochRef.current.currentProjectId !== projectId
+        ) {
+          return;
+        }
         dispatch({ type: 'SET_ACTIVE_TAB', payload: 'metadata' });
         await viewDatasetMetadata(datasetId, projectId);
       },
-      onLoading: setLineageDemoLoading,
-      onError: setLineageDemoError,
+      onLoading: (loading) => {
+        if (isMountedRef.current) {
+          setLineageDemoLoading(loading);
+        }
+      },
+      onError: (err) => {
+        if (isMountedRef.current) {
+          setLineageDemoError(err);
+        }
+      },
     });
-  }, [switchProject, viewDatasetMetadata]);
+  }, [performSwitchProject, viewDatasetMetadata]);
 
   const viewScript = (scriptId: string) => {
     dispatch({ type: 'SET_SELECTED_FILE_PREVIEW', payload: null });
@@ -772,9 +821,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   // Bootstrap projects & isolated active project workspace on mount, and abort all on unmount
   useEffect(() => {
+    isMountedRef.current = true;
     const coordinator = projectEpochRef.current;
+    const demoGuard = lineageDemoGuardRef.current;
     void loadProjects();
     return () => {
+      isMountedRef.current = false;
+      invalidateLineageDemoLoad(demoGuard);
       coordinator.abortAll();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps

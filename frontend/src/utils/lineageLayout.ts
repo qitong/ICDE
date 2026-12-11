@@ -9,6 +9,32 @@ import type {
   ProjectLineageGraph,
   SeedLineageDemoResponse,
 } from '../types';
+import {
+  isAbortError,
+  type ProjectEpochCoordinator,
+  type ScopedOperationHandle,
+} from './workspaceState';
+
+export const SYN_LINEAGE_DEMO_PROJECT_NAME = 'SYN-LINEAGE-DEMO';
+export const SYN_LINEAGE_DEMO_MARKER_PREFIX = '[SYNTHETIC DEMO';
+
+/**
+ * Strictly identify whether a project is the official `SYN-LINEAGE-DEMO` synthetic demo workspace.
+ * Ordinary user projects (even those casually mentioning `SYN-` or `SYNTHETIC` without both the
+ * exact `SYN-LINEAGE-DEMO` name and `[SYNTHETIC DEMO` marker) return `false`.
+ */
+export function isSyntheticLineageDemoProject(
+  project: Pick<Project, 'name' | 'description'> | null | undefined
+): boolean {
+  if (!project) {
+    return false;
+  }
+  return (
+    project.name === SYN_LINEAGE_DEMO_PROJECT_NAME &&
+    typeof project.description === 'string' &&
+    project.description.includes(SYN_LINEAGE_DEMO_MARKER_PREFIX)
+  );
+}
 
 export const LINEAGE_NODE_WIDTH = 204;
 export const LINEAGE_NODE_HEIGHT = 64;
@@ -690,19 +716,52 @@ export function computeLineageLayout(
 export interface LineageDemoLoadGuardRefs {
   inFlight: boolean;
   seq: number;
+  controller?: AbortController | null;
+  isStillCurrent?: (() => boolean) | null;
 }
 
 /**
- * Concurrency- and sequence-guarded async flow for loading `SYN-LINEAGE-DEMO`:
- * - Drops duplicate re-entrant clicks while `refs.inFlight` is true.
- * - Guards post-await project switch and focus navigation with monotonic `seq` + `isProjectActive`
- *   so stale completions after a user switches elsewhere never overwrite active workspace state.
- * - Captures `409` / `401` / network errors cleanly via `onError` with zero unhandled rejection.
+ * Explicitly invalidate and abort any in-flight `loadSyntheticLineageDemo` request when the user
+ * selects another project, deletes/resets the active project, or unmounts the workspace provider.
+ */
+export function invalidateLineageDemoLoad(
+  refs: LineageDemoLoadGuardRefs,
+  callbacks?: {
+    onLoading?: (loading: boolean) => void;
+    onError?: (message: string | null) => void;
+  }
+): void {
+  const hadActiveRun = refs.inFlight || Boolean(refs.controller);
+  refs.seq += 1;
+  refs.inFlight = false;
+  refs.isStillCurrent = null;
+  const ctrl = refs.controller;
+  refs.controller = null;
+  if (ctrl && !ctrl.signal.aborted) {
+    ctrl.abort();
+  }
+  if (hadActiveRun) {
+    callbacks?.onLoading?.(false);
+  }
+  callbacks?.onError?.(null);
+}
+
+/**
+ * Concurrency-, epoch-, abort-, and unmount-guarded async flow for loading `SYN-LINEAGE-DEMO`:
+ * - Drops duplicate re-entrant clicks while a still-valid run is in flight.
+ * - Binds to `ProjectEpochCoordinator` + `AbortController` + component mount state so switching,
+ *   deleting, resetting projects, or unmounting aborts in-flight requests and immediately unlocks
+ *   `loading` state without freezing UI buttons.
+ * - Strictly validates epoch/seq/abort/mount state BEFORE and AFTER every `await` (including inside
+ *   `catch` before reporting `onError`), silently discarding delayed successes and delayed 409/500
+ *   errors so Project B is never hijacked or polluted.
  */
 export async function runLoadSyntheticLineageDemoFlow(params: {
   refs: LineageDemoLoadGuardRefs;
-  seedLineageDemo: () => Promise<SeedLineageDemoResponse>;
-  listProjects: () => Promise<Project[]>;
+  coordinator?: ProjectEpochCoordinator;
+  isMounted?: () => boolean;
+  seedLineageDemo: (signal?: AbortSignal) => Promise<SeedLineageDemoResponse>;
+  listProjects: (signal?: AbortSignal) => Promise<Project[]>;
   onProjectsLoaded: (projects: Project[]) => void;
   switchProject: (projectId: string) => Promise<void>;
   isProjectStillActive: (projectId: string) => boolean;
@@ -712,6 +771,8 @@ export async function runLoadSyntheticLineageDemoFlow(params: {
 }): Promise<SeedLineageDemoResponse | null> {
   const {
     refs,
+    coordinator,
+    isMounted = () => true,
     seedLineageDemo,
     listProjects,
     onProjectsLoaded,
@@ -722,42 +783,155 @@ export async function runLoadSyntheticLineageDemoFlow(params: {
     onError,
   } = params;
 
-  if (refs.inFlight) {
+  if (!isMounted()) {
     return null;
   }
 
-  refs.inFlight = true;
+  if (refs.inFlight && (!refs.isStillCurrent || refs.isStillCurrent())) {
+    return null;
+  }
+
   const capturedSeq = ++refs.seq;
+  refs.inFlight = true;
+
+  let preSwitchOp: ScopedOperationHandle | null = coordinator
+    ? coordinator.beginOperation('seedLineageDemo')
+    : null;
+  const standaloneController: AbortController | null = preSwitchOp
+    ? null
+    : new AbortController();
+  let postSwitchOp: ScopedOperationHandle | null = null;
+  let phase: 'pre_switch' | 'switching' | 'post_switch' = 'pre_switch';
+  let expectedPostSwitchProjectId: string | null = null;
+  let epochBeforeSwitch: number | null = null;
+
+  const isRunValid = (): boolean => {
+    if (!isMounted() || refs.seq !== capturedSeq) {
+      return false;
+    }
+    if (phase === 'pre_switch') {
+      if (preSwitchOp) {
+        return preSwitchOp.isCurrent();
+      }
+      return !standaloneController!.signal.aborted;
+    }
+    if (phase === 'switching') {
+      if (expectedPostSwitchProjectId === null) {
+        return false;
+      }
+      if (standaloneController && standaloneController.signal.aborted) {
+        return false;
+      }
+      if (coordinator && epochBeforeSwitch !== null) {
+        const currentEpoch = coordinator.currentEpoch;
+        if (currentEpoch === epochBeforeSwitch) {
+          return isProjectStillActive(expectedPostSwitchProjectId);
+        }
+        if (currentEpoch === epochBeforeSwitch + 1) {
+          return (
+            coordinator.currentProjectId === expectedPostSwitchProjectId &&
+            isProjectStillActive(expectedPostSwitchProjectId)
+          );
+        }
+        return false;
+      }
+      return isProjectStillActive(expectedPostSwitchProjectId);
+    }
+    // phase === 'post_switch'
+    if (expectedPostSwitchProjectId === null) {
+      return false;
+    }
+    if (postSwitchOp) {
+      return (
+        postSwitchOp.isCurrent() &&
+        isProjectStillActive(expectedPostSwitchProjectId)
+      );
+    }
+    return (
+      !standaloneController!.signal.aborted &&
+      isProjectStillActive(expectedPostSwitchProjectId)
+    );
+  };
+
+  const initialSignal = preSwitchOp
+    ? preSwitchOp.signal
+    : standaloneController!.signal;
+  refs.controller = preSwitchOp ? preSwitchOp.controller : standaloneController;
+  refs.isStillCurrent = isRunValid;
+
+  const onSignalAborted = () => {
+    if (refs.seq === capturedSeq) {
+      refs.inFlight = false;
+      refs.isStillCurrent = null;
+      refs.controller = null;
+      if (isMounted()) {
+        onLoading(false);
+      }
+    }
+  };
+  initialSignal.addEventListener('abort', onSignalAborted, { once: true });
+
   onLoading(true);
   onError(null);
 
   try {
-    const seeded = await seedLineageDemo();
-    if (refs.seq !== capturedSeq) {
+    if (!isRunValid()) {
+      return null;
+    }
+    const seeded = await seedLineageDemo(initialSignal);
+    if (!isRunValid()) {
       return null;
     }
 
-    const projects = await listProjects();
-    if (refs.seq !== capturedSeq) {
+    const projects = await listProjects(initialSignal);
+    if (!isRunValid()) {
       return null;
     }
     onProjectsLoaded(projects);
 
+    // Release pre-switch handle right before our own internal project switch advances epoch once
+    initialSignal.removeEventListener('abort', onSignalAborted);
+    if (preSwitchOp) {
+      preSwitchOp.release();
+      preSwitchOp = null;
+    }
+    phase = 'switching';
+    expectedPostSwitchProjectId = seeded.project_id;
+    epochBeforeSwitch = coordinator ? coordinator.currentEpoch : null;
+
+    if (!isMounted() || refs.seq !== capturedSeq) {
+      return null;
+    }
     await switchProject(seeded.project_id);
-    if (
-      refs.seq !== capturedSeq ||
-      !isProjectStillActive(seeded.project_id)
-    ) {
+    if (!isRunValid()) {
       return null;
     }
 
+    if (coordinator) {
+      postSwitchOp = coordinator.beginOperation(
+        'seedLineageDemoFocus',
+        seeded.project_id
+      );
+      refs.controller = postSwitchOp.controller;
+      postSwitchOp.signal.addEventListener('abort', onSignalAborted, {
+        once: true,
+      });
+    }
+    phase = 'post_switch';
+
     if (seeded.focus_dataset_id) {
+      if (!isRunValid()) {
+        return null;
+      }
       await focusDatasetLineage(seeded.focus_dataset_id, seeded.project_id);
+      if (!isRunValid()) {
+        return null;
+      }
     }
 
     return seeded;
   } catch (err) {
-    if (refs.seq === capturedSeq) {
+    if (isRunValid() && !isAbortError(err)) {
       const msg =
         err instanceof Error
           ? err.message
@@ -766,9 +940,21 @@ export async function runLoadSyntheticLineageDemoFlow(params: {
     }
     return null;
   } finally {
-    if (refs.seq === capturedSeq) {
-      onLoading(false);
+    initialSignal.removeEventListener('abort', onSignalAborted);
+    if (postSwitchOp) {
+      postSwitchOp.signal.removeEventListener('abort', onSignalAborted);
+      postSwitchOp.release();
     }
-    refs.inFlight = false;
+    if (preSwitchOp) {
+      preSwitchOp.release();
+    }
+    if (refs.seq === capturedSeq) {
+      refs.inFlight = false;
+      refs.isStillCurrent = null;
+      refs.controller = null;
+      if (isMounted()) {
+        onLoading(false);
+      }
+    }
   }
 }

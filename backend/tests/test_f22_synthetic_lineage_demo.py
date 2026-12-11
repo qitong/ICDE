@@ -13,7 +13,9 @@ import os
 from pathlib import Path
 import re
 import stat
-from typing import Dict
+import threading
+import time
+from typing import Any, Dict, List
 
 from fastapi.testclient import TestClient
 import pandas as pd
@@ -27,8 +29,10 @@ from app.harness.workspace_guard import ReadOnlyDatasetViolationError, Workspace
 from app.main import create_app
 from app.models.base import Base
 from app.models.dataset import Dataset, DatasetFile, DatasetLineage
+from app.models.project import Project
 from app.models.script import Script
 import app.routers.datasets as datasets_router
+import app.services.synthetic_lineage_demo_seeder as seeder_mod
 from app.services.synthetic_lineage_demo_seeder import (
     EXPECTED_DATASET_ORDER,
     EXPECTED_RAW_DATASETS,
@@ -79,6 +83,7 @@ def f22_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             "db_file": db_file,
             "SessionFactory": SessionFactory,
             "engine": engine,
+            "app": application,
         }
 
     application.dependency_overrides.clear()
@@ -378,6 +383,98 @@ class TestF22SyntheticLineageDemoPositive:
         assert reseed_resp.json()["status"] == "seeded"
         assert reseed_resp.json()["project_id"] != project_id
 
+    def test_p4_concurrent_double_seeding_serialized_single_project(
+        self, f22_env, monkeypatch: pytest.MonkeyPatch
+    ):
+        """
+        P1-1 Regression: Concurrent dual-thread `POST /api/projects/seed-lineage-demo` requests
+        synchronized at entry (with `_build_synthetic_tables` held mid-flight) serialize cleanly
+        via `threading.Lock` + `fcntl.flock` + `session.expire_all()`, yielding exact 1 `seeded`
+        + 1 `already_seeded`, identical `project_id`, 1 project + 6 datasets in DB, and 6 dirs on disk.
+        """
+        application = f22_env["app"]
+        upload_dir: Path = f22_env["upload_dir"]
+        orig_build = seeder_mod._build_synthetic_tables
+        build_calls = 0
+        build_lock = threading.Lock()
+
+        def slow_build_synthetic_tables(seed: int = seeder_mod.SYN_LINEAGE_SEED):
+            nonlocal build_calls
+            with build_lock:
+                build_calls += 1
+            # Hold inside critical section so sibling thread is guaranteed to contend on the mutex
+            time.sleep(0.06)
+            return orig_build(seed)
+
+        monkeypatch.setattr(
+            seeder_mod, "_build_synthetic_tables", slow_build_synthetic_tables
+        )
+
+        start_barrier = threading.Barrier(2)
+        results: List[Dict[str, Any]] = []
+        errors: List[BaseException] = []
+        res_lock = threading.Lock()
+
+        def worker() -> None:
+            try:
+                with TestClient(application) as local_client:
+                    start_barrier.wait(timeout=5.0)
+                    resp = local_client.post("/api/projects/seed-lineage-demo")
+                    with res_lock:
+                        results.append(
+                            {
+                                "status_code": resp.status_code,
+                                "body": resp.json(),
+                            }
+                        )
+            except BaseException as exc:  # pragma: no cover - captured for assertion
+                with res_lock:
+                    errors.append(exc)
+
+        t1 = threading.Thread(target=worker, name="f22-seed-worker-1")
+        t2 = threading.Thread(target=worker, name="f22-seed-worker-2")
+        t1.start()
+        t2.start()
+        t1.join(timeout=15.0)
+        t2.join(timeout=15.0)
+
+        assert not t1.is_alive() and not t2.is_alive()
+        assert errors == []
+        assert len(results) == 2
+        assert [r["status_code"] for r in results] == [200, 200]
+
+        statuses = sorted(r["body"]["status"] for r in results)
+        assert statuses == ["already_seeded", "seeded"]
+        assert results[0]["body"]["project_id"] == results[1]["body"]["project_id"]
+        assert build_calls == 1
+
+        seeded_project_id = results[0]["body"]["project_id"]
+        with f22_env["SessionFactory"]() as db:
+            same_name_projects = (
+                db.query(Project)
+                .filter(Project.name == SYN_LINEAGE_DEMO_PROJECT_NAME)
+                .all()
+            )
+            assert len(same_name_projects) == 1
+            assert same_name_projects[0].id == seeded_project_id
+            assert (
+                db.query(Dataset)
+                .filter(Dataset.project_id == seeded_project_id)
+                .count()
+                == 6
+            )
+            assert (
+                db.query(Script)
+                .filter(Script.project_id == seeded_project_id)
+                .count()
+                == 3
+            )
+            assert db.query(DatasetLineage).count() == 5
+
+        disk_entries = list(upload_dir.iterdir())
+        assert len(disk_entries) == 6
+        assert all(p.is_dir() for p in disk_entries)
+
 
 class TestF22SyntheticLineageDemoNegative:
     """Negative security, isolation, immutability, and cycle-termination tests N1..N4."""
@@ -646,3 +743,162 @@ class TestF22SyntheticLineageDemoNegative:
         # Legacy ancestors/descendants never include `ds_a` itself
         assert all(a["id"] != ds_a["id"] for a in payload["ancestors"])
         assert all(d["id"] != ds_a["id"] for d in payload["descendants"])
+
+    def test_n5_extra_dirty_edge_and_asset_drift_fail_closed_409(self, f22_env):
+        """
+        P1-2 Regression: Appending an extra dirty edge (`SYN_DM_RAW_V1 -> SYN_SUBGRP_DERIVED` in
+        `DatasetLineage` or via `Dataset.parent_dataset_id`) or drifting script records after
+        seeding must fail closed with `HTTP 409 LINEAGE_DEMO_INTEGRITY_ERROR` (never misreporting
+        `already_seeded`), and pre-existing duplicate `SYN-LINEAGE-DEMO` projects fail closed `409`.
+        """
+        client: TestClient = f22_env["client"]
+        seeded_resp = client.post("/api/projects/seed-lineage-demo")
+        assert seeded_resp.status_code == 200
+        seeded = seeded_resp.json()
+        project_id = seeded["project_id"]
+        id_by_name = {d["name"]: d["id"] for d in seeded["datasets"]}
+
+        # 1. Inject extra dirty DatasetLineage shortcut edge SYN_DM_RAW_V1 -> SYN_SUBGRP_DERIVED
+        with f22_env["SessionFactory"]() as db:
+            dirty_edge = DatasetLineage(
+                parent_id=id_by_name["SYN_DM_RAW_V1"],
+                child_id=id_by_name["SYN_SUBGRP_DERIVED"],
+                relationship="DERIVED_FROM",
+                script_id=None,
+            )
+            db.add(dirty_edge)
+            db.commit()
+            dirty_edge_id = dirty_edge.id
+
+        # Full project lineage now has 6 edges; re-seeding MUST reject with 409 (not already_seeded)
+        proj_graph = client.get(f"/api/projects/{project_id}/lineage").json()
+        assert proj_graph["edge_count"] == 6
+
+        dirty_resp = client.post("/api/projects/seed-lineage-demo")
+        assert dirty_resp.status_code == 409
+        assert dirty_resp.json()["code"] == "LINEAGE_DEMO_INTEGRITY_ERROR"
+
+        # Remove dirty DatasetLineage row -> passes exact equality check again
+        with f22_env["SessionFactory"]() as db:
+            db.query(DatasetLineage).filter(DatasetLineage.id == dirty_edge_id).delete()
+            db.commit()
+
+        clean_again = client.post("/api/projects/seed-lineage-demo")
+        assert clean_again.status_code == 200
+        assert clean_again.json()["status"] == "already_seeded"
+
+        # 2. Inject dirty edge purely via Dataset.parent_dataset_id column -> 409
+        with f22_env["SessionFactory"]() as db:
+            subgrp = (
+                db.query(Dataset)
+                .filter(Dataset.id == id_by_name["SYN_SUBGRP_DERIVED"])
+                .one()
+            )
+            subgrp.parent_dataset_id = id_by_name["SYN_DM_RAW_V1"]
+            db.commit()
+
+        dirty_col_resp = client.post("/api/projects/seed-lineage-demo")
+        assert dirty_col_resp.status_code == 409
+        assert dirty_col_resp.json()["code"] == "LINEAGE_DEMO_INTEGRITY_ERROR"
+
+        with f22_env["SessionFactory"]() as db:
+            subgrp = (
+                db.query(Dataset)
+                .filter(Dataset.id == id_by_name["SYN_SUBGRP_DERIVED"])
+                .one()
+            )
+            subgrp.parent_dataset_id = None
+            db.commit()
+
+        # 3. Extra unexpected script record inside SYN-LINEAGE-DEMO -> 409
+        extra_sc_resp = client.post(
+            "/api/scripts",
+            json={
+                "project_id": project_id,
+                "name": "syn_unexpected_extra_script",
+                "display_name": "Unexpected Extra Script",
+                "description": "Drifted script count",
+                "code": "def transform(df): return df",
+            },
+        )
+        assert extra_sc_resp.status_code == 201
+        extra_sc_id = extra_sc_resp.json()["id"]
+
+        drifted_script_resp = client.post("/api/projects/seed-lineage-demo")
+        assert drifted_script_resp.status_code == 409
+        assert drifted_script_resp.json()["code"] == "LINEAGE_DEMO_INTEGRITY_ERROR"
+
+        assert (
+            client.delete(
+                f"/api/scripts/{extra_sc_id}?project_id={project_id}"
+            ).status_code
+            == 204
+        )
+        assert client.post("/api/projects/seed-lineage-demo").status_code == 200
+
+        # 4. Duplicate historical SYN-LINEAGE-DEMO project in DB -> fail-closed 409 NAME_CONFLICT
+        dup_proj_resp = client.post(
+            "/api/projects",
+            json={
+                "name": SYN_LINEAGE_DEMO_PROJECT_NAME,
+                "description": "Accidental historical duplicate project",
+            },
+        )
+        assert dup_proj_resp.status_code == 201
+        ambiguous_resp = client.post("/api/projects/seed-lineage-demo")
+        assert ambiguous_resp.status_code == 409
+        assert ambiguous_resp.json()["code"] == "LINEAGE_DEMO_NAME_CONFLICT"
+
+    def test_n6_pre_commit_fault_injection_rolls_back_zero_residue_and_recovers(
+        self, f22_env
+    ):
+        """
+        P2-2 Regression: If `session.commit()` raises an exception after all 6 directories,
+        manifests, and `0o444`/`0o555` RAW locks were staged on disk, the seeder unlocks and cleans
+        every staged directory (`upload_dir` 0 residue), rolls back DB (`0` projects/datasets),
+        and a subsequent retry succeeds cleanly with `status == 'seeded'`.
+        """
+        application = f22_env["app"]
+        upload_dir: Path = f22_env["upload_dir"]
+        SessionFactory = f22_env["SessionFactory"]
+        should_fail_commit = True
+
+        def faulty_get_db():
+            db = SessionFactory()
+            real_commit = db.commit
+
+            def injected_commit():
+                if should_fail_commit:
+                    raise RuntimeError("Simulated SQLite commit failure")
+                return real_commit()
+
+            db.commit = injected_commit  # type: ignore[method-assign]
+            try:
+                yield db
+            finally:
+                db.close()
+
+        application.dependency_overrides[get_db] = faulty_get_db
+
+        with TestClient(application, raise_server_exceptions=False) as faulty_client:
+            failed_resp = faulty_client.post("/api/projects/seed-lineage-demo")
+            assert failed_resp.status_code == 500
+
+            # Disk and DB must have ZERO leftover directories, files, or rows
+            assert list(upload_dir.iterdir()) == []
+            with SessionFactory() as db:
+                assert db.query(Project).count() == 0
+                assert db.query(Dataset).count() == 0
+                assert db.query(DatasetFile).count() == 0
+                assert db.query(Script).count() == 0
+                assert db.query(DatasetLineage).count() == 0
+
+            # Clear fault injection -> retry succeeds cleanly
+            should_fail_commit = False
+            retry_resp = faulty_client.post("/api/projects/seed-lineage-demo")
+            assert retry_resp.status_code == 200
+            retry_body = retry_resp.json()
+            assert retry_body["status"] == "seeded"
+            assert retry_body["dataset_count"] == 6
+            assert retry_body["edge_count"] == 5
+            assert len(list(upload_dir.iterdir())) == 6

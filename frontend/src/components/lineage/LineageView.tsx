@@ -10,6 +10,7 @@ import {
 import { useApp } from '../../contexts/AppContext';
 import { projectsApi } from '../../services/api';
 import type { ProjectLineageGraph } from '../../types';
+import { isSyntheticLineageDemoProject } from '../../utils/lineageLayout';
 import type { ScopedOperationHandle } from '../../utils/workspaceState';
 import { isAbortError } from '../../utils/workspaceState';
 import { LineageGraph } from './LineageGraph';
@@ -43,12 +44,7 @@ export function MetadataView() {
   const currentProject =
     projects.find((p) => p.id === currentProjectId) ?? null;
 
-  const isSyntheticDemoProject = Boolean(
-    currentProject &&
-      (currentProject.name === 'SYN-LINEAGE-DEMO' ||
-        currentProject.name.startsWith('SYN-') ||
-        (currentProject.description ?? '').includes('SYNTHETIC'))
-  );
+  const isSyntheticDemoProject = isSyntheticLineageDemoProject(currentProject);
 
   const [scopeMode, setScopeMode] = useState<'connected' | 'project'>('connected');
   const [projectGraphState, setProjectGraphState] = useState<{
@@ -166,16 +162,14 @@ export function MetadataView() {
         <span className="text-xs font-semibold text-foreground truncate">
           Dataset Lineage DAG
         </span>
-        <span
-          className={`text-[10px] font-mono font-semibold px-2 py-0.5 rounded border flex-shrink-0 ${
-            isSyntheticDemoProject
-              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-              : 'bg-amber-50 text-amber-700 border-amber-200'
-          }`}
-          title="100% Synthetic Data Only — Zero Real Patient Data"
-        >
-          [SYNTHETIC DEMO]
-        </span>
+        {isSyntheticDemoProject && (
+          <span
+            className="text-[10px] font-mono font-semibold px-2 py-0.5 rounded border flex-shrink-0 bg-emerald-50 text-emerald-700 border-emerald-200"
+            title="100% Synthetic Data Only — Zero Real Patient Data"
+          >
+            [SYNTHETIC DEMO]
+          </span>
+        )}
       </div>
 
       <div className="flex items-center gap-2 flex-shrink-0">
@@ -267,9 +261,11 @@ export function MetadataView() {
           <div className="w-16 h-16 rounded-2xl bg-white border border-border flex items-center justify-center mb-4 shadow-xs">
             <GitBranch className="w-8 h-8 text-primary" />
           </div>
-          <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-mono font-medium mb-3">
-            [SYNTHETIC DEMO — ZERO REAL PATIENT DATA]
-          </div>
+          {isSyntheticDemoProject && (
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-mono font-medium mb-3">
+              [SYNTHETIC DEMO — ZERO REAL PATIENT DATA]
+            </div>
+          )}
           <h3 className="text-lg font-semibold text-foreground mb-2">
             选择数据集或体验多跳合成血缘依赖图
           </h3>

@@ -26,14 +26,22 @@ Orthogonal isolation guarantees (zero conflict with `seed_syn_trial_data.py` or 
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import stat
-from typing import Any, Dict, List, Optional, Tuple
+import tempfile
+import threading
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 import uuid
 
 from fastapi.responses import JSONResponse
@@ -48,6 +56,7 @@ from app.models.dataset import Dataset, DatasetFile, DatasetLineage, DatasetType
 from app.models.project import Project
 from app.models.script import Script
 from app.services.file_parser import FileParser
+from app.services.lineage_graph_service import _collect_scoped_project_assets
 
 SYN_LINEAGE_DEMO_PROJECT_NAME = "SYN-LINEAGE-DEMO"
 SYN_LINEAGE_DEMO_STUDY_ID = "SYN-LINEAGE-2026"
@@ -87,7 +96,47 @@ EXPECTED_EDGES_BY_NAME: Tuple[Tuple[str, str, str, Optional[str]], ...] = (
     ("SYN_LAB_RAW_V1", "SYN_SAFETY_DERIVED", "DERIVED_FROM", "syn_build_safety"),
     ("SYN_FAS_DERIVED", "SYN_SUBGRP_DERIVED", "DERIVED_FROM", "syn_build_subgrp"),
 )
+EXPECTED_DATASET_LINKS_BY_NAME: Dict[str, Tuple[Optional[str], Optional[str], Optional[str]]] = {
+    "SYN_DM_RAW_V1": (None, None, None),
+    "SYN_DM_RAW_V2": ("SYN_DM_RAW_V1", None, None),
+    "SYN_LAB_RAW_V1": (None, None, None),
+    "SYN_FAS_DERIVED": (None, "SYN_DM_RAW_V2", "syn_build_fas"),
+    "SYN_SAFETY_DERIVED": (None, "SYN_DM_RAW_V2", "syn_build_safety"),
+    "SYN_SUBGRP_DERIVED": (None, "SYN_FAS_DERIVED", "syn_build_subgrp"),
+}
 FOCUS_DATASET_NAME = "SYN_SUBGRP_DERIVED"
+
+_SEED_THREAD_LOCK = threading.Lock()
+
+
+def _resolve_seed_lock_file(upload_real: Path) -> Path:
+    """
+    Return a deterministic cross-process flock path keyed by canonical `UPLOAD_DIR` (`upload_real`),
+    placed in the OS temp directory so `UPLOAD_DIR` itself remains 100% free of lockfile residue.
+    """
+    digest = hashlib.sha256(str(upload_real).encode("utf-8")).hexdigest()[:24]
+    return Path(tempfile.gettempdir()) / f"icde_syn_lineage_demo_{digest}.lock"
+
+
+@contextmanager
+def _seed_exclusive_lock(upload_real: Path) -> Iterator[None]:
+    """
+    Serialize concurrent `seed_synthetic_lineage_demo` requests across both in-process threads
+    (`threading.Lock`) and multi-worker processes (`fcntl.flock` keyed by canonical `UPLOAD_DIR`).
+    """
+    with _SEED_THREAD_LOCK:
+        lock_path = _resolve_seed_lock_file(upload_real)
+        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if fcntl is not None:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _SUBJID_RE = re.compile(r"^SYN-SUBJ-\d{4}$")
@@ -492,12 +541,16 @@ def _verify_existing_official_demo_or_raise(
                 code="LINEAGE_DEMO_INTEGRITY_ERROR",
                 detail="Inconsistent lineage demo manifest copies across derived datasets.",
             )
-    if len(bound_manifests) != len(EXPECTED_DERIVED_DATASETS):
+    if (
+        len(bound_manifests) != len(EXPECTED_DERIVED_DATASETS)
+        or len(discovered_manifests) != len(EXPECTED_DERIVED_DATASETS)
+        or {ds_name for ds_name, _ in bound_manifests} != set(EXPECTED_DERIVED_DATASETS)
+    ):
         raise LineageDemoConflictError(
             code="LINEAGE_DEMO_INTEGRITY_ERROR",
             detail=(
-                f"Expected {len(EXPECTED_DERIVED_DATASETS)} manifest replicas across derived "
-                f"datasets, found {len(bound_manifests)}."
+                f"Expected exact {len(EXPECTED_DERIVED_DATASETS)} manifest replicas across derived "
+                f"datasets, found {len(bound_manifests)} (discovered={len(discovered_manifests)})."
             ),
         )
 
@@ -525,37 +578,75 @@ def _verify_existing_official_demo_or_raise(
             )
         datasets_by_name[ds.name] = ds
 
-    manifest_datasets = canonical_manifest.get("datasets")
-    if not isinstance(manifest_datasets, dict):
+    if set(datasets_by_name.keys()) != set(EXPECTED_DATASET_ORDER):
         raise LineageDemoConflictError(
             code="LINEAGE_DEMO_INTEGRITY_ERROR",
-            detail="Manifest is missing 'datasets' inventory dictionary.",
+            detail="Project dataset name set does not match official SYN-LINEAGE-DEMO inventory.",
         )
 
-    # Validate scripts
+    manifest_datasets = canonical_manifest.get("datasets")
+    if not isinstance(manifest_datasets, dict) or set(manifest_datasets.keys()) != set(
+        EXPECTED_DATASET_ORDER
+    ):
+        raise LineageDemoConflictError(
+            code="LINEAGE_DEMO_INTEGRITY_ERROR",
+            detail="Manifest 'datasets' inventory does not match official SYN-LINEAGE-DEMO set.",
+        )
+
+    # Validate scripts (exact set & count equality + content integrity)
     project_scripts = (
         session.query(Script)
         .filter(Script.project_id == project.id)
         .all()
     )
-    scripts_by_name: Dict[str, Script] = {sc.name: sc for sc in project_scripts}
-    manifest_scripts = canonical_manifest.get("scripts")
-    if not isinstance(manifest_scripts, dict):
+    if len(project_scripts) != len(EXPECTED_SCRIPT_ORDER):
         raise LineageDemoConflictError(
             code="LINEAGE_DEMO_INTEGRITY_ERROR",
-            detail="Manifest is missing 'scripts' inventory dictionary.",
+            detail=(
+                f"Expected exactly {len(EXPECTED_SCRIPT_ORDER)} scripts in "
+                f"'{SYN_LINEAGE_DEMO_PROJECT_NAME}', found {len(project_scripts)}."
+            ),
         )
 
+    scripts_by_name: Dict[str, Script] = {}
+    for sc in project_scripts:
+        if sc.name in scripts_by_name or sc.name not in EXPECTED_SCRIPT_ORDER:
+            raise LineageDemoConflictError(
+                code="LINEAGE_DEMO_INTEGRITY_ERROR",
+                detail=f"Unexpected or duplicate script '{sc.name}' in SYN-LINEAGE-DEMO.",
+            )
+        scripts_by_name[sc.name] = sc
+
+    manifest_scripts = canonical_manifest.get("scripts")
+    if not isinstance(manifest_scripts, dict) or set(manifest_scripts.keys()) != set(
+        EXPECTED_SCRIPT_ORDER
+    ):
+        raise LineageDemoConflictError(
+            code="LINEAGE_DEMO_INTEGRITY_ERROR",
+            detail="Manifest 'scripts' inventory does not match official SYN-LINEAGE-DEMO set.",
+        )
+
+    expected_script_specs = {spec["name"]: spec for spec in _build_script_specs()}
     for script_name in EXPECTED_SCRIPT_ORDER:
         sc = scripts_by_name.get(script_name)
         m_sc = manifest_scripts.get(script_name)
-        if sc is None or not isinstance(m_sc, dict) or sc.id != m_sc.get("id"):
+        spec = expected_script_specs[script_name]
+        if (
+            sc is None
+            or not isinstance(m_sc, dict)
+            or sc.id != m_sc.get("id")
+            or m_sc.get("name") != script_name
+            or sc.display_name != m_sc.get("display_name")
+            or sc.display_name != spec["display_name"]
+            or (sc.language or "").strip().lower() != "python"
+            or sc.code != spec["code"]
+        ):
             raise LineageDemoConflictError(
                 code="LINEAGE_DEMO_INTEGRITY_ERROR",
-                detail=f"Official script '{script_name}' is missing or mismatched.",
+                detail=f"Official script '{script_name}' is missing or tampered with.",
             )
 
-    # Validate each dataset's DB fields, disk CSV file, 64-hex SHA-256, and RAW 0o444/0o555 locks
+    # Validate each dataset's DB fields, topological links, disk CSV file, 64-hex SHA-256, and RAW locks
     for ds_name in EXPECTED_DATASET_ORDER:
         ds = datasets_by_name.get(ds_name)
         m_ds = manifest_datasets.get(ds_name)
@@ -572,18 +663,36 @@ def _verify_existing_official_demo_or_raise(
                 detail=f"Invalid 64-hex SHA-256 in manifest for dataset '{ds_name}'.",
             )
 
+        exp_parent_name, exp_source_name, exp_script_name = EXPECTED_DATASET_LINKS_BY_NAME[ds_name]
+        expected_parent_id = (
+            datasets_by_name[exp_parent_name].id if exp_parent_name else None
+        )
+        expected_source_id = (
+            datasets_by_name[exp_source_name].id if exp_source_name else None
+        )
+        expected_script_id = (
+            scripts_by_name[exp_script_name].id if exp_script_name else None
+        )
+
         expected_type = "RAW" if ds_name in EXPECTED_RAW_DATASETS else "DERIVED"
         actual_type = ds.type.value if ds.type else "RAW"
         if (
             ds.id != m_ds.get("id")
+            or m_ds.get("name") != ds_name
             or actual_type != expected_type
-            or ds.parent_dataset_id != m_ds.get("parent_dataset_id")
-            or ds.source_dataset_id != m_ds.get("source_dataset_id")
-            or ds.script_id != m_ds.get("script_id")
+            or m_ds.get("type") != expected_type
+            or ds.row_count != m_ds.get("row_count")
+            or ds.column_count != m_ds.get("column_count")
+            or ds.parent_dataset_id != expected_parent_id
+            or m_ds.get("parent_dataset_id") != expected_parent_id
+            or ds.source_dataset_id != expected_source_id
+            or m_ds.get("source_dataset_id") != expected_source_id
+            or ds.script_id != expected_script_id
+            or m_ds.get("script_id") != expected_script_id
         ):
             raise LineageDemoConflictError(
                 code="LINEAGE_DEMO_INTEGRITY_ERROR",
-                detail=f"Database metadata mismatch on official dataset '{ds_name}'.",
+                detail=f"Database or manifest metadata mismatch on official dataset '{ds_name}'.",
             )
 
         confined_dir = _resolve_confined_dir(ds.folder_path, upload_real)
@@ -648,7 +757,7 @@ def _verify_existing_official_demo_or_raise(
                     ),
                 )
 
-    # Verify all 5 expected DatasetLineage rows exist
+    # Verify exact set equality across DatasetLineage rows, full project lineage graph edges, and manifest
     dataset_ids = [ds.id for ds in project_datasets]
     lineage_rows = (
         session.query(DatasetLineage)
@@ -658,24 +767,97 @@ def _verify_existing_official_demo_or_raise(
         )
         .all()
     )
-    actual_edge_tuples = {
-        (lin.parent_id, lin.child_id, (lin.relationship or "").upper(), lin.script_id)
-        for lin in lineage_rows
-    }
-    for src_name, dst_name, rel_type, sc_name in EXPECTED_EDGES_BY_NAME:
-        expected_tuple = (
+    expected_lineage_tuples = {
+        (
             datasets_by_name[src_name].id,
             datasets_by_name[dst_name].id,
             rel_type,
             scripts_by_name[sc_name].id if sc_name else None,
         )
-        if expected_tuple not in actual_edge_tuples:
-            raise LineageDemoConflictError(
-                code="LINEAGE_DEMO_INTEGRITY_ERROR",
-                detail=f"Missing official DatasetLineage edge '{src_name} -> {dst_name}'.",
-            )
+        for src_name, dst_name, rel_type, sc_name in EXPECTED_EDGES_BY_NAME
+    }
+    actual_edge_tuples = {
+        (
+            lin.parent_id,
+            lin.child_id,
+            (lin.relationship or "").strip().upper(),
+            lin.script_id,
+        )
+        for lin in lineage_rows
+    }
+    if (
+        len(lineage_rows) != len(expected_lineage_tuples)
+        or actual_edge_tuples != expected_lineage_tuples
+    ):
+        raise LineageDemoConflictError(
+            code="LINEAGE_DEMO_INTEGRITY_ERROR",
+            detail=(
+                f"DatasetLineage edge set mismatch in '{SYN_LINEAGE_DEMO_PROJECT_NAME}' "
+                f"(expected {len(expected_lineage_tuples)} exact official edges, "
+                f"found {len(lineage_rows)} rows / {len(actual_edge_tuples)} distinct)."
+            ),
+        )
+
+    expected_graph_edges = {
+        (
+            datasets_by_name[src_name].id,
+            datasets_by_name[dst_name].id,
+            rel_type.lower(),
+            scripts_by_name[sc_name].id if sc_name else None,
+        )
+        for src_name, dst_name, rel_type, sc_name in EXPECTED_EDGES_BY_NAME
+    }
+    _, _, full_graph_edges = _collect_scoped_project_assets(session, project.id)
+    actual_graph_edges = {
+        (
+            edge["source_id"],
+            edge["target_id"],
+            edge["relationship"],
+            edge["script_id"],
+        )
+        for edge in full_graph_edges
+    }
+    if (
+        len(full_graph_edges) != len(expected_graph_edges)
+        or actual_graph_edges != expected_graph_edges
+    ):
+        raise LineageDemoConflictError(
+            code="LINEAGE_DEMO_INTEGRITY_ERROR",
+            detail=(
+                f"Full project lineage graph edge mismatch in '{SYN_LINEAGE_DEMO_PROJECT_NAME}' "
+                f"(expected {len(expected_graph_edges)} exact directed edges, "
+                f"found {len(full_graph_edges)})."
+            ),
+        )
+
+    manifest_edges = canonical_manifest.get("edges")
+    if not isinstance(manifest_edges, list) or len(manifest_edges) != len(expected_graph_edges):
+        raise LineageDemoConflictError(
+            code="LINEAGE_DEMO_INTEGRITY_ERROR",
+            detail="Manifest 'edges' inventory is missing or has drifted count.",
+        )
+    manifest_edge_tuples = {
+        (
+            e.get("source_id"),
+            e.get("target_id"),
+            e.get("relationship"),
+            e.get("script_id"),
+        )
+        for e in manifest_edges
+        if isinstance(e, dict)
+    }
+    if manifest_edge_tuples != expected_graph_edges:
+        raise LineageDemoConflictError(
+            code="LINEAGE_DEMO_INTEGRITY_ERROR",
+            detail="Manifest 'edges' inventory does not match official directed edge set.",
+        )
 
     focus_ds = datasets_by_name[FOCUS_DATASET_NAME]
+    if canonical_manifest.get("focus_dataset_id") != focus_ds.id:
+        raise LineageDemoConflictError(
+            code="LINEAGE_DEMO_INTEGRITY_ERROR",
+            detail="Manifest 'focus_dataset_id' does not match official focus dataset.",
+        )
     return {
         "status": "already_seeded",
         "project_id": project.id,
@@ -723,302 +905,313 @@ def seed_synthetic_lineage_demo(
     committed = False
 
     try:
-        existing_projects = (
-            session.query(Project)
-            .filter(Project.name == SYN_LINEAGE_DEMO_PROJECT_NAME)
-            .all()
-        )
-        if len(existing_projects) > 1:
-            raise LineageDemoConflictError(
-                code="LINEAGE_DEMO_NAME_CONFLICT",
-                detail=(
-                    f"Multiple projects named '{SYN_LINEAGE_DEMO_PROJECT_NAME}' exist; "
-                    f"refusing ambiguous takeover."
-                ),
+        with _seed_exclusive_lock(upload_real):
+            # Drop any stale read snapshot / ORM identity cache acquired before entering the mutex
+            if (
+                session.in_transaction()
+                and not session.new
+                and not session.dirty
+                and not session.deleted
+            ):
+                session.rollback()
+            session.expire_all()
+
+            existing_projects = (
+                session.query(Project)
+                .filter(Project.name == SYN_LINEAGE_DEMO_PROJECT_NAME)
+                .all()
             )
-        if len(existing_projects) == 1:
-            return _verify_existing_official_demo_or_raise(
-                session, existing_projects[0], upload_real
-            )
+            if len(existing_projects) > 1:
+                raise LineageDemoConflictError(
+                    code="LINEAGE_DEMO_NAME_CONFLICT",
+                    detail=(
+                        f"Multiple projects named '{SYN_LINEAGE_DEMO_PROJECT_NAME}' exist; "
+                        f"refusing ambiguous takeover."
+                    ),
+                )
+            if len(existing_projects) == 1:
+                return _verify_existing_official_demo_or_raise(
+                    session, existing_projects[0], upload_real
+                )
 
-        tables = _build_synthetic_tables(SYN_LINEAGE_SEED)
+            tables = _build_synthetic_tables(SYN_LINEAGE_SEED)
 
-        t0 = datetime(2026, 6, 1, 9, 0, 0)
-        project = Project(
-            id=str(uuid.uuid4()),
-            name=SYN_LINEAGE_DEMO_PROJECT_NAME,
-            description=SYN_LINEAGE_DEMO_DESCRIPTION,
-            created_at=t0,
-            updated_at=t0,
-        )
-        session.add(project)
-        session.flush()
-
-        scripts_by_name: Dict[str, Script] = {}
-        for idx, spec in enumerate(_build_script_specs()):
-            sc_ts = t0 + timedelta(minutes=idx + 1)
-            script_obj = Script(
+            t0 = datetime(2026, 6, 1, 9, 0, 0)
+            project = Project(
                 id=str(uuid.uuid4()),
-                project_id=project.id,
-                name=spec["name"],
-                display_name=spec["display_name"],
-                description=spec["description"],
-                language="python",
-                code=spec["code"],
-                keywords=json.dumps(spec["keywords"], ensure_ascii=False),
-                input_requirements=spec["input_requirements"],
-                output_description=spec["output_description"],
-                created_by="user",
-                version=1,
-                created_at=sc_ts,
-                updated_at=sc_ts,
+                name=SYN_LINEAGE_DEMO_PROJECT_NAME,
+                description=SYN_LINEAGE_DEMO_DESCRIPTION,
+                created_at=t0,
+                updated_at=t0,
             )
-            session.add(script_obj)
-            scripts_by_name[spec["name"]] = script_obj
-        session.flush()
-
-        dataset_meta_specs: List[Dict[str, Any]] = [
-            {
-                "name": "SYN_DM_RAW_V1",
-                "type": DatasetType.RAW,
-                "version_name": "v1.0",
-                "description": (
-                    "[SYNTHETIC DEMO] Raw Baseline Demographics Interim Lock v1.0 "
-                    "(N=60, SYN-SUBJ-0001..0060)"
-                ),
-                "parent_name": None,
-                "source_name": None,
-                "script_name": None,
-                "offset_minutes": 10,
-            },
-            {
-                "name": "SYN_DM_RAW_V2",
-                "type": DatasetType.RAW,
-                "version_name": "v2.0",
-                "description": (
-                    "[SYNTHETIC DEMO] Raw Baseline Demographics Cleaned Revision v2.0 "
-                    "(N=60, VERSION_OF SYN_DM_RAW_V1)"
-                ),
-                "parent_name": "SYN_DM_RAW_V1",
-                "source_name": None,
-                "script_name": None,
-                "offset_minutes": 20,
-            },
-            {
-                "name": "SYN_LAB_RAW_V1",
-                "type": DatasetType.RAW,
-                "version_name": "v1.0",
-                "description": (
-                    "[SYNTHETIC DEMO] Raw Cycle-2 Peak Laboratory Panel v1.0 "
-                    "(N=60, SYN-SUBJ-0001..0060)"
-                ),
-                "parent_name": None,
-                "source_name": None,
-                "script_name": None,
-                "offset_minutes": 25,
-            },
-            {
-                "name": "SYN_FAS_DERIVED",
-                "type": DatasetType.DERIVED,
-                "version_name": "v2.0-fas",
-                "description": (
-                    "[SYNTHETIC DEMO] Full Analysis Set Derived Cohort "
-                    "(RANDFL=='Y' & PPROTFL!='Y' from SYN_DM_RAW_V2 via syn_build_fas.py)"
-                ),
-                "parent_name": None,
-                "source_name": "SYN_DM_RAW_V2",
-                "script_name": "syn_build_fas",
-                "offset_minutes": 35,
-            },
-            {
-                "name": "SYN_SAFETY_DERIVED",
-                "type": DatasetType.DERIVED,
-                "version_name": "v2.0-saf",
-                "description": (
-                    "[SYNTHETIC DEMO] Dual-Parent Safety & Lab Toxicity Set "
-                    "(merged from SYN_DM_RAW_V2 + SYN_LAB_RAW_V1 via syn_build_safety.py)"
-                ),
-                "parent_name": None,
-                "source_name": "SYN_DM_RAW_V2",
-                "script_name": "syn_build_safety",
-                "offset_minutes": 45,
-            },
-            {
-                "name": "SYN_SUBGRP_DERIVED",
-                "type": DatasetType.DERIVED,
-                "version_name": "v2.0-subgrp",
-                "description": (
-                    "[SYNTHETIC DEMO] Multi-Hop Target Subgroup Analysis Set "
-                    "(ECOG<=1 stratified from SYN_FAS_DERIVED via syn_build_subgrp.py)"
-                ),
-                "parent_name": None,
-                "source_name": "SYN_FAS_DERIVED",
-                "script_name": "syn_build_subgrp",
-                "offset_minutes": 55,
-            },
-        ]
-
-        datasets_by_name: Dict[str, Dataset] = {}
-        manifest_datasets: Dict[str, Dict[str, Any]] = {}
-        derived_dirs: List[Path] = []
-
-        for spec in dataset_meta_specs:
-            ds_name = spec["name"]
-            ds_id = str(uuid.uuid4())
-            folder_path = upload_real / ds_id
-            folder_path.mkdir(parents=True, exist_ok=False)
-            created_dirs.append(folder_path)
-            if spec["type"] == DatasetType.DERIVED:
-                derived_dirs.append(folder_path)
-
-            csv_filename = f"{ds_name}.csv"
-            csv_path = folder_path / csv_filename
-            df = tables[ds_name]
-            df.to_csv(csv_path, index=False)
-
-            row_count, column_count, _, column_info_json = FileParser.parse_file(csv_path)
-            file_size = csv_path.stat().st_size
-            csv_sha256 = WorkspaceGuard.compute_sha256(csv_path)
-
-            parent_id = (
-                datasets_by_name[spec["parent_name"]].id
-                if spec["parent_name"]
-                else None
-            )
-            source_id = (
-                datasets_by_name[spec["source_name"]].id
-                if spec["source_name"]
-                else None
-            )
-            script_id = (
-                scripts_by_name[spec["script_name"]].id
-                if spec["script_name"]
-                else None
-            )
-            ds_ts = t0 + timedelta(minutes=int(spec["offset_minutes"]))
-
-            dataset_obj = Dataset(
-                id=ds_id,
-                name=ds_name,
-                description=spec["description"],
-                type=spec["type"],
-                project_id=project.id,
-                study_name=SYN_LINEAGE_DEMO_STUDY_ID,
-                version_name=spec["version_name"],
-                crf_version=spec["version_name"] if spec["type"] == DatasetType.RAW else None,
-                parent_dataset_id=parent_id,
-                source_dataset_id=source_id,
-                script_id=script_id,
-                patient_id_column="SUBJID",
-                row_count=row_count,
-                column_count=column_count,
-                folder_path=str(folder_path),
-                file_count=1,
-                total_size=file_size,
-                is_manual=False,
-                is_stale=False,
-                created_at=ds_ts,
-                updated_at=ds_ts,
-            )
-            session.add(dataset_obj)
-
-            dataset_file = DatasetFile(
-                id=str(uuid.uuid4()),
-                dataset_id=ds_id,
-                file_name=csv_filename,
-                original_name=csv_filename,
-                file_path=str(csv_path),
-                file_type="csv",
-                file_size=file_size,
-                row_count=row_count,
-                column_count=column_count,
-                column_info=column_info_json,
-                parse_status="parsed",
-                created_at=ds_ts,
-            )
-            session.add(dataset_file)
+            session.add(project)
             session.flush()
 
-            datasets_by_name[ds_name] = dataset_obj
-            manifest_datasets[ds_name] = {
-                "id": ds_id,
-                "name": ds_name,
-                "type": spec["type"].value,
-                "csv_filename": csv_filename,
-                "sha256": csv_sha256,
-                "row_count": row_count,
-                "column_count": column_count,
-                "parent_dataset_id": parent_id,
-                "source_dataset_id": source_id,
-                "script_id": script_id,
+            scripts_by_name: Dict[str, Script] = {}
+            for idx, spec in enumerate(_build_script_specs()):
+                sc_ts = t0 + timedelta(minutes=idx + 1)
+                script_obj = Script(
+                    id=str(uuid.uuid4()),
+                    project_id=project.id,
+                    name=spec["name"],
+                    display_name=spec["display_name"],
+                    description=spec["description"],
+                    language="python",
+                    code=spec["code"],
+                    keywords=json.dumps(spec["keywords"], ensure_ascii=False),
+                    input_requirements=spec["input_requirements"],
+                    output_description=spec["output_description"],
+                    created_by="user",
+                    version=1,
+                    created_at=sc_ts,
+                    updated_at=sc_ts,
+                )
+                session.add(script_obj)
+                scripts_by_name[spec["name"]] = script_obj
+            session.flush()
+
+            dataset_meta_specs: List[Dict[str, Any]] = [
+                {
+                    "name": "SYN_DM_RAW_V1",
+                    "type": DatasetType.RAW,
+                    "version_name": "v1.0",
+                    "description": (
+                        "[SYNTHETIC DEMO] Raw Baseline Demographics Interim Lock v1.0 "
+                        "(N=60, SYN-SUBJ-0001..0060)"
+                    ),
+                    "parent_name": None,
+                    "source_name": None,
+                    "script_name": None,
+                    "offset_minutes": 10,
+                },
+                {
+                    "name": "SYN_DM_RAW_V2",
+                    "type": DatasetType.RAW,
+                    "version_name": "v2.0",
+                    "description": (
+                        "[SYNTHETIC DEMO] Raw Baseline Demographics Cleaned Revision v2.0 "
+                        "(N=60, VERSION_OF SYN_DM_RAW_V1)"
+                    ),
+                    "parent_name": "SYN_DM_RAW_V1",
+                    "source_name": None,
+                    "script_name": None,
+                    "offset_minutes": 20,
+                },
+                {
+                    "name": "SYN_LAB_RAW_V1",
+                    "type": DatasetType.RAW,
+                    "version_name": "v1.0",
+                    "description": (
+                        "[SYNTHETIC DEMO] Raw Cycle-2 Peak Laboratory Panel v1.0 "
+                        "(N=60, SYN-SUBJ-0001..0060)"
+                    ),
+                    "parent_name": None,
+                    "source_name": None,
+                    "script_name": None,
+                    "offset_minutes": 25,
+                },
+                {
+                    "name": "SYN_FAS_DERIVED",
+                    "type": DatasetType.DERIVED,
+                    "version_name": "v2.0-fas",
+                    "description": (
+                        "[SYNTHETIC DEMO] Full Analysis Set Derived Cohort "
+                        "(RANDFL=='Y' & PPROTFL!='Y' from SYN_DM_RAW_V2 via syn_build_fas.py)"
+                    ),
+                    "parent_name": None,
+                    "source_name": "SYN_DM_RAW_V2",
+                    "script_name": "syn_build_fas",
+                    "offset_minutes": 35,
+                },
+                {
+                    "name": "SYN_SAFETY_DERIVED",
+                    "type": DatasetType.DERIVED,
+                    "version_name": "v2.0-saf",
+                    "description": (
+                        "[SYNTHETIC DEMO] Dual-Parent Safety & Lab Toxicity Set "
+                        "(merged from SYN_DM_RAW_V2 + SYN_LAB_RAW_V1 via syn_build_safety.py)"
+                    ),
+                    "parent_name": None,
+                    "source_name": "SYN_DM_RAW_V2",
+                    "script_name": "syn_build_safety",
+                    "offset_minutes": 45,
+                },
+                {
+                    "name": "SYN_SUBGRP_DERIVED",
+                    "type": DatasetType.DERIVED,
+                    "version_name": "v2.0-subgrp",
+                    "description": (
+                        "[SYNTHETIC DEMO] Multi-Hop Target Subgroup Analysis Set "
+                        "(ECOG<=1 stratified from SYN_FAS_DERIVED via syn_build_subgrp.py)"
+                    ),
+                    "parent_name": None,
+                    "source_name": "SYN_FAS_DERIVED",
+                    "script_name": "syn_build_subgrp",
+                    "offset_minutes": 55,
+                },
+            ]
+
+            datasets_by_name: Dict[str, Dataset] = {}
+            manifest_datasets: Dict[str, Dict[str, Any]] = {}
+            derived_dirs: List[Path] = []
+
+            for spec in dataset_meta_specs:
+                ds_name = spec["name"]
+                ds_id = str(uuid.uuid4())
+                folder_path = upload_real / ds_id
+                folder_path.mkdir(parents=True, exist_ok=False)
+                created_dirs.append(folder_path)
+                if spec["type"] == DatasetType.DERIVED:
+                    derived_dirs.append(folder_path)
+
+                csv_filename = f"{ds_name}.csv"
+                csv_path = folder_path / csv_filename
+                df = tables[ds_name]
+                df.to_csv(csv_path, index=False)
+
+                row_count, column_count, _, column_info_json = FileParser.parse_file(csv_path)
+                file_size = csv_path.stat().st_size
+                csv_sha256 = WorkspaceGuard.compute_sha256(csv_path)
+
+                parent_id = (
+                    datasets_by_name[spec["parent_name"]].id
+                    if spec["parent_name"]
+                    else None
+                )
+                source_id = (
+                    datasets_by_name[spec["source_name"]].id
+                    if spec["source_name"]
+                    else None
+                )
+                script_id = (
+                    scripts_by_name[spec["script_name"]].id
+                    if spec["script_name"]
+                    else None
+                )
+                ds_ts = t0 + timedelta(minutes=int(spec["offset_minutes"]))
+
+                dataset_obj = Dataset(
+                    id=ds_id,
+                    name=ds_name,
+                    description=spec["description"],
+                    type=spec["type"],
+                    project_id=project.id,
+                    study_name=SYN_LINEAGE_DEMO_STUDY_ID,
+                    version_name=spec["version_name"],
+                    crf_version=spec["version_name"] if spec["type"] == DatasetType.RAW else None,
+                    parent_dataset_id=parent_id,
+                    source_dataset_id=source_id,
+                    script_id=script_id,
+                    patient_id_column="SUBJID",
+                    row_count=row_count,
+                    column_count=column_count,
+                    folder_path=str(folder_path),
+                    file_count=1,
+                    total_size=file_size,
+                    is_manual=False,
+                    is_stale=False,
+                    created_at=ds_ts,
+                    updated_at=ds_ts,
+                )
+                session.add(dataset_obj)
+
+                dataset_file = DatasetFile(
+                    id=str(uuid.uuid4()),
+                    dataset_id=ds_id,
+                    file_name=csv_filename,
+                    original_name=csv_filename,
+                    file_path=str(csv_path),
+                    file_type="csv",
+                    file_size=file_size,
+                    row_count=row_count,
+                    column_count=column_count,
+                    column_info=column_info_json,
+                    parse_status="parsed",
+                    created_at=ds_ts,
+                )
+                session.add(dataset_file)
+                session.flush()
+
+                datasets_by_name[ds_name] = dataset_obj
+                manifest_datasets[ds_name] = {
+                    "id": ds_id,
+                    "name": ds_name,
+                    "type": spec["type"].value,
+                    "csv_filename": csv_filename,
+                    "sha256": csv_sha256,
+                    "row_count": row_count,
+                    "column_count": column_count,
+                    "parent_dataset_id": parent_id,
+                    "source_dataset_id": source_id,
+                    "script_id": script_id,
+                }
+
+            for edge_idx, (src_name, dst_name, rel_type, sc_name) in enumerate(EXPECTED_EDGES_BY_NAME):
+                session.add(
+                    DatasetLineage(
+                        id=str(uuid.uuid4()),
+                        parent_id=datasets_by_name[src_name].id,
+                        child_id=datasets_by_name[dst_name].id,
+                        relationship=rel_type,
+                        script_id=scripts_by_name[sc_name].id if sc_name else None,
+                        created_at=t0 + timedelta(minutes=60 + edge_idx),
+                    )
+                )
+            session.flush()
+
+            focus_ds = datasets_by_name[FOCUS_DATASET_NAME]
+            manifest_payload: Dict[str, Any] = {
+                "schema_version": LINEAGE_DEMO_MANIFEST_SCHEMA_VERSION,
+                "project_id": project.id,
+                "project_name": project.name,
+                "seed": SYN_LINEAGE_SEED,
+                "seeded_at": datetime.now(timezone.utc).isoformat(),
+                "focus_dataset_id": focus_ds.id,
+                "datasets": manifest_datasets,
+                "scripts": {
+                    sc_name: {
+                        "id": sc.id,
+                        "name": sc.name,
+                        "display_name": sc.display_name,
+                    }
+                    for sc_name, sc in scripts_by_name.items()
+                },
+                "edges": [
+                    {
+                        "source_name": src_name,
+                        "target_name": dst_name,
+                        "source_id": datasets_by_name[src_name].id,
+                        "target_id": datasets_by_name[dst_name].id,
+                        "relationship": rel_type.lower(),
+                        "script_id": scripts_by_name[sc_name].id if sc_name else None,
+                    }
+                    for src_name, dst_name, rel_type, sc_name in EXPECTED_EDGES_BY_NAME
+                ],
             }
 
-        for edge_idx, (src_name, dst_name, rel_type, sc_name) in enumerate(EXPECTED_EDGES_BY_NAME):
-            session.add(
-                DatasetLineage(
-                    id=str(uuid.uuid4()),
-                    parent_id=datasets_by_name[src_name].id,
-                    child_id=datasets_by_name[dst_name].id,
-                    relationship=rel_type,
-                    script_id=scripts_by_name[sc_name].id if sc_name else None,
-                    created_at=t0 + timedelta(minutes=60 + edge_idx),
-                )
-            )
-        session.flush()
+            for derived_dir in derived_dirs:
+                _write_manifest_atomic(derived_dir, manifest_payload)
 
-        focus_ds = datasets_by_name[FOCUS_DATASET_NAME]
-        manifest_payload: Dict[str, Any] = {
-            "schema_version": LINEAGE_DEMO_MANIFEST_SCHEMA_VERSION,
-            "project_id": project.id,
-            "project_name": project.name,
-            "seed": SYN_LINEAGE_SEED,
-            "seeded_at": datetime.now(timezone.utc).isoformat(),
-            "focus_dataset_id": focus_ds.id,
-            "datasets": manifest_datasets,
-            "scripts": {
-                sc_name: {
-                    "id": sc.id,
-                    "name": sc.name,
-                    "display_name": sc.display_name,
-                }
-                for sc_name, sc in scripts_by_name.items()
-            },
-            "edges": [
-                {
-                    "source_name": src_name,
-                    "target_name": dst_name,
-                    "source_id": datasets_by_name[src_name].id,
-                    "target_id": datasets_by_name[dst_name].id,
-                    "relationship": rel_type.lower(),
-                    "script_id": scripts_by_name[sc_name].id if sc_name else None,
-                }
-                for src_name, dst_name, rel_type, sc_name in EXPECTED_EDGES_BY_NAME
-            ],
-        }
+            # Lock RAW datasets (`0o444` files / `0o555` folders) strictly BEFORE final commit
+            guard = WorkspaceGuard(session, workspace_root=upload_real)
+            for raw_name in EXPECTED_RAW_DATASETS:
+                guard.lock_raw_dataset_files(datasets_by_name[raw_name].id)
 
-        for derived_dir in derived_dirs:
-            _write_manifest_atomic(derived_dir, manifest_payload)
+            session.commit()
+            committed = True
 
-        # Lock RAW datasets (`0o444` files / `0o555` folders) strictly BEFORE final commit
-        guard = WorkspaceGuard(session, workspace_root=upload_real)
-        for raw_name in EXPECTED_RAW_DATASETS:
-            guard.lock_raw_dataset_files(datasets_by_name[raw_name].id)
-
-        session.commit()
-        committed = True
-
-        return {
-            "status": "seeded",
-            "project_id": project.id,
-            "project_name": project.name,
-            "description": project.description,
-            "dataset_count": len(EXPECTED_DATASET_ORDER),
-            "script_count": len(EXPECTED_SCRIPT_ORDER),
-            "edge_count": len(EXPECTED_EDGES_BY_NAME),
-            "focus_dataset_id": focus_ds.id,
-            "focus_dataset_name": focus_ds.name,
-            "datasets": _summarize_datasets(datasets_by_name),
-        }
+            return {
+                "status": "seeded",
+                "project_id": project.id,
+                "project_name": project.name,
+                "description": project.description,
+                "dataset_count": len(EXPECTED_DATASET_ORDER),
+                "script_count": len(EXPECTED_SCRIPT_ORDER),
+                "edge_count": len(EXPECTED_EDGES_BY_NAME),
+                "focus_dataset_id": focus_ds.id,
+                "focus_dataset_name": focus_ds.name,
+                "datasets": _summarize_datasets(datasets_by_name),
+            }
     except Exception:
         if not committed:
             session.rollback()

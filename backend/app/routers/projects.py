@@ -208,7 +208,7 @@ async def get_project_tree(project_id: str, db: Session = Depends(get_db)):
 
 
 @router.post("/seed-lineage-demo")
-async def seed_lineage_demo_project(db: Session = Depends(get_db)):
+def seed_lineage_demo_project(db: Session = Depends(get_db)):
     """
     Idempotently seed or verify the 100% synthetic `SYN-LINEAGE-DEMO` project and its
     multi-hop clinical dataset lineage graph (zero real patient data, fail-closed 409 on conflict).
