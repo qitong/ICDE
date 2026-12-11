@@ -35,10 +35,13 @@ import app.routers.datasets as datasets_router
 import app.services.synthetic_lineage_demo_seeder as seeder_mod
 from app.services.synthetic_lineage_demo_seeder import (
     EXPECTED_DATASET_ORDER,
+    EXPECTED_DERIVED_DATASETS,
     EXPECTED_RAW_DATASETS,
     LINEAGE_DEMO_MANIFEST_FILENAME,
+    SYN_LINEAGE_DEMO_DESCRIPTION,
     SYN_LINEAGE_DEMO_MARKER,
     SYN_LINEAGE_DEMO_PROJECT_NAME,
+    _compute_canonical_table_sha256_map,
 )
 
 SUBJID_PATTERN = re.compile(r"^SYN-SUBJ-\d{4}$")
@@ -415,28 +418,32 @@ class TestF22SyntheticLineageDemoPositive:
         errors: List[BaseException] = []
         res_lock = threading.Lock()
 
-        def worker() -> None:
+        def worker(local_client: TestClient) -> None:
             try:
-                with TestClient(application) as local_client:
-                    start_barrier.wait(timeout=5.0)
-                    resp = local_client.post("/api/projects/seed-lineage-demo")
-                    with res_lock:
-                        results.append(
-                            {
-                                "status_code": resp.status_code,
-                                "body": resp.json(),
-                            }
-                        )
+                start_barrier.wait(timeout=5.0)
+                resp = local_client.post("/api/projects/seed-lineage-demo")
+                with res_lock:
+                    results.append(
+                        {
+                            "status_code": resp.status_code,
+                            "body": resp.json(),
+                        }
+                    )
             except BaseException as exc:  # pragma: no cover - captured for assertion
                 with res_lock:
                     errors.append(exc)
 
-        t1 = threading.Thread(target=worker, name="f22-seed-worker-1")
-        t2 = threading.Thread(target=worker, name="f22-seed-worker-2")
-        t1.start()
-        t2.start()
-        t1.join(timeout=15.0)
-        t2.join(timeout=15.0)
+        with TestClient(application) as client_1, TestClient(application) as client_2:
+            t1 = threading.Thread(
+                target=worker, args=(client_1,), name="f22-seed-worker-1"
+            )
+            t2 = threading.Thread(
+                target=worker, args=(client_2,), name="f22-seed-worker-2"
+            )
+            t1.start()
+            t2.start()
+            t1.join(timeout=15.0)
+            t2.join(timeout=15.0)
 
         assert not t1.is_alive() and not t2.is_alive()
         assert errors == []
@@ -902,3 +909,191 @@ class TestF22SyntheticLineageDemoNegative:
             assert retry_body["dataset_count"] == 6
             assert retry_body["edge_count"] == 5
             assert len(list(upload_dir.iterdir())) == 6
+
+    def test_n7_synchronized_csv_and_manifest_sha256_forgery_rejected_409(
+        self, f22_env
+    ):
+        """
+        Round-2 P1-2 Regression: After seeding `SYN-LINEAGE-DEMO`, replacing a subject ID in
+        `SYN_FAS_DERIVED.csv` with `NON-SYN-0001` AND synchronously rewriting the `sha256` field in
+        all three `.lineage_demo_manifest.json` files to the tampered CSV's SHA-256 MUST fail closed
+        against `_compute_canonical_table_sha256_map()` with `HTTP 409 LINEAGE_DEMO_INTEGRITY_ERROR`
+        (never `already_seeded`), and `GET /api/projects` + `GET /api/projects/{id}` MUST report
+        `is_verified_synthetic_lineage_demo == False`.
+        """
+        client: TestClient = f22_env["client"]
+        upload_dir: Path = f22_env["upload_dir"]
+
+        seeded_resp = client.post("/api/projects/seed-lineage-demo")
+        assert seeded_resp.status_code == 200
+        seeded = seeded_resp.json()
+        assert seeded["status"] == "seeded"
+        project_id = seeded["project_id"]
+        id_by_name = {d["name"]: d["id"] for d in seeded["datasets"]}
+
+        # Initially verified as True
+        initial_projects = client.get("/api/projects").json()
+        assert len(initial_projects) == 1
+        assert initial_projects[0]["id"] == project_id
+        assert initial_projects[0]["is_verified_synthetic_lineage_demo"] is True
+        assert (
+            client.get(f"/api/projects/{project_id}").json()[
+                "is_verified_synthetic_lineage_demo"
+            ]
+            is True
+        )
+
+        fas_csv = upload_dir / id_by_name["SYN_FAS_DERIVED"] / "SYN_FAS_DERIVED.csv"
+        original_fas_text = fas_csv.read_text(encoding="utf-8")
+        canonical_fas_sha = _compute_canonical_table_sha256_map()["SYN_FAS_DERIVED"]
+        assert WorkspaceGuard.compute_sha256(fas_csv) == canonical_fas_sha
+
+        manifest_paths = [
+            upload_dir / id_by_name[derived_name] / LINEAGE_DEMO_MANIFEST_FILENAME
+            for derived_name in EXPECTED_DERIVED_DATASETS
+        ]
+        original_manifests = {p: p.read_bytes() for p in manifest_paths}
+
+        # 1. Exact reproduction: replace one subject ID with `NON-SYN-0001` and rewrite all 3 manifests
+        assert "SYN-SUBJ-0001" in original_fas_text
+        forged_fas_text = original_fas_text.replace("SYN-SUBJ-0001", "NON-SYN-0001", 1)
+        fas_csv.write_text(forged_fas_text, encoding="utf-8")
+        forged_sha = WorkspaceGuard.compute_sha256(fas_csv)
+        assert forged_sha != canonical_fas_sha
+
+        for m_path in manifest_paths:
+            m_obj = json.loads(m_path.read_text(encoding="utf-8"))
+            m_obj["datasets"]["SYN_FAS_DERIVED"]["sha256"] = forged_sha
+            m_path.write_text(
+                json.dumps(m_obj, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+
+        reseed_forged = client.post("/api/projects/seed-lineage-demo")
+        assert reseed_forged.status_code == 409
+        assert reseed_forged.json()["code"] == "LINEAGE_DEMO_INTEGRITY_ERROR"
+
+        projects_after_forgery = client.get("/api/projects").json()
+        demo_entry = next(p for p in projects_after_forgery if p["id"] == project_id)
+        assert demo_entry["is_verified_synthetic_lineage_demo"] is False
+        assert (
+            client.get(f"/api/projects/{project_id}").json()[
+                "is_verified_synthetic_lineage_demo"
+            ]
+            is False
+        )
+
+        # 2. Same-byte-length replacement (`SYN-SUBJ-0001` -> `NON-SUBJ-0001`, exact 13 bytes so
+        #    file_size, row_count, and column_count remain identical) + all 3 manifests updated
+        same_size_forged_text = original_fas_text.replace(
+            "SYN-SUBJ-0001", "NON-SUBJ-0001", 1
+        )
+        assert len(same_size_forged_text.encode("utf-8")) == len(
+            original_fas_text.encode("utf-8")
+        )
+        fas_csv.write_text(same_size_forged_text, encoding="utf-8")
+        same_size_forged_sha = WorkspaceGuard.compute_sha256(fas_csv)
+        assert same_size_forged_sha != canonical_fas_sha
+
+        for m_path in manifest_paths:
+            m_obj = json.loads(m_path.read_text(encoding="utf-8"))
+            m_obj["datasets"]["SYN_FAS_DERIVED"]["sha256"] = same_size_forged_sha
+            m_path.write_text(
+                json.dumps(m_obj, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+
+        reseed_same_size = client.post("/api/projects/seed-lineage-demo")
+        assert reseed_same_size.status_code == 409
+        assert reseed_same_size.json()["code"] == "LINEAGE_DEMO_INTEGRITY_ERROR"
+        assert (
+            client.get("/api/projects").json()[0][
+                "is_verified_synthetic_lineage_demo"
+            ]
+            is False
+        )
+
+        # Restore canonical CSV + manifests -> verification recovers to True and already_seeded
+        fas_csv.write_text(original_fas_text, encoding="utf-8")
+        for m_path, raw_bytes in original_manifests.items():
+            m_path.write_bytes(raw_bytes)
+
+        recovered_seed = client.post("/api/projects/seed-lineage-demo")
+        assert recovered_seed.status_code == 200
+        assert recovered_seed.json()["status"] == "already_seeded"
+        assert (
+            client.get("/api/projects").json()[0][
+                "is_verified_synthetic_lineage_demo"
+            ]
+            is True
+        )
+
+    def test_n8_user_spoofed_same_name_and_marker_project_never_verified(
+        self, f22_env
+    ):
+        """
+        Round-2 P2-1 Regression: Creating a user project via `POST /api/projects` with
+        `name="SYN-LINEAGE-DEMO"` and `description="[SYNTHETIC DEMO — ZERO REAL PATIENT DATA] ..."`
+        (even matching `SYN_LINEAGE_DEMO_DESCRIPTION` verbatim and attempting to smuggle
+        `is_verified_synthetic_lineage_demo: True` in request JSON) MUST return
+        `is_verified_synthetic_lineage_demo == False` across `POST /api/projects`,
+        `GET /api/projects`, and `GET /api/projects/{id}`, and `POST /api/projects/seed-lineage-demo`
+        MUST fail closed with `HTTP 409`. After deleting the spoofed project and seeding the official
+        demo, `GET /api/projects` returns `is_verified_synthetic_lineage_demo == True` solely for
+        the verified official demo project.
+        """
+        client: TestClient = f22_env["client"]
+
+        create_spoof_resp = client.post(
+            "/api/projects",
+            json={
+                "name": SYN_LINEAGE_DEMO_PROJECT_NAME,
+                "description": SYN_LINEAGE_DEMO_DESCRIPTION,
+                "is_verified_synthetic_lineage_demo": True,
+            },
+        )
+        assert create_spoof_resp.status_code == 201
+        spoof_proj = create_spoof_resp.json()
+        spoof_id = spoof_proj["id"]
+        assert spoof_proj["name"] == SYN_LINEAGE_DEMO_PROJECT_NAME
+        assert SYN_LINEAGE_DEMO_MARKER in spoof_proj["description"]
+        assert spoof_proj["is_verified_synthetic_lineage_demo"] is False
+
+        list_spoof = client.get("/api/projects").json()
+        assert len(list_spoof) == 1
+        assert list_spoof[0]["id"] == spoof_id
+        assert list_spoof[0]["is_verified_synthetic_lineage_demo"] is False
+
+        get_spoof = client.get(f"/api/projects/{spoof_id}").json()
+        assert get_spoof["is_verified_synthetic_lineage_demo"] is False
+
+        conflict_seed = client.post("/api/projects/seed-lineage-demo")
+        assert conflict_seed.status_code == 409
+        assert conflict_seed.json()["code"] == "LINEAGE_DEMO_NAME_CONFLICT"
+
+        # Clean up spoofed project, create an ordinary project + official demo project
+        assert client.delete(f"/api/projects/{spoof_id}").status_code == 204
+
+        ordinary_proj = client.post(
+            "/api/projects",
+            json={
+                "name": "SYN-ORDINARY-STUDY",
+                "description": f"{SYN_LINEAGE_DEMO_MARKER} Ordinary user study",
+            },
+        ).json()
+        assert ordinary_proj["is_verified_synthetic_lineage_demo"] is False
+
+        official_seed = client.post("/api/projects/seed-lineage-demo")
+        assert official_seed.status_code == 200
+        official_id = official_seed.json()["project_id"]
+
+        all_projects = {p["id"]: p for p in client.get("/api/projects").json()}
+        assert all_projects[official_id]["is_verified_synthetic_lineage_demo"] is True
+        assert (
+            all_projects[ordinary_proj["id"]]["is_verified_synthetic_lineage_demo"]
+            is False
+        )
+        assert (
+            client.get(f"/api/projects/{official_id}").json()[
+                "is_verified_synthetic_lineage_demo"
+            ]
+            is True
+        )

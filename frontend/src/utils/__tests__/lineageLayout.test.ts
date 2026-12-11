@@ -613,7 +613,7 @@ describe('F22 Multi-Hop Synthetic Lineage DAG Layout & Demo Loader Guards', () =
     assert.equal(postUnmountLoadingCalls, 0);
   });
 
-  it('identifies official SYN-LINEAGE-DEMO project strictly via isSyntheticLineageDemoProject', () => {
+  it('identifies official SYN-LINEAGE-DEMO project strictly via server-verified is_verified_synthetic_lineage_demo', () => {
     assert.equal(isSyntheticLineageDemoProject(null), false);
     assert.equal(isSyntheticLineageDemoProject(undefined), false);
 
@@ -626,37 +626,40 @@ describe('F22 Multi-Hop Synthetic Lineage DAG Layout & Demo Loader Guards', () =
       false
     );
 
-    // Projects casually starting with SYN- or mentioning SYNTHETIC without official name + marker return false
-    assert.equal(
-      isSyntheticLineageDemoProject({
-        name: 'SYN-CUSTOM-USER-PROJ',
-        description: 'Custom simulation workspace',
-      }),
-      false
-    );
-    assert.equal(
-      isSyntheticLineageDemoProject({
-        name: 'CARDIO-TRIAL-2026',
-        description: 'Includes SYNTHETIC external control arm notes',
-      }),
-      false
-    );
-
-    // User-created same-name project without official `[SYNTHETIC DEMO` marker returns false
-    assert.equal(
-      isSyntheticLineageDemoProject({
-        name: 'SYN-LINEAGE-DEMO',
-        description: 'Manually created user project without demo marker',
-      }),
-      false
-    );
-
-    // Official seeded SYN-LINEAGE-DEMO project returns true
+    // User-spoofed project with exact `SYN-LINEAGE-DEMO` name AND `[SYNTHETIC DEMO — ZERO REAL PATIENT DATA]`
+    // description MUST return false when `is_verified_synthetic_lineage_demo` is false, missing, or null
     assert.equal(
       isSyntheticLineageDemoProject({
         name: 'SYN-LINEAGE-DEMO',
         description:
           '[SYNTHETIC DEMO — ZERO REAL PATIENT DATA] Multi-Hop Clinical Dataset & Derivation Lineage Demo (SYN-*)',
+        is_verified_synthetic_lineage_demo: false,
+      }),
+      false
+    );
+    assert.equal(
+      isSyntheticLineageDemoProject({
+        name: 'SYN-LINEAGE-DEMO',
+        description: '[SYNTHETIC DEMO — ZERO REAL PATIENT DATA]',
+      }),
+      false
+    );
+    assert.equal(
+      isSyntheticLineageDemoProject({
+        name: 'SYN-LINEAGE-DEMO',
+        description: '[SYNTHETIC DEMO — ZERO REAL PATIENT DATA]',
+        is_verified_synthetic_lineage_demo: null,
+      }),
+      false
+    );
+
+    // Only server-verified official project (`is_verified_synthetic_lineage_demo === true`) returns true
+    assert.equal(
+      isSyntheticLineageDemoProject({
+        name: 'SYN-LINEAGE-DEMO',
+        description:
+          '[SYNTHETIC DEMO — ZERO REAL PATIENT DATA] Multi-Hop Clinical Dataset & Derivation Lineage Demo (SYN-*)',
+        is_verified_synthetic_lineage_demo: true,
       }),
       true
     );

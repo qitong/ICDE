@@ -42,15 +42,30 @@ def _resolve_active_upload_dir() -> Path:
 
 
 def _build_project_response(db: Session, project: Project) -> ProjectResponse:
+    from ..services.synthetic_lineage_demo_seeder import (
+        SYN_LINEAGE_DEMO_PROJECT_NAME,
+        is_verified_official_synthetic_lineage_demo_project,
+    )
+
     dataset_count = db.query(Dataset).filter(Dataset.project_id == project.id).count()
     script_count = db.query(Script).filter(Script.project_id == project.id).count()
     conversation_count = (
         db.query(Conversation).filter(Conversation.project_id == project.id).count()
     )
+    is_verified_demo = (
+        is_verified_official_synthetic_lineage_demo_project(
+            db,
+            project,
+            upload_dir=_resolve_active_upload_dir(),
+        )
+        if project.name == SYN_LINEAGE_DEMO_PROJECT_NAME
+        else False
+    )
     return ProjectResponse(
         id=project.id,
         name=project.name,
         description=project.description,
+        is_verified_synthetic_lineage_demo=is_verified_demo,
         dataset_count=dataset_count,
         script_count=script_count,
         conversation_count=conversation_count,

@@ -44,6 +44,7 @@ export function MetadataView() {
   const currentProject =
     projects.find((p) => p.id === currentProjectId) ?? null;
 
+  // Driven exclusively by server-verified `is_verified_synthetic_lineage_demo === true`
   const isSyntheticDemoProject = isSyntheticLineageDemoProject(currentProject);
 
   const [scopeMode, setScopeMode] = useState<'connected' | 'project'>('connected');

@@ -16,24 +16,24 @@ import {
 } from './workspaceState';
 
 export const SYN_LINEAGE_DEMO_PROJECT_NAME = 'SYN-LINEAGE-DEMO';
-export const SYN_LINEAGE_DEMO_MARKER_PREFIX = '[SYNTHETIC DEMO';
 
 /**
- * Strictly identify whether a project is the official `SYN-LINEAGE-DEMO` synthetic demo workspace.
- * Ordinary user projects (even those casually mentioning `SYN-` or `SYNTHETIC` without both the
- * exact `SYN-LINEAGE-DEMO` name and `[SYNTHETIC DEMO` marker) return `false`.
+ * Strictly identify whether a project is the server-verified official `SYN-LINEAGE-DEMO`
+ * synthetic demo workspace. Driven exclusively by the read-only backend field
+ * `is_verified_synthetic_lineage_demo` — never by user-editable `name` or `description`.
  */
 export function isSyntheticLineageDemoProject(
-  project: Pick<Project, 'name' | 'description'> | null | undefined
+  project:
+    | Pick<Project, 'is_verified_synthetic_lineage_demo'>
+    | {
+        name?: string;
+        description?: string | null;
+        is_verified_synthetic_lineage_demo?: boolean | null;
+      }
+    | null
+    | undefined
 ): boolean {
-  if (!project) {
-    return false;
-  }
-  return (
-    project.name === SYN_LINEAGE_DEMO_PROJECT_NAME &&
-    typeof project.description === 'string' &&
-    project.description.includes(SYN_LINEAGE_DEMO_MARKER_PREFIX)
-  );
+  return project?.is_verified_synthetic_lineage_demo === true;
 }
 
 export const LINEAGE_NODE_WIDTH = 204;

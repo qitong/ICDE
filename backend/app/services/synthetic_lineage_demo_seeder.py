@@ -18,8 +18,9 @@ Orthogonal isolation guarantees (zero conflict with `seed_syn_trial_data.py` or 
   - Fails closed (`HTTP 409 LINEAGE_DEMO_NAME_CONFLICT`) if a non-manifest project named
     `SYN-LINEAGE-DEMO` already exists — never heuristically takes over or overwrites user data.
   - Fails closed (`HTTP 409 LINEAGE_DEMO_INTEGRITY_ERROR`) if an official project's datasets,
-    scripts, lineage rows, 64-hex CSV SHA-256 checksums, or `0o444`/`0o555` RAW locks were tampered
-    with — never falsely reports `already_seeded`.
+    scripts, lineage rows, canonical 64-hex CSV/script SHA-256 checksums, or `0o444`/`0o555` RAW
+    locks were tampered with (even if CSV and disk manifests were synchronously rewritten) — never
+    falsely reports `already_seeded`.
   - Locks `RAW` files/directories BEFORE `session.commit()`, cleans up staged directories on any
     pre-commit error, and never rolls back disk files once `committed=True`.
 """
@@ -28,11 +29,13 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
+import functools
 try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -176,7 +179,7 @@ class LineageDemoConflictError(Exception):
         return JSONResponse(status_code=self.status_code, content=self.to_payload())
 
 
-def _build_synthetic_tables(seed: int = SYN_LINEAGE_SEED) -> Dict[str, pd.DataFrame]:
+def _build_canonical_synthetic_tables(seed: int = SYN_LINEAGE_SEED) -> Dict[str, pd.DataFrame]:
     """
     Deterministically construct all 6 synthetic tables (`N=60`, `SYN-SUBJ-0001`..`SYN-SUBJ-0060`)
     purely via `numpy` and `pandas` with zero real patient data.
@@ -290,6 +293,57 @@ def _build_synthetic_tables(seed: int = SYN_LINEAGE_SEED) -> Dict[str, pd.DataFr
             raise RuntimeError(f"Non-SYN subject ID detected in '{table_name}'")
 
     return tables
+
+
+def _build_synthetic_tables(seed: int = SYN_LINEAGE_SEED) -> Dict[str, pd.DataFrame]:
+    """Build deterministic synthetic tables for seeding (delegates to canonical table builder)."""
+    return _build_canonical_synthetic_tables(seed)
+
+
+def _serialize_canonical_csv_bytes(df: pd.DataFrame) -> bytes:
+    """Deterministically serialize a synthetic DataFrame to canonical UTF-8 LF CSV bytes."""
+    buffer = io.BytesIO()
+    df.to_csv(buffer, index=False, encoding="utf-8", lineterminator="\n")
+    return buffer.getvalue()
+
+
+@functools.lru_cache(maxsize=1)
+def _compute_canonical_table_specs() -> Dict[str, Dict[str, Any]]:
+    """
+    Compute and cache authoritative in-code canonical metadata and SHA-256 digests for all 6
+    official `SYN-LINEAGE-DEMO` CSV tables. Disk files and manifests must both match these digests.
+    """
+    canonical_tables = _build_canonical_synthetic_tables(SYN_LINEAGE_SEED)
+    specs: Dict[str, Dict[str, Any]] = {}
+    for table_name in EXPECTED_DATASET_ORDER:
+        df = canonical_tables[table_name]
+        csv_bytes = _serialize_canonical_csv_bytes(df)
+        specs[table_name] = {
+            "csv_filename": f"{table_name}.csv",
+            "sha256": hashlib.sha256(csv_bytes).hexdigest(),
+            "row_count": int(len(df)),
+            "column_count": int(len(df.columns)),
+            "file_size": len(csv_bytes),
+        }
+    return specs
+
+
+@functools.lru_cache(maxsize=1)
+def _compute_canonical_table_sha256_map() -> Dict[str, str]:
+    """Return authoritative `{table_name: canonical_64_hex_sha256}` map for all 6 official CSVs."""
+    return {
+        table_name: str(spec["sha256"])
+        for table_name, spec in _compute_canonical_table_specs().items()
+    }
+
+
+@functools.lru_cache(maxsize=1)
+def _compute_canonical_script_sha256_map() -> Dict[str, str]:
+    """Return authoritative `{script_name: canonical_64_hex_sha256}` map for all 3 official scripts."""
+    return {
+        str(spec["name"]): hashlib.sha256(str(spec["code"]).encode("utf-8")).hexdigest()
+        for spec in _build_script_specs()
+    }
 
 
 def _build_script_specs() -> List[Dict[str, Any]]:
@@ -427,15 +481,22 @@ def _verify_existing_official_demo_or_raise(
     upload_real: Path,
 ) -> Dict[str, Any]:
     """
-    Strictly validate an existing `SYN-LINEAGE-DEMO` project against its cryptographic disk manifest,
-    SQLite records, CSV SHA-256 digests, and `0o444`/`0o555` RAW POSIX permissions.
+    Strictly validate an existing `SYN-LINEAGE-DEMO` project against deterministic canonical
+    in-code CSV/script SHA-256 digests, its disk manifest replicas, SQLite records, exact inventory
+    & edge sets, and `0o444`/`0o555` RAW POSIX permissions.
 
     - Raises `LineageDemoConflictError(code="LINEAGE_DEMO_NAME_CONFLICT")` when no manifest bound to
       `project.id` exists (e.g. a user-created project with the same name).
     - Raises `LineageDemoConflictError(code="LINEAGE_DEMO_INTEGRITY_ERROR")` when a bound manifest
-      or official demo marker exists but any dataset, script, lineage edge, SHA-256 checksum, or
-      RAW permission is missing or tampered with.
+      or official demo marker exists but any dataset, script, lineage edge, canonical SHA-256
+      checksum (on disk OR in manifest), or RAW permission is missing or tampered with.
     """
+    if project.name != SYN_LINEAGE_DEMO_PROJECT_NAME:
+        raise LineageDemoConflictError(
+            code="LINEAGE_DEMO_INTEGRITY_ERROR",
+            detail=f"Project name '{project.name}' does not match '{SYN_LINEAGE_DEMO_PROJECT_NAME}'.",
+        )
+
     project_datasets = (
         session.query(Dataset)
         .filter(Dataset.project_id == project.id)
@@ -535,6 +596,11 @@ def _verify_existing_official_demo_or_raise(
             code="LINEAGE_DEMO_INTEGRITY_ERROR",
             detail="Manifest project_name does not match SYN-LINEAGE-DEMO.",
         )
+    if canonical_manifest.get("seed") != SYN_LINEAGE_SEED:
+        raise LineageDemoConflictError(
+            code="LINEAGE_DEMO_INTEGRITY_ERROR",
+            detail="Manifest seed does not match canonical SYN_LINEAGE_SEED.",
+        )
     for _, other_manifest in bound_manifests[1:]:
         if other_manifest != canonical_manifest:
             raise LineageDemoConflictError(
@@ -554,10 +620,10 @@ def _verify_existing_official_demo_or_raise(
             ),
         )
 
-    if SYN_LINEAGE_DEMO_MARKER not in (project.description or ""):
+    if (project.description or "") != SYN_LINEAGE_DEMO_DESCRIPTION:
         raise LineageDemoConflictError(
             code="LINEAGE_DEMO_INTEGRITY_ERROR",
-            detail="Project description is missing required synthetic demo marker.",
+            detail="Project description does not match canonical synthetic demo description.",
         )
 
     if len(project_datasets) != len(EXPECTED_DATASET_ORDER):
@@ -627,10 +693,18 @@ def _verify_existing_official_demo_or_raise(
         )
 
     expected_script_specs = {spec["name"]: spec for spec in _build_script_specs()}
+    canonical_script_shas = _compute_canonical_script_sha256_map()
     for script_name in EXPECTED_SCRIPT_ORDER:
         sc = scripts_by_name.get(script_name)
         m_sc = manifest_scripts.get(script_name)
         spec = expected_script_specs[script_name]
+        canonical_sc_sha = canonical_script_shas[script_name]
+        actual_sc_sha = (
+            hashlib.sha256((sc.code or "").encode("utf-8")).hexdigest()
+            if sc is not None
+            else ""
+        )
+        manifest_sc_sha = m_sc.get("code_sha256") if isinstance(m_sc, dict) else None
         if (
             sc is None
             or not isinstance(m_sc, dict)
@@ -638,15 +712,21 @@ def _verify_existing_official_demo_or_raise(
             or m_sc.get("name") != script_name
             or sc.display_name != m_sc.get("display_name")
             or sc.display_name != spec["display_name"]
+            or sc.description != spec["description"]
             or (sc.language or "").strip().lower() != "python"
             or sc.code != spec["code"]
+            or actual_sc_sha != canonical_sc_sha
+            or manifest_sc_sha != canonical_sc_sha
         ):
             raise LineageDemoConflictError(
                 code="LINEAGE_DEMO_INTEGRITY_ERROR",
                 detail=f"Official script '{script_name}' is missing or tampered with.",
             )
 
-    # Validate each dataset's DB fields, topological links, disk CSV file, 64-hex SHA-256, and RAW locks
+    # Validate each dataset's DB fields, topological links, disk CSV file, canonical SHA-256, and RAW locks
+    canonical_table_shas = _compute_canonical_table_sha256_map()
+    canonical_table_specs = _compute_canonical_table_specs()
+
     for ds_name in EXPECTED_DATASET_ORDER:
         ds = datasets_by_name.get(ds_name)
         m_ds = manifest_datasets.get(ds_name)
@@ -656,11 +736,22 @@ def _verify_existing_official_demo_or_raise(
                 detail=f"Official dataset '{ds_name}' is missing from DB or manifest.",
             )
 
-        expected_sha = str(m_ds.get("sha256") or "")
-        if not _SHA256_HEX_RE.fullmatch(expected_sha):
+        canonical_sha = canonical_table_shas[ds_name]
+        canonical_spec = canonical_table_specs[ds_name]
+
+        manifest_sha = str(m_ds.get("sha256") or "")
+        if not _SHA256_HEX_RE.fullmatch(manifest_sha):
             raise LineageDemoConflictError(
                 code="LINEAGE_DEMO_INTEGRITY_ERROR",
                 detail=f"Invalid 64-hex SHA-256 in manifest for dataset '{ds_name}'.",
+            )
+        if manifest_sha != canonical_sha:
+            raise LineageDemoConflictError(
+                code="LINEAGE_DEMO_INTEGRITY_ERROR",
+                detail=(
+                    f"Manifest SHA-256 for '{ds_name}' does not match canonical specification "
+                    f"(expected {canonical_sha[:12]}..., manifest has {manifest_sha[:12]}...)."
+                ),
             )
 
         exp_parent_name, exp_source_name, exp_script_name = EXPECTED_DATASET_LINKS_BY_NAME[ds_name]
@@ -681,8 +772,15 @@ def _verify_existing_official_demo_or_raise(
             or m_ds.get("name") != ds_name
             or actual_type != expected_type
             or m_ds.get("type") != expected_type
-            or ds.row_count != m_ds.get("row_count")
-            or ds.column_count != m_ds.get("column_count")
+            or m_ds.get("csv_filename") != canonical_spec["csv_filename"]
+            or ds.row_count != canonical_spec["row_count"]
+            or m_ds.get("row_count") != canonical_spec["row_count"]
+            or ds.column_count != canonical_spec["column_count"]
+            or m_ds.get("column_count") != canonical_spec["column_count"]
+            or ds.file_count != 1
+            or ds.total_size != canonical_spec["file_size"]
+            or ds.patient_id_column != "SUBJID"
+            or ds.study_name != SYN_LINEAGE_DEMO_STUDY_ID
             or ds.parent_dataset_id != expected_parent_id
             or m_ds.get("parent_dataset_id") != expected_parent_id
             or ds.source_dataset_id != expected_source_id
@@ -707,17 +805,42 @@ def _verify_existing_official_demo_or_raise(
             .filter(DatasetFile.dataset_id == ds.id)
             .all()
         )
-        if len(ds_files) != 1 or ds_files[0].parse_status != "parsed":
+        if (
+            len(ds_files) != 1
+            or ds_files[0].parse_status != "parsed"
+            or ds_files[0].file_name != canonical_spec["csv_filename"]
+            or ds_files[0].row_count != canonical_spec["row_count"]
+            or ds_files[0].column_count != canonical_spec["column_count"]
+            or ds_files[0].file_size != canonical_spec["file_size"]
+        ):
             raise LineageDemoConflictError(
                 code="LINEAGE_DEMO_INTEGRITY_ERROR",
-                detail=f"DatasetFile record missing or unparsed for '{ds_name}'.",
+                detail=f"DatasetFile record missing, unparsed, or drifted for '{ds_name}'.",
             )
 
         csv_path = Path(ds_files[0].file_path)
-        if csv_path.parent != confined_dir or csv_path.name != m_ds.get("csv_filename"):
+        if csv_path.parent != confined_dir or csv_path.name != canonical_spec["csv_filename"]:
             raise LineageDemoConflictError(
                 code="LINEAGE_DEMO_INTEGRITY_ERROR",
                 detail=f"CSV file path mismatch for '{ds_name}'.",
+            )
+
+        expected_dir_entries = (
+            {canonical_spec["csv_filename"]}
+            if ds_name in EXPECTED_RAW_DATASETS
+            else {canonical_spec["csv_filename"], LINEAGE_DEMO_MANIFEST_FILENAME}
+        )
+        try:
+            actual_dir_entries = {entry.name for entry in os.scandir(str(confined_dir))}
+        except OSError as exc:
+            raise LineageDemoConflictError(
+                code="LINEAGE_DEMO_INTEGRITY_ERROR",
+                detail=f"Cannot scan dataset directory for '{ds_name}': {exc}",
+            ) from exc
+        if actual_dir_entries != expected_dir_entries:
+            raise LineageDemoConflictError(
+                code="LINEAGE_DEMO_INTEGRITY_ERROR",
+                detail=f"Unexpected or missing files inside dataset directory for '{ds_name}'.",
             )
 
         try:
@@ -736,12 +859,12 @@ def _verify_existing_official_demo_or_raise(
             )
 
         actual_sha = WorkspaceGuard.compute_sha256(csv_path)
-        if actual_sha != expected_sha:
+        if actual_sha != canonical_sha:
             raise LineageDemoConflictError(
                 code="LINEAGE_DEMO_INTEGRITY_ERROR",
                 detail=(
-                    f"CSV SHA-256 mismatch on '{ds_name}' "
-                    f"(expected {expected_sha[:12]}..., got {actual_sha[:12]}...)."
+                    f"CSV SHA-256 mismatch against canonical specification on '{ds_name}' "
+                    f"(expected {canonical_sha[:12]}..., got {actual_sha[:12]}...)."
                 ),
             )
 
@@ -870,6 +993,48 @@ def _verify_existing_official_demo_or_raise(
         "focus_dataset_name": focus_ds.name,
         "datasets": _summarize_datasets(datasets_by_name),
     }
+
+
+def is_verified_official_synthetic_lineage_demo_project(
+    session: Session,
+    project: Project,
+    *,
+    upload_dir: Optional[Path] = None,
+) -> bool:
+    """
+    Authoritative read-only check determining whether `project` is the intact, server-verified
+    `SYN-LINEAGE-DEMO` workspace.
+
+    - Fast-path `O(1)` return `False` for all projects whose `name != SYN_LINEAGE_DEMO_PROJECT_NAME`
+      (zero extra DB queries or disk I/O for ordinary user projects).
+    - Purely read-only: never creates directories or mutates database/filesystem state.
+    - Returns `True` iff `_verify_existing_official_demo_or_raise` passes completely
+      (bound manifests + canonical CSV/script SHA-256s + exact dataset/script/edge sets + RAW locks).
+    """
+    if project.name != SYN_LINEAGE_DEMO_PROJECT_NAME:
+        return False
+    if (project.description or "") != SYN_LINEAGE_DEMO_DESCRIPTION:
+        return False
+
+    effective_upload_dir = Path(
+        upload_dir if upload_dir is not None else app_config.UPLOAD_DIR
+    )
+    raw_upload_abs = os.path.abspath(
+        os.path.expanduser(os.fspath(effective_upload_dir))
+    )
+    try:
+        upload_st = os.lstat(raw_upload_abs)
+    except OSError:
+        return False
+    if stat.S_ISLNK(upload_st.st_mode) or not stat.S_ISDIR(upload_st.st_mode):
+        return False
+
+    upload_real = Path(os.path.realpath(raw_upload_abs))
+    try:
+        _verify_existing_official_demo_or_raise(session, project, upload_real)
+    except (LineageDemoConflictError, OSError):
+        return False
+    return True
 
 
 def seed_synthetic_lineage_demo(
@@ -1054,6 +1219,8 @@ def seed_synthetic_lineage_demo(
             datasets_by_name: Dict[str, Dataset] = {}
             manifest_datasets: Dict[str, Dict[str, Any]] = {}
             derived_dirs: List[Path] = []
+            canonical_table_shas = _compute_canonical_table_sha256_map()
+            canonical_script_shas = _compute_canonical_script_sha256_map()
 
             for spec in dataset_meta_specs:
                 ds_name = spec["name"]
@@ -1067,11 +1234,15 @@ def seed_synthetic_lineage_demo(
                 csv_filename = f"{ds_name}.csv"
                 csv_path = folder_path / csv_filename
                 df = tables[ds_name]
-                df.to_csv(csv_path, index=False)
+                csv_path.write_bytes(_serialize_canonical_csv_bytes(df))
 
                 row_count, column_count, _, column_info_json = FileParser.parse_file(csv_path)
                 file_size = csv_path.stat().st_size
                 csv_sha256 = WorkspaceGuard.compute_sha256(csv_path)
+                if csv_sha256 != canonical_table_shas[ds_name]:
+                    raise RuntimeError(
+                        f"Canonical SHA-256 invariant failed while seeding '{ds_name}'"
+                    )
 
                 parent_id = (
                     datasets_by_name[spec["parent_name"]].id
@@ -1173,6 +1344,7 @@ def seed_synthetic_lineage_demo(
                         "id": sc.id,
                         "name": sc.name,
                         "display_name": sc.display_name,
+                        "code_sha256": canonical_script_shas[sc_name],
                     }
                     for sc_name, sc in scripts_by_name.items()
                 },

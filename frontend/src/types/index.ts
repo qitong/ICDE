@@ -201,6 +201,7 @@ export interface Project {
   id: string;
   name: string;
   description: string | null;
+  is_verified_synthetic_lineage_demo?: boolean;
   dataset_count?: number;
   script_count?: number;
   conversation_count?: number;
