@@ -22,6 +22,7 @@ from ..schemas.dataset import (
 from ..schemas.script import DeriveDatasetRequest
 from ..services.deletion_coordinator import DeletionCoordinator, DeletionError
 from ..services.file_parser import FileParser
+from ..services.lineage_graph_service import build_connected_dataset_lineage_graph
 from ..services.script_executor import ScriptExecutor
 
 router = APIRouter(prefix="/api/datasets", tags=["datasets"])
@@ -690,7 +691,7 @@ async def get_dataset_lineage(
     assert bound_project_id is not None
 
     ancestors = []
-    recorded_ancestor_ids: set[str] = set()
+    recorded_ancestor_ids: set[str] = {dataset.id}
     visited = set()
 
     def _same_scope(candidate: Optional[Dataset]) -> bool:
@@ -775,7 +776,7 @@ async def get_dataset_lineage(
     find_ancestors(dataset)
 
     descendants = []
-    recorded_descendant_ids: set[str] = set()
+    recorded_descendant_ids: set[str] = {dataset.id}
     visited.clear()
 
     def find_descendants(node: Dataset):
@@ -851,6 +852,11 @@ async def get_dataset_lineage(
                 find_descendants(lin_child)
 
     find_descendants(dataset)
+    nodes, edges = build_connected_dataset_lineage_graph(
+        db,
+        focus_dataset=dataset,
+        bound_project_id=bound_project_id,
+    )
 
     return {
         "dataset": {
@@ -860,4 +866,6 @@ async def get_dataset_lineage(
         },
         "ancestors": ancestors,
         "descendants": descendants,
+        "nodes": nodes,
+        "edges": edges,
     }

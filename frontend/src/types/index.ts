@@ -229,6 +229,7 @@ export interface Project {
   id: string;
   name: string;
   description: string | null;
+  is_verified_synthetic_lineage_demo?: boolean;
   dataset_count?: number;
   script_count?: number;
   conversation_count?: number;
@@ -548,12 +549,68 @@ export interface DeriveDatasetRequest {
   output_name: string;
 }
 
-// Metadata Types (Dataset relationships)
+// Metadata Types (Dataset relationships & multi-hop lineage graph)
 export interface RelatedDataset {
   id: string;
   name: string;
   type: DatasetType;
   relationship: 'version_parent' | 'version_child' | 'derivation_source' | 'derived';
+}
+
+export type LineageEdgeRelationship = 'version_of' | 'derived_from';
+
+export interface LineageGraphNode {
+  id: string;
+  name: string;
+  type: DatasetType;
+  version?: string | null;
+  is_focused: boolean;
+  is_stale?: boolean;
+  script_id?: string | null;
+  script_name?: string | null;
+  row_count?: number | null;
+  column_count?: number | null;
+  hop_distance?: number | null;
+}
+
+export interface LineageGraphEdge {
+  id: string;
+  source_id: string;
+  target_id: string;
+  relationship: LineageEdgeRelationship;
+  script_id?: string | null;
+  script_name?: string | null;
+}
+
+export interface ProjectLineageGraph {
+  project_id: string;
+  project_name: string;
+  dataset_count: number;
+  edge_count: number;
+  nodes: LineageGraphNode[];
+  edges: LineageGraphEdge[];
+}
+
+export interface SeedLineageDemoDatasetSummary {
+  id: string;
+  name: string;
+  type: DatasetType;
+  version?: string | null;
+  row_count?: number | null;
+  column_count?: number | null;
+}
+
+export interface SeedLineageDemoResponse {
+  status: 'seeded' | 'already_seeded';
+  project_id: string;
+  project_name: string;
+  description: string | null;
+  dataset_count: number;
+  script_count?: number;
+  edge_count: number;
+  focus_dataset_id: string;
+  focus_dataset_name?: string;
+  datasets: SeedLineageDemoDatasetSummary[];
 }
 
 export interface DatasetMetadata {
@@ -564,6 +621,8 @@ export interface DatasetMetadata {
   };
   ancestors: RelatedDataset[];
   descendants: RelatedDataset[];
+  nodes?: LineageGraphNode[];
+  edges?: LineageGraphEdge[];
 }
 
 // Legacy alias for backward compatibility

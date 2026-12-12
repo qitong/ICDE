@@ -1,0 +1,298 @@
+"""
+Read-only project-scoped multi-hop lineage graph builder (`qitong/ICDE#22` minimal sub-scope).
+
+Guarantees:
+- Strictly confines all nodes, edges, and script metadata to a single non-null `project_id`.
+- Never fabricates transitive shortcut edges: every edge represents a direct hop-by-hop
+  `version_of` or `derived_from` relationship from `Dataset` columns or `DatasetLineage`.
+- Deduplicates edges across `Dataset.parent_dataset_id` / `Dataset.source_dataset_id` and
+  `DatasetLineage` rows so dual-recorded links emit each directed edge at most once.
+- Terminates deterministically in `O(V + E)` even if legacy/injected cycles (self-loops or
+  multi-hop cycles) exist in SQLite.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict, deque
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from sqlalchemy.orm import Session
+
+from app.models.dataset import Dataset, DatasetLineage
+from app.models.script import Script
+
+_KNOWN_SCRIPT_SUFFIXES = (".py", ".r", ".sas", ".sql")
+_LANGUAGE_TO_EXT = {
+    "python": ".py",
+    "r": ".R",
+    "sas": ".sas",
+    "sql": ".sql",
+}
+
+
+def format_script_display_filename(script: Script) -> str:
+    """Return script filename with canonical extension (e.g. `syn_build_fas.py`)."""
+    raw_name = (script.name or "").strip()
+    if not raw_name:
+        return "script.py"
+    lower_name = raw_name.lower()
+    if any(lower_name.endswith(ext) for ext in _KNOWN_SCRIPT_SUFFIXES):
+        return raw_name
+    ext = _LANGUAGE_TO_EXT.get((script.language or "python").strip().lower(), ".py")
+    return f"{raw_name}{ext}"
+
+
+def _collect_scoped_project_assets(
+    db: Session,
+    bound_project_id: str,
+) -> Tuple[
+    Dict[str, Dataset],
+    Dict[str, Script],
+    List[Dict[str, Any]],
+]:
+    """
+    Collect all datasets, scripts, and deduplicated hop-by-hop directed edges strictly
+    belonging to `bound_project_id`.
+    """
+    scoped_datasets = (
+        db.query(Dataset)
+        .filter(Dataset.project_id == bound_project_id)
+        .order_by(Dataset.created_at.asc(), Dataset.name.asc(), Dataset.id.asc())
+        .all()
+    )
+    datasets_by_id: Dict[str, Dataset] = {ds.id: ds for ds in scoped_datasets}
+
+    scoped_scripts = (
+        db.query(Script)
+        .filter(Script.project_id == bound_project_id)
+        .all()
+    )
+    scripts_by_id: Dict[str, Script] = {sc.id: sc for sc in scoped_scripts}
+
+    # Key: (source_id, target_id, relationship) -> Optional[script_id]
+    edge_map: Dict[Tuple[str, str, str], Optional[str]] = {}
+    edge_order: List[Tuple[str, str, str]] = []
+
+    def _upsert_edge(
+        source_id: Optional[str],
+        target_id: Optional[str],
+        relationship: str,
+        raw_script_id: Optional[str],
+    ) -> None:
+        if not source_id or not target_id:
+            return
+        if source_id not in datasets_by_id or target_id not in datasets_by_id:
+            return
+        safe_script_id = (
+            raw_script_id
+            if (raw_script_id and raw_script_id in scripts_by_id)
+            else None
+        )
+        key = (source_id, target_id, relationship)
+        if key not in edge_map:
+            edge_map[key] = safe_script_id
+            edge_order.append(key)
+        elif edge_map[key] is None and safe_script_id is not None:
+            edge_map[key] = safe_script_id
+
+    for ds in scoped_datasets:
+        if ds.parent_dataset_id:
+            _upsert_edge(
+                source_id=ds.parent_dataset_id,
+                target_id=ds.id,
+                relationship="version_of",
+                raw_script_id=None,
+            )
+        if ds.source_dataset_id:
+            _upsert_edge(
+                source_id=ds.source_dataset_id,
+                target_id=ds.id,
+                relationship="derived_from",
+                raw_script_id=ds.script_id,
+            )
+
+    if datasets_by_id:
+        dataset_ids = list(datasets_by_id.keys())
+        lineage_rows = (
+            db.query(DatasetLineage)
+            .filter(
+                DatasetLineage.parent_id.in_(dataset_ids),
+                DatasetLineage.child_id.in_(dataset_ids),
+            )
+            .order_by(DatasetLineage.created_at.asc(), DatasetLineage.id.asc())
+            .all()
+        )
+        for lin in lineage_rows:
+            rel_norm = (
+                "version_of"
+                if (lin.relationship or "").strip().upper() == "VERSION_OF"
+                else "derived_from"
+            )
+            candidate_script_id = lin.script_id
+            if candidate_script_id is None and rel_norm == "derived_from":
+                child_ds = datasets_by_id.get(lin.child_id)
+                if child_ds is not None:
+                    candidate_script_id = child_ds.script_id
+            _upsert_edge(
+                source_id=lin.parent_id,
+                target_id=lin.child_id,
+                relationship=rel_norm,
+                raw_script_id=candidate_script_id,
+            )
+
+    edges: List[Dict[str, Any]] = []
+    for source_id, target_id, relationship in edge_order:
+        script_id = edge_map[(source_id, target_id, relationship)]
+        script_obj = scripts_by_id.get(script_id) if script_id else None
+        edges.append(
+            {
+                "id": f"edge:{source_id}:{target_id}:{relationship}",
+                "source_id": source_id,
+                "target_id": target_id,
+                "relationship": relationship,
+                "script_id": script_id,
+                "script_name": (
+                    format_script_display_filename(script_obj)
+                    if script_obj is not None
+                    else None
+                ),
+            }
+        )
+
+    return datasets_by_id, scripts_by_id, edges
+
+
+def _serialize_graph_node(
+    ds: Dataset,
+    *,
+    scripts_by_id: Dict[str, Script],
+    is_focused: bool,
+    hop_distance: Optional[int],
+) -> Dict[str, Any]:
+    safe_script_id = (
+        ds.script_id if (ds.script_id and ds.script_id in scripts_by_id) else None
+    )
+    script_obj = scripts_by_id.get(safe_script_id) if safe_script_id else None
+    return {
+        "id": ds.id,
+        "name": ds.name,
+        "type": ds.type.value if ds.type else "RAW",
+        "version": ds.version_name or ds.crf_version,
+        "is_focused": is_focused,
+        "is_stale": bool(ds.is_stale),
+        "script_id": safe_script_id,
+        "script_name": (
+            format_script_display_filename(script_obj)
+            if script_obj is not None
+            else None
+        ),
+        "row_count": ds.row_count,
+        "column_count": ds.column_count,
+        "hop_distance": hop_distance,
+    }
+
+
+def build_connected_dataset_lineage_graph(
+    db: Session,
+    *,
+    focus_dataset: Dataset,
+    bound_project_id: str,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """
+    Build the connected multi-hop lineage subgraph (`nodes[]`, `edges[]`) containing
+    `focus_dataset` strictly within `bound_project_id`.
+    """
+    datasets_by_id, scripts_by_id, all_project_edges = _collect_scoped_project_assets(
+        db, bound_project_id
+    )
+    if focus_dataset.id not in datasets_by_id:
+        datasets_by_id[focus_dataset.id] = focus_dataset
+
+    adjacency: Dict[str, List[str]] = defaultdict(list)
+    for edge in all_project_edges:
+        src = edge["source_id"]
+        dst = edge["target_id"]
+        adjacency[src].append(dst)
+        if dst != src:
+            adjacency[dst].append(src)
+
+    visited_distances: Dict[str, int] = {focus_dataset.id: 0}
+    bfs_queue: deque[str] = deque([focus_dataset.id])
+
+    while bfs_queue:
+        current_id = bfs_queue.popleft()
+        current_dist = visited_distances[current_id]
+        for neighbor_id in adjacency.get(current_id, ()):
+            if neighbor_id not in visited_distances and neighbor_id in datasets_by_id:
+                visited_distances[neighbor_id] = current_dist + 1
+                bfs_queue.append(neighbor_id)
+
+    component_ids: Set[str] = set(visited_distances.keys())
+
+    # Preserve deterministic dataset ordering while annotating focus + shortest hop_distance
+    nodes: List[Dict[str, Any]] = [
+        _serialize_graph_node(
+            ds,
+            scripts_by_id=scripts_by_id,
+            is_focused=(ds_id == focus_dataset.id),
+            hop_distance=visited_distances[ds_id],
+        )
+        for ds_id, ds in datasets_by_id.items()
+        if ds_id in component_ids
+    ]
+
+    edges: List[Dict[str, Any]] = [
+        edge
+        for edge in all_project_edges
+        if edge["source_id"] in component_ids and edge["target_id"] in component_ids
+    ]
+
+    return nodes, edges
+
+
+def build_full_project_lineage_graph(
+    db: Session,
+    *,
+    bound_project_id: str,
+    focus_dataset_id: Optional[str] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """
+    Build the complete read-only lineage graph (`nodes[]`, `edges[]`) across all datasets
+    strictly belonging to `bound_project_id`.
+    """
+    datasets_by_id, scripts_by_id, all_project_edges = _collect_scoped_project_assets(
+        db, bound_project_id
+    )
+
+    hop_distances: Dict[str, int] = {}
+    normalized_focus = (focus_dataset_id or "").strip() or None
+    if normalized_focus and normalized_focus in datasets_by_id:
+        adjacency: Dict[str, List[str]] = defaultdict(list)
+        for edge in all_project_edges:
+            src = edge["source_id"]
+            dst = edge["target_id"]
+            adjacency[src].append(dst)
+            if dst != src:
+                adjacency[dst].append(src)
+
+        hop_distances[normalized_focus] = 0
+        bfs_queue: deque[str] = deque([normalized_focus])
+        while bfs_queue:
+            current_id = bfs_queue.popleft()
+            current_dist = hop_distances[current_id]
+            for neighbor_id in adjacency.get(current_id, ()):
+                if neighbor_id not in hop_distances and neighbor_id in datasets_by_id:
+                    hop_distances[neighbor_id] = current_dist + 1
+                    bfs_queue.append(neighbor_id)
+
+    nodes: List[Dict[str, Any]] = [
+        _serialize_graph_node(
+            ds,
+            scripts_by_id=scripts_by_id,
+            is_focused=(normalized_focus is not None and ds_id == normalized_focus),
+            hop_distance=hop_distances.get(ds_id),
+        )
+        for ds_id, ds in datasets_by_id.items()
+    ]
+
+    return nodes, all_project_edges

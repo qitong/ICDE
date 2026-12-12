@@ -43,6 +43,7 @@ class ProjectResponse(BaseModel):
     id: str
     name: str
     description: Optional[str] = None
+    is_verified_synthetic_lineage_demo: bool = False
     dataset_count: int = 0
     script_count: int = 0
     conversation_count: int = 0
