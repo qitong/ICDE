@@ -7,6 +7,8 @@ import type {
   ScriptCreate,
   DeriveDatasetRequest,
   DatasetLineage,
+  ProjectLineageGraph,
+  SeedLineageDemoResponse,
   Project,
   ProjectCreate,
   ProjectTree,
@@ -365,6 +367,32 @@ export const api = {
       { signal }
     );
     return handleResponse<DatasetLineage>(response);
+  },
+
+  async seedLineageDemo(signal?: AbortSignal): Promise<SeedLineageDemoResponse> {
+    const response = await fetch(`${API_BASE_URL}/api/projects/seed-lineage-demo`, {
+      method: 'POST',
+      signal,
+    });
+    return handleResponse<SeedLineageDemoResponse>(response);
+  },
+
+  async getProjectLineage(
+    projectId: string,
+    focusDatasetId?: string | null,
+    signal?: AbortSignal
+  ): Promise<ProjectLineageGraph> {
+    const scopedId = requireClientProjectScope(projectId, 'getProjectLineage');
+    const params = new URLSearchParams();
+    if (focusDatasetId && focusDatasetId.trim()) {
+      params.set('focus_dataset_id', focusDatasetId.trim());
+    }
+    const qs = params.toString();
+    const url = `${API_BASE_URL}/api/projects/${encodeURIComponent(scopedId)}/lineage${
+      qs ? `?${qs}` : ''
+    }`;
+    const response = await fetch(url, { signal });
+    return handleResponse<ProjectLineageGraph>(response);
   },
 
   // Dataset Clinical Variable Codebook (S2 / ICDE#17)
@@ -813,5 +841,14 @@ export async function getMentionableItems(
   });
   return handleResponse<MentionablesResponse>(response);
 }
+
+export const projectsApi = {
+  seedLineageDemo: (signal?: AbortSignal) => api.seedLineageDemo(signal),
+  getLineage: (
+    projectId: string,
+    focusDatasetId?: string | null,
+    signal?: AbortSignal
+  ) => api.getProjectLineage(projectId, focusDatasetId, signal),
+};
 
 export { ApiError };

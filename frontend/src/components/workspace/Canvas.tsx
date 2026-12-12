@@ -1,4 +1,4 @@
-import { BookOpen, MousePointer, FileText, GitBranch } from 'lucide-react';
+import { BookOpen, MousePointer, FileText } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext';
 import { MetadataView } from '../lineage';
 import { isVariablesTabAvailable } from '../../utils/variablesCodebook';
@@ -73,38 +73,13 @@ export function Canvas() {
     );
   }
 
-  // Metadata tab: render based on what's selected
+  // Metadata tab: render script metadata when a script is active, otherwise dataset lineage view (including empty-state SYN demo loader)
   if (activeTab === 'metadata') {
-    // Script selected → show script metadata
     if (selectedScriptId) {
       return <ScriptMetadataView />;
     }
 
-    // Dataset or file selected → show dataset metadata (lineage)
-    if (selectedDatasetId || selectedFilePreview) {
-      return <MetadataView />;
-    }
-
-    // Nothing selected → show empty state
-    return (
-      <div className="flex-1 bg-surface flex items-center justify-center">
-        <div className="text-center animate-fade-in">
-          <div className="w-16 h-16 mx-auto mb-4 rounded-2xl bg-border/50 flex items-center justify-center">
-            <GitBranch size={32} className="text-muted" strokeWidth={1} />
-          </div>
-          <h3 className="font-display font-semibold text-lg text-foreground mb-2">
-            Metadata View
-          </h3>
-          <p className="text-sm text-muted max-w-xs mx-auto">
-            Select a dataset or script to view its metadata and relationships
-          </p>
-          <div className="mt-6 flex items-center justify-center gap-2 text-xs text-muted">
-            <MousePointer size={14} />
-            <span>Click on an item in the sidebar</span>
-          </div>
-        </div>
-      </div>
-    );
+    return <MetadataView key={state.currentProjectId ?? 'no-project'} />;
   }
 
   // Fallback
