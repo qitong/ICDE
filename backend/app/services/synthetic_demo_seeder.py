@@ -23,10 +23,14 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 import fcntl
+import functools
 import hashlib
+import io
 import json
+import logging
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import tempfile
@@ -74,6 +78,13 @@ EXPECTED_SCRIPTS: Tuple[str, ...] = (
 )
 
 _SEED_LOCK = threading.RLock()
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+logger = logging.getLogger(__name__)
+
+
+def _is_valid_sha256_hex(value: Any) -> bool:
+    """Return True iff `value` is a canonical 64-character lowercase hexadecimal SHA-256 digest."""
+    return isinstance(value, str) and bool(_SHA256_HEX_RE.fullmatch(value))
 
 
 class SyntheticSeedConflictError(RuntimeError):
@@ -650,221 +661,147 @@ def _purge_existing_syn_project(db: Session, project: Project, upload_dir: Path)
     _cleanup_registered_folders(folders_to_clean, upload_dir)
 
 
-def _resolve_or_bootstrap_seed_manifest(
-    session: Session,
-    project: Project,
-) -> Dict[str, Any]:
+@functools.lru_cache(maxsize=1)
+def _canonical_raw_sha256_by_name() -> Dict[str, str]:
     """
-    Parse `project.synthetic_seed_manifest` into canonical ID mappings, or safely bootstrap
-    one ONLY for a legacy pre-manifest `SYN_SEED_KEY` project that has zero duplicate or
-    non-official rows colliding with reserved official names.
+    Compute the deterministic canonical SHA-256 digest for each of the 4 official RAW CSV tables
+    generated from `SYN_SEED = 20261204`. Never trusts unverified on-disk bytes as official hashes.
+    """
+    rng = np.random.default_rng(SYN_SEED)
+    adsl_v2_df = _build_adsl_dataframe(rng, n_subjects=120)
+    adsl_v1_df = adsl_v2_df.iloc[:100].copy().reset_index(drop=True)
+    adae_v1_df = _build_adae_dataframe(rng, adsl_v2_df)
+    adlb_v1_df = _build_adlb_dataframe(rng, adsl_v2_df)
 
-    Raises `SyntheticSeedConflictError(code="SYNTHETIC_ASSET_CONFLICT")` on malformed manifest
-    or any unverified collision so user assets are never deleted, overwritten, or locked.
+    shas: Dict[str, str] = {}
+    for name, df in (
+        ("SYN_ADSL_v1", adsl_v1_df),
+        ("SYN_ADSL_v2", adsl_v2_df),
+        ("SYN_ADAE_v1", adae_v1_df),
+        ("SYN_ADLB_v1", adlb_v1_df),
+    ):
+        buf = io.BytesIO()
+        df.to_csv(buf, index=False)
+        shas[name] = hashlib.sha256(buf.getvalue()).hexdigest()
+    return shas
+
+
+def _parse_seed_manifest_strict(project: Project) -> Optional[Dict[str, Any]]:
+    """
+    Parse `project.synthetic_seed_manifest` into validated ID mappings WITHOUT any heuristic
+    name/description/study_name takeover of existing database rows.
+
+    Returns `None` when `synthetic_seed_manifest` is absent, blank, malformed JSON, or structurally
+    invalid — callers treat `None` as an empty official manifest so ANY existing row occupying one
+    of the 5 reserved dataset names or 3 reserved script names fails closed with HTTP 409
+    (`SYNTHETIC_ASSET_CONFLICT`).
     """
     raw_manifest_str = (project.synthetic_seed_manifest or "").strip()
-    if raw_manifest_str:
-        try:
-            parsed = json.loads(raw_manifest_str)
-        except json.JSONDecodeError as exc:
-            raise SyntheticSeedConflictError(
-                f"SYNTHETIC_ASSET_CONFLICT: Corrupted synthetic_seed_manifest on project '{project.id}'",
-                code="SYNTHETIC_ASSET_CONFLICT",
-            ) from exc
+    if not raw_manifest_str:
+        return None
 
-        if not isinstance(parsed, dict):
-            raise SyntheticSeedConflictError(
-                f"SYNTHETIC_ASSET_CONFLICT: Invalid synthetic_seed_manifest object on project '{project.id}'",
-                code="SYNTHETIC_ASSET_CONFLICT",
-            )
+    try:
+        parsed = json.loads(raw_manifest_str)
+    except json.JSONDecodeError:
+        return None
 
-        raw_map = parsed.get("raw")
-        script_map = parsed.get("scripts")
-        derived_map = parsed.get("derived")
-        sha_map = parsed.get("sha256") if isinstance(parsed.get("sha256"), dict) else {}
+    if not isinstance(parsed, dict):
+        return None
 
-        if (
-            not isinstance(raw_map, dict)
-            or not isinstance(script_map, dict)
-            or not isinstance(derived_map, dict)
-        ):
-            raise SyntheticSeedConflictError(
-                f"SYNTHETIC_ASSET_CONFLICT: Incomplete synthetic_seed_manifest sections on project '{project.id}'",
-                code="SYNTHETIC_ASSET_CONFLICT",
-            )
+    raw_map = parsed.get("raw")
+    script_map = parsed.get("scripts")
+    derived_map = parsed.get("derived")
+    if (
+        not isinstance(raw_map, dict)
+        or not isinstance(script_map, dict)
+        or not isinstance(derived_map, dict)
+    ):
+        return None
 
-        clean_raw: Dict[str, str] = {}
-        for name in EXPECTED_RAW_DATASETS:
-            val = raw_map.get(name)
-            if not isinstance(val, str) or not val.strip():
-                raise SyntheticSeedConflictError(
-                    f"SYNTHETIC_ASSET_CONFLICT: Missing RAW manifest ID for '{name}'",
-                    code="SYNTHETIC_ASSET_CONFLICT",
-                )
-            clean_raw[name] = val.strip()
+    clean_raw: Dict[str, str] = {}
+    for name in EXPECTED_RAW_DATASETS:
+        val = raw_map.get(name)
+        if not isinstance(val, str) or not val.strip():
+            return None
+        clean_raw[name] = val.strip()
 
-        clean_derived: Dict[str, str] = {}
-        for name in EXPECTED_DERIVED_DATASETS:
-            val = derived_map.get(name)
-            if not isinstance(val, str) or not val.strip():
-                raise SyntheticSeedConflictError(
-                    f"SYNTHETIC_ASSET_CONFLICT: Missing DERIVED manifest ID for '{name}'",
-                    code="SYNTHETIC_ASSET_CONFLICT",
-                )
-            clean_derived[name] = val.strip()
+    clean_derived: Dict[str, str] = {}
+    for name in EXPECTED_DERIVED_DATASETS:
+        val = derived_map.get(name)
+        if not isinstance(val, str) or not val.strip():
+            return None
+        clean_derived[name] = val.strip()
 
-        clean_scripts: Dict[str, str] = {}
-        for name in EXPECTED_SCRIPTS:
-            val = script_map.get(name)
-            if not isinstance(val, str) or not val.strip():
-                raise SyntheticSeedConflictError(
-                    f"SYNTHETIC_ASSET_CONFLICT: Missing script manifest ID for '{name}'",
-                    code="SYNTHETIC_ASSET_CONFLICT",
-                )
-            clean_scripts[name] = val.strip()
+    clean_scripts: Dict[str, str] = {}
+    for name in EXPECTED_SCRIPTS:
+        val = script_map.get(name)
+        if not isinstance(val, str) or not val.strip():
+            return None
+        clean_scripts[name] = val.strip()
 
-        all_ds_ids = list(clean_raw.values()) + list(clean_derived.values())
-        if len(set(all_ds_ids)) != len(all_ds_ids) or len(set(clean_scripts.values())) != len(
-            clean_scripts
-        ):
-            raise SyntheticSeedConflictError(
-                "SYNTHETIC_ASSET_CONFLICT: Duplicate IDs detected in synthetic_seed_manifest",
-                code="SYNTHETIC_ASSET_CONFLICT",
-            )
+    all_ds_ids = list(clean_raw.values()) + list(clean_derived.values())
+    if len(set(all_ds_ids)) != len(all_ds_ids) or len(set(clean_scripts.values())) != len(
+        clean_scripts
+    ):
+        return None
 
-        clean_sha = {
-            str(k): str(v)
-            for k, v in sha_map.items()
-            if isinstance(k, str) and isinstance(v, str) and v.strip()
-        }
-        return {
-            "version": 1,
-            "raw": clean_raw,
-            "scripts": clean_scripts,
-            "derived": clean_derived,
-            "sha256": clean_sha,
-        }
+    raw_version = parsed.get("version")
+    version_valid = type(raw_version) is int and raw_version == 1
 
-    # Legacy pre-manifest synthetic project: bootstrap ONLY if every matching row satisfies
-    # strict official provenance with zero ambiguity; otherwise fail closed with 409.
-    project_datasets = (
-        session.query(Dataset).filter(Dataset.project_id == project.id).all()
-    )
-    project_scripts = (
-        session.query(Script).filter(Script.project_id == project.id).all()
-    )
-    spec_map = {s["name"]: s for s in _get_syn_script_specs()}
-
-    boot_raw: Dict[str, str] = {}
-    for raw_name in EXPECTED_RAW_DATASETS:
-        matches = [d for d in project_datasets if d.name == raw_name]
-        if len(matches) > 1:
-            raise SyntheticSeedConflictError(
-                f"SYNTHETIC_ASSET_CONFLICT: Multiple datasets named '{raw_name}' exist without manifest",
-                code="SYNTHETIC_ASSET_CONFLICT",
-            )
-        if len(matches) == 1:
-            cand = matches[0]
-            if (
-                cand.type != DatasetType.RAW
-                or cand.study_name != SYN_STUDY_ID
-                or SYN_DEMO_BADGE not in (cand.description or "")
-            ):
-                raise SyntheticSeedConflictError(
-                    f"SYNTHETIC_ASSET_CONFLICT: Unverified dataset '{raw_name}' (id={cand.id}) "
-                    f"occupies reserved official synthetic dataset name",
-                    code="SYNTHETIC_ASSET_CONFLICT",
-                )
-            boot_raw[raw_name] = cand.id
-        else:
-            boot_raw[raw_name] = str(uuid.uuid4())
-
-    boot_derived: Dict[str, str] = {}
-    for derived_name in EXPECTED_DERIVED_DATASETS:
-        matches = [d for d in project_datasets if d.name == derived_name]
-        if len(matches) > 1:
-            raise SyntheticSeedConflictError(
-                f"SYNTHETIC_ASSET_CONFLICT: Multiple datasets named '{derived_name}' exist without manifest",
-                code="SYNTHETIC_ASSET_CONFLICT",
-            )
-        if len(matches) == 1:
-            cand = matches[0]
-            if (
-                cand.type != DatasetType.DERIVED
-                or cand.study_name != SYN_STUDY_ID
-                or "SYN_ADSL_v2" not in (cand.description or "")
-            ):
-                raise SyntheticSeedConflictError(
-                    f"SYNTHETIC_ASSET_CONFLICT: Unverified dataset '{derived_name}' (id={cand.id}) "
-                    f"occupies reserved official derived dataset name",
-                    code="SYNTHETIC_ASSET_CONFLICT",
-                )
-            boot_derived[derived_name] = cand.id
-        else:
-            boot_derived[derived_name] = str(uuid.uuid4())
-
-    boot_scripts: Dict[str, str] = {}
-    for sc_name in EXPECTED_SCRIPTS:
-        matches = [s for s in project_scripts if s.name == sc_name]
-        if len(matches) > 1:
-            raise SyntheticSeedConflictError(
-                f"SYNTHETIC_ASSET_CONFLICT: Multiple scripts named '{sc_name}' exist without manifest",
-                code="SYNTHETIC_ASSET_CONFLICT",
-            )
-        if len(matches) == 1:
-            cand = matches[0]
-            if (
-                cand.display_name != spec_map[sc_name]["display_name"]
-                or "SYNTHETIC" not in (cand.description or "").upper()
-            ):
-                raise SyntheticSeedConflictError(
-                    f"SYNTHETIC_ASSET_CONFLICT: Unverified script '{sc_name}' (id={cand.id}) "
-                    f"occupies reserved official script name",
-                    code="SYNTHETIC_ASSET_CONFLICT",
-                )
-            boot_scripts[sc_name] = cand.id
-        else:
-            boot_scripts[sc_name] = str(uuid.uuid4())
+    raw_sha_map = parsed.get("sha256")
+    valid_sha_map: Dict[str, str] = {}
+    if isinstance(raw_sha_map, dict):
+        for k, v in raw_sha_map.items():
+            if isinstance(k, str) and _is_valid_sha256_hex(v):
+                valid_sha_map[k] = v
 
     return {
         "version": 1,
-        "raw": boot_raw,
-        "scripts": boot_scripts,
-        "derived": boot_derived,
-        "sha256": {},
+        "version_valid": version_valid,
+        "raw": clean_raw,
+        "scripts": clean_scripts,
+        "derived": clean_derived,
+        "sha256": valid_sha_map,
     }
 
 
 def _assert_no_unregistered_official_asset_collisions(
     session: Session,
     project_id: str,
-    manifest: Dict[str, Any],
+    manifest: Optional[Dict[str, Any]],
 ) -> None:
     """
-    Fail closed (`SyntheticSeedConflictError`, HTTP 409) if any user-created dataset or script
-    (i.e. ID not registered in `manifest`) uses a reserved official `SYN_*` / `syn_*` name.
+    Fail closed (`SyntheticSeedConflictError`, HTTP 409) if any dataset or script whose ID is
+    not registered in `manifest` (including all rows when `manifest is None`) occupies a reserved
+    official `SYN_*` / `syn_*` name.
     """
-    manifest_ds_ids = set(manifest["raw"].values()) | set(manifest["derived"].values())
+    manifest_ds_ids = (
+        set(manifest["raw"].values()) | set(manifest["derived"].values())
+        if manifest is not None
+        else set()
+    )
     reserved_ds_names = set(EXPECTED_RAW_DATASETS) | set(EXPECTED_DERIVED_DATASETS)
 
     for ds in session.query(Dataset).filter(Dataset.project_id == project_id).all():
         if ds.id not in manifest_ds_ids and ds.name in reserved_ds_names:
             raise SyntheticSeedConflictError(
-                f"SYNTHETIC_ASSET_CONFLICT: User dataset '{ds.name}' (id={ds.id}) occupies a "
-                f"reserved official synthetic dataset name in project '{project_id}'. "
-                f"Refusing to delete, overwrite, or lock user dataset.",
+                f"SYNTHETIC_ASSET_CONFLICT: Dataset '{ds.name}' (id={ds.id}) occupies a "
+                f"reserved official synthetic dataset name in project '{project_id}' without "
+                f"manifest registration. Refusing to delete, overwrite, or lock user dataset.",
                 code="SYNTHETIC_ASSET_CONFLICT",
             )
 
-    manifest_script_ids = set(manifest["scripts"].values())
+    manifest_script_ids = (
+        set(manifest["scripts"].values()) if manifest is not None else set()
+    )
     reserved_script_names = set(EXPECTED_SCRIPTS)
 
     for sc in session.query(Script).filter(Script.project_id == project_id).all():
         if sc.id not in manifest_script_ids and sc.name in reserved_script_names:
             raise SyntheticSeedConflictError(
-                f"SYNTHETIC_ASSET_CONFLICT: User script '{sc.name}' (id={sc.id}) occupies a "
-                f"reserved official synthetic script name in project '{project_id}'. "
-                f"Refusing to overwrite user script.",
+                f"SYNTHETIC_ASSET_CONFLICT: Script '{sc.name}' (id={sc.id}) occupies a "
+                f"reserved official synthetic script name in project '{project_id}' without "
+                f"manifest registration. Refusing to overwrite user script.",
                 code="SYNTHETIC_ASSET_CONFLICT",
             )
 
@@ -873,17 +810,20 @@ def _is_official_dataset_intact(
     ds: Optional[Dataset],
     expected_type: DatasetType,
     *,
-    expected_name: Optional[str] = None,
-    expected_folder: Optional[Path] = None,
-    expected_sha256: Optional[str] = None,
+    expected_name: str,
+    expected_folder: Path,
+    expected_sha256: Optional[str],
 ) -> bool:
     """
     Return True iff `ds` exists with expected name/type/folder, has a non-empty non-symlink
-    on-disk CSV inside its folder, and matches `expected_sha256` when provided.
+    on-disk CSV inside its folder, AND `expected_sha256` is a valid 64-char lowercase hex SHA-256
+    that matches the on-disk CSV bytes exactly.
     """
+    if not _is_valid_sha256_hex(expected_sha256):
+        return False
     if ds is None or ds.type != expected_type or len(ds.files) != 1 or not ds.folder_path:
         return False
-    if expected_name is not None and ds.name != expected_name:
+    if ds.name != expected_name:
         return False
 
     folder = Path(ds.folder_path)
@@ -899,17 +839,16 @@ def _is_official_dataset_intact(
     except OSError:
         return False
 
-    if expected_folder is not None and resolved_folder != expected_folder.resolve(strict=False):
+    if resolved_folder != expected_folder.resolve(strict=False):
         return False
     if resolved_csv.parent != resolved_folder:
         return False
 
-    if expected_sha256 is not None:
-        try:
-            if WorkspaceGuard.compute_sha256(resolved_csv) != expected_sha256:
-                return False
-        except OSError:
+    try:
+        if WorkspaceGuard.compute_sha256(resolved_csv) != expected_sha256:
             return False
+    except OSError:
+        return False
 
     return True
 
@@ -921,17 +860,20 @@ def _seed_or_repair_syn_project_atomic(
     existing_project: Optional[Project] = None,
 ) -> Dict[str, Any]:
     """
-    Stage-first, ID-preserving, single-commit atomic seeding and in-place repair.
+    Stage-first, ID-preserving, pre-commit locked, single-commit atomic seeding and in-place repair.
 
-    1. Resolves manifest IDs and fails closed (`HTTP 409`) on any unregistered user name collision.
+    1. Parses manifest strictly (zero heuristic takeover on missing/empty/invalid manifest) and
+       fails closed (`HTTP 409`) on any unregistered user name collision.
     2. Stages & parses all new/repaired RAW CSVs and executes `SYN_ADSL_FAS_v2` derivation inside
        an isolated OS temp staging directory (`commit=False`), touching zero files in `upload_dir`
-       and performing zero intermediate `db.commit()` calls during computation.
+       and performing zero intermediate `db.commit()` calls.
     3. Preserves existing official `Dataset.id` and `DatasetFile.id` rows in place so user derived
        datasets' `source_dataset_id` and `DatasetLineage` edges never break.
-    4. Atomically swaps staged directories into `upload_dir` (keeping backups until commit),
-       executes a single final `session.commit()`, and applies `0o444`/`0o555` locks to the 4
-       manifest RAW datasets. Rolls back DB and restores disk backups on any failure.
+    4. Atomically swaps staged directories into `upload_dir` (keeping backups in `backup_root`),
+       enforces and verifies `0o444`/`0o555` RAW locks **BEFORE** `session.commit()`, and executes
+       a single final `session.commit()` (`committed = True`).
+    5. Any pre-commit failure rolls back DB and restores disk backups; post-commit backup cleanup
+       failures are logged without rolling back committed disk files.
     """
     if existing_project is not None and existing_project.synthetic_seed_key != SYN_SEED_KEY:
         raise SyntheticSeedConflictError(
@@ -941,6 +883,7 @@ def _seed_or_repair_syn_project_atomic(
     staging_root = Path(tempfile.mkdtemp(prefix="icde-syn-stage-"))
     swapped_targets: List[Tuple[Path, Optional[Path]]] = []
     pre_existing_intact_raw_ids: List[str] = []
+    committed = False
 
     try:
         if existing_project is None:
@@ -953,6 +896,7 @@ def _seed_or_repair_syn_project_atomic(
             session.add(project)
             manifest: Dict[str, Any] = {
                 "version": 1,
+                "version_valid": True,
                 "raw": {name: str(uuid.uuid4()) for name in EXPECTED_RAW_DATASETS},
                 "scripts": {name: str(uuid.uuid4()) for name in EXPECTED_SCRIPTS},
                 "derived": {name: str(uuid.uuid4()) for name in EXPECTED_DERIVED_DATASETS},
@@ -960,13 +904,29 @@ def _seed_or_repair_syn_project_atomic(
             }
         else:
             project = existing_project
-            manifest = _resolve_or_bootstrap_seed_manifest(session, project)
-            _assert_no_unregistered_official_asset_collisions(session, project.id, manifest)
+            parsed_manifest = _parse_seed_manifest_strict(project)
+            # When parsed_manifest is None (missing/empty/invalid), ANY reserved-name row triggers 409
+            _assert_no_unregistered_official_asset_collisions(
+                session, project.id, parsed_manifest
+            )
+            if parsed_manifest is not None:
+                manifest = parsed_manifest
+            else:
+                # Empty-manifest project with zero colliding reserved-name rows: fresh official IDs
+                manifest = {
+                    "version": 1,
+                    "version_valid": False,
+                    "raw": {name: str(uuid.uuid4()) for name in EXPECTED_RAW_DATASETS},
+                    "scripts": {name: str(uuid.uuid4()) for name in EXPECTED_SCRIPTS},
+                    "derived": {name: str(uuid.uuid4()) for name in EXPECTED_DERIVED_DATASETS},
+                    "sha256": {},
+                }
             if SYN_DEMO_BADGE not in (project.description or ""):
                 project.description = SYN_PROJECT_DESCRIPTION
 
         session.flush()
 
+        canonical_raw_shas = _canonical_raw_sha256_by_name()
         rng = np.random.default_rng(SYN_SEED)
         adsl_v2_df = _build_adsl_dataframe(rng, n_subjects=120)
         adsl_v1_df = adsl_v2_df.iloc[:100].copy().reset_index(drop=True)
@@ -1013,6 +973,7 @@ def _seed_or_repair_syn_project_atomic(
 
         staged_swap_ids: List[str] = []
         official_raw_by_name: Dict[str, Dataset] = {}
+        new_sha_map: Dict[str, str] = {}
 
         for name, desc, ver, df, parent_name, ts in raw_specs:
             ds_id = manifest["raw"][name]
@@ -1028,15 +989,18 @@ def _seed_or_repair_syn_project_atomic(
                 else None
             )
             recorded_sha = manifest["sha256"].get(name)
+            canonical_sha = canonical_raw_shas[name]
 
             if (
-                recorded_sha is not None
+                manifest.get("version_valid", False)
+                and _is_valid_sha256_hex(recorded_sha)
+                and recorded_sha == canonical_sha
                 and _is_official_dataset_intact(
                     existing_ds,
                     DatasetType.RAW,
                     expected_name=name,
                     expected_folder=target_folder,
-                    expected_sha256=recorded_sha,
+                    expected_sha256=canonical_sha,
                 )
             ):
                 assert existing_ds is not None
@@ -1047,6 +1011,7 @@ def _seed_or_repair_syn_project_atomic(
                 existing_ds.crf_version = ver
                 existing_ds.parent_dataset_id = parent_id
                 existing_ds.patient_id_column = "SUBJID"
+                new_sha_map[name] = canonical_sha
                 raw_ds_obj = existing_ds
             else:
                 if existing_ds is not None and target_folder.exists():
@@ -1059,7 +1024,7 @@ def _seed_or_repair_syn_project_atomic(
 
                 row_count, col_count, _, col_info_json = FileParser.parse_file(staged_csv)
                 file_size = staged_csv.stat().st_size
-                manifest["sha256"][name] = WorkspaceGuard.compute_sha256(staged_csv)
+                new_sha_map[name] = WorkspaceGuard.compute_sha256(staged_csv)
                 staged_swap_ids.append(ds_id)
 
                 if existing_ds is not None:
@@ -1197,8 +1162,9 @@ def _seed_or_repair_syn_project_atomic(
         recorded_fas_sha = manifest["sha256"].get("SYN_ADSL_FAS_v2")
 
         needs_fas_rebuild = (
-            adsl_v2_id in staged_swap_ids
-            or recorded_fas_sha is None
+            not manifest.get("version_valid", False)
+            or adsl_v2_id in staged_swap_ids
+            or not _is_valid_sha256_hex(recorded_fas_sha)
             or not _is_official_dataset_intact(
                 existing_fas,
                 DatasetType.DERIVED,
@@ -1227,19 +1193,29 @@ def _seed_or_repair_syn_project_atomic(
                     f"Failed to derive SYN_ADSL_FAS_v2 during {phase}: {derive_result.error}"
                 )
             staged_fas_csv = staging_root / fas_id / f"{fas_id}.csv"
-            manifest["sha256"]["SYN_ADSL_FAS_v2"] = WorkspaceGuard.compute_sha256(
+            new_sha_map["SYN_ADSL_FAS_v2"] = WorkspaceGuard.compute_sha256(
                 staged_fas_csv
             )
             staged_swap_ids.append(fas_id)
+        else:
+            assert recorded_fas_sha is not None
+            new_sha_map["SYN_ADSL_FAS_v2"] = recorded_fas_sha
 
+        persisted_manifest = {
+            "version": 1,
+            "raw": manifest["raw"],
+            "scripts": manifest["scripts"],
+            "derived": manifest["derived"],
+            "sha256": new_sha_map,
+        }
         project.synthetic_seed_manifest = json.dumps(
-            manifest,
+            persisted_manifest,
             ensure_ascii=False,
             sort_keys=True,
         )
         session.flush()
 
-        # All staging, CSV parsing, and script derivation succeeded — atomically swap folders
+        # (b) Swap staged directories into upload_dir while retaining previous folders in backup_root
         backup_root = staging_root / "_backups"
         for ds_id in staged_swap_ids:
             staged_dir = staging_root / ds_id
@@ -1253,15 +1229,18 @@ def _seed_or_repair_syn_project_atomic(
             swapped_targets.append((target_dir, backup_dir))
             shutil.move(str(staged_dir), str(target_dir))
 
-        # Single atomic SQLite commit
-        session.commit()
-
+        # (c) Lock all official RAW files/dirs and verify 0o444/0o555 BEFORE session.commit()
         guard = WorkspaceGuard(session, workspace_root=upload_dir)
         locked_paths: List[Path] = []
         for raw_name in EXPECTED_RAW_DATASETS:
-            locked_paths.extend(
-                guard.lock_raw_dataset_files(dataset_id=manifest["raw"][raw_name])
-            )
+            raw_id = persisted_manifest["raw"][raw_name]
+            locked_paths.extend(guard.lock_raw_dataset_files(dataset_id=raw_id))
+            raw_folder = upload_dir / raw_id
+            raw_csv = raw_folder / f"{raw_name}.csv"
+            if stat.S_IMODE(raw_csv.stat().st_mode) != 0o444:
+                raise OSError(f"Failed to enforce 0o444 read-only mode on {raw_csv}")
+            if stat.S_IMODE(raw_folder.stat().st_mode) != 0o555:
+                raise OSError(f"Failed to enforce 0o555 read-only mode on {raw_folder}")
 
         all_datasets = (
             session.query(Dataset)
@@ -1275,35 +1254,65 @@ def _seed_or_repair_syn_project_atomic(
             .order_by(Script.created_at.asc())
             .all()
         )
-        raw_list = [d.name for d in all_datasets if d.type == DatasetType.RAW]
-        derived_list = [d.name for d in all_datasets if d.type != DatasetType.RAW]
-
-        return {
+        result_payload = {
             "status": "seeded",
             "synthetic_badge": SYN_DEMO_BADGE,
             "project_id": project.id,
             "project_name": project.name,
             "dataset_count": len(all_datasets),
-            "raw_datasets": raw_list,
-            "derived_datasets": derived_list,
+            "raw_datasets": [d.name for d in all_datasets if d.type == DatasetType.RAW],
+            "derived_datasets": [d.name for d in all_datasets if d.type != DatasetType.RAW],
             "scripts": [s.name for s in all_scripts],
             "locked_paths_count": len(locked_paths),
         }
+
+        # (d) Single final SQLite commit; immediately mark committed = True
+        session.commit()
+        committed = True
+
+        # (e) Post-commit backup directory cleanup MUST NOT fail the request or roll back disk
+        if backup_root.exists():
+            try:
+                WorkspaceGuard.unlock_for_deletion(backup_root)
+                shutil.rmtree(backup_root)
+            except OSError as cleanup_exc:
+                logger.warning(
+                    "Post-commit backup cleanup warning for %s: %s",
+                    backup_root,
+                    cleanup_exc,
+                )
+
+        return result_payload
     except Exception:
-        session.rollback()
-        for target_dir, backup_dir in reversed(swapped_targets):
-            _cleanup_registered_folders([target_dir], upload_dir)
-            if backup_dir is not None and (backup_dir.exists() or backup_dir.is_symlink()):
-                shutil.move(str(backup_dir), str(target_dir))
-        if existing_project is not None and pre_existing_intact_raw_ids:
-            restore_guard = WorkspaceGuard(session, workspace_root=upload_dir)
-            for raw_id in pre_existing_intact_raw_ids:
-                restore_guard.lock_raw_dataset_files(dataset_id=raw_id)
+        if not committed:
+            session.rollback()
+            for target_dir, backup_dir in reversed(swapped_targets):
+                _cleanup_registered_folders([target_dir], upload_dir)
+                if backup_dir is not None and (backup_dir.exists() or backup_dir.is_symlink()):
+                    shutil.move(str(backup_dir), str(target_dir))
+            if existing_project is not None and pre_existing_intact_raw_ids:
+                restore_guard = WorkspaceGuard(session, workspace_root=upload_dir)
+                for raw_id in pre_existing_intact_raw_ids:
+                    try:
+                        restore_guard.lock_raw_dataset_files(dataset_id=raw_id)
+                    except OSError as relock_exc:
+                        logger.warning(
+                            "Pre-commit rollback re-lock warning for %s: %s",
+                            raw_id,
+                            relock_exc,
+                        )
         raise
     finally:
         if staging_root.exists():
-            WorkspaceGuard.unlock_for_deletion(staging_root)
-            shutil.rmtree(staging_root, ignore_errors=True)
+            try:
+                WorkspaceGuard.unlock_for_deletion(staging_root)
+                shutil.rmtree(staging_root)
+            except OSError as staging_cleanup_exc:
+                logger.warning(
+                    "Staging directory cleanup warning for %s: %s",
+                    staging_root,
+                    staging_cleanup_exc,
+                )
 
 
 def _verify_and_lock_complete_seed(
@@ -1312,32 +1321,41 @@ def _verify_and_lock_complete_seed(
     upload_dir: Path,
 ) -> Optional[Dict[str, Any]]:
     """
-    Verify that `project` carries `synthetic_seed_key == SYN_SEED_KEY` and that 100% of
-    manifest-bound official RAW datasets, DERIVED dataset (`SYN_ADSL_FAS_v2`), scripts, and
-    on-disk CSVs are intact (failing closed with HTTP 409 if any non-manifest user asset
-    collides with a reserved official name).
+    Verify that `project` carries `synthetic_seed_key == SYN_SEED_KEY`, a complete `version == 1`
+    `synthetic_seed_manifest` with valid 64-hex SHA-256 checksums for all 5 official datasets,
+    and byte-for-byte matching on-disk CSVs (failing closed with HTTP 409 if any non-manifest
+    user asset occupies a reserved official name).
 
-    When complete, re-asserts `0o444`/`0o555` RAW locks strictly on the 4 manifest RAW IDs
-    and returns the `already_seeded` summary; returns `None` if any official asset needs repair.
+    Never promotes unverified on-disk bytes into `manifest["sha256"]`. Returns `None` whenever
+    any manifest field, SHA-256 digest, script body, or file is missing or mismatched so the
+    caller rebuilds deterministically from `SYN_SEED = 20261204`.
     """
     if project.synthetic_seed_key != SYN_SEED_KEY:
         return None
 
-    manifest = _resolve_or_bootstrap_seed_manifest(session, project)
+    manifest = _parse_seed_manifest_strict(project)
+    # Fail closed with HTTP 409 on any unregistered row occupying a reserved official name
     _assert_no_unregistered_official_asset_collisions(session, project.id, manifest)
 
+    if manifest is None or not manifest.get("version_valid", False):
+        return None
+    if SYN_DEMO_BADGE not in (project.description or ""):
+        return None
+
     spec_map = {s["name"]: s for s in _get_syn_script_specs()}
+    canonical_raw_shas = _canonical_raw_sha256_by_name()
     official_raw_rows: Dict[str, Dataset] = {}
-    computed_shas: Dict[str, str] = {}
 
     for raw_name in EXPECTED_RAW_DATASETS:
         raw_id = manifest["raw"][raw_name]
+        expected_sha = manifest["sha256"].get(raw_name)
+        if not _is_valid_sha256_hex(expected_sha) or expected_sha != canonical_raw_shas[raw_name]:
+            return None
         ds = (
             session.query(Dataset)
             .filter(Dataset.id == raw_id, Dataset.project_id == project.id)
             .first()
         )
-        expected_sha = manifest["sha256"].get(raw_name)
         if not _is_official_dataset_intact(
             ds,
             DatasetType.RAW,
@@ -1348,16 +1366,17 @@ def _verify_and_lock_complete_seed(
             return None
         assert ds is not None
         official_raw_rows[raw_name] = ds
-        computed_shas[raw_name] = WorkspaceGuard.compute_sha256(Path(ds.files[0].file_path))
 
     for derived_name in EXPECTED_DERIVED_DATASETS:
         derived_id = manifest["derived"][derived_name]
+        expected_sha = manifest["sha256"].get(derived_name)
+        if not _is_valid_sha256_hex(expected_sha):
+            return None
         ds = (
             session.query(Dataset)
             .filter(Dataset.id == derived_id, Dataset.project_id == project.id)
             .first()
         )
-        expected_sha = manifest["sha256"].get(derived_name)
         if not _is_official_dataset_intact(
             ds,
             DatasetType.DERIVED,
@@ -1366,10 +1385,6 @@ def _verify_and_lock_complete_seed(
             expected_sha256=expected_sha,
         ):
             return None
-        assert ds is not None
-        computed_shas[derived_name] = WorkspaceGuard.compute_sha256(
-            Path(ds.files[0].file_path)
-        )
 
     for sc_name in EXPECTED_SCRIPTS:
         sc_id = manifest["scripts"][sc_name]
@@ -1380,22 +1395,6 @@ def _verify_and_lock_complete_seed(
         )
         if sc is None or sc.name != sc_name or sc.code != spec_map[sc_name]["code"]:
             return None
-
-    needs_project_update = False
-    if SYN_DEMO_BADGE not in (project.description or ""):
-        project.description = SYN_PROJECT_DESCRIPTION
-        needs_project_update = True
-    if not (project.synthetic_seed_manifest or "").strip() or manifest["sha256"] != computed_shas:
-        manifest["sha256"] = computed_shas
-        project.synthetic_seed_manifest = json.dumps(
-            manifest,
-            ensure_ascii=False,
-            sort_keys=True,
-        )
-        needs_project_update = True
-    if needs_project_update:
-        session.commit()
-        session.refresh(project)
 
     guard = WorkspaceGuard(session, workspace_root=upload_dir)
     locked_paths: List[Path] = []

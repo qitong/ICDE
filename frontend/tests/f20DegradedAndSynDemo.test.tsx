@@ -925,4 +925,80 @@ describe('PIS-F20 (ICDE#20) 100% SYN-* Degraded Mode, Error Recovery Card & Synt
     await renderWithActiveProject(undefined);
     expect(container.querySelector('[data-testid="seed-synthetic-demo-error"]')).toBeNull();
   });
+
+  it('R4 P2-D: silently drops late non-Abort seed rejection (e.g. HTTP 409) after switching to undefined or another project mid-flight', async () => {
+    const projectA: Project = {
+      id: 'syn-proj-r4-a',
+      name: 'SYN-PROJ-R4-A',
+      description: 'Project A',
+      dataset_count: 1,
+      script_count: 0,
+      conversation_count: 0,
+      created_at: '2026-12-12T00:00:00Z',
+      updated_at: '2026-12-12T00:00:00Z',
+    };
+    const projectB: Project = {
+      id: 'syn-proj-r4-b',
+      name: 'SYN-PROJ-R4-B',
+      description: 'Project B',
+      dataset_count: 1,
+      script_count: 0,
+      conversation_count: 0,
+      created_at: '2026-12-12T00:00:00Z',
+      updated_at: '2026-12-12T00:00:00Z',
+    };
+
+    let rejectInFlightSeed!: (reason?: unknown) => void;
+    const onSeed = vi.fn(
+      () =>
+        new Promise<SeedSyntheticDemoResponse>((_resolve, reject) => {
+          rejectInFlightSeed = reject;
+        })
+    );
+
+    const renderDrawer = async (proj: Project | undefined) => {
+      await act(async () => {
+        root!.render(
+          <CapabilitiesDrawer
+            isOpen={true}
+            onClose={() => {}}
+            harnessStatus={null}
+            statusLoading={false}
+            onRefreshStatus={() => {}}
+            onSeedSyntheticDemo={onSeed}
+            activeProject={proj}
+          />
+        );
+      });
+    };
+
+    // Case 1: Start seed on Project A -> switch to undefined (no project) mid-flight -> late HTTP 409 rejects
+    await renderDrawer(projectA);
+    await act(async () => {
+      (container.querySelector('[data-testid="seed-synthetic-demo-btn"]') as HTMLButtonElement).click();
+    });
+
+    await renderDrawer(undefined);
+
+    await act(async () => {
+      rejectInFlightSeed(new Error('HTTP 409: SYNTHETIC_ASSET_CONFLICT'));
+    });
+
+    expect(container.querySelector('[data-testid="seed-synthetic-demo-error"]')).toBeNull();
+
+    // Case 2: Start seed on Project A -> switch A -> B -> A mid-flight -> late HTTP 409 rejects
+    await renderDrawer(projectA);
+    await act(async () => {
+      (container.querySelector('[data-testid="seed-synthetic-demo-btn"]') as HTMLButtonElement).click();
+    });
+
+    await renderDrawer(projectB);
+    await renderDrawer(projectA);
+
+    await act(async () => {
+      rejectInFlightSeed(new Error('HTTP 409: SYNTHETIC_PROJECT_NAME_CONFLICT'));
+    });
+
+    expect(container.querySelector('[data-testid="seed-synthetic-demo-error"]')).toBeNull();
+  });
 });

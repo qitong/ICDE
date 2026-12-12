@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import {
   Sparkles,
   X,
@@ -79,6 +79,19 @@ export function CapabilitiesDrawer({
   const [seeding, setSeeding] = useState(false);
   const [seedResult, setSeedResult] = useState<SeedSyntheticDemoResponse | null>(null);
   const [seedError, setSeedError] = useState<string | null>(null);
+  const seedRequestTrackerRef = useRef<{
+    seq: number;
+    projectSwitchEpoch: number;
+    activeProjectId: string | null;
+    observedProjectIds: Set<string | null>;
+    mounted: boolean;
+  }>({
+    seq: 0,
+    projectSwitchEpoch: 0,
+    activeProjectId: currentProjectId,
+    observedProjectIds: new Set([currentProjectId]),
+    mounted: true,
+  });
 
   if (trackedProjectId !== currentProjectId) {
     setTrackedProjectId(currentProjectId);
@@ -87,6 +100,24 @@ export function CapabilitiesDrawer({
       setSeedResult(null);
     }
   }
+
+  useLayoutEffect(() => {
+    const tracker = seedRequestTrackerRef.current;
+    tracker.mounted = true;
+    return () => {
+      tracker.mounted = false;
+      tracker.seq += 1;
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    const tracker = seedRequestTrackerRef.current;
+    if (tracker.activeProjectId !== currentProjectId) {
+      tracker.activeProjectId = currentProjectId;
+      tracker.projectSwitchEpoch += 1;
+      tracker.observedProjectIds.add(currentProjectId);
+    }
+  }, [currentProjectId]);
 
   if (!isOpen) {
     return null;
@@ -104,19 +135,48 @@ export function CapabilitiesDrawer({
 
   const handleLoadSyntheticDemo = async () => {
     if (seeding) return;
+    const tracker = seedRequestTrackerRef.current;
+    tracker.seq += 1;
+    const reqSeq = tracker.seq;
+    const startProjectSwitchEpoch = tracker.projectSwitchEpoch;
+    const originProjectId = currentProjectId;
+    tracker.activeProjectId = currentProjectId;
+    tracker.observedProjectIds = new Set([originProjectId]);
+
     setSeeding(true);
     setSeedError(null);
     try {
       const result = await onSeedSyntheticDemo();
+      if (!tracker.mounted || tracker.seq !== reqSeq) {
+        return;
+      }
+      const targetProjectId = result.project.id;
+      const latestProjectId = tracker.activeProjectId;
+      const onlyVisitedOriginOrSeededTarget = Array.from(tracker.observedProjectIds).every(
+        (pid) => pid === originProjectId || pid === targetProjectId
+      );
+      const stillOnOriginOrSeededTarget =
+        latestProjectId === originProjectId || latestProjectId === targetProjectId;
+      if (!onlyVisitedOriginOrSeededTarget || !stillOnOriginOrSeededTarget) {
+        return;
+      }
       setSeedResult(result);
       onRefreshStatus();
     } catch (err) {
-      if (isAbortError(err)) {
+      if (
+        isAbortError(err) ||
+        !tracker.mounted ||
+        tracker.seq !== reqSeq ||
+        tracker.projectSwitchEpoch !== startProjectSwitchEpoch ||
+        tracker.activeProjectId !== originProjectId
+      ) {
         return;
       }
       setSeedError(err instanceof Error ? err.message : '加载合成演示项目失败');
     } finally {
-      setSeeding(false);
+      if (tracker.mounted && tracker.seq === reqSeq) {
+        setSeeding(false);
+      }
     }
   };
 

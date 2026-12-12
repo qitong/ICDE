@@ -33,6 +33,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -65,7 +66,13 @@ from app.routers.harness import get_harness_adapter
 from app.services.file_parser import FileParser
 from app.services.llm_service import LLMService
 from app.services.script_executor import ExecutionResult, ScriptExecutor
-from app.services.synthetic_demo_seeder import SYN_DEMO_BADGE, SYN_SEED_KEY, SYN_STUDY_ID
+import app.services.synthetic_demo_seeder as syn_seeder_mod
+from app.services.synthetic_demo_seeder import (
+    SYN_DEMO_BADGE,
+    SYN_PROJECT_DESCRIPTION,
+    SYN_SEED_KEY,
+    SYN_STUDY_ID,
+)
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 
@@ -1675,3 +1682,281 @@ class TestF20SyntheticDemoHardeningAndGuards:
         assert "ghi789" not in hist_resp.text
         hist_msg = hist_resp.json()["messages"][0]
         assert hist_msg["error_code"] == "OPENCODE_SESSION_ERROR"
+
+    def test_r4_p1_a_empty_manifest_never_heuristically_claims_user_raw_dataset_and_fails_closed_409(
+        self, f20_env
+    ):
+        """
+        R4 P1-A: Reproduces Codex PoC — on a legacy `SYN_SEED_KEY` project whose
+        `synthetic_seed_manifest` is `None` (or empty), a user-created `RAW` dataset named
+        `SYN_ADAE_v1` with `study_name="SYN-ONCO-2026"` and `description="[SYNTHETIC DEMO]"`
+        is NEVER heuristically claimed or mutated; `POST /api/projects/seed-synthetic-demo`
+        strictly returns HTTP 409 (`SYNTHETIC_ASSET_CONFLICT`). When zero reserved names are
+        occupied, the empty-manifest project seeds cleanly and writes a full `version=1` manifest.
+        """
+        app = f20_env["app"]
+        db = f20_env["db"]
+        upload_dir = f20_env["upload_dir"]
+        client = TestClient(app)
+
+        legacy_proj = Project(
+            name=SYN_STUDY_ID,
+            description=SYN_PROJECT_DESCRIPTION,
+            synthetic_seed_key=SYN_SEED_KEY,
+            synthetic_seed_manifest=None,
+        )
+        db.add(legacy_proj)
+        db.commit()
+        db.refresh(legacy_proj)
+
+        user_folder = upload_dir / "user-owned-adae-raw"
+        user_folder.mkdir(parents=True, exist_ok=True)
+        user_csv = user_folder / "user.csv"
+        user_bytes = b"SUBJID,USER_COL\nSYN-USER-01,42\n"
+        user_csv.write_bytes(user_bytes)
+        os.chmod(user_csv, 0o644)
+        user_sha = WorkspaceGuard.compute_sha256(user_csv)
+
+        # User dataset mimics editable metadata (`RAW`, `study_name`, `[SYNTHETIC DEMO]`)
+        user_raw_ds = Dataset(
+            name="SYN_ADAE_v1",
+            description=f"{SYN_DEMO_BADGE} Investigator-uploaded custom RAW table",
+            type=DatasetType.RAW,
+            project_id=legacy_proj.id,
+            study_name=SYN_STUDY_ID,
+            version_name="v1.0",
+            folder_path=str(user_folder),
+            row_count=1,
+            column_count=2,
+            file_count=1,
+            total_size=len(user_bytes),
+        )
+        db.add(user_raw_ds)
+        db.flush()
+        user_ds_id = user_raw_ds.id
+        db.add(
+            DatasetFile(
+                dataset_id=user_ds_id,
+                file_name="user.csv",
+                original_name="user.csv",
+                file_path=str(user_csv),
+                file_type="csv",
+                file_size=len(user_bytes),
+                row_count=1,
+                column_count=2,
+                parse_status="parsed",
+            )
+        )
+        db.commit()
+
+        resp_conflict = client.post("/api/projects/seed-synthetic-demo")
+        assert resp_conflict.status_code == 409
+        assert resp_conflict.json()["code"] == "SYNTHETIC_ASSET_CONFLICT"
+
+        db.expire_all()
+        untouched_ds = db.query(Dataset).filter(Dataset.id == user_ds_id).first()
+        assert untouched_ds is not None
+        assert untouched_ds.folder_path == str(user_folder)
+        assert untouched_ds.files[0].file_path == str(user_csv)
+        assert user_csv.exists()
+        assert WorkspaceGuard.compute_sha256(user_csv) == user_sha
+        assert (user_csv.stat().st_mode & stat.S_IWUSR) != 0
+
+        # Once user renames their dataset to a non-reserved name, empty-manifest project seeds cleanly
+        untouched_ds.name = "USER_CUSTOM_RAW_KEEP"
+        db.commit()
+
+        resp_seeded = client.post("/api/projects/seed-synthetic-demo")
+        assert resp_seeded.status_code == 200
+        assert resp_seeded.json()["status"] == "seeded"
+        assert resp_seeded.json()["project"]["id"] == legacy_proj.id
+
+        db.expire_all()
+        refreshed_proj = db.query(Project).filter(Project.id == legacy_proj.id).first()
+        assert refreshed_proj is not None and refreshed_proj.synthetic_seed_manifest
+        written_manifest = json.loads(refreshed_proj.synthetic_seed_manifest)
+        assert written_manifest["version"] == 1
+        assert set(written_manifest["sha256"].keys()) == {
+            "SYN_ADSL_v1",
+            "SYN_ADSL_v2",
+            "SYN_ADAE_v1",
+            "SYN_ADLB_v1",
+            "SYN_ADSL_FAS_v2",
+        }
+        assert user_ds_id not in set(written_manifest["raw"].values())
+        assert db.query(Dataset).filter(Dataset.id == user_ds_id).first() is not None
+
+    def test_r4_p1_b_missing_or_invalid_manifest_sha256_rebuilds_from_fixed_seed_never_promotes_disk_bytes(
+        self, f20_env
+    ):
+        """
+        R4 P1-B: Reproduces Codex PoC — removing `SYN_ADAE_v1` from `manifest["sha256"]` (or
+        corrupting SHA format / omitting `version`) while tampering `SYN_ADAE_v1.csv` on disk
+        to `SUBJID,BROKEN\\nSYN-USER,1` NEVER returns `already_seeded` and NEVER writes the
+        corrupted hash into the manifest; it rebuilds canonical `SYN_ADAE_v1.csv` from `SYN_SEED`.
+        """
+        app = f20_env["app"]
+        db = f20_env["db"]
+        client = TestClient(app)
+
+        seed1 = client.post("/api/projects/seed-synthetic-demo")
+        assert seed1.status_code == 200
+        proj_id = seed1.json()["project"]["id"]
+
+        db.expire_all()
+        proj_row = db.query(Project).filter(Project.id == proj_id).first()
+        assert proj_row is not None and proj_row.synthetic_seed_manifest
+        orig_manifest = json.loads(proj_row.synthetic_seed_manifest)
+        canonical_adae_sha = orig_manifest["sha256"]["SYN_ADAE_v1"]
+        adae_id = orig_manifest["raw"]["SYN_ADAE_v1"]
+
+        adae_ds = db.query(Dataset).filter(Dataset.id == adae_id).first()
+        assert adae_ds is not None
+        adae_csv = Path(adae_ds.files[0].file_path)
+
+        # Delete SYN_ADAE_v1 SHA from manifest AND tamper SYN_ADAE_v1.csv on disk
+        tampered_manifest = json.loads(proj_row.synthetic_seed_manifest)
+        del tampered_manifest["sha256"]["SYN_ADAE_v1"]
+        proj_row.synthetic_seed_manifest = json.dumps(tampered_manifest)
+        db.commit()
+
+        WorkspaceGuard.unlock_for_deletion(adae_ds)
+        adae_csv.write_text("SUBJID,BROKEN\nSYN-USER,1\n", encoding="utf-8")
+        broken_sha = WorkspaceGuard.compute_sha256(adae_csv)
+        assert broken_sha != canonical_adae_sha
+
+        repaired = client.post("/api/projects/seed-synthetic-demo")
+        assert repaired.status_code == 200
+        assert repaired.json()["status"] == "seeded"
+
+        db.expire_all()
+        proj_after = db.query(Project).filter(Project.id == proj_id).first()
+        assert proj_after is not None and proj_after.synthetic_seed_manifest
+        repaired_manifest = json.loads(proj_after.synthetic_seed_manifest)
+        assert repaired_manifest["sha256"]["SYN_ADAE_v1"] == canonical_adae_sha
+        assert WorkspaceGuard.compute_sha256(adae_csv) == canonical_adae_sha
+
+        repaired_df = pd.read_csv(adae_csv)
+        assert "BROKEN" not in repaired_df.columns
+        assert all(re.match(r"^SYN-SUBJ-\d{4}$", str(s)) for s in repaired_df["SUBJID"])
+        assert stat.S_IMODE(adae_csv.stat().st_mode) == 0o444
+        assert stat.S_IMODE(Path(adae_ds.folder_path).stat().st_mode) == 0o555
+
+        # Subsequent call now genuinely verifies as already_seeded
+        verify_ok = client.post("/api/projects/seed-synthetic-demo")
+        assert verify_ok.status_code == 200
+        assert verify_ok.json()["status"] == "already_seeded"
+
+    def test_r4_p1_c_pre_commit_lock_failure_rolls_back_atomically_and_post_commit_backup_cleanup_error_never_diverges(
+        self, f20_env, monkeypatch: pytest.MonkeyPatch
+    ):
+        """
+        R4 P1-C: Reproduces Codex PoC across both fault-injection boundaries:
+        1) Pre-commit `lock_raw_dataset_files` `OSError` rolls back DB AND restores pre-repair
+           disk backup with 0 DB/disk divergence and 0 orphan folders.
+        2) Post-commit backup cleanup `shutil.rmtree` `OSError` logs warning without failing the
+           request or rolling back committed disk files.
+        """
+        app = f20_env["app"]
+        db = f20_env["db"]
+        upload_dir = f20_env["upload_dir"]
+        client = TestClient(app)
+
+        seed1 = client.post("/api/projects/seed-synthetic-demo")
+        assert seed1.status_code == 200
+        proj_id = seed1.json()["project"]["id"]
+
+        db.expire_all()
+        proj_row = db.query(Project).filter(Project.id == proj_id).first()
+        assert proj_row is not None and proj_row.synthetic_seed_manifest
+        orig_manifest = json.loads(proj_row.synthetic_seed_manifest)
+        canonical_adlb_sha = orig_manifest["sha256"]["SYN_ADLB_v1"]
+        adlb_id = orig_manifest["raw"]["SYN_ADLB_v1"]
+
+        adlb_ds = db.query(Dataset).filter(Dataset.id == adlb_id).first()
+        assert adlb_ds is not None
+        adlb_csv = Path(adlb_ds.files[0].file_path)
+
+        # Put DB manifest & disk CSV into a distinct pre-repair state so rollback fidelity is observable
+        pre_repair_manifest = json.loads(proj_row.synthetic_seed_manifest)
+        del pre_repair_manifest["sha256"]["SYN_ADLB_v1"]
+        pre_repair_manifest_str = json.dumps(pre_repair_manifest, sort_keys=True)
+        proj_row.synthetic_seed_manifest = pre_repair_manifest_str
+        db.commit()
+
+        WorkspaceGuard.unlock_for_deletion(adlb_ds)
+        damaged_bytes = b"SUBJID,DAMAGED\nSYN-SUBJ-0001,999\n"
+        adlb_csv.write_bytes(damaged_bytes)
+        damaged_sha = WorkspaceGuard.compute_sha256(adlb_csv)
+        assert damaged_sha != canonical_adlb_sha
+        folders_before = {p.name for p in upload_dir.iterdir()}
+
+        # 1) Inject OSError in lock_raw_dataset_files (runs BEFORE session.commit())
+        real_lock_raw_dataset_files = WorkspaceGuard.lock_raw_dataset_files
+
+        def _failing_lock(self, dataset_id=None):
+            raise OSError("Injected pre-commit chmod lock OSError")
+
+        monkeypatch.setattr(WorkspaceGuard, "lock_raw_dataset_files", _failing_lock)
+
+        failing_client = TestClient(app, raise_server_exceptions=False)
+        fail_resp = failing_client.post("/api/projects/seed-synthetic-demo")
+        assert fail_resp.status_code == 500
+
+        db.expire_all()
+        proj_after_fail = db.query(Project).filter(Project.id == proj_id).first()
+        assert proj_after_fail is not None
+        # DB manifest MUST NOT have committed the new SHA, and disk MUST match pre-repair backup
+        assert proj_after_fail.synthetic_seed_manifest == pre_repair_manifest_str
+        assert adlb_csv.exists()
+        assert WorkspaceGuard.compute_sha256(adlb_csv) == damaged_sha
+        assert {p.name for p in upload_dir.iterdir()} == folders_before
+
+        # 2) Restore real lock_raw_dataset_files (without undoing f20_env UPLOAD_DIR patch!),
+        #    and inject OSError in post-commit backup cleanup rmtree
+        monkeypatch.setattr(
+            WorkspaceGuard, "lock_raw_dataset_files", real_lock_raw_dataset_files
+        )
+        real_rmtree = shutil.rmtree
+        backup_cleanup_attempts = {"count": 0}
+
+        def _failing_backup_rmtree(path, *args, **kwargs):
+            p_str = str(path)
+            if "_backups" in p_str or "icde-syn-stage-" in p_str:
+                backup_cleanup_attempts["count"] += 1
+                raise OSError("Injected post-commit backup cleanup rmtree OSError")
+            return real_rmtree(path, *args, **kwargs)
+
+        captured_stage_dirs: List[Path] = []
+        real_mkdtemp = syn_seeder_mod.tempfile.mkdtemp
+
+        def _tracking_mkdtemp(*args, **kwargs):
+            created = real_mkdtemp(*args, **kwargs)
+            captured_stage_dirs.append(Path(created))
+            return created
+
+        monkeypatch.setattr(syn_seeder_mod.tempfile, "mkdtemp", _tracking_mkdtemp)
+        monkeypatch.setattr(syn_seeder_mod.shutil, "rmtree", _failing_backup_rmtree)
+
+        try:
+            ok_resp = client.post("/api/projects/seed-synthetic-demo")
+            assert ok_resp.status_code == 200
+            assert ok_resp.json()["status"] == "seeded"
+            assert backup_cleanup_attempts["count"] >= 1
+
+            db.expire_all()
+            proj_committed = db.query(Project).filter(Project.id == proj_id).first()
+            assert proj_committed is not None and proj_committed.synthetic_seed_manifest
+            committed_manifest = json.loads(proj_committed.synthetic_seed_manifest)
+            # Both committed DB and committed disk CSV MUST match canonical_adlb_sha (0 divergence!)
+            assert committed_manifest["sha256"]["SYN_ADLB_v1"] == canonical_adlb_sha
+            assert WorkspaceGuard.compute_sha256(adlb_csv) == canonical_adlb_sha
+            assert stat.S_IMODE(adlb_csv.stat().st_mode) == 0o444
+            assert stat.S_IMODE(Path(adlb_ds.folder_path).stat().st_mode) == 0o555
+        finally:
+            monkeypatch.setattr(syn_seeder_mod.tempfile, "mkdtemp", real_mkdtemp)
+            monkeypatch.setattr(syn_seeder_mod.shutil, "rmtree", real_rmtree)
+            for st_dir in captured_stage_dirs:
+                if st_dir.exists():
+                    WorkspaceGuard.unlock_for_deletion(st_dir)
+                    real_rmtree(st_dir, ignore_errors=True)

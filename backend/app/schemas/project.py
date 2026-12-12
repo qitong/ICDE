@@ -12,6 +12,8 @@ class ProjectCreate(BaseModel):
 
     name: str = Field(..., min_length=1, max_length=255)
     description: Optional[str] = None
+    # Ignored read-only response field accepted as no-op input for F22 spoof-resistance contract
+    is_verified_synthetic_lineage_demo: Optional[bool] = Field(default=None, exclude=True)
 
     @field_validator("name")
     @classmethod
@@ -27,6 +29,7 @@ class ProjectUpdate(BaseModel):
 
     name: Optional[str] = Field(None, max_length=255)
     description: Optional[str] = None
+    is_verified_synthetic_lineage_demo: Optional[bool] = Field(default=None, exclude=True)
 
     @field_validator("name")
     @classmethod
