@@ -8,6 +8,7 @@ import type {
   DatasetFile,
   DatasetLineage,
   FilePreview,
+  HarnessStatus,
   MentionableItem,
   MentionablesResponse,
   MentionRef,
@@ -16,6 +17,7 @@ import type {
   ProjectTree,
   Script,
   ScriptCreate,
+  SeedSyntheticDemoResponse,
   StreamChunk,
   ToolCallStatus,
   UnassignedAssets,
@@ -68,6 +70,155 @@ export type FetchMentionablesFn = (
   query?: string,
   signal?: AbortSignal
 ) => Promise<MentionablesResponse>;
+
+export class ChatStreamError extends Error {
+  code?: string;
+
+  constructor(message: string, code?: string) {
+    super(message);
+    this.name = 'ChatStreamError';
+    this.code = code;
+  }
+}
+
+/**
+ * Monotonic sequence + `AbortController` coordinator for `GET /api/harness/status`
+ * ensuring out-of-order / stale responses from Project A never overwrite Project B's
+ * `CapabilitiesDrawer` or header harness state after a project switch.
+ */
+export class HarnessStatusRequestTracker {
+  private seq = 0;
+  private activeController: AbortController | null = null;
+  private lastProjectId: string | null | undefined = undefined;
+
+  abortActive(): void {
+    if (this.activeController) {
+      this.activeController.abort();
+      this.activeController = null;
+    }
+  }
+
+  async fetchLatest(params: {
+    projectId: string | null;
+    getActiveProjectId: () => string | null;
+    fetchStatus: (projectId: string | null, signal: AbortSignal) => Promise<HarnessStatus>;
+    onLoading: (loading: boolean) => void;
+    onResolved: (status: HarnessStatus) => void;
+    onReset?: () => void;
+    onError?: (errorMessage: string | null) => void;
+  }): Promise<void> {
+    const {
+      projectId,
+      getActiveProjectId,
+      fetchStatus,
+      onLoading,
+      onResolved,
+      onReset,
+      onError,
+    } = params;
+    this.abortActive();
+    this.seq += 1;
+    const capturedSeq = this.seq;
+    const projectChanged =
+      this.lastProjectId !== undefined && this.lastProjectId !== projectId;
+    this.lastProjectId = projectId;
+    const controller = new AbortController();
+    this.activeController = controller;
+
+    const isLatest = () =>
+      !controller.signal.aborted &&
+      this.seq === capturedSeq &&
+      getActiveProjectId() === projectId;
+
+    await Promise.resolve();
+    if (!isLatest()) {
+      return;
+    }
+    if (projectChanged) {
+      onReset?.();
+    }
+    onError?.(null);
+    onLoading(true);
+
+    try {
+      const status = await fetchStatus(projectId, controller.signal);
+      if (!isLatest()) {
+        return;
+      }
+      onError?.(null);
+      onResolved(status);
+    } catch (error) {
+      if (!isLatest() || isAbortError(error)) {
+        return;
+      }
+      onReset?.();
+      const message =
+        error instanceof Error && error.message.trim()
+          ? error.message.trim()
+          : '获取工具底座状态失败，请稍后重试';
+      onError?.(message);
+    } finally {
+      if (this.activeController === controller) {
+        this.activeController = null;
+      }
+      if (this.seq === capturedSeq && getActiveProjectId() === projectId) {
+        onLoading(false);
+      }
+    }
+  }
+}
+
+export async function runSeedSyntheticDemoFlow(params: {
+  coordinator: ProjectEpochCoordinator;
+  dispatch: (action: AppAction) => void;
+  api: Pick<
+    ScopedWorkspaceApi,
+    | 'listProjects'
+    | 'listDatasets'
+    | 'listScripts'
+    | 'getProjectTree'
+    | 'listConversations'
+    | 'listUnassignedAssets'
+  > & {
+    seedSyntheticDemo: (signal?: AbortSignal) => Promise<SeedSyntheticDemoResponse>;
+  };
+  persistProjectId?: (projectId: string | null) => void;
+}): Promise<SeedSyntheticDemoResponse> {
+  const { coordinator, dispatch, api, persistProjectId } = params;
+  const op = coordinator.beginOperation('seedSyntheticDemo', coordinator.currentProjectId);
+  const createAbortError = () =>
+    typeof DOMException !== 'undefined'
+      ? new DOMException('The operation was aborted.', 'AbortError')
+      : Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+
+  let seeded: SeedSyntheticDemoResponse;
+  let projects: Project[];
+  try {
+    if (!op.isCurrent()) {
+      throw createAbortError();
+    }
+    seeded = await api.seedSyntheticDemo(op.signal);
+    if (!op.isCurrent()) {
+      throw createAbortError();
+    }
+    projects = await api.listProjects(op.signal);
+    if (!op.isCurrent()) {
+      throw createAbortError();
+    }
+  } finally {
+    op.release();
+  }
+
+  dispatch({ type: 'SET_PROJECTS', payload: projects });
+  await runSwitchProjectFlow({
+    projectId: seeded.project.id,
+    coordinator,
+    dispatch,
+    api,
+    persistProjectId,
+  });
+  return seeded;
+}
 
 export async function runSwitchProjectFlow(params: {
   projectId: string | null;
@@ -254,12 +405,15 @@ export async function runSendMessageStreamFlow(params: {
   } = params;
 
   if (!activeProjectId) {
+    const noticeText = '请先在顶栏选择或创建一个课题项目空间（Project）后再发起分析对话。';
     const systemNotice: Message = {
       id: Date.now().toString(),
       role: 'assistant',
-      content: '请先在顶栏选择或创建一个课题项目空间（Project）后再发起分析对话。',
+      content: noticeText,
       timestamp: new Date(),
       status: 'error',
+      errorCode: 'PROJECT_SCOPE_REQUIRED',
+      errorDetail: noticeText,
     };
     dispatch({ type: 'ADD_MESSAGE', payload: systemNotice });
     return;
@@ -305,6 +459,7 @@ export async function runSendMessageStreamFlow(params: {
     );
 
     let resolvedConversationId = currentConversationId;
+    let receivedDoneFrame = false;
 
     for await (const chunk of stream) {
       if (!op.isCurrent()) {
@@ -317,6 +472,18 @@ export async function runSendMessageStreamFlow(params: {
       }
 
       if (
+        chunk.type === 'execution_mode' &&
+        (chunk.execution_mode === 'opencode_harness' ||
+          chunk.execution_mode === 'direct_llm_fallback')
+      ) {
+        dispatch({
+          type: 'SET_LAST_MESSAGE_EXECUTION_MODE',
+          payload: {
+            executionMode: chunk.execution_mode,
+            degradedReason: chunk.degraded_reason ?? null,
+          },
+        });
+      } else if (
         (chunk.type === 'content' || chunk.type === 'text_delta') &&
         (chunk.content || chunk.delta)
       ) {
@@ -416,18 +583,26 @@ export async function runSendMessageStreamFlow(params: {
             .finally(() => scSubOp.release());
         }
       } else if (chunk.type === 'done') {
+        receivedDoneFrame = true;
         if (chunk.conversation_id && !resolvedConversationId) {
           resolvedConversationId = chunk.conversation_id;
           dispatch({ type: 'SET_CONVERSATION_ID', payload: chunk.conversation_id });
         }
         dispatch({ type: 'COMPLETE_LAST_MESSAGE' });
       } else if (chunk.type === 'error') {
-        throw new Error(chunk.error || 'Streaming error');
+        throw new ChatStreamError(chunk.error || 'Streaming error', chunk.code);
       }
     }
 
     if (!op.isCurrent()) {
       return;
+    }
+
+    if (!receivedDoneFrame) {
+      throw new ChatStreamError(
+        'SSE stream closed unexpectedly before receiving completion frame (response may be truncated).',
+        'STREAM_TRUNCATED'
+      );
     }
 
     dispatch({ type: 'COMPLETE_LAST_MESSAGE' });
@@ -439,17 +614,24 @@ export async function runSendMessageStreamFlow(params: {
     }
     const errorMessage =
       error instanceof Error ? error.message : 'An unexpected API error occurred';
+    const rawCode = (error as { code?: unknown } | null)?.code;
+    const errorCode = typeof rawCode === 'string' && rawCode.trim() ? rawCode.trim() : undefined;
 
     dispatch({
-      type: 'UPDATE_LAST_MESSAGE',
+      type: 'FAIL_LAST_MESSAGE',
       payload: {
         content:
           `Unable to complete AI assistant request: ${errorMessage}.\n\n` +
           `Zero-Mock Policy: ICDE never fabricates clinical trial statistics when the LLM service is unavailable. ` +
-          `Please configure a valid LLM API key in Settings (gear icon above) or execute deterministic Python transformation scripts directly in the Scripts workspace.`,
+          `Please configure a valid LLM API key in Settings or retry after checking connectivity.`,
+        errorCode,
+        errorDetail: errorMessage,
+        retryPayload: {
+          content,
+          mentions: [...mentions],
+        },
       },
     });
-    dispatch({ type: 'COMPLETE_LAST_MESSAGE' });
     dispatch({ type: 'SET_PROCESSING', payload: false });
     onTurnSettled?.(activeProjectId);
   } finally {

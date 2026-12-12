@@ -1,14 +1,21 @@
 """Chat API endpoints with SSE streaming support and `project_id` workspace isolation."""
 
+import inspect
 import json
 import logging
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.database import get_db
+from app.harness.events import (
+    HarnessEvent,
+    classify_and_sanitize_chat_error,
+    normalize_error_code,
+    sanitize_diagnostic_message,
+)
 from app.harness.protocol import HarnessTurnRequest, ICDEHarnessAdapter
 from app.models.chat import Conversation
 from app.models.dataset import Dataset, DatasetFile
@@ -157,7 +164,10 @@ async def send_message(
         )
 
         if response.error:
-            raise HTTPException(status_code=500, detail=response.error)
+            raise HTTPException(
+                status_code=500,
+                detail=sanitize_diagnostic_message(response.error),
+            )
 
         return ChatResponse(
             message=response.content,
@@ -169,14 +179,26 @@ async def send_message(
         )
 
     except PermissionError as e:
-        raise HTTPException(status_code=422, detail=str(e))
+        raise HTTPException(
+            status_code=422,
+            detail=sanitize_diagnostic_message(str(e)),
+        )
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(
+            status_code=400,
+            detail=sanitize_diagnostic_message(str(e)),
+        )
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Chat error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        safe_err = sanitize_diagnostic_message(str(e))
+        logger.error("Chat error: %s", safe_err)
+        raise HTTPException(status_code=500, detail=safe_err)
+
+
+def classify_chat_stream_error(exc: Exception) -> Tuple[str, str]:
+    """Map an exception into a structured error code and credential-redacted message."""
+    return classify_and_sanitize_chat_error(exc, default_code="LLM_STREAM_ERROR")
 
 
 @router.post("/stream")
@@ -189,6 +211,8 @@ async def stream_message(
     """
     Send a message and get a streaming SSE response.
     Validates `project_id` ownership of `conversation_id` and `mentions` BEFORE streaming.
+    When `request.mode == "harness"`, always emits an `execution_mode` leading frame
+    (`opencode_harness` or `direct_llm_fallback` with sanitized `degraded_reason`).
     """
     required_project_id = validate_chat_project_scope(
         db,
@@ -197,8 +221,15 @@ async def stream_message(
         mentions=request.mentions,
     )
 
+    leading_mode_event: Optional[HarnessEvent] = None
+
     if request.mode == "harness":
-        status = await adapter.health_status(db)
+        sig = inspect.signature(adapter.health_status)
+        if "project_id" in sig.parameters:
+            status = await adapter.health_status(db, project_id=required_project_id)
+        else:
+            status = await adapter.health_status(db)
+
         if status.available:
             turn_req = HarnessTurnRequest(
                 message=request.message,
@@ -209,8 +240,43 @@ async def stream_message(
             )
 
             async def generate_harness():
-                async for event in adapter.stream_turn(turn_req, db):
-                    yield event.to_sse()
+                yield HarnessEvent.execution_mode_event(
+                    "opencode_harness",
+                    degraded_reason=None,
+                ).to_sse()
+                try:
+                    async for event in adapter.stream_turn(turn_req, db):
+                        if event.type == "error":
+                            safe_err = sanitize_diagnostic_message(
+                                event.error,
+                                fallback="OpenCode harness execution error.",
+                            )
+                            safe_code = normalize_error_code(
+                                event.code,
+                                default="OPENCODE_SESSION_ERROR",
+                            )
+                            yield HarnessEvent.error_event(
+                                safe_err,
+                                code=safe_code,
+                                conversation_id=event.conversation_id,
+                                message_id=event.message_id,
+                            ).to_sse()
+                        else:
+                            yield event.to_sse()
+                except Exception as exc:
+                    scrubbed_exc = sanitize_diagnostic_message(
+                        str(exc),
+                        fallback="OpenCode harness streaming failed.",
+                    )
+                    logger.error("Harness streaming error: %s", scrubbed_exc)
+                    _, safe_summary = classify_chat_stream_error(
+                        exc,
+                        default_code="HARNESS_STREAM_ERROR",
+                    )
+                    yield HarnessEvent.error_event(
+                        safe_summary,
+                        code="HARNESS_STREAM_ERROR",
+                    ).to_sse()
 
             return StreamingResponse(
                 generate_harness(),
@@ -222,7 +288,27 @@ async def stream_message(
                 },
             )
 
+        fallback_reason = sanitize_diagnostic_message(
+            status.diagnostic,
+            fallback=(
+                "OpenCode tool harness is unavailable; falling back to direct plain-text "
+                "LLM mode without deterministic MCP tools."
+            ),
+        )
+        leading_mode_event = HarnessEvent.execution_mode_event(
+            "direct_llm_fallback",
+            degraded_reason=fallback_reason,
+        )
+
     async def generate():
+        active_exec_mode = (
+            leading_mode_event.execution_mode if leading_mode_event is not None else None
+        )
+        active_degraded_reason = (
+            leading_mode_event.degraded_reason if leading_mode_event is not None else None
+        )
+        if leading_mode_event is not None:
+            yield leading_mode_event.to_sse()
         try:
             async for chunk, conversation_id, message_id in llm_service.stream_chat(
                 message=request.message,
@@ -230,6 +316,8 @@ async def stream_message(
                 project_id=required_project_id,
                 mentions=request.mentions,
                 provider_name=request.provider,
+                execution_mode=active_exec_mode,
+                degraded_reason=active_degraded_reason,
             ):
                 data = {
                     "type": "content",
@@ -237,17 +325,21 @@ async def stream_message(
                     "conversation_id": conversation_id,
                     "message_id": message_id,
                 }
-                yield f"data: {json.dumps(data)}\n\n"
+                yield f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
 
-            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+            yield f"data: {json.dumps({'type': 'done'}, ensure_ascii=False)}\n\n"
 
         except ValueError as e:
-            error_data = {"type": "error", "error": str(e)}
-            yield f"data: {json.dumps(error_data)}\n\n"
+            code, safe_msg = classify_chat_stream_error(e)
+            safe_code = normalize_error_code(code, default="CONFIGURATION_ERROR")
+            error_data = {"type": "error", "code": safe_code, "error": safe_msg}
+            yield f"data: {json.dumps(error_data, ensure_ascii=False)}\n\n"
         except Exception as e:
-            logger.error(f"Streaming error: {e}")
-            error_data = {"type": "error", "error": str(e)}
-            yield f"data: {json.dumps(error_data)}\n\n"
+            code, safe_msg = classify_chat_stream_error(e)
+            safe_code = normalize_error_code(code, default="LLM_STREAM_ERROR")
+            logger.error("Streaming error (%s): %s", safe_code, safe_msg)
+            error_data = {"type": "error", "code": safe_code, "error": safe_msg}
+            yield f"data: {json.dumps(error_data, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(
         generate(),

@@ -61,7 +61,10 @@ class WorkspaceGuard:
 
     def __init__(self, db: Session, workspace_root: Optional[Union[str, Path]] = None) -> None:
         self.db = db
-        self.workspace_root = Path(workspace_root).resolve() if workspace_root else None
+        self._raw_workspace_root = Path(workspace_root).expanduser() if workspace_root else None
+        self.workspace_root = (
+            self._raw_workspace_root.resolve() if self._raw_workspace_root else None
+        )
 
     def list_raw_datasets(self, project_id: Optional[str] = None) -> List[Dataset]:
         """Return `DatasetType.RAW` datasets (all projects by default for write safety)."""
@@ -69,6 +72,164 @@ class WorkspaceGuard:
         if project_id is not None:
             query = query.filter(Dataset.project_id == project_id)
         return query.all()
+
+    @staticmethod
+    def _verify_confined_nonsymlink_path(
+        raw_candidate: Path,
+        resolved_anchor: Path,
+    ) -> Optional[Path]:
+        """
+        Verify that `raw_candidate` contains no `..` traversal segments, exists inside
+        `resolved_anchor` (`resolved != resolved_anchor` and `is_relative_to(resolved_anchor)`),
+        and has zero symlink components at every level from `raw_candidate` up to `resolved_anchor`
+        (and downward along `resolved.relative_to(resolved_anchor)`).
+        """
+        if ".." in raw_candidate.parts:
+            return None
+
+        cur = raw_candidate
+        reached_anchor = False
+        while True:
+            try:
+                st = os.lstat(cur)
+            except OSError:
+                return None
+            if stat.S_ISLNK(st.st_mode):
+                return None
+            try:
+                cur_resolved = cur.resolve(strict=True)
+            except OSError:
+                return None
+            if cur_resolved == resolved_anchor:
+                reached_anchor = True
+                break
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+
+        if not reached_anchor:
+            return None
+
+        try:
+            resolved_target = raw_candidate.resolve(strict=True)
+        except OSError:
+            return None
+
+        if resolved_target == resolved_anchor or not resolved_target.is_relative_to(resolved_anchor):
+            return None
+
+        rel_parts = resolved_target.relative_to(resolved_anchor).parts
+        probe = resolved_anchor
+        for part in rel_parts:
+            probe = probe / part
+            try:
+                st = os.lstat(probe)
+            except OSError:
+                return None
+            if stat.S_ISLNK(st.st_mode):
+                return None
+
+        return resolved_target
+
+    def count_verified_protected_raw_datasets(self, project_id: Optional[str] = None) -> int:
+        """
+        Count `DatasetType.RAW` datasets whose folder and registered files:
+        1. Have a non-empty existing `dataset.folder_path` confined strictly inside `workspace_root`;
+        2. Contain zero symlink components at every path level from `workspace_root` to the dataset
+           folder and to every registered `DatasetFile.file_path` (each confined inside `folder_path`);
+        3. Enforce actual POSIX read-only permissions (zero write bits, e.g. `0o444` files / `0o555` dirs).
+        """
+        import app.config as app_config
+
+        raw_root = (
+            self._raw_workspace_root
+            if self._raw_workspace_root is not None
+            else Path(app_config.UPLOAD_DIR).expanduser()
+        )
+        try:
+            root_lstat = os.lstat(raw_root)
+        except OSError:
+            return 0
+        if stat.S_ISLNK(root_lstat.st_mode) or not stat.S_ISDIR(root_lstat.st_mode):
+            return 0
+        try:
+            resolved_root = raw_root.resolve(strict=True)
+        except OSError:
+            return 0
+
+        write_bits = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH  # 0o222
+        verified = 0
+        for ds in self.list_raw_datasets(project_id=project_id):
+            if not ds.folder_path or not ds.folder_path.strip():
+                continue
+
+            raw_folder = Path(ds.folder_path).expanduser()
+            resolved_folder = self._verify_confined_nonsymlink_path(raw_folder, resolved_root)
+            if resolved_folder is None or not resolved_folder.is_dir():
+                continue
+            if (resolved_folder.stat().st_mode & write_bits) != 0:
+                continue
+
+            if not ds.files:
+                continue
+
+            registered_files: List[Path] = []
+            files_valid = True
+            for ds_file in ds.files:
+                if not ds_file.file_path or not ds_file.file_path.strip():
+                    files_valid = False
+                    break
+                raw_file = Path(ds_file.file_path).expanduser()
+                resolved_file = self._verify_confined_nonsymlink_path(raw_file, resolved_folder)
+                if resolved_file is None or not resolved_file.is_file():
+                    files_valid = False
+                    break
+                if (resolved_file.stat().st_mode & write_bits) != 0:
+                    files_valid = False
+                    break
+                registered_files.append(resolved_file)
+
+            if not files_valid or not registered_files:
+                continue
+
+            tree_valid = True
+            discovered_files: List[Path] = []
+            for root_str, subdirs, files in os.walk(resolved_folder, followlinks=False):
+                root_path = Path(root_str)
+                for dname in subdirs:
+                    dpath = root_path / dname
+                    try:
+                        dst = os.lstat(dpath)
+                    except OSError:
+                        tree_valid = False
+                        break
+                    if stat.S_ISLNK(dst.st_mode) or (dst.st_mode & write_bits) != 0:
+                        tree_valid = False
+                        break
+                if not tree_valid:
+                    break
+                for fname in files:
+                    fpath = root_path / fname
+                    try:
+                        fst = os.lstat(fpath)
+                    except OSError:
+                        tree_valid = False
+                        break
+                    if (
+                        stat.S_ISLNK(fst.st_mode)
+                        or not stat.S_ISREG(fst.st_mode)
+                        or (fst.st_mode & write_bits) != 0
+                    ):
+                        tree_valid = False
+                        break
+                    discovered_files.append(fpath)
+                if not tree_valid:
+                    break
+
+            if tree_valid and discovered_files:
+                verified += 1
+
+        return verified
 
     def get_protected_raw_roots(self) -> List[Tuple[str, Path]]:
         """

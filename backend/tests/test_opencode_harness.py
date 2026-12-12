@@ -98,6 +98,9 @@ def harness_fixture(test_db, test_upload_dir, sample_csv_content):
     )
     test_db.add(raw_file)
     test_db.commit()
+    WorkspaceGuard(test_db, workspace_root=test_upload_dir).lock_raw_dataset_files(
+        dataset_id=raw_ds.id
+    )
 
     try:
         yield {

@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -8,8 +8,12 @@ from .script import ScriptResponse
 
 
 class ProjectCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     name: str = Field(..., min_length=1, max_length=255)
     description: Optional[str] = None
+    # Ignored read-only response field accepted as no-op input for F22 spoof-resistance contract
+    is_verified_synthetic_lineage_demo: Optional[bool] = Field(default=None, exclude=True)
 
     @field_validator("name")
     @classmethod
@@ -21,8 +25,11 @@ class ProjectCreate(BaseModel):
 
 
 class ProjectUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     name: Optional[str] = Field(None, max_length=255)
     description: Optional[str] = None
+    is_verified_synthetic_lineage_demo: Optional[bool] = Field(default=None, exclude=True)
 
     @field_validator("name")
     @classmethod
@@ -47,6 +54,24 @@ class ProjectResponse(BaseModel):
     updated_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class SeedSyntheticDemoRequest(BaseModel):
+    """Empty request contract for `POST /api/projects/seed-synthetic-demo`; rejects `reset` or unknown fields."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class SeedSyntheticDemoResponse(BaseModel):
+    """Idempotent `POST /api/projects/seed-synthetic-demo` response payload."""
+
+    status: Literal["seeded", "already_seeded"]
+    synthetic_badge: str = "[SYNTHETIC DEMO]"
+    project: ProjectResponse
+    raw_datasets: List[str] = Field(default_factory=list)
+    derived_datasets: List[str] = Field(default_factory=list)
+    scripts: List[str] = Field(default_factory=list)
+    locked_paths_count: int = 0
 
 
 class UnassignedAssetsResponse(BaseModel):

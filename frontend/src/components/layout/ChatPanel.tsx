@@ -1,9 +1,11 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { MessageList } from '../chat/MessageList';
 import { ChatInput } from '../chat/ChatInput';
+import { CapabilitiesDrawer } from '../chat/CapabilitiesDrawer';
 import { LLMSettingsModal } from '../modals/LLMSettingsModal';
 import {
   Bot,
+  Sparkles,
   Settings,
   RefreshCw,
   ShieldCheck,
@@ -15,38 +17,80 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext';
 import { api } from '../../services/api';
-import { runTwoStepConversationDeleteDecision } from '../../utils/workspaceAsyncFlows';
+import {
+  HarnessStatusRequestTracker,
+  runTwoStepConversationDeleteDecision,
+} from '../../utils/workspaceAsyncFlows';
 import type { HarnessStatus } from '../../types';
 
 export function ChatPanel() {
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [harnessStatus, setHarnessStatus] = useState<HarnessStatus | null>(null);
+  const [harnessStatusEntry, setHarnessStatusEntry] = useState<{
+    projectId: string | null;
+    status: HarnessStatus | null;
+    error: string | null;
+  }>({
+    projectId: null,
+    status: null,
+    error: null,
+  });
+  const [harnessStatusLoading, setHarnessStatusLoading] = useState(false);
   const [confirmDeleteConvId, setConfirmDeleteConvId] = useState<string | null>(null);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [busyConvId, setBusyConvId] = useState<string | null>(null);
+  const statusTrackerRef = useRef(new HarnessStatusRequestTracker());
+  const activeProjectIdRef = useRef<string | null>(null);
 
   const {
     clearChat,
     state,
     setHistoryDrawerOpen,
+    setCapabilitiesDrawerOpen,
+    seedSyntheticDemoProject,
     restoreConversation,
     deleteConversationHistory,
   } = useApp();
 
-  useEffect(() => {
-    let mounted = true;
-    api
-      .getHarnessStatus()
-      .then((status) => {
-        if (mounted) setHarnessStatus(status);
-      })
-      .catch(() => {
-        // Ignore status fetch failure when backend is offline
-      });
-    return () => {
-      mounted = false;
-    };
+  const activeProject = state.projects.find((p) => p.id === state.currentProjectId);
+  const isScopedToActiveProject = harnessStatusEntry.projectId === state.currentProjectId;
+  const harnessStatus = isScopedToActiveProject ? harnessStatusEntry.status : null;
+  const harnessStatusError = isScopedToActiveProject ? harnessStatusEntry.error : null;
+
+  const fetchHarnessStatus = useCallback((projectId: string | null) => {
+    activeProjectIdRef.current = projectId;
+    void statusTrackerRef.current.fetchLatest({
+      projectId,
+      getActiveProjectId: () => activeProjectIdRef.current,
+      fetchStatus: (pid, signal) => api.getHarnessStatus(pid, signal),
+      onLoading: setHarnessStatusLoading,
+      onReset: () =>
+        setHarnessStatusEntry({
+          projectId,
+          status: null,
+          error: null,
+        }),
+      onResolved: (status) =>
+        setHarnessStatusEntry({
+          projectId,
+          status,
+          error: null,
+        }),
+      onError: (errorMessage) =>
+        setHarnessStatusEntry((prev) => ({
+          projectId,
+          status: errorMessage ? null : prev.projectId === projectId ? prev.status : null,
+          error: errorMessage,
+        })),
+    });
   }, []);
+
+  useEffect(() => {
+    const tracker = statusTrackerRef.current;
+    fetchHarnessStatus(state.currentProjectId);
+    return () => {
+      tracker.abortActive();
+    };
+  }, [fetchHarnessStatus, state.currentProjectId, state.capabilitiesDrawerOpen]);
 
   // Reset pending delete confirmation when project switches or drawer closes
   useEffect(() => {
@@ -163,6 +207,20 @@ export function ChatPanel() {
           </button>
           <button
             type="button"
+            data-testid="toggle-capabilities-drawer-btn"
+            aria-label="Toggle capabilities drawer"
+            onClick={() => setCapabilitiesDrawerOpen(!state.capabilitiesDrawerOpen)}
+            title="Capabilities · 工具状态与合成演示 (SYN-*)"
+            className={`p-2 rounded-lg transition-colors ${
+              state.capabilitiesDrawerOpen
+                ? 'bg-primary/10 text-primary'
+                : 'text-muted hover:text-foreground hover:bg-surface'
+            }`}
+          >
+            <Sparkles size={16} />
+          </button>
+          <button
+            type="button"
             onClick={clearChat}
             className="p-2 text-muted hover:text-foreground hover:bg-surface rounded-lg transition-colors"
             title="新建对话 (New conversation)"
@@ -179,6 +237,18 @@ export function ChatPanel() {
           </button>
         </div>
       </div>
+
+      {/* Right-panel Capabilities & Synthetic Demo Drawer */}
+      <CapabilitiesDrawer
+        isOpen={state.capabilitiesDrawerOpen}
+        onClose={() => setCapabilitiesDrawerOpen(false)}
+        harnessStatus={harnessStatus}
+        statusLoading={harnessStatusLoading}
+        statusError={harnessStatusError}
+        onRefreshStatus={() => fetchHarnessStatus(state.currentProjectId)}
+        onSeedSyntheticDemo={seedSyntheticDemoProject}
+        activeProject={activeProject}
+      />
 
       {/* Right-panel Conversation History Drawer */}
       {state.historyDrawerOpen && (
@@ -313,7 +383,7 @@ export function ChatPanel() {
       )}
 
       {/* Messages area */}
-      <MessageList />
+      <MessageList onOpenSettings={() => setSettingsOpen(true)} />
 
       {/* Input area */}
       <ChatInput onOpenSettings={() => setSettingsOpen(true)} />

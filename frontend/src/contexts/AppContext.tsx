@@ -5,9 +5,11 @@ import type {
   AppAction,
   TabType,
   MentionRef,
+  MessageRetryPayload,
   Script,
   ScriptCreate,
   SeedLineageDemoResponse,
+  SeedSyntheticDemoResponse,
 } from '../types';
 import { api, projectsApi, streamChatMessage } from '../services/api';
 import {
@@ -28,6 +30,7 @@ import type { ScopedOperationHandle } from '../utils/workspaceState';
 import {
   runLoadConversationsFlow,
   runRestoreConversationFlow,
+  runSeedSyntheticDemoFlow,
   runSendMessageStreamFlow,
   runSwitchProjectFlow,
 } from '../utils/workspaceAsyncFlows';
@@ -80,6 +83,7 @@ interface AppContextValue {
   setSidebarWidth: (width: number) => void;
   setActiveTab: (tab: TabType) => void;
   sendMessage: (content: string, mentions?: MentionRef[]) => Promise<void>;
+  retryMessage: (retryPayload: MessageRetryPayload) => Promise<void>;
   resolveApproval: (
     approvalId: string,
     decision: 'approved' | 'rejected',
@@ -88,6 +92,8 @@ interface AppContextValue {
   clearChat: () => void;
   setProvider: (provider: string) => void;
   setHistoryDrawerOpen: (open: boolean) => void;
+  setCapabilitiesDrawerOpen: (open: boolean) => void;
+  seedSyntheticDemoProject: () => Promise<SeedSyntheticDemoResponse>;
   loadConversations: (projectId?: string | null) => Promise<void>;
   restoreConversation: (conversationId: string) => Promise<void>;
   deleteConversationHistory: (conversationId: string) => Promise<void>;
@@ -124,6 +130,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const projectEpochRef = useRef(
     new ProjectEpochCoordinator(initialState.currentProjectId)
   );
+  const seedDemoInFlightRef = useRef<Promise<SeedSyntheticDemoResponse> | null>(null);
   const lineageDemoGuardRef = useRef<LineageDemoLoadGuardRefs>({
     inFlight: false,
     seq: 0,
@@ -462,6 +469,37 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [loadConversations, state.currentProjectId]
   );
 
+  const setCapabilitiesDrawerOpen = useCallback((open: boolean) => {
+    dispatch({ type: 'SET_CAPABILITIES_DRAWER_OPEN', payload: open });
+  }, []);
+
+  const seedSyntheticDemoProject = useCallback(async (): Promise<SeedSyntheticDemoResponse> => {
+    if (seedDemoInFlightRef.current) {
+      return seedDemoInFlightRef.current;
+    }
+    cancelInFlightLineageDemoLoad();
+    const promise = runSeedSyntheticDemoFlow({
+      coordinator: projectEpochRef.current,
+      dispatch,
+      api,
+      persistProjectId: (nextId) => {
+        try {
+          if (nextId) {
+            localStorage.setItem(STORAGE_KEYS.CURRENT_PROJECT_ID, nextId);
+          } else {
+            localStorage.removeItem(STORAGE_KEYS.CURRENT_PROJECT_ID);
+          }
+        } catch {
+          // Ignore storage errors
+        }
+      },
+    }).finally(() => {
+      seedDemoInFlightRef.current = null;
+    });
+    seedDemoInFlightRef.current = promise;
+    return promise;
+  }, [cancelInFlightLineageDemoLoad]);
+
   const restoreConversation = useCallback(
     async (conversationId: string) => {
       await runRestoreConversationFlow({
@@ -532,6 +570,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
       loadConversations,
       refreshProjectsListOnly,
     ]
+  );
+
+  const retryMessage = useCallback(
+    async (retryPayload: MessageRetryPayload) => {
+      if (state.isProcessing) return;
+      await sendMessage(retryPayload.content, retryPayload.mentions);
+    },
+    [sendMessage, state.isProcessing]
   );
 
   const resolveApproval = useCallback(
@@ -847,10 +893,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setSidebarWidth,
         setActiveTab,
         sendMessage,
+        retryMessage,
         resolveApproval,
         clearChat,
         setProvider,
         setHistoryDrawerOpen,
+        setCapabilitiesDrawerOpen,
+        seedSyntheticDemoProject,
         loadConversations,
         restoreConversation,
         deleteConversationHistory,

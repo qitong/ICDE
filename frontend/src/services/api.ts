@@ -12,6 +12,7 @@ import type {
   Project,
   ProjectCreate,
   ProjectTree,
+  SeedSyntheticDemoResponse,
   UnassignedAssets,
   SetRelationshipRequest,
   ChatRequest,
@@ -171,6 +172,14 @@ export const api = {
       { signal }
     );
     return handleResponse<ProjectTree>(response);
+  },
+
+  async seedSyntheticDemo(signal?: AbortSignal): Promise<SeedSyntheticDemoResponse> {
+    const response = await fetch(`${API_BASE_URL}/api/projects/seed-synthetic-demo`, {
+      method: 'POST',
+      signal,
+    });
+    return handleResponse<SeedSyntheticDemoResponse>(response);
   },
 
   // Datasets
@@ -717,8 +726,13 @@ export const api = {
 
   // ============== Agent Harness ==============
 
-  async getHarnessStatus(): Promise<HarnessStatus> {
-    const response = await fetch(`${API_BASE_URL}/api/harness/status`);
+  async getHarnessStatus(
+    projectId?: string | null,
+    signal?: AbortSignal
+  ): Promise<HarnessStatus> {
+    const trimmed = (projectId ?? '').trim();
+    const query = trimmed ? `?project_id=${encodeURIComponent(trimmed)}` : '';
+    const response = await fetch(`${API_BASE_URL}/api/harness/status${query}`, { signal });
     return handleResponse<HarnessStatus>(response);
   },
 
@@ -770,7 +784,9 @@ export async function* streamChatMessage(
 
   if (!response.ok) {
     const errorData = (await response.json().catch(() => ({}))) as Record<string, unknown>;
-    throw new ApiError(response.status, formatErrorMessage(response.status, errorData));
+    throw new ApiError(response.status, formatErrorMessage(response.status, errorData), {
+      code: typeof errorData.code === 'string' ? errorData.code : undefined,
+    });
   }
 
   const reader = response.body?.getReader();
@@ -785,6 +801,33 @@ export async function* streamChatMessage(
 
   const decoder = new TextDecoder();
   let buffer = '';
+  let receivedTerminalFrame = false;
+
+  const parseSseLine = (rawLine: string): StreamChunk | null => {
+    const line = rawLine.replace(/\r$/, '');
+    if (!line || line.startsWith(':')) {
+      return null;
+    }
+    if (!line.startsWith('data:')) {
+      return null;
+    }
+    const data = line.slice(5).trim();
+    if (!data) {
+      return null;
+    }
+    try {
+      return JSON.parse(data) as StreamChunk;
+    } catch {
+      if (signal?.aborted) {
+        return null;
+      }
+      throw new ApiError(
+        502,
+        'SSE stream terminated with malformed or truncated data frame before completion.',
+        { code: 'STREAM_TRUNCATED' }
+      );
+    }
+  };
 
   try {
     while (true) {
@@ -792,7 +835,29 @@ export async function* streamChatMessage(
         return;
       }
       const { done, value } = await reader.read();
-      if (done || signal?.aborted) break;
+      if (signal?.aborted) {
+        return;
+      }
+      if (done) {
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          const trailingLines = buffer.split('\n');
+          buffer = '';
+          for (const trailingLine of trailingLines) {
+            if (signal?.aborted) {
+              return;
+            }
+            const chunk = parseSseLine(trailingLine);
+            if (chunk) {
+              if (chunk.type === 'done' || chunk.type === 'error') {
+                receivedTerminalFrame = true;
+              }
+              yield chunk;
+            }
+          }
+        }
+        break;
+      }
 
       buffer += decoder.decode(value, { stream: true });
 
@@ -803,21 +868,25 @@ export async function* streamChatMessage(
         if (signal?.aborted) {
           return;
         }
-        if (line.startsWith('data: ')) {
-          const data = line.slice(6).trim();
-          if (data) {
-            try {
-              const chunk = JSON.parse(data) as StreamChunk;
-              if (signal?.aborted) {
-                return;
-              }
-              yield chunk;
-            } catch (e) {
-              console.error('Failed to parse SSE data:', data, e);
-            }
+        const chunk = parseSseLine(line);
+        if (chunk) {
+          if (signal?.aborted) {
+            return;
           }
+          if (chunk.type === 'done' || chunk.type === 'error') {
+            receivedTerminalFrame = true;
+          }
+          yield chunk;
         }
       }
+    }
+
+    if (!signal?.aborted && !receivedTerminalFrame) {
+      throw new ApiError(
+        502,
+        'SSE stream closed unexpectedly before receiving completion frame (response may be truncated).',
+        { code: 'STREAM_TRUNCATED' }
+      );
     }
   } finally {
     signal?.removeEventListener('abort', onAbort);

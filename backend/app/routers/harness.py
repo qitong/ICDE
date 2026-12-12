@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 from typing import Any, Dict, Optional
 
@@ -15,7 +16,11 @@ from app.harness.approval_store import (
     ApprovalStore,
     CrossProjectApprovalAccessError,
 )
-from app.harness.events import ApprovalCheckpoint, HarnessEvent
+from app.harness.events import (
+    ApprovalCheckpoint,
+    HarnessEvent,
+    sanitize_diagnostic_message,
+)
 from app.harness.opencode_adapter import OpenCodeHarnessAdapter
 from app.harness.protocol import (
     ApprovalDecisionRequest,
@@ -25,6 +30,7 @@ from app.harness.protocol import (
     ICDEHarnessAdapter,
 )
 from app.mcp.icde_mcp_server import ICDEMCPServer
+from app.models.project import Project
 
 logger = logging.getLogger(__name__)
 
@@ -40,10 +46,22 @@ def get_harness_adapter() -> ICDEHarnessAdapter:
 
 @router.get("/status", response_model=HarnessStatus)
 async def get_harness_status(
+    project_id: Optional[str] = Query(None),
     db: Session = Depends(get_db),
     adapter: ICDEHarnessAdapter = Depends(get_harness_adapter),
 ) -> HarnessStatus:
     """Return active harness status, OpenCode server/binary health, MCP tools, and RAW guard state."""
+    scoped_pid = (project_id or "").strip() or None
+    if scoped_pid is not None:
+        exists = db.query(Project.id).filter(Project.id == scoped_pid).first()
+        if exists is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Project not found: {scoped_pid}",
+            )
+    sig = inspect.signature(adapter.health_status)
+    if "project_id" in sig.parameters:
+        return await adapter.health_status(db, project_id=scoped_pid)
     return await adapter.health_status(db)
 
 
@@ -68,8 +86,12 @@ async def stream_harness_turn(
             async for event in adapter.stream_turn(request, db):
                 yield event.to_sse()
         except Exception as exc:
-            logger.error("Unhandled harness stream error: %s", exc)
-            yield HarnessEvent.error_event(str(exc), code="STREAM_EXCEPTION").to_sse()
+            safe_exc = sanitize_diagnostic_message(
+                str(exc),
+                fallback="Unhandled harness stream error.",
+            )
+            logger.error("Unhandled harness stream error: %s", safe_exc)
+            yield HarnessEvent.error_event(safe_exc, code="STREAM_EXCEPTION").to_sse()
 
     return StreamingResponse(
         generate(),

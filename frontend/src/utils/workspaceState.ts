@@ -1,4 +1,10 @@
-import type { AppAction, AppState, ChatMessage, Message } from '../types';
+import type {
+  AppAction,
+  AppState,
+  ChatMessage,
+  Message,
+  MessageRetryPayload,
+} from '../types';
 import { buildProjectWorkspaceResetState } from './treeFilter';
 
 export const DEFAULT_SIDEBAR_WIDTH = 256;
@@ -39,6 +45,7 @@ export function createInitialAppState(options?: {
     conversations: [],
     conversationsLoading: false,
     historyDrawerOpen: false,
+    capabilitiesDrawerOpen: false,
     analysisStatus: 'idle',
     currentDataSource: '',
     uploadModalOpen: false,
@@ -60,13 +67,44 @@ export function createInitialAppState(options?: {
 }
 
 export function mapApiChatMessagesToUiMessages(apiMessages: ChatMessage[]): Message[] {
-  return apiMessages.map((msg) => ({
-    id: msg.id,
-    role: msg.role,
-    content: msg.content,
-    timestamp: new Date(msg.created_at),
-    status: msg.status === 'error' ? 'error' : 'complete',
-  }));
+  return apiMessages.map((msg, idx) => {
+    const isError = msg.status === 'error';
+    const executionMode =
+      msg.execution_mode === 'opencode_harness' ||
+      msg.execution_mode === 'direct_llm_fallback'
+        ? msg.execution_mode
+        : undefined;
+    const degradedReason =
+      executionMode === 'direct_llm_fallback'
+        ? (msg.degraded_reason ?? null)
+        : executionMode === 'opencode_harness'
+        ? null
+        : undefined;
+
+    let retryPayload: MessageRetryPayload | undefined;
+    if (isError && msg.role === 'assistant' && idx > 0) {
+      const prev = apiMessages[idx - 1];
+      if (prev && prev.role === 'user' && prev.content) {
+        retryPayload = {
+          content: prev.content,
+          mentions: prev.mentions ? [...prev.mentions] : [],
+        };
+      }
+    }
+
+    return {
+      id: msg.id,
+      role: msg.role,
+      content: msg.content,
+      timestamp: new Date(msg.created_at),
+      status: isError ? 'error' : 'complete',
+      executionMode,
+      degradedReason,
+      errorCode: msg.error_code || undefined,
+      errorDetail: isError ? msg.error_message || msg.content : undefined,
+      retryPayload,
+    };
+  });
 }
 
 export interface TwoStepDeleteOutcome<T> {
@@ -321,6 +359,34 @@ export function appReducer(state: AppState, action: AppAction): AppState {
       }
       return { ...state, messages };
     }
+    case 'SET_LAST_MESSAGE_EXECUTION_MODE': {
+      const messages = [...state.messages];
+      const lastMessage = messages[messages.length - 1];
+      if (lastMessage && lastMessage.role === 'assistant') {
+        messages[messages.length - 1] = {
+          ...lastMessage,
+          executionMode: action.payload.executionMode,
+          degradedReason: action.payload.degradedReason,
+        };
+      }
+      return { ...state, messages };
+    }
+    case 'FAIL_LAST_MESSAGE': {
+      const messages = [...state.messages];
+      const lastMessage = messages[messages.length - 1];
+      if (lastMessage && lastMessage.role === 'assistant') {
+        const prefix = lastMessage.content ? `${lastMessage.content}\n\n` : '';
+        messages[messages.length - 1] = {
+          ...lastMessage,
+          content: `${prefix}${action.payload.content}`,
+          status: 'error',
+          errorCode: action.payload.errorCode,
+          errorDetail: action.payload.errorDetail,
+          retryPayload: action.payload.retryPayload,
+        };
+      }
+      return { ...state, messages };
+    }
     case 'UPSERT_LAST_MESSAGE_TOOL_CALL': {
       const messages = [...state.messages];
       const lastMessage = messages[messages.length - 1];
@@ -394,7 +460,17 @@ export function appReducer(state: AppState, action: AppAction): AppState {
     case 'SET_CONVERSATIONS_LOADING':
       return { ...state, conversationsLoading: action.payload };
     case 'SET_HISTORY_DRAWER_OPEN':
-      return { ...state, historyDrawerOpen: action.payload };
+      return {
+        ...state,
+        historyDrawerOpen: action.payload,
+        capabilitiesDrawerOpen: action.payload ? false : state.capabilitiesDrawerOpen,
+      };
+    case 'SET_CAPABILITIES_DRAWER_OPEN':
+      return {
+        ...state,
+        capabilitiesDrawerOpen: action.payload,
+        historyDrawerOpen: action.payload ? false : state.historyDrawerOpen,
+      };
     case 'RESTORE_CONVERSATION':
       return {
         ...state,

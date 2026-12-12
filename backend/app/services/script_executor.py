@@ -470,19 +470,31 @@ class ScriptExecutor:
         output_name: str,
         output_dir: Path,
         db: Session,
+        *,
+        dataset_id: Optional[str] = None,
+        existing_dataset: Optional[Dataset] = None,
+        input_path_override: Optional[Path] = None,
+        final_output_dir: Optional[Path] = None,
+        commit: bool = True,
     ) -> ExecutionResult:
         """
-        Execute a script and save the result as a new derived dataset with parsed `DatasetFile`
+        Execute a script and save the result as a derived dataset with parsed `DatasetFile`
         metadata and `DatasetLineage` record.
-        """
-        if not source_dataset.files:
-            return ExecutionResult(
-                success=False,
-                error="Source dataset has no files",
-            )
 
-        source_file = source_dataset.files[0]
-        input_path = Path(source_file.file_path)
+        Supports staged single-transaction execution (`commit=False`, `output_dir=staging_dir`,
+        `final_output_dir=upload_dir`, `existing_dataset=...`) so callers can validate and stage
+        outputs before committing atomically.
+        """
+        if input_path_override is not None:
+            input_path = Path(input_path_override)
+        else:
+            if not source_dataset.files:
+                return ExecutionResult(
+                    success=False,
+                    error="Source dataset has no files",
+                )
+            source_file = source_dataset.files[0]
+            input_path = Path(source_file.file_path)
 
         if not input_path.exists():
             return ExecutionResult(
@@ -508,14 +520,28 @@ class ScriptExecutor:
                     error="SecurityPolicyError: Source RAW dataset file was modified during execution",
                 )
 
-        dataset_id = str(uuid.uuid4())
-        dataset_dir = Path(output_dir) / dataset_id
+        target_dataset_id = (
+            existing_dataset.id
+            if existing_dataset is not None
+            else (dataset_id or str(uuid.uuid4()))
+        )
+        dataset_dir = Path(output_dir) / target_dataset_id
         dataset_dir.mkdir(parents=True, exist_ok=True)
+        logical_dir = (
+            Path(final_output_dir) / target_dataset_id
+            if final_output_dir is not None
+            else dataset_dir
+        )
 
-        parquet_path = dataset_dir / f"{dataset_id}.parquet"
-        csv_path = dataset_dir / f"{dataset_id}.csv"
+        parquet_path = dataset_dir / f"{target_dataset_id}.parquet"
+        csv_path = dataset_dir / f"{target_dataset_id}.csv"
+        logical_csv_path = logical_dir / f"{target_dataset_id}.csv"
 
         clean_name = output_name.strip() or f"{source_dataset.name}_derived"
+        derived_desc = (
+            f"Derived from {source_dataset.name} via script "
+            f"{script.display_name or script.name}"
+        )
 
         try:
             result.output_df.to_parquet(parquet_path, index=False)
@@ -524,60 +550,133 @@ class ScriptExecutor:
             row_count, column_count, _, column_info_json = FileParser.parse_file(csv_path)
             csv_size = csv_path.stat().st_size
 
-            derived_dataset = Dataset(
-                id=dataset_id,
-                name=clean_name,
-                description=(
-                    f"Derived from {source_dataset.name} via script "
-                    f"{script.display_name or script.name}"
-                ),
-                type=DatasetType.DERIVED,
-                project_id=source_dataset.project_id,
-                study_name=source_dataset.study_name,
-                version_name=source_dataset.version_name,
-                source_dataset_id=source_dataset.id,
-                script_id=script.id,
-                patient_id_column=source_dataset.patient_id_column or "SUBJID",
-                row_count=row_count,
-                column_count=column_count,
-                folder_path=str(dataset_dir),
-                file_count=1,
-                total_size=csv_size,
-            )
-            db.add(derived_dataset)
+            if existing_dataset is not None:
+                derived_dataset = existing_dataset
+                derived_dataset.name = clean_name
+                derived_dataset.description = derived_desc
+                derived_dataset.type = DatasetType.DERIVED
+                derived_dataset.project_id = source_dataset.project_id
+                derived_dataset.study_name = source_dataset.study_name
+                derived_dataset.version_name = source_dataset.version_name
+                derived_dataset.source_dataset_id = source_dataset.id
+                derived_dataset.script_id = script.id
+                derived_dataset.patient_id_column = source_dataset.patient_id_column or "SUBJID"
+                derived_dataset.row_count = row_count
+                derived_dataset.column_count = column_count
+                derived_dataset.folder_path = str(logical_dir)
+                derived_dataset.file_count = 1
+                derived_dataset.total_size = csv_size
+                derived_dataset.updated_at = datetime.utcnow()
 
-            derived_file = DatasetFile(
-                id=str(uuid.uuid4()),
-                dataset_id=dataset_id,
-                file_name=csv_path.name,
-                original_name=f"{clean_name}.csv",
-                file_path=str(csv_path),
-                file_type="csv",
-                file_size=csv_size,
-                row_count=row_count,
-                column_count=column_count,
-                column_info=column_info_json,
-                parse_status="parsed",
-            )
-            db.add(derived_file)
+                if derived_dataset.files:
+                    primary_file = derived_dataset.files[0]
+                    primary_file.file_name = logical_csv_path.name
+                    primary_file.original_name = f"{clean_name}.csv"
+                    primary_file.file_path = str(logical_csv_path)
+                    primary_file.file_type = "csv"
+                    primary_file.file_size = csv_size
+                    primary_file.row_count = row_count
+                    primary_file.column_count = column_count
+                    primary_file.column_info = column_info_json
+                    primary_file.parse_status = "parsed"
+                    for extra_file in list(derived_dataset.files[1:]):
+                        db.delete(extra_file)
+                else:
+                    db.add(
+                        DatasetFile(
+                            id=str(uuid.uuid4()),
+                            dataset_id=target_dataset_id,
+                            file_name=logical_csv_path.name,
+                            original_name=f"{clean_name}.csv",
+                            file_path=str(logical_csv_path),
+                            file_type="csv",
+                            file_size=csv_size,
+                            row_count=row_count,
+                            column_count=column_count,
+                            column_info=column_info_json,
+                            parse_status="parsed",
+                        )
+                    )
 
-            lineage_record = DatasetLineage(
-                id=str(uuid.uuid4()),
-                parent_id=source_dataset.id,
-                child_id=dataset_id,
-                relationship="DERIVED_FROM",
-                script_id=script.id,
-            )
-            db.add(lineage_record)
+                existing_edge = (
+                    db.query(DatasetLineage)
+                    .filter(
+                        DatasetLineage.parent_id == source_dataset.id,
+                        DatasetLineage.child_id == target_dataset_id,
+                        DatasetLineage.relationship == "DERIVED_FROM",
+                    )
+                    .first()
+                )
+                if existing_edge is not None:
+                    existing_edge.script_id = script.id
+                else:
+                    db.add(
+                        DatasetLineage(
+                            id=str(uuid.uuid4()),
+                            parent_id=source_dataset.id,
+                            child_id=target_dataset_id,
+                            relationship="DERIVED_FROM",
+                            script_id=script.id,
+                        )
+                    )
+            else:
+                derived_dataset = Dataset(
+                    id=target_dataset_id,
+                    name=clean_name,
+                    description=derived_desc,
+                    type=DatasetType.DERIVED,
+                    project_id=source_dataset.project_id,
+                    study_name=source_dataset.study_name,
+                    version_name=source_dataset.version_name,
+                    source_dataset_id=source_dataset.id,
+                    script_id=script.id,
+                    patient_id_column=source_dataset.patient_id_column or "SUBJID",
+                    row_count=row_count,
+                    column_count=column_count,
+                    folder_path=str(logical_dir),
+                    file_count=1,
+                    total_size=csv_size,
+                )
+                db.add(derived_dataset)
+
+                derived_file = DatasetFile(
+                    id=str(uuid.uuid4()),
+                    dataset_id=target_dataset_id,
+                    file_name=logical_csv_path.name,
+                    original_name=f"{clean_name}.csv",
+                    file_path=str(logical_csv_path),
+                    file_type="csv",
+                    file_size=csv_size,
+                    row_count=row_count,
+                    column_count=column_count,
+                    column_info=column_info_json,
+                    parse_status="parsed",
+                )
+                db.add(derived_file)
+
+                lineage_record = DatasetLineage(
+                    id=str(uuid.uuid4()),
+                    parent_id=source_dataset.id,
+                    child_id=target_dataset_id,
+                    relationship="DERIVED_FROM",
+                    script_id=script.id,
+                )
+                db.add(lineage_record)
 
             script.usage_count = (script.usage_count or 0) + 1
             script.last_used_at = datetime.utcnow()
 
-            db.commit()
-            db.refresh(derived_dataset)
+            if commit:
+                db.commit()
+                db.refresh(derived_dataset)
+            else:
+                db.flush()
         except Exception as exc:
-            db.rollback()
-            shutil.rmtree(dataset_dir, ignore_errors=True)
+            if commit:
+                db.rollback()
+            WorkspaceGuard.unlock_for_deletion(dataset_dir)
+            if dataset_dir.exists():
+                shutil.rmtree(dataset_dir)
             return ExecutionResult(
                 success=False,
                 error=f"{type(exc).__name__}: {exc}",
