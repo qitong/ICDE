@@ -14,6 +14,7 @@ including Codex R1 hardening regressions:
 
 from __future__ import annotations
 
+import argparse
 import csv
 import hashlib
 import io
@@ -400,3 +401,87 @@ class TestTrustedDataSpaceAcceptanceSuite:
         monkeypatch.setattr(shutil, "rmtree", _failing_rmtree)
         with pytest.raises(PermissionError, match="simulated permission failure"):
             _unlock_and_remove_temp_tree(failing_root)
+
+    def test_r2_subprocess_cli_help_exits_zero_with_zero_paths_or_traceback(
+        self,
+    ) -> None:
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "--help"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, (
+            f"--help failed (rc={proc.returncode}): stderr={proc.stderr!r}"
+        )
+        assert "usage: run_trusted_data_space_acceptance.py" in proc.stdout
+        assert "--bundle-out" in proc.stdout
+        assert "--receipt-out" in proc.stdout
+        assert "--base-commit" in proc.stdout
+        assert proc.stderr == ""
+        for stream_name, stream_text in (
+            ("stdout", proc.stdout),
+            ("stderr", proc.stderr),
+        ):
+            assert MACOS_HOME_MARKER not in stream_text, (
+                f"macOS path leaked in --help {stream_name}"
+            )
+            assert LINUX_HOME_MARKER not in stream_text, (
+                f"Linux path leaked in --help {stream_name}"
+            )
+            assert "Traceback" not in stream_text, (
+                f"Traceback leaked in --help {stream_name}"
+            )
+
+    def test_r2_subprocess_cli_unknown_flag_fails_cleanly_with_zero_paths_or_traceback(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        for bad_args in (
+            ["--unknown-flag"],
+            [f"--unknown-flag={MACOS_HOME_MARKER}alice/private_workspace"],
+        ):
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), *bad_args],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            assert proc.returncode != 0
+            assert proc.stdout == ""
+            assert (
+                "run_trusted_data_space_acceptance.py: error: unrecognized arguments:"
+                in proc.stderr
+            )
+            for stream_name, stream_text in (
+                ("stdout", proc.stdout),
+                ("stderr", proc.stderr),
+            ):
+                assert MACOS_HOME_MARKER not in stream_text, (
+                    f"macOS path leaked in invalid-arg {stream_name}"
+                )
+                assert LINUX_HOME_MARKER not in stream_text, (
+                    f"Linux path leaked in invalid-arg {stream_name}"
+                )
+                assert "Traceback" not in stream_text, (
+                    f"Traceback leaked in invalid-arg {stream_name}"
+                )
+
+        # Also verify parser construction failures inside main() are caught and sanitized
+        fake_parser_err = f"Parser init failure at {MACOS_HOME_MARKER}alice/script.py"
+
+        def _broken_parser() -> argparse.ArgumentParser:
+            raise ValueError(fake_parser_err)
+
+        monkeypatch.setattr(tds_script, "_build_cli_parser", _broken_parser)
+        rc = cli_main(["--help"])
+        assert rc == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        err_payload = json.loads(captured.err)
+        assert err_payload["overall_status"] == "failed"
+        assert MACOS_HOME_MARKER not in captured.err
+        assert "Traceback" not in captured.err

@@ -1638,15 +1638,39 @@ def run_acceptance_suite(
         _unlock_and_remove_temp_tree(tmp_root)
 
 
-def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Run ICDE Trusted Data Space 100% synthetic (SYN-*) acceptance suite."
+CLI_PROG_NAME = "run_trusted_data_space_acceptance.py"
+
+
+class _SanitizedArgumentParser(argparse.ArgumentParser):
+    """
+    `ArgumentParser` pinned to `CLI_PROG_NAME` (never `sys.argv[0]` host path) whose
+    help and error output are always routed through `sanitize_diagnostic_output`.
+    """
+
+    def __init__(self, **kwargs: Any) -> None:
+        kwargs.setdefault("prog", CLI_PROG_NAME)
+        super().__init__(**kwargs)
+
+    def _print_message(self, message: str, file: Any = None) -> None:
+        if message:
+            target = file if file is not None else sys.stderr
+            target.write(sanitize_diagnostic_output(message))
+
+
+def _build_cli_parser() -> argparse.ArgumentParser:
+    parser = _SanitizedArgumentParser(
+        prog=CLI_PROG_NAME,
+        description=(
+            "Run ICDE Trusted Data Space fully synthetic (SYN-*) acceptance suite."
+        ),
     )
     parser.add_argument(
         "--bundle-out",
         type=Path,
         default=None,
-        help="Output path for deterministic 100% SYN-* acceptance ZIP bundle.",
+        help=(
+            "Output path for deterministic fully synthetic (SYN-*) acceptance ZIP bundle."
+        ),
     )
     parser.add_argument(
         "--receipt-out",
@@ -1658,47 +1682,77 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--base-commit",
         type=str,
         default=None,
-        help="Explicit commit SHA to record in bundle manifest and receipt (defaults to git HEAD).",
+        help=(
+            "Explicit commit SHA to record in bundle manifest and receipt "
+            "(defaults to git HEAD)."
+        ),
     )
-    args = parser.parse_args(argv)
+    return parser
 
+
+def _emit_sanitized_cli_failure(exc: BaseException) -> int:
+    raw_detail = str(exc) if str(exc) else type(exc).__name__
+    safe_err = sanitize_diagnostic_output(raw_detail)
+    print(
+        json.dumps(
+            {"overall_status": "failed", "error": safe_err},
+            ensure_ascii=False,
+        ),
+        file=sys.stderr,
+    )
+    return 1
+
+
+def main(argv: Optional[List[str]] = None) -> int:
     try:
+        parser = _build_cli_parser()
+        args = parser.parse_args(argv)
+
         with _suppress_and_sanitize_warnings():
             receipt = run_acceptance_suite(
                 receipt_out=args.receipt_out,
                 bundle_out=args.bundle_out,
                 base_commit=args.base_commit,
             )
-    except Exception as exc:
-        safe_err = sanitize_diagnostic_output(str(exc))
-        print(
-            json.dumps(
-                {"overall_status": "failed", "error": safe_err},
-                ensure_ascii=False,
-            ),
-            file=sys.stderr,
-        )
-        return 1
 
-    stdout_payload = json.dumps(
-        {
-            "overall_status": receipt["overall_status"],
-            "target_commit_sha": receipt["target_commit_sha"],
-            "scenario_count": receipt["scenario_count"],
-            "scenarios": [s["scenario_id"] for s in receipt["scenarios"]],
-            "bundle_sha256": (
-                receipt["synthetic_bundle"]["zip_sha256"]
-                if receipt.get("synthetic_bundle")
-                else None
-            ),
-        },
-        ensure_ascii=False,
-        indent=2,
-    )
-    _assert_no_sensitive_leaks(stdout_payload, context_label="CLI stdout JSON")
-    print(stdout_payload)
-    return 0
+        stdout_payload = json.dumps(
+            {
+                "overall_status": receipt["overall_status"],
+                "target_commit_sha": receipt["target_commit_sha"],
+                "scenario_count": receipt["scenario_count"],
+                "scenarios": [s["scenario_id"] for s in receipt["scenarios"]],
+                "bundle_sha256": (
+                    receipt["synthetic_bundle"]["zip_sha256"]
+                    if receipt.get("synthetic_bundle")
+                    else None
+                ),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        _assert_no_sensitive_leaks(stdout_payload, context_label="CLI stdout JSON")
+        print(stdout_payload)
+        return 0
+    except SystemExit as exc:
+        if exc.code is None or isinstance(exc.code, int):
+            raise
+        _emit_sanitized_cli_failure(exc)
+        raise SystemExit(1) from None
+    except BaseException as exc:
+        return _emit_sanitized_cli_failure(exc)
+
+
+def _cli_entrypoint() -> None:
+    try:
+        raise SystemExit(main())
+    except SystemExit as exc:
+        if exc.code is None or isinstance(exc.code, int):
+            raise
+        _emit_sanitized_cli_failure(exc)
+        raise SystemExit(1) from None
+    except BaseException as exc:
+        raise SystemExit(_emit_sanitized_cli_failure(exc)) from None
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    _cli_entrypoint()
