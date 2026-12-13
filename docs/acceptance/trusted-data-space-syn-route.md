@@ -115,10 +115,11 @@ chmod -R u+w "$TDS_TMP" && rm -rf "$TDS_TMP"
 ### 4.3 `TDS-SYN-03`：查看已合并多跳合成血缘依赖图
 1. **一键幂等生成与服务端徽标认证**：
    - 调用 `POST /api/projects/seed-lineage-demo`（`HTTP 200`），首次返回 `status="seeded"`，创建 `SYN-LINEAGE-DEMO`；`GET /api/projects/{lineage_proj_id}` 返回 `is_verified_synthetic_lineage_demo=true`，前端 `Dataset Lineage DAG` 顶栏渲染绿色 `[SYNTHETIC DEMO]` 认证徽标。
-2. **多跳 / 分支 / 双父汇聚图谱与合成主键全量核验**：
+2. **多跳 / 分支 / 双父汇聚图谱、3 张 `RAW` 表 `0o444` 只读锁与合成主键全量核验**：
    - `GET /api/projects/{lineage_proj_id}/lineage`（`HTTP 200`）返回 `6` 个数据集节点（`SYN_DM_RAW_V1`、`SYN_DM_RAW_V2`、`SYN_LAB_RAW_V1`、`SYN_FAS_DERIVED`、`SYN_SAFETY_DERIVED`、`SYN_SUBGRP_DERIVED`）与 `5` 条逐跳边（含版本演进 `version_of`、单父派生、双父汇聚 `SYN_DM_RAW_V2 + SYN_LAB_RAW_V1 -> SYN_SAFETY_DERIVED` 及二跳派生 `SYN_FAS_DERIVED -> SYN_SUBGRP_DERIVED`）。
+   - 逐表核验全部 3 张 `RAW` 数据集（`SYN_DM_RAW_V1`、`SYN_DM_RAW_V2`、`SYN_LAB_RAW_V1`）底层物理 CSV 文件权限均为 `0o444`、所在目录权限均为 `0o555`，且 `GET /api/harness/status?project_id={lineage_proj_id}` 返回 `protected_raw_datasets=3`。
    - 6 张 CSV 合计 `340` 行记录（`60+60+60+54+56+50`），`340/340` 行 `SUBJID` 100% 匹配 `^SYN-SUBJ-\d{4}$`。
-   - 点击节点调用 `GET /api/datasets/{focus_id}/lineage?project_id={lineage_proj_id}`（`HTTP 200`）展示右侧只读元数据详情；二次调用 `POST /api/projects/seed-lineage-demo` 幂等返回 `status="already_seeded"`，零重复项目与目录。
+   - 点击节点调用 `GET /api/datasets/{focus_id}/lineage?project_id={lineage_proj_id}`（`HTTP 200`）展示右侧只读元数据详情；二次调用 `POST /api/projects/seed-lineage-demo` 幂等返回 `status="already_seeded"`，递归文件树快照与项目数零变化。
 
 ### 4.4 `TDS-SYN-04`：跨项目隔离与非法输入失败关闭负例
 1. **`4a` 跨项目访问失败关闭（`HTTP 404`）**：
@@ -129,7 +130,7 @@ chmod -R u+w "$TDS_TMP" && rm -rf "$TDS_TMP"
 3. **`4c` 保留字段 / 破坏性重置 / 未认证试用模式失败关闭（`HTTP 422` / `HTTP 401`）**：
    - `POST /api/projects` 注入保留字段 `synthetic_seed_key` → `HTTP 422`；
    - `POST /api/projects/seed-synthetic-demo?reset=true` → `HTTP 422`（`DESTRUCTIVE_RESET_FORBIDDEN`）；
-   - 在 `ICDE_TRIAL_MODE=1`（配合内存随机令牌、零日志/落盘打印）下发起未携带凭据的写请求（`POST /api/projects`、`POST /api/projects/seed-lineage-demo`）→ `HTTP 401`（含 `WWW-Authenticate: Basic realm="ICDE Synthetic Trial", charset="UTF-8"`），且数据库与上传目录零写入。
+   - 在 `ICDE_TRIAL_MODE=1`（配合内存随机令牌、零日志/落盘打印）下发起未携带凭据的写请求（`POST /api/projects`、`POST /api/datasets`、`PATCH /api/datasets/{id}/variables`、`POST /api/projects/seed-lineage-demo`）→ 全部返回 `HTTP 401`（含 `WWW-Authenticate: Basic realm="ICDE Synthetic Trial", charset="UTF-8"`），且通过 `sqlite_master` 全表行内容哈希快照与 `uploads` 目录递归逐文件 SHA-256 快照严格断言前后 100% 一致（零就地篡改、零新增落盘）。
 
 ---
 
