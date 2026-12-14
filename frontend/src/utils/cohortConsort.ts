@@ -369,8 +369,12 @@ export class CohortRequestGuard {
     'nlParse',
     'draftMutation',
     'adjudicate',
+    'compare',
     'confirm',
   ];
+  private static readonly DRAFT_SCOPED_SET = new Set<CohortGuardChannel>(
+    CohortRequestGuard.DRAFT_SCOPED_CHANNELS
+  );
 
   private activeScopeKey = '';
   private targetEpoch = 0;
@@ -405,7 +409,21 @@ export class CohortRequestGuard {
     if (normalized !== this.activeDraftId) {
       this.activeDraftId = normalized;
       this.draftEpoch += 1;
+      this.activeCompareKey = '';
       this.abortChannels(CohortRequestGuard.DRAFT_SCOPED_CHANNELS);
+    }
+  }
+
+  syncComparePair(
+    v1DraftId: string | null | undefined,
+    v2DraftId: string | null | undefined
+  ): void {
+    const v1 = v1DraftId && v1DraftId.trim() ? v1DraftId.trim() : '';
+    const v2 = v2DraftId && v2DraftId.trim() ? v2DraftId.trim() : '';
+    const nextKey = v1 && v2 ? `${v1}::${v2}` : '';
+    if (nextKey !== this.activeCompareKey) {
+      this.activeCompareKey = nextKey;
+      this.abortChannels(['compare']);
     }
   }
 
@@ -465,6 +483,7 @@ export class CohortRequestGuard {
   ): {
     signal: AbortSignal;
     isCurrent: () => boolean;
+    shouldClearLoading: () => boolean;
     release: () => void;
   } {
     const expectedKey = CohortRequestGuard.buildKey(scope);
@@ -472,6 +491,7 @@ export class CohortRequestGuard {
       this.activeScopeKey = expectedKey;
     }
 
+    const isDraftScopedChannel = CohortRequestGuard.DRAFT_SCOPED_SET.has(channel);
     const hasDraftScope = options !== undefined && 'draftId' in options;
     const expectedDraftId = hasDraftScope
       ? CohortRequestGuard.normalizeDraftId(options?.draftId)
@@ -512,6 +532,9 @@ export class CohortRequestGuard {
     };
 
     const isDraftMatch = () => {
+      if (isDraftScopedChannel && this.draftEpoch !== capturedDraftEpoch) {
+        return false;
+      }
       if (!hasDraftScope) {
         return true;
       }
@@ -535,6 +558,10 @@ export class CohortRequestGuard {
         isScopeMatch() &&
         isDraftMatch() &&
         isCompareMatch(),
+      shouldClearLoading: () => {
+        const activeCtrl = this.channelControllers.get(channel);
+        return activeCtrl === undefined || activeCtrl === localController;
+      },
       release: () => {
         if (this.channelControllers.get(channel) === localController) {
           this.channelControllers.delete(channel);
@@ -701,7 +728,7 @@ export async function runCohortBootstrapFlow(params: {
     onError(err instanceof Error ? err.message : '加载数据集入排元数据失败');
     return false;
   } finally {
-    if (handle.isCurrent()) {
+    if (handle.shouldClearLoading()) {
       onLoading(false);
     }
     handle.release();
@@ -757,7 +784,7 @@ export async function runCohortPreviewFlow(params: {
     onError(err instanceof Error ? err.message : 'CONSORT 纳排预览计算失败');
     return null;
   } finally {
-    if (handle.isCurrent()) {
+    if (handle.shouldClearLoading()) {
       onLoading(false);
     }
     handle.release();
@@ -849,7 +876,7 @@ export async function runCohortSelectDraftFlow(params: {
     onError(err instanceof Error ? err.message : '读取已保存草案失败');
     return null;
   } finally {
-    if (handle.isCurrent()) {
+    if (handle.shouldClearLoading()) {
       onLoading(false);
     }
     handle.release();
@@ -905,7 +932,7 @@ export async function runCohortAdjudicateFlow(params: {
     onError(err instanceof Error ? err.message : '提交不完整日期人工裁定失败');
     return null;
   } finally {
-    if (handle.isCurrent()) {
+    if (handle.shouldClearLoading()) {
       onLoading(false);
     }
     handle.release();
@@ -964,7 +991,7 @@ export async function runCohortCompareFlow(params: {
     onError(err instanceof Error ? err.message : '草案并排差异对比失败');
     return null;
   } finally {
-    if (handle.isCurrent()) {
+    if (handle.shouldClearLoading()) {
       onLoading(false);
     }
     handle.release();
@@ -1021,7 +1048,7 @@ export async function runCohortConfirmFlow(params: {
     onError(err instanceof Error ? err.message : '固化 DERIVED 分析集失败');
     return null;
   } finally {
-    if (handle.isCurrent()) {
+    if (handle.shouldClearLoading()) {
       onLoading(false);
     }
     handle.release();

@@ -249,15 +249,17 @@ export function CohortConsortView() {
   const handleSelectSavedDraft = async (nextDraftId: string) => {
     setErrorBanner(null);
     setSuccessBanner(null);
+    setSavingDraft(false);
     setAdjudicating(false);
+    setComparing(false);
     setConfirming(false);
     setPreviewing(false);
     setParsingNl(false);
     setDrawerState(null);
+    setCompareResult(null);
 
     if (!nextDraftId) {
       guardRef.current.syncDraft(null);
-      setSavingDraft(false);
       setActiveDraftId('');
       setActiveDraftDetail(null);
       await handlePreviewCurrentRows(builderRows);
@@ -333,12 +335,13 @@ export function CohortConsortView() {
       );
       setBuilderRows(nextRows);
       setNlNotice(parsed.degraded_notice ?? null);
+      setParsingNl(false);
       await handlePreviewCurrentRows(nextRows);
     } catch (err) {
       if (!handle.isCurrent() || isAbortError(err)) return;
       setErrorBanner(err instanceof Error ? err.message : '自然语言解析入排草稿失败');
     } finally {
-      if (handle.isCurrent()) {
+      if (handle.shouldClearLoading()) {
         setParsingNl(false);
       }
       handle.release();
@@ -369,7 +372,8 @@ export function CohortConsortView() {
     const handle = guardRef.current.begin(
       'draftMutation',
       effectiveScope,
-      projectEpochCoordinator
+      projectEpochCoordinator,
+      { draftId: activeDraftId || null }
     );
     setSavingDraft(true);
     setErrorBanner(null);
@@ -389,8 +393,18 @@ export function CohortConsortView() {
         effectiveScope.projectId,
         handle.signal
       );
-      if (!handle.isCurrent()) return null;
+      if (
+        !handle.isCurrent() ||
+        created.project_id !== effectiveScope.projectId ||
+        created.dataset_id !== effectiveScope.datasetId
+      ) {
+        return null;
+      }
 
+      // Clear savingDraft BEFORE syncDraft increments draftEpoch so button never sticks disabled
+      setSavingDraft(false);
+      setComparing(false);
+      setCompareResult(null);
       applyDraftDetailToState(created, `已保存入排草案「${created.name}」`);
       await refreshDraftListInBackground(
         effectiveScope.projectId,
@@ -403,7 +417,7 @@ export function CohortConsortView() {
       setErrorBanner(err instanceof Error ? err.message : '保存入排草案失败');
       return null;
     } finally {
-      if (handle.isCurrent()) {
+      if (handle.shouldClearLoading()) {
         setSavingDraft(false);
       }
       handle.release();
@@ -451,6 +465,9 @@ export function CohortConsortView() {
         return;
       }
 
+      setSavingDraft(false);
+      setComparing(false);
+      setCompareResult(null);
       applyDraftDetailToState(
         updated,
         `已更新草案「${updated.name}」（若修改了日期条件阈值，对应旧裁定已自动失效回退至待评估组）`
@@ -464,7 +481,7 @@ export function CohortConsortView() {
       if (!handle.isCurrent() || isAbortError(err)) return;
       setErrorBanner(err instanceof Error ? err.message : '更新入排草案失败');
     } finally {
-      if (handle.isCurrent()) {
+      if (handle.shouldClearLoading()) {
         setSavingDraft(false);
       }
       handle.release();
@@ -489,6 +506,9 @@ export function CohortConsortView() {
       await api.deleteCohortDraft(targetDraftId, effectiveScope.projectId, handle.signal);
       if (!handle.isCurrent()) return;
 
+      setSavingDraft(false);
+      setComparing(false);
+      setCompareResult(null);
       guardRef.current.syncDraft(null);
       setActiveDraftId('');
       setActiveDraftDetail(null);
@@ -502,7 +522,7 @@ export function CohortConsortView() {
       if (!handle.isCurrent() || isAbortError(err)) return;
       setErrorBanner(err instanceof Error ? err.message : '删除入排草案失败');
     } finally {
-      if (handle.isCurrent()) {
+      if (handle.shouldClearLoading()) {
         setSavingDraft(false);
       }
       handle.release();
@@ -580,6 +600,8 @@ export function CohortConsortView() {
       onLoading: setAdjudicating,
       onError: setErrorBanner,
       onResolved: (updatedDetail) => {
+        setComparing(false);
+        setCompareResult(null);
         applyDraftDetailToState(
           updatedDetail,
           `已记录受试者 ${params.subjectId} 的人工裁定（${
@@ -590,8 +612,25 @@ export function CohortConsortView() {
     });
   };
 
+  const handleChangeCompareV1 = (nextV1Id: string) => {
+    setCompareV1Id(nextV1Id);
+    guardRef.current.syncComparePair(nextV1Id, compareV2Id);
+    setComparing(false);
+    setCompareResult(null);
+    setErrorBanner(null);
+  };
+
+  const handleChangeCompareV2 = (nextV2Id: string) => {
+    setCompareV2Id(nextV2Id);
+    guardRef.current.syncComparePair(compareV1Id, nextV2Id);
+    setComparing(false);
+    setCompareResult(null);
+    setErrorBanner(null);
+  };
+
   const handleRunCompare = async () => {
     if (!compareV1Id || !compareV2Id) return;
+    setCompareResult(null);
     await runCohortCompareFlow({
       scope: effectiveScope,
       v1DraftId: compareV1Id,
@@ -1206,10 +1245,14 @@ export function CohortConsortView() {
                 v2Id={compareV2Id}
                 comparing={comparing}
                 compareResult={compareResult}
-                onChangeV1={setCompareV1Id}
-                onChangeV2={setCompareV2Id}
+                onChangeV1={handleChangeCompareV1}
+                onChangeV2={handleChangeCompareV2}
                 onRunCompare={() => void handleRunCompare()}
-                onClose={() => setCompareOpen(false)}
+                onClose={() => {
+                  guardRef.current.syncComparePair('', '');
+                  setComparing(false);
+                  setCompareOpen(false);
+                }}
               />
             )}
 

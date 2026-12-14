@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 
 import type {
   CohortConsortSummary,
+  CohortDraftCompareResponse,
   CohortDraftDetail,
   CohortDraftSummary,
   DatasetVariableProfile,
@@ -19,6 +20,7 @@ import {
   normalizeBuilderRowsOrder,
   runCohortAdjudicateFlow,
   runCohortBootstrapFlow,
+  runCohortCompareFlow,
   runCohortListDraftsFlow,
   runCohortPreviewFlow,
   runCohortSelectDraftFlow,
@@ -542,5 +544,122 @@ describe('PIS-F06 (ICDE#6) Pure State, Conservation Identity, Ordering & Epoch R
     const staleListRes = await dsAListPromise;
     assert.equal(staleListRes, null);
     assert.deepEqual(activeDraftListNames, ['SYN-DatasetB-Draft-Only']);
+  });
+
+  it('R2 P1-2: binds compare channel to draftEpoch & compare pair and cleans up loading without sticking when syncDraft or syncComparePair runs mid-flight', async () => {
+    const coordinator = new ProjectEpochCoordinator('syn-proj-a');
+    const guard = new CohortRequestGuard();
+    const scope = { projectId: 'syn-proj-a', datasetId: 'syn-ds-a', fileId: 'syn-file-a' };
+    guard.syncTarget(scope);
+    guard.syncDraft('SYN-DRAFT-A');
+
+    const makeSummary = (id: string, name: string): CohortDraftSummary => ({
+      id,
+      project_id: 'syn-proj-a',
+      dataset_id: 'syn-ds-a',
+      file_id: 'syn-file-a',
+      name,
+      subject_key: 'SUBJID',
+      step_count: 1,
+      status: 'draft',
+      created_at: '2026-12-14T00:00:00Z',
+      updated_at: '2026-12-14T00:00:00Z',
+    });
+
+    // 1. Exact Codex R2 P1-2 sequence: compare A vs B under active draft A -> syncDraft('SYN-DRAFT-C') -> resolve old compare
+    let resolveDelayedCompare: ((val: CohortDraftCompareResponse) => void) | null = null;
+    let compareSignal: AbortSignal | undefined;
+    let comparing = false;
+    const committed: CohortDraftCompareResponse[] = [];
+
+    const comparePromise = runCohortCompareFlow({
+      scope,
+      v1DraftId: 'SYN-DRAFT-A',
+      v2DraftId: 'SYN-DRAFT-B',
+      coordinator,
+      guard,
+      api: {
+        compareCohortDrafts: (_v1, _v2, _pid, signal) => {
+          compareSignal = signal;
+          return new Promise<CohortDraftCompareResponse>((resolve) => {
+            resolveDelayedCompare = resolve;
+          });
+        },
+      },
+      onLoading: (val) => {
+        comparing = val;
+      },
+      onError: () => {},
+      onResolved: (diff) => {
+        committed.push(diff);
+      },
+    });
+
+    assert.equal(comparing, true);
+
+    // Switch active draft to SYN-DRAFT-C while compare A vs B is still in flight
+    guard.syncDraft('SYN-DRAFT-C');
+    assert.equal(compareSignal?.aborted, true);
+
+    const fakeDiffPayload: CohortDraftCompareResponse = {
+      project_id: 'syn-proj-a',
+      dataset_id: 'syn-ds-a',
+      file_id: 'syn-file-a',
+      subject_key: 'SUBJID',
+      n0: 100,
+      v1_draft: makeSummary('SYN-DRAFT-A', 'SYN-DRAFT-A'),
+      v2_draft: makeSummary('SYN-DRAFT-B', 'SYN-DRAFT-B'),
+      v1_consort: makeSynConsortSummary({ project_id: 'syn-proj-a', dataset_id: 'syn-ds-a', file_id: 'syn-file-a' }),
+      v2_consort: makeSynConsortSummary({ project_id: 'syn-proj-a', dataset_id: 'syn-ds-a', file_id: 'syn-file-a' }),
+      delta_final_count: 0,
+      delta_pending_count: 0,
+      delta_rule_excluded_count: 0,
+      delta_missing_excluded_count: 0,
+      delta_partial_date_excluded_count: 0,
+      added_subject_ids: [],
+      removed_subject_ids: [],
+      common_subject_ids: [],
+      step_diffs: [],
+    };
+
+    resolveDelayedCompare!(fakeDiffPayload);
+    const compareOutcome = await comparePromise;
+    assert.equal(compareOutcome, null);
+    assert.deepEqual(committed, []);
+    assert.equal(comparing, false);
+
+    // 2. Changing compare pair (v1, v2) via syncComparePair mid-flight also aborts & cleans up loading
+    let resolvePairCompare: ((val: CohortDraftCompareResponse) => void) | null = null;
+    let pairSignal: AbortSignal | undefined;
+    const pairCommitted: CohortDraftCompareResponse[] = [];
+    const pairPromise = runCohortCompareFlow({
+      scope,
+      v1DraftId: 'SYN-DRAFT-A',
+      v2DraftId: 'SYN-DRAFT-B',
+      coordinator,
+      guard,
+      api: {
+        compareCohortDrafts: (_v1, _v2, _pid, signal) => {
+          pairSignal = signal;
+          return new Promise<CohortDraftCompareResponse>((resolve) => {
+            resolvePairCompare = resolve;
+          });
+        },
+      },
+      onLoading: (val) => {
+        comparing = val;
+      },
+      onError: () => {},
+      onResolved: (diff) => {
+        pairCommitted.push(diff);
+      },
+    });
+    assert.equal(comparing, true);
+    guard.syncComparePair('SYN-DRAFT-A', 'SYN-DRAFT-C');
+    assert.equal(pairSignal?.aborted, true);
+    resolvePairCompare!(fakeDiffPayload);
+    assert.equal(await pairPromise, null);
+    assert.deepEqual(pairCommitted, []);
+    assert.equal(comparing, false);
   });
 });

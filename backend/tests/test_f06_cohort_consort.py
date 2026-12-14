@@ -880,6 +880,200 @@ class TestF06PartialDateAdjudicationLifecycle:
         assert exec_and.success is True
         assert exec_and.output_df["SUBJID"].tolist() == ["SYN-SUBJ-0301", "SYN-SUBJ-0304"]
 
+    def test_r2_p1_1_prefilter_full_source_date_scan_and_upstream_excluded_partial_date_parity(
+        self,
+        f06_app_env,
+    ):
+        """
+        Codex Round 2 P1-1 regression tests:
+        - Test A: Confirm on `SYN-SUBJ-0501 (FLAG=Y, DT=2025-06-15)` + `SYN-SUBJ-0502 (FLAG=N, DT=2025-06-15)`,
+          mutate `SYN-SUBJ-0502` `DT` to partial `'2025-06'` in a temp CSV copy -> generated `.py` script MUST
+          fail closed up-front with `UNADJUDICATED_PARTIAL_DATE_IN_SOURCE` even though `SYN-SUBJ-0502` would be
+          excluded at Step 1!
+        - Test B: Confirm on `SYN-SUBJ-0511 (FLAG=Y, DT=2025-06-15)` + `SYN-SUBJ-0512 (FLAG=N, DT=2025-06)`
+          (legitimate upstream-excluded partial date at confirm time) -> `preview` has `pending == 0`,
+          `POST /confirm` succeeds (`201`), unmodified standalone script replay succeeds (`['SYN-SUBJ-0511']`),
+          AND mutating `SYN-SUBJ-0512` to `DT='2025-07'` OR `FLAG='Y'` in temp CSV copies fails closed!
+        """
+        client: TestClient = f06_app_env["client"]
+        proj = client.post("/api/projects", json={"name": "SYN-F06-R2-P1-1-SCAN"}).json()
+        pid = proj["id"]
+
+        criteria_two_step = [
+            {"step_id": "inc_flag", "criterion_type": "inclusion", "column_name": "FLAG", "operator": "eq", "value": "Y"},
+            {"step_id": "inc_dt", "criterion_type": "inclusion", "column_name": "DT", "operator": "gte", "value": "2025-01-01"},
+        ]
+
+        # --- Test A: Post-confirm tampering on an upstream-excluded row ---
+        ds_a = client.post(
+            "/api/datasets",
+            json={"name": "SYN_R2_PREFILTER_A", "project_id": pid, "patient_id_column": "SUBJID"},
+        ).json()
+        csv_a = (
+            "SUBJID,FLAG,DT\n"
+            "SYN-SUBJ-0501,Y,2025-06-15\n"
+            "SYN-SUBJ-0502,N,2025-06-15\n"
+        )
+        file_a = client.post(
+            f"/api/datasets/{ds_a['id']}/files?project_id={pid}",
+            files=[("files", ("SYN_R2_PREFILTER_A.csv", io.BytesIO(csv_a.encode("utf-8")), "text/csv"))],
+        ).json()[0]
+        client.patch(
+            f"/api/datasets/{ds_a['id']}/variables?project_id={pid}&file_id={file_a['id']}",
+            json={
+                "variables": [
+                    {"column_name": "SUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+                    {"column_name": "FLAG", "effective_data_type": "categorical"},
+                    {"column_name": "DT", "effective_data_type": "date"},
+                ]
+            },
+        )
+        draft_a = client.post(
+            f"/api/datasets/{ds_a['id']}/cohorts/drafts?project_id={pid}",
+            json={"name": "SYN-R2-TestA", "criteria": criteria_two_step},
+        ).json()
+        conf_a = client.post(f"/api/cohorts/drafts/{draft_a['id']}/confirm?project_id={pid}")
+        assert conf_a.status_code == 201, conf_a.text
+        py_code_a = conf_a.json()["reproducible_python_code"]
+        assert "UPSTREAM_EXCLUDED_PARTIAL_DATES = {}" in py_code_a
+
+        ns_a: Dict[str, Any] = {}
+        exec(compile(py_code_a, "<syn_r2_test_a>", "exec"), ns_a)  # noqa: S102
+        tampered_df_a = pd.DataFrame(
+            [
+                {"SUBJID": "SYN-SUBJ-0501", "FLAG": "Y", "DT": "2025-06-15"},
+                {"SUBJID": "SYN-SUBJ-0502", "FLAG": "N", "DT": "2025-06"},
+            ]
+        )
+        with pytest.raises(ValueError, match="UNADJUDICATED_PARTIAL_DATE_IN_SOURCE"):
+            ns_a["transform"](tampered_df_a)
+
+        tampered_csv_a = f06_app_env["upload_dir"].parent / "syn_r2_test_a_tampered.csv"
+        tampered_df_a.to_csv(tampered_csv_a, index=False)
+        exec_tampered_a = ScriptExecutor().execute(py_code_a, tampered_csv_a)
+        assert exec_tampered_a.success is False
+        assert "UNADJUDICATED_PARTIAL_DATE_IN_SOURCE" in (exec_tampered_a.error or "")
+
+        # --- Test B: Legitimate upstream-excluded partial date at confirm time ---
+        ds_b = client.post(
+            "/api/datasets",
+            json={"name": "SYN_R2_PREFILTER_B", "project_id": pid, "patient_id_column": "SUBJID"},
+        ).json()
+        csv_b = (
+            "SUBJID,FLAG,DT\n"
+            "SYN-SUBJ-0511,Y,2025-06-15\n"
+            "SYN-SUBJ-0512,N,2025-06\n"
+        )
+        file_b = client.post(
+            f"/api/datasets/{ds_b['id']}/files?project_id={pid}",
+            files=[("files", ("SYN_R2_PREFILTER_B.csv", io.BytesIO(csv_b.encode("utf-8")), "text/csv"))],
+        ).json()[0]
+        client.patch(
+            f"/api/datasets/{ds_b['id']}/variables?project_id={pid}&file_id={file_b['id']}",
+            json={
+                "variables": [
+                    {"column_name": "SUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+                    {"column_name": "FLAG", "effective_data_type": "categorical"},
+                    {"column_name": "DT", "effective_data_type": "date"},
+                ]
+            },
+        )
+        prev_b = client.post(
+            f"/api/datasets/{ds_b['id']}/cohorts/preview?project_id={pid}",
+            json={"criteria": criteria_two_step},
+        )
+        assert prev_b.status_code == 200, prev_b.text
+        assert prev_b.json()["total_pending_adjudication_count"] == 0
+        assert prev_b.json()["confirm_ready"] is True
+
+        draft_b = client.post(
+            f"/api/datasets/{ds_b['id']}/cohorts/drafts?project_id={pid}",
+            json={"name": "SYN-R2-TestB", "criteria": criteria_two_step},
+        ).json()
+        conf_b = client.post(f"/api/cohorts/drafts/{draft_b['id']}/confirm?project_id={pid}")
+        assert conf_b.status_code == 201, conf_b.text
+        py_code_b = conf_b.json()["reproducible_python_code"]
+        raw_csv_b = f06_app_env["upload_dir"] / ds_b["id"] / file_b["file_name"]
+
+        # Unmodified standalone replay succeeds with ['SYN-SUBJ-0511']
+        replay_b = ScriptExecutor().execute(py_code_b, raw_csv_b)
+        assert replay_b.success is True, replay_b.error
+        assert replay_b.output_df["SUBJID"].tolist() == ["SYN-SUBJ-0511"]
+
+        ns_b: Dict[str, Any] = {}
+        exec(compile(py_code_b, "<syn_r2_test_b>", "exec"), ns_b)  # noqa: S102
+        clean_df_b = pd.read_csv(raw_csv_b, dtype=str, keep_default_na=False)
+        assert ns_b["transform"](clean_df_b)["SUBJID"].tolist() == ["SYN-SUBJ-0511"]
+
+        # Mutating SYN-SUBJ-0512's DT from '2025-06' -> '2025-07' fails closed up-front
+        tamper_dt_b = clean_df_b.copy()
+        tamper_dt_b.loc[tamper_dt_b["SUBJID"] == "SYN-SUBJ-0512", "DT"] = "2025-07"
+        with pytest.raises(ValueError, match="UNADJUDICATED_PARTIAL_DATE_IN_SOURCE"):
+            ns_b["transform"](tamper_dt_b)
+
+        # Mutating SYN-SUBJ-0512's FLAG from 'N' -> 'Y' so it reaches Step 2 without adjudication fails closed!
+        tamper_flag_b = clean_df_b.copy()
+        tamper_flag_b.loc[tamper_flag_b["SUBJID"] == "SYN-SUBJ-0512", "FLAG"] = "Y"
+        with pytest.raises(ValueError, match="UNADJUDICATED_PARTIAL_DATE_IN_SOURCE"):
+            ns_b["transform"](tamper_flag_b)
+
+    def test_r2_p2_1_late_confirm_script_failure_removes_newly_created_upload_root_and_ancestors(
+        self,
+        f06_app_env,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """
+        Codex Round 2 P2-1 regression test: if `ICDE_UPLOAD_DIR` points to a non-existent path
+        (with non-existent parent directories) and `ScriptExecutor.execute` fails during `confirm`,
+        `POST /api/cohorts/drafts/{id}/confirm` returns `422 COHORT_SCRIPT_EXECUTION_FAILED`,
+        commits zero DB rows, and removes all newly created empty upload directories.
+        """
+        from app.services.script_executor import ExecutionResult
+
+        client: TestClient = f06_app_env["client"]
+        project, dataset, _ = _setup_syn_100_dataset(client, project_name="SYN-F06-R2-P2-1-CLEANUP")
+        pid, ds_id = project["id"], dataset["id"]
+
+        draft = client.post(
+            f"/api/datasets/{ds_id}/cohorts/drafts?project_id={pid}",
+            json={
+                "name": "SYN-R2-LateFail-Draft",
+                "criteria": [
+                    {"step_id": "inc_rand", "criterion_type": "inclusion", "column_name": "RANDFL", "operator": "eq", "value": "Y"}
+                ],
+            },
+        ).json()
+        assert draft["consort"]["total_pending_adjudication_count"] == 0
+
+        nonexistent_parent = f06_app_env["upload_dir"].parent / "syn_r2_late_fail_parent"
+        nonexistent_upload_root = nonexistent_parent / "nested_upload_root"
+        assert not nonexistent_parent.exists()
+
+        monkeypatch.setenv("ICDE_UPLOAD_DIR", str(nonexistent_upload_root))
+        monkeypatch.setattr(
+            ScriptExecutor,
+            "execute",
+            lambda self, code, input_file: ExecutionResult(
+                success=False,
+                error="SYN simulated sandbox failure",
+            ),
+        )
+
+        failed_resp = client.post(
+            f"/api/cohorts/drafts/{draft['id']}/confirm?project_id={pid}",
+            json={"output_dataset_name": "SYN_R2_LATE_FAIL_DERIVED"},
+        )
+        assert failed_resp.status_code == 422, failed_resp.text
+        assert failed_resp.json()["code"] == "COHORT_SCRIPT_EXECUTION_FAILED"
+
+        # Zero newly created directories remain on disk and zero Script/Derived Dataset rows in DB!
+        assert not nonexistent_upload_root.exists()
+        assert not nonexistent_parent.exists()
+        with f06_app_env["SessionLocal"]() as db:
+            assert db.query(Script).count() == 0
+            assert db.query(Dataset).filter(Dataset.name == "SYN_R2_LATE_FAIL_DERIVED").first() is None
+            assert db.query(DatasetLineage).count() == 0
+
 
 class TestF06FreeTextAndOrdering:
     """3 & 4. Free-text `HTTP 422 FREE_TEXT_COLUMN_REQUIRES_STRUCTURED_FLAG` gate and fixed `Inclusion -> Exclusion` ordering."""

@@ -1007,11 +1007,65 @@ class CohortEngine:
                 }
             )
 
+        # R2 P1-1: Record confirm-time cell-level partial dates across all N0 rows of referenced
+        # date columns: distinguish adjudicated `(col, subjid)` cells from upstream-excluded rows
+        # that legitimately held a partial date at confirm time so ANY post-confirm partial-date
+        # tamper on ANY row (even rows excluded at Step 1!) fails closed up-front before filtering.
+        subj_to_row_idx: Dict[str, int] = {sid: idx for idx, sid in enumerate(ctx.subject_ids)}
+        adjudicated_cell_partials: Dict[Tuple[str, str], str] = {}
+        referenced_date_cols: List[str] = sorted(
+            {
+                cond.column_name
+                for step in compiled_steps
+                for cond in step.conditions
+                if ctx.column_specs[cond.column_name].effective_data_type == "date"
+            }
+        )
+        range_checked_ordinal_cols: List[str] = sorted(
+            {
+                cond.column_name
+                for step in compiled_steps
+                for cond in step.conditions
+                if ctx.column_specs[cond.column_name].effective_data_type == "ordinal"
+                and cond.operator in RANGE_OPERATORS
+            }
+        )
+
+        for step in compiled_steps:
+            for (adj_step_id, adj_subj_id) in active_adjudications:
+                if adj_step_id != step.step_id or adj_subj_id not in subj_to_row_idx:
+                    continue
+                r_idx = subj_to_row_idx[adj_subj_id]
+                for cond in step.conditions:
+                    c_spec = ctx.column_specs[cond.column_name]
+                    if c_spec.effective_data_type != "date":
+                        continue
+                    cat, norm_raw, _ = classify_clinical_date_cell(
+                        ctx.df[cond.column_name].iat[r_idx],
+                        c_spec,
+                    )
+                    if cat == "PARTIAL_DATE":
+                        adjudicated_cell_partials[(cond.column_name, adj_subj_id)] = norm_raw
+
+        upstream_excluded_partial_dates: Dict[Tuple[str, str], str] = {}
+        for d_col in referenced_date_cols:
+            d_spec = ctx.column_specs[d_col]
+            for r_idx, sid in enumerate(ctx.subject_ids):
+                cat, norm_raw, _ = classify_clinical_date_cell(ctx.df[d_col].iat[r_idx], d_spec)
+                if cat == "PARTIAL_DATE" and (d_col, sid) not in adjudicated_cell_partials:
+                    upstream_excluded_partial_dates[(d_col, sid)] = norm_raw
+
         safe_title = draft_name.replace('"""', "'''").replace("\n", " ").strip()
         col_specs_repr = pprint.pformat(embedded_col_specs, width=96, sort_dicts=True)
         steps_repr = pprint.pformat(embedded_steps, width=96, sort_dicts=False)
         adj_repr = pprint.pformat(embedded_adjudications, width=96, sort_dicts=True)
         adj_records_repr = pprint.pformat(embedded_adjudication_records, width=96, sort_dicts=True)
+        upstream_partials_repr = pprint.pformat(
+            upstream_excluded_partial_dates,
+            width=96,
+            sort_dicts=True,
+        )
+        range_ordinals_repr = pprint.pformat(range_checked_ordinal_cols, width=96)
 
         script_code = f'''"""
 Deterministic Reproducible Cohort Derivation Script: {safe_title}
@@ -1053,6 +1107,12 @@ COHORT_STEPS = {steps_repr}
 MANUAL_DATE_ADJUDICATIONS = {adj_repr}
 
 MANUAL_DATE_ADJUDICATION_RECORDS = {adj_records_repr}
+
+# Confirm-time partial dates on rows deterministically excluded upstream before reaching a date step:
+# (column_name, subject_id) -> raw_partial_date_at_confirm
+UPSTREAM_EXCLUDED_PARTIAL_DATES = {upstream_partials_repr}
+
+RANGE_CHECKED_ORDINAL_COLUMNS = frozenset({range_ordinals_repr})
 
 
 def is_standard_null(val) -> bool:
@@ -1322,9 +1382,10 @@ def evaluate_tier3_step_boolean(row_cells: dict, step: dict, adjudicated_pass_co
     return any(outcomes)
 
 
-def verify_embedded_adjudications_up_front(subject_ids, col_lists) -> None:
+def verify_embedded_adjudications_up_front(subject_ids, col_lists) -> dict:
     subj_to_idx = {{sid: idx for idx, sid in enumerate(subject_ids)}}
     step_by_id = {{s["step_id"]: s for s in COHORT_STEPS}}
+    adjudicated_cell_partials = {{}}
 
     for rec in MANUAL_DATE_ADJUDICATION_RECORDS:
         step_id = rec["step_id"]
@@ -1363,6 +1424,67 @@ def verify_embedded_adjudications_up_front(subject_ids, col_lists) -> None:
                 f"step={{step_id}}, subject={{subj_id}}, column={{live_col}} "
                 f"(expected {{exp_raw!r}}, got {{live_raw!r}})"
             )
+        for p_col, p_raw in partials:
+            adjudicated_cell_partials[(p_col, subj_id)] = p_raw
+
+    # Validate every confirm-time upstream-excluded partial-date record against live source cells
+    for (u_col, u_subj), exp_u_raw in UPSTREAM_EXCLUDED_PARTIAL_DATES.items():
+        if u_col not in col_lists or u_col not in COLUMN_SPECS:
+            raise KeyError(f"UNKNOWN_COLUMN: {{u_col}}")
+        if u_subj not in subj_to_idx:
+            raise ValueError(
+                f"UNADJUDICATED_PARTIAL_DATE_IN_SOURCE: upstream-excluded subject '{{u_subj}}' "
+                f"missing from dataset"
+            )
+        u_idx = subj_to_idx[u_subj]
+        u_mcodes = COLUMN_SPECS[u_col]["missing_codes"]
+        u_cat, u_norm_raw, _ = classify_clinical_date(col_lists[u_col][u_idx], u_mcodes)
+        if u_cat != "PARTIAL_DATE" or u_norm_raw != exp_u_raw:
+            raise ValueError(
+                f"UNADJUDICATED_PARTIAL_DATE_IN_SOURCE: source value changed on upstream-excluded "
+                f"row for column={{u_col}}, subject={{u_subj}} "
+                f"(expected {{exp_u_raw!r}}, got {{u_norm_raw!r}})"
+            )
+
+    # Full-source pre-filter scan across ALL N0 rows of ALL referenced date & numeric columns
+    n_total = len(subject_ids)
+    for col_name, spec in COLUMN_SPECS.items():
+        if col_name == SUBJECT_KEY:
+            continue
+        eff = spec["effective_data_type"]
+        mcodes = spec["missing_codes"]
+        cells = col_lists[col_name]
+
+        if eff == "date":
+            for r_idx in range(n_total):
+                cell_val = cells[r_idx]
+                sid = subject_ids[r_idx]
+                cat, norm_raw, _ = classify_clinical_date(cell_val, mcodes)
+                if cat == "INVALID_DATE":
+                    raise ValueError(
+                        f"INVALID_DATE_LITERAL on {{col_name}} for subject={{sid}}: {{norm_raw!r}}"
+                    )
+                if cat == "PARTIAL_DATE":
+                    adj_match = adjudicated_cell_partials.get((col_name, sid)) == norm_raw
+                    upstream_match = UPSTREAM_EXCLUDED_PARTIAL_DATES.get((col_name, sid)) == norm_raw
+                    if not (adj_match or upstream_match):
+                        raise ValueError(
+                            f"UNADJUDICATED_PARTIAL_DATE_IN_SOURCE: unadjudicated partial date "
+                            f"{{norm_raw!r}} found in column={{col_name}} for subject={{sid}}"
+                        )
+        elif eff == "numeric" or (eff == "ordinal" and col_name in RANGE_CHECKED_ORDINAL_COLUMNS):
+            for r_idx in range(n_total):
+                cell_val = cells[r_idx]
+                if is_cell_missing(cell_val, mcodes):
+                    continue
+                txt = format_cell_text(cell_val).strip()
+                if not txt or txt.lower() in NON_NUMERIC_TOKENS or isinstance(cell_val, bool):
+                    raise ValueError(f"TYPE_MISMATCH on numeric column {{col_name}}: {{cell_val!r}}")
+                fv = float(txt)
+                if not math.isfinite(fv):
+                    raise ValueError(f"TYPE_MISMATCH non-finite value on {{col_name}}")
+
+    return adjudicated_cell_partials
 
 
 def transform(df: pd.DataFrame) -> pd.DataFrame:
@@ -1412,8 +1534,8 @@ def transform(df: pd.DataFrame) -> pd.DataFrame:
                 key = (step_id, subj_id, raw_dt)
                 if key not in MANUAL_DATE_ADJUDICATIONS:
                     raise ValueError(
-                        f"UNRESOLVED_PARTIAL_DATE_ADJUDICATION: step={{step_id}}, "
-                        f"subject={{subj_id}}, column={{live_col}}, raw_date={{raw_dt!r}}"
+                        f"UNADJUDICATED_PARTIAL_DATE_IN_SOURCE / UNRESOLVED_PARTIAL_DATE_ADJUDICATION: "
+                        f"step={{step_id}}, subject={{subj_id}}, column={{live_col}}, raw_date={{raw_dt!r}}"
                     )
                 decision = MANUAL_DATE_ADJUDICATIONS[key]
                 if decision == "exclude_at_step":

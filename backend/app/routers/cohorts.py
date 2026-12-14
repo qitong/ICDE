@@ -938,6 +938,21 @@ async def confirm_cohort_draft(
     req = payload or CohortConfirmRequest()
     upload_dir = _resolve_active_upload_dir()
     derived_dataset_id: Optional[str] = None
+    newly_created_upload_dirs: List[Path] = []
+    committed = False
+
+    def _cleanup_uncommitted_confirm_artifacts() -> None:
+        if derived_dataset_id:
+            staged_dir = upload_dir / derived_dataset_id
+            if os.path.lexists(str(staged_dir)):
+                WorkspaceGuard.unlock_for_deletion(staged_dir)
+                shutil.rmtree(staged_dir, ignore_errors=True)
+        for created_dir in newly_created_upload_dirs:
+            try:
+                if created_dir.is_dir() and not any(created_dir.iterdir()):
+                    created_dir.rmdir()
+            except OSError:
+                pass
 
     try:
         required_pid = _resolve_project_scope(project_id, req.project_id)
@@ -1009,7 +1024,16 @@ async def confirm_cohort_draft(
                 message="INVALID_OUTPUT_DATASET_NAME: 派生数据集名称禁止包含路径分隔符或 '..'",
             )
 
-        # P2-1: Create upload root strictly AFTER all preflight & pending-adjudication 422 checks pass
+        # P2-1 / R2 P2-1: Create upload root strictly AFTER all preflight & pending-adjudication 422
+        # checks pass, and record any non-existent ancestor directories (deepest -> shallowest) so
+        # any pre-commit failure removes 100% of newly created directories on disk.
+        probe_dir = Path(os.path.abspath(str(upload_dir)))
+        while not os.path.lexists(str(probe_dir)):
+            newly_created_upload_dirs.append(probe_dir)
+            parent_dir = probe_dir.parent
+            if parent_dir == probe_dir:
+                break
+            probe_dir = parent_dir
         upload_dir.mkdir(parents=True, exist_ok=True)
         guard = WorkspaceGuard(db, workspace_root=upload_dir)
         raw_snapshot = guard.snapshot_raw_files()
@@ -1117,6 +1141,7 @@ async def confirm_cohort_draft(
         guard.verify_raw_files_unchanged(raw_snapshot)
 
         db.commit()
+        committed = True
         db.refresh(draft)
         db.refresh(script)
         db.refresh(exec_res.dataset)
@@ -1132,18 +1157,12 @@ async def confirm_cohort_draft(
             reproducible_python_code=python_code,
         )
     except CohortValidationError as exc:
-        db.rollback()
-        if derived_dataset_id:
-            staged_dir = upload_dir / derived_dataset_id
-            if os.path.lexists(str(staged_dir)):
-                WorkspaceGuard.unlock_for_deletion(staged_dir)
-                shutil.rmtree(staged_dir, ignore_errors=True)
+        if not committed:
+            db.rollback()
+            _cleanup_uncommitted_confirm_artifacts()
         return exc.to_json_response()
     except Exception:
-        db.rollback()
-        if derived_dataset_id:
-            staged_dir = upload_dir / derived_dataset_id
-            if os.path.lexists(str(staged_dir)):
-                WorkspaceGuard.unlock_for_deletion(staged_dir)
-                shutil.rmtree(staged_dir, ignore_errors=True)
+        if not committed:
+            db.rollback()
+            _cleanup_uncommitted_confirm_artifacts()
         raise

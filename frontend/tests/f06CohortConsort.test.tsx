@@ -978,4 +978,333 @@ describe('PIS-F06 (ICDE#6) 100% SYN-* CONSORT Waterfall, Partial-Date Drawer & C
     expect(draftSelect.textContent).toContain('SYN-DS2-Clean-Draft');
     expect(draftSelect.textContent).not.toContain('SYN-Draft-A');
   });
+
+  it('R2 P2-2 & P1-2 component regression: creating a new draft clears savingDraft (Save button stays enabled) and switching draft cancels in-flight compare', async () => {
+    const consortBase = buildSyntheticConsortFixture();
+    const varsPayload: DatasetVariablesResponse = {
+      dataset_id: 'syn-ds-100',
+      dataset_name: 'SYN_ADSL_CONSORT_100',
+      project_id: 'syn-proj-01',
+      file_id: 'syn-file-100',
+      filename: 'SYN_ADSL_CONSORT_100.csv',
+      row_count: 100,
+      column_count: 2,
+      patient_id_column: 'SUBJID',
+      available_files: [],
+      governance_notice: 'SYN',
+      variables: [
+        {
+          id: 'v_pk',
+          dataset_id: 'syn-ds-100',
+          file_id: 'syn-file-100',
+          column_name: 'SUBJID',
+          column_order: 0,
+          inferred_data_type: 'identifier',
+          effective_data_type: 'identifier',
+          is_type_overridden: false,
+          label: '受试者主键',
+          unit: null,
+          clinical_role: 'primary_key',
+          value_labels: null,
+          missing_codes: [],
+          description: null,
+          total_count: 100,
+          non_null_count: 100,
+          missing_count: 0,
+          null_missing_count: 0,
+          sentinel_missing_count: 0,
+          missing_rate: 0,
+          unique_count: 100,
+          unparseable_count: 0,
+          quantiles: null,
+          frequencies: null,
+          other_count: 0,
+        },
+        {
+          id: 'v_rand',
+          dataset_id: 'syn-ds-100',
+          file_id: 'syn-file-100',
+          column_name: 'RANDFL',
+          column_order: 1,
+          inferred_data_type: 'categorical',
+          effective_data_type: 'categorical',
+          is_type_overridden: false,
+          label: '随机化标志',
+          unit: null,
+          clinical_role: 'general',
+          value_labels: { Y: '已随机', N: '未随机' },
+          missing_codes: [],
+          description: null,
+          total_count: 100,
+          non_null_count: 100,
+          missing_count: 0,
+          null_missing_count: 0,
+          sentinel_missing_count: 0,
+          missing_rate: 0,
+          unique_count: 2,
+          unparseable_count: 0,
+          quantiles: null,
+          frequencies: null,
+          other_count: 0,
+        },
+      ],
+    };
+
+    const currentDraftList: CohortDraftSummary[] = [
+      {
+        id: 'syn-draft-a',
+        project_id: 'syn-proj-01',
+        dataset_id: 'syn-ds-100',
+        file_id: 'syn-file-100',
+        name: 'SYN-Draft-A',
+        subject_key: 'SUBJID',
+        step_count: 2,
+        status: 'draft',
+        created_at: '2026-12-14T00:00:00Z',
+        updated_at: '2026-12-14T00:00:00Z',
+      },
+      {
+        id: 'syn-draft-b',
+        project_id: 'syn-proj-01',
+        dataset_id: 'syn-ds-100',
+        file_id: 'syn-file-100',
+        name: 'SYN-Draft-B',
+        subject_key: 'SUBJID',
+        step_count: 2,
+        status: 'draft',
+        created_at: '2026-12-14T00:01:00Z',
+        updated_at: '2026-12-14T00:01:00Z',
+      },
+    ];
+
+    let resolveHeldCompare: ((resp: Response) => void) | null = null;
+    let compareAbortSignal: AbortSignal | null | undefined;
+
+    const jsonResp = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+      });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const method = (init?.method || 'GET').toUpperCase();
+
+        if (url.endsWith('/api/projects')) {
+          return Promise.resolve(
+            jsonResp([
+              {
+                id: 'syn-proj-01',
+                name: 'SYN-ONCO-R2',
+                description: null,
+                created_at: '2026-12-14T00:00:00Z',
+                updated_at: '2026-12-14T00:00:00Z',
+              },
+            ])
+          );
+        }
+        if (url.includes('/api/projects/unassigned')) {
+          return Promise.resolve(
+            jsonResp({ dataset_count: 0, script_count: 0, datasets: [], scripts: [] })
+          );
+        }
+        if (url.includes('/tree')) {
+          return Promise.resolve(
+            jsonResp({ project_id: 'syn-proj-01', project_name: 'SYN-ONCO-R2', studies: [] })
+          );
+        }
+        if (url.includes('/variables')) {
+          return Promise.resolve(jsonResp(varsPayload));
+        }
+        if (url.includes('/datasets/syn-ds-100/cohorts/drafts') && method === 'GET') {
+          return Promise.resolve(jsonResp([...currentDraftList]));
+        }
+        if (url.includes('/datasets/syn-ds-100/cohorts/drafts') && method === 'POST') {
+          const createdSummary: CohortDraftSummary = {
+            id: 'syn-draft-c-created',
+            project_id: 'syn-proj-01',
+            dataset_id: 'syn-ds-100',
+            file_id: 'syn-file-100',
+            name: 'SYN-Draft-C-Created',
+            subject_key: 'SUBJID',
+            step_count: 2,
+            status: 'draft',
+            created_at: '2026-12-14T00:05:00Z',
+            updated_at: '2026-12-14T00:05:00Z',
+          };
+          currentDraftList.unshift(createdSummary);
+          return Promise.resolve(
+            jsonResp(
+              {
+                id: 'syn-draft-c-created',
+                project_id: 'syn-proj-01',
+                dataset_id: 'syn-ds-100',
+                file_id: 'syn-file-100',
+                name: 'SYN-Draft-C-Created',
+                subject_key: 'SUBJID',
+                criteria: consortBase.normalized_criteria,
+                status: 'draft',
+                created_at: '2026-12-14T00:05:00Z',
+                updated_at: '2026-12-14T00:05:00Z',
+                adjudications: [],
+                consort: consortBase,
+              },
+              201
+            )
+          );
+        }
+        if (url.includes('/compare/')) {
+          compareAbortSignal = init?.signal;
+          return new Promise<Response>((resolve) => {
+            resolveHeldCompare = resolve;
+          });
+        }
+        if (url.includes('/cohorts/drafts/syn-draft-b') && method === 'GET') {
+          return Promise.resolve(
+            jsonResp({
+              id: 'syn-draft-b',
+              project_id: 'syn-proj-01',
+              dataset_id: 'syn-ds-100',
+              file_id: 'syn-file-100',
+              name: 'SYN-Draft-B',
+              subject_key: 'SUBJID',
+              criteria: consortBase.normalized_criteria,
+              status: 'draft',
+              created_at: '2026-12-14T00:01:00Z',
+              updated_at: '2026-12-14T00:01:00Z',
+              adjudications: [],
+              consort: consortBase,
+            })
+          );
+        }
+        if (url.includes('/cohorts/preview')) {
+          return Promise.resolve(jsonResp(consortBase));
+        }
+        if (
+          url.includes('/api/datasets') ||
+          url.includes('/api/scripts') ||
+          url.includes('/api/chat/conversations')
+        ) {
+          return Promise.resolve(jsonResp([]));
+        }
+        return Promise.resolve(jsonResp({}));
+      }
+    );
+
+    localStorage.setItem('icde_current_project_id', 'syn-proj-01');
+
+    function SaveAndCompareHarness() {
+      const { state, dispatch } = useApp();
+      React.useEffect(() => {
+        if (
+          state.projects.length > 0 &&
+          state.currentProjectId === 'syn-proj-01' &&
+          !state.selectedDatasetId
+        ) {
+          dispatch({ type: 'SET_SELECTED_DATASET', payload: 'syn-ds-100' });
+          dispatch({ type: 'SET_ACTIVE_TAB', payload: 'cohort' });
+        }
+      }, [dispatch, state.currentProjectId, state.projects.length, state.selectedDatasetId]);
+      return state.selectedDatasetId ? <CohortConsortView /> : null;
+    }
+
+    await act(async () => {
+      root?.render(
+        <AppProvider>
+          <SaveAndCompareHarness />
+        </AppProvider>
+      );
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 40));
+    });
+
+    // R2 P2-2: Click "保存为草案" -> wait for completion -> Save & Update buttons MUST NOT be disabled (`savingDraft === false`)!
+    const saveNewBtn = container.querySelector(
+      '[data-testid="save-new-draft-btn"]'
+    ) as HTMLButtonElement;
+    expect(saveNewBtn).not.toBeNull();
+    expect(saveNewBtn.disabled).toBe(false);
+
+    await act(async () => {
+      saveNewBtn.click();
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+    const draftSelect = container.querySelector(
+      '[data-testid="cohort-draft-select"]'
+    ) as HTMLSelectElement;
+    const updateActiveBtn = container.querySelector(
+      '[data-testid="update-active-draft-btn"]'
+    ) as HTMLButtonElement;
+
+    expect(draftSelect.value).toBe('syn-draft-c-created');
+    expect(saveNewBtn.disabled).toBe(false);
+    expect(updateActiveBtn).not.toBeNull();
+    expect(updateActiveBtn.disabled).toBe(false);
+
+    // R2 P1-2: Open Compare panel, trigger slow compare, switch active draft -> compare aborts, result dropped, button enabled!
+    const toggleCompareBtn = container.querySelector(
+      '[data-testid="toggle-compare-panel-btn"]'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      toggleCompareBtn.click();
+    });
+
+    const runCompareBtn = container.querySelector(
+      '[data-testid="run-compare-btn"]'
+    ) as HTMLButtonElement;
+    expect(runCompareBtn).not.toBeNull();
+
+    await act(async () => {
+      runCompareBtn.click();
+    });
+    expect(runCompareBtn.disabled).toBe(true);
+    expect(resolveHeldCompare).not.toBeNull();
+
+    // Switch active draft from syn-draft-c-created to syn-draft-b while compare is still pending
+    await act(async () => {
+      draftSelect.value = 'syn-draft-b';
+      draftSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 25));
+    });
+
+    expect(compareAbortSignal?.aborted).toBe(true);
+    expect(runCompareBtn.disabled).toBe(false);
+
+    // Resolve the stale compare promise -> stale diff MUST NOT render!
+    await act(async () => {
+      resolveHeldCompare?.(
+        jsonResp({
+          project_id: 'syn-proj-01',
+          dataset_id: 'syn-ds-100',
+          file_id: 'syn-file-100',
+          subject_key: 'SUBJID',
+          n0: 100,
+          v1_draft: currentDraftList[1],
+          v2_draft: currentDraftList[2],
+          v1_consort: consortBase,
+          v2_consort: { ...consortBase, n_final: 88 },
+          delta_final_count: 18,
+          delta_pending_count: 0,
+          delta_rule_excluded_count: 0,
+          delta_missing_excluded_count: 0,
+          delta_partial_date_excluded_count: 0,
+          added_subject_ids: ['SYN-SUBJ-STALE-COMPARE'],
+          removed_subject_ids: [],
+          common_subject_ids: [],
+          step_diffs: [],
+        })
+      );
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    expect(container.textContent).not.toContain('SYN-SUBJ-STALE-COMPARE');
+    expect(runCompareBtn.disabled).toBe(false);
+  });
 });
