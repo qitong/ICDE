@@ -60,7 +60,7 @@
   2. `#17` 临床变量字典（`DatasetVariable.clinical_role == "primary_key"`，优先读取目标新版本主表配置，其次基准旧版本主表配置）；
   3. 数据集元数据 `dataset.patient_id_column`（优先目标版本，其次基准版本）；
   4. 默认列名 `"SUBJID"`（仅当新旧两张表均存在 `"SUBJID"` 列时回退生效）。
-  - **CSV / Excel 词法主键保真**：先通过 `FileParser.read_header_columns` 读取表头解析候选主键列，再以 `dtype={resolved_pk: str}` 读取 CSV/Excel，100% 保留前导零（如 `"001"` vs `"1"` 严格判定为 `1 added ("1"), 1 removed ("001"), 0 unchanged`；`"00101"` 保持 `"00101"`）及非空首尾空格差异（`" A "` 与 `"A"` 不静默折叠合并），同时仍将空单元格、`NaN` 或纯空白字符串（`"   "`）拦截为 `HTTP 422 NULL_OR_BLANK_PRIMARY_KEY`。
+  - **CSV / Excel 词法主键保真与仅空单元格缺失策略（Empty-Cell-Only Missing Policy，对齐 `#17`）**：先通过 `FileParser.read_header_columns` 读取表头解析候选主键列，再经 `FileParser.read_file_for_diff(..., string_columns=[resolved_pk])` 以 `keep_default_na=False, na_values=[""]` 读取 CSV/Excel（`.csv` / `.xlsx` / `.xls`）：仅将真正空单元格（CSV `""`、Excel 空单元格 `None` / `""`）视为缺失值 `NaN`（JSON `null`），100% 保留字面非空字符串（如 `"NA"`、`"UNK"`、`"N/A"`、`"null"` 在数据列或 `SUBJID` 主键列中均作为真实字符串保留，因此 `"NA" -> ""` 精确识别为 `1` 处 `"NA" -> null` 单元格变更，且 `SUBJID="NA"` 作为合法词法主键通过校验），同时 100% 保留前导零（如 `"001"` vs `"1"` 严格判定为 `1 added ("1"), 1 removed ("001"), 0 unchanged`；`"00101"` 保持 `"00101"`）及非空首尾空格差异（`" A "` 与 `"A"` 不静默折叠合并），并将真正空单元格或纯空白字符串主键（`""`、`"   "`）拦截为 `HTTP 422 NULL_OR_BLANK_PRIMARY_KEY`。
 - **向量化索引对齐掩码算法（Index-Aligned DataFrame Mask Diff with NaN-Equivalence）**：
   - 彻底移除逐行 `.iloc[0]` Python 循环：校验主键非空且唯一后，以无损词法字符串主键构造 `pd.Index`，通过 C 层哈希 `.isin()` 与 `.reindex(common_ids)` 在 `O(N)` 时间内对齐共同受试者子表。
   - **严格 `NaN` 等价、`> 2^{53}` 大整数精确比较、`±Infinity` 显式区分与混合类型安全比较**：
@@ -85,13 +85,13 @@
 - **版本与派生关系环路防护（`HTTP 422`）**：
   - `POST /api/datasets`（带 `parent_dataset_id`）与 `PUT /api/datasets/{dataset_id}/relationship`（`version` / `derived` / `none`）同步维护 `Dataset` 外键列与 `DatasetLineage` 有向边，并严格拦截自环（`dataset_id == parent_dataset_id` / `source_dataset_id`）及任意多跳有向环（`VERSION_CYCLE_DETECTED` / `LINEAGE_CYCLE_DETECTED`，返回 `HTTP 422` 且零脏写）。
 - **多跳有向无环图 BFS `Stale` 自动传播（`StalePropagationService`）**：
-  - 当数据集 `V_new` 在同 `project_id` 内创建或关联为 `V_old` 的新版本（`V_old --VERSION_OF--> V_new`）时，收集同项目版本家族中被 `V_new` 取代的上游旧版本集合（`V_old` 及其上游历史版本祖先，排除 `V_new` 自身及其下游），以该集合作为种子沿同项目内所有 **`DERIVED_FROM` 边（同时覆盖 `Dataset.source_dataset_id` 与 PR #27 `DatasetLineage` 多父边）** 执行带 `visited` 防环集合的广度优先搜索（BFS）。
+  - 当数据集 `V_new` 在同 `project_id` 内创建或关联为 `V_old` 的新版本（`V_old --VERSION_OF--> V_new`）时，仅沿 `VERSION_OF` 父边**严格向上回溯**收集同项目版本链中被 `V_new` 取代的 `V_old` 及其上游历史版本祖先集合（排除 `V_new` 自身及其下游，且**绝不向下遍历污染平级无关兄弟版本分支**：例如在 `V1 -> V2A`、`V1 -> V2B` 分叉版本树中挂载 `V2A -> V3A` 时，仅 `V2A` 与 `V1` 的下游派生表置为 `is_stale = True`，兄弟分支 `V2B` 的下游派生表保持 `is_stale = False`），以该集合作为种子沿同项目内所有 **`DERIVED_FROM` 边（同时覆盖 `Dataset.source_dataset_id` 与 PR #27 `DatasetLineage` 多父边）** 执行带 `visited` 防环集合的广度优先搜索（BFS）。
   - 所有可达下游 `DERIVED` 数据集（1 跳、2 跳……$K$ 跳）自动更新 `is_stale = True` 与确定性 `stale_reason`（包含新锁库版本名称/版本号、直接上游名称与跳数 `hop=1..K`）；**绝不修改任何 `RAW` 数据集的 `is_stale` 状态、磁盘权限（`0o444`/`0o555`）或文件 SHA-256**。
 - **一键 `Re-derive` 原子重算接口（`POST /api/datasets/{dataset_id}/re-derive`）**：
   - 强制校验 `project_id`（`422 PROJECT_SCOPE_REQUIRED`；跨项目 `404` / `422 CROSS_PROJECT_REDERIVE_FORBIDDEN`）。
   - 校验目标必须为关联了有效同项目 `Script` 的 `DERIVED` 数据集：对 `RAW` 数据集、手工上传（`is_manual=True` 且无脚本）或缺失脚本的数据集返回结构化 `HTTP 422`（`REDERIVE_NON_DERIVED_DATASET` / `REDERIVE_SCRIPT_REQUIRED`）；对多输入双父汇聚派生表返回结构化 `HTTP 422`（`MULTI_INPUT_REDERIVE_UNSUPPORTED`），绝不静默丢列。
   - **上游版本链边界约束与多跳顺序一致性**：
-    - 默认沿当前上游数据源的 `VERSION_OF` 演进链自动解析唯一最新叶子版本（若上游存在分叉双叶子版本且未显式指定 `source_dataset_id`，返回 `HTTP 422 AMBIGUOUS_UPSTREAM_VERSION` 拒绝盲猜）。
+    - 默认从当前派生表的直接上游数据源 `source_dataset_id` 出发，沿正向 `VERSION_OF` 后代演进边解析最新分支末端（Branch Tip / Leaf）：当当前上游沿自身后代路径存在**唯一确定**的最新版本末端时自动解析重算（例如 `V1` 分叉为 `V2A` 与 `V2B` 且 `V2A -> V3A` 时，源自 `V2A` 的 `DERIVED_2A` 沿 `V2A -> V3A` 唯一线性后代路径无歧义自动解析至 `V3A`，不受兄弟分支 `V2B` 干扰）；当从当前上游出发存在**多个不同**的最新分叉版本末端且未显式指定 `source_dataset_id` 时（例如直接源自 `V1` 的 `DERIVED_1` 面对 `V3A` 与 `V2B` 双末端），严格 Fail-Closed 返回结构化 `HTTP 422 (AMBIGUOUS_UPSTREAM_VERSION)` 要求显式指定 `source_dataset_id`，绝不任意盲选兄弟分支末端。
     - 当请求显式指定 `source_dataset_id` 时，严格校验该数据集不仅属于同一 `project_id`，且**必须位于当前直接上游数据源的连通 `VERSION_OF` 版本家族链内**；若传入同项目但不相关的其他数据表（如试图将源自 `SYNTH_ADSL_V1` 的 `SYNTH_FAS` 重绑至无关的 `SYNTH_AE`），立即返回结构化 `HTTP 422 (UNRELATED_REDERIVE_SOURCE_DATASET)` 拒绝越界重绑。
     - 若解析出的直接上游父表本身为 `is_stale == True` 的 `DERIVED` 表：默认（`cascade_upstream=False`）返回结构化 `HTTP 422 (UPSTREAM_DATASET_STALE)` 提示先重算上游父表；当显式传入 `cascade_upstream=True` 时，按拓扑顺序自顶向下依次通过 `ScriptExecutor` 重算上游过期 `DERIVED` 祖先再重算当前节点。
   - **既有 `ScriptExecutor` 隔离执行与跨磁盘/数据库事务的原子指针切换（Atomic Revision Pointer Swap）**：

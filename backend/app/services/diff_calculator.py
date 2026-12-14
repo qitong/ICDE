@@ -373,7 +373,14 @@ def _compute_column_diff_mask(s_old: pd.Series, s_new: pd.Series) -> np.ndarray:
             )
         return changed
 
-    if (is_num_old and dt_new == object) or (dt_old == object and is_num_new):
+    is_text_or_obj_old = (
+        dt_old == object or pd.api.types.is_string_dtype(dt_old)
+    ) and not is_num_old and not is_bool_old
+    is_text_or_obj_new = (
+        dt_new == object or pd.api.types.is_string_dtype(dt_new)
+    ) and not is_num_new and not is_bool_new
+
+    if (is_num_old and is_text_or_obj_new) or (is_text_or_obj_old and is_num_new):
         num_s = v_old if is_num_old else v_new
         obj_s = v_new if is_num_old else v_old
         num_arr = num_s.to_numpy()
@@ -426,6 +433,14 @@ def _compute_column_diff_mask(s_old: pd.Series, s_new: pd.Series) -> np.ndarray:
         return changed
 
     # Fast Cython path when both valid slices are homogeneous strings (standard CDISC text/code columns)
+    if (
+        pd.api.types.is_string_dtype(dt_old)
+        and dt_old != object
+        and pd.api.types.is_string_dtype(dt_new)
+        and dt_new != object
+    ):
+        changed[both_valid] = v_old.to_numpy() != v_new.to_numpy()
+        return changed
     inferred_old = pd.api.types.infer_dtype(v_old, skipna=False)
     inferred_new = pd.api.types.infer_dtype(v_new, skipna=False)
     if inferred_old == "string" and inferred_new == "string":
@@ -857,8 +872,8 @@ class DiffCalculator:
         """
         effective_key = key_column if key_column is not None else self.patient_id_column
         pk_cols = [effective_key] if effective_key else None
-        df1 = FileParser.read_file(Path(v1_path), string_columns=pk_cols)
-        df2 = FileParser.read_file(Path(v2_path), string_columns=pk_cols)
+        df1 = FileParser.read_file_for_diff(Path(v1_path), string_columns=pk_cols)
+        df2 = FileParser.read_file_for_diff(Path(v2_path), string_columns=pk_cols)
 
         rich = self.calculate_dataframe_diff(
             df1,
@@ -1150,8 +1165,8 @@ def compare_project_datasets(
 
     pk_string_cols = [resolved_pk_candidate] if resolved_pk_candidate else None
     try:
-        df_old = FileParser.read_file(old_path, string_columns=pk_string_cols)
-        df_new = FileParser.read_file(new_path, string_columns=pk_string_cols)
+        df_old = FileParser.read_file_for_diff(old_path, string_columns=pk_string_cols)
+        df_new = FileParser.read_file_for_diff(new_path, string_columns=pk_string_cols)
     except UnicodeDecodeError as exc:
         raise DiffValidationError(
             code="INVALID_CSV_ENCODING",

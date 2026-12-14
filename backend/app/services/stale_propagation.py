@@ -296,12 +296,13 @@ def _collect_superseded_version_family_ids(
     version_parents: Dict[str, List[str]],
 ) -> Set[str]:
     """
-    Collect all version nodes in `parent_version_id`'s version family superseded by `new_version_id`
-    (ancestor versions and older sibling versions, excluding `new_version_id` and its descendants).
+    Collect `parent_version_id` (`V_old`) and its upstream `VERSION_OF` ancestors superseded by
+    `new_version_id` (walking strictly UP `version_parents`, excluding `new_version_id` and its
+    descendants, and NEVER descending into unrelated sibling version branches).
     """
     excluded = _collect_new_version_subtree(new_version_id, version_children)
 
-    # Walk up to version roots from `parent_version_id`
+    # Walk strictly UP to version roots from `parent_version_id`
     ancestors: Set[str] = set()
     up_queue: deque[str] = deque([parent_version_id])
     while up_queue:
@@ -313,17 +314,7 @@ def _collect_superseded_version_family_ids(
             if p_id not in ancestors and p_id not in excluded:
                 up_queue.append(p_id)
 
-    # Walk down all non-excluded version branches from collected ancestors
-    superseded: Set[str] = set(ancestors)
-    down_queue: deque[str] = deque(sorted(ancestors))
-    while down_queue:
-        curr = down_queue.popleft()
-        for c_id in version_children.get(curr, ()):
-            if c_id not in superseded and c_id not in excluded:
-                superseded.add(c_id)
-                down_queue.append(c_id)
-
-    return superseded
+    return ancestors
 
 
 def propagate_stale_on_new_version(
@@ -498,7 +489,10 @@ def _resolve_latest_version_leaves(
     start_dataset_id: str,
     version_children: Dict[str, List[str]],
 ) -> List[str]:
-    """Traverse forward along `VERSION_OF` edges from `start_dataset_id` to leaf version IDs."""
+    """
+    Traverse forward along `VERSION_OF` edges from `start_dataset_id` to true branch-tip leaf
+    version IDs (out-degree 0 in `version_children`).
+    """
     leaves: List[str] = []
     visited: Set[str] = set()
     q: deque[str] = deque([start_dataset_id])
@@ -507,12 +501,14 @@ def _resolve_latest_version_leaves(
         if curr in visited:
             continue
         visited.add(curr)
-        children = [c for c in version_children.get(curr, ()) if c not in visited]
-        if not children:
+        raw_children = version_children.get(curr, ())
+        if not raw_children:
             if curr not in leaves:
                 leaves.append(curr)
         else:
-            q.extend(children)
+            for child_id in raw_children:
+                if child_id not in visited:
+                    q.append(child_id)
     return leaves or [start_dataset_id]
 
 

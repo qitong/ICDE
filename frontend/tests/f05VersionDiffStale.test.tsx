@@ -542,4 +542,275 @@ describe('PIS-F05 (ICDE#5) 100% SYN-* Compare Versions Modal, Yellow Stale Badge
       vi.useRealTimers();
     }
   });
+
+  it('R2-F3: immediately invalidates and aborts in-flight search request on input or column change before 180ms debounce fires', async () => {
+    vi.useFakeTimers();
+    try {
+      const coordinator = new ProjectEpochCoordinator('syn-f05-proj');
+      const adslV1 = buildDataset({ id: 'syn-v1', name: 'SYNTH_ADSL_V1', version_name: 'v1.0' });
+      const adslV2 = buildDataset({
+        id: 'syn-v2',
+        name: 'SYNTH_ADSL_V2',
+        version_name: 'v2.0',
+        parent_dataset_id: 'syn-v1',
+      });
+
+      const truncatedInitial: DatasetDiffResponse = {
+        project_id: 'syn-f05-proj',
+        old_dataset_id: 'syn-v1',
+        old_dataset_name: 'SYNTH_ADSL_V1',
+        old_version_name: 'v1.0',
+        new_dataset_id: 'syn-v2',
+        new_dataset_name: 'SYNTH_ADSL_V2',
+        new_version_name: 'v2.0',
+        key_column: 'SUBJID',
+        key_column_label: null,
+        old_row_count: 500,
+        new_row_count: 500,
+        old_column_count: 4,
+        new_column_count: 4,
+        added_subjects: 0,
+        removed_subjects: 0,
+        modified_subjects: 350,
+        unchanged_subjects: 150,
+        added_columns: [],
+        removed_columns: [],
+        common_columns: ['SUBJID', 'RATIO', 'ARM'],
+        column_labels: {},
+        per_column_change_counts: { RATIO: 300, ARM: 50 },
+        added_subject_ids: [],
+        removed_subject_ids: [],
+        modified_subject_ids: ['SYN-SUBJ-0001'],
+        subject_ids_truncated: false,
+        cell_changes: [
+          {
+            subject_id: 'SYN-SUBJ-0001',
+            column: 'RATIO',
+            column_label: null,
+            old_value: 1.0,
+            new_value: 2.0,
+          },
+        ],
+        total_cell_changes: 350,
+        filtered_cell_changes: 350,
+        returned_cell_changes: 1,
+        truncated: true,
+        offset: 0,
+        limit: 200,
+        elapsed_ms: 4.0,
+      };
+
+      const stalePayloadA: DatasetDiffResponse = {
+        ...truncatedInitial,
+        cell_changes: [
+          {
+            subject_id: 'SYN-STALE-SUBJ-A',
+            column: 'ARM',
+            column_label: null,
+            old_value: 'SYN-CTRL',
+            new_value: 'SYN-STALE-PAYLOAD-A',
+          },
+        ],
+        filtered_cell_changes: 77,
+        returned_cell_changes: 1,
+        truncated: false,
+      };
+
+      const freshPayloadB: DatasetDiffResponse = {
+        ...truncatedInitial,
+        cell_changes: [
+          {
+            subject_id: 'SYN-FRESH-SUBJ-B',
+            column: 'ARM',
+            column_label: null,
+            old_value: 'SYN-CTRL',
+            new_value: 'SYN-FRESH-PAYLOAD-B',
+          },
+        ],
+        filtered_cell_changes: 2,
+        returned_cell_changes: 1,
+        truncated: false,
+      };
+
+      const stalePayloadC: DatasetDiffResponse = {
+        ...truncatedInitial,
+        cell_changes: [
+          {
+            subject_id: 'SYN-STALE-SUBJ-C',
+            column: 'RATIO',
+            column_label: null,
+            old_value: 10,
+            new_value: 99,
+          },
+        ],
+        filtered_cell_changes: 44,
+        returned_cell_changes: 1,
+        truncated: false,
+      };
+
+      const columnPayloadD: DatasetDiffResponse = {
+        ...truncatedInitial,
+        cell_changes: [
+          {
+            subject_id: 'SYN-FRESH-COL-ARM',
+            column: 'ARM',
+            column_label: null,
+            old_value: 'SYN-CTRL',
+            new_value: 'SYN-EXP-ARM',
+          },
+        ],
+        filtered_cell_changes: 50,
+        returned_cell_changes: 1,
+        truncated: false,
+      };
+
+      const makeDeferred = <T,>() => {
+        let resolve!: (val: T) => void;
+        const promise = new Promise<T>((res) => {
+          resolve = res;
+        });
+        return { promise, resolve };
+      };
+
+      const deferredA = makeDeferred<DatasetDiffResponse>();
+      const deferredB = makeDeferred<DatasetDiffResponse>();
+      const deferredC = makeDeferred<DatasetDiffResponse>();
+      let capturedSignalA: AbortSignal | undefined;
+      let capturedSignalC: AbortSignal | undefined;
+
+      const diffSpy = vi
+        .spyOn(api, 'getDatasetVersionDiff')
+        .mockImplementationOnce(async () => truncatedInitial)
+        .mockImplementationOnce((_targetId, _projId, _opts, signal) => {
+          capturedSignalA = signal;
+          return deferredA.promise;
+        })
+        .mockImplementationOnce(() => deferredB.promise)
+        .mockImplementationOnce((_targetId, _projId, _opts, signal) => {
+          capturedSignalC = signal;
+          return deferredC.promise;
+        })
+        .mockImplementationOnce(async () => columnPayloadD);
+
+      await act(async () => {
+        root!.render(
+          <CompareVersionsModal
+            isOpen={true}
+            onClose={() => {}}
+            focusDataset={adslV2}
+            projectDatasets={[adslV1, adslV2]}
+            projectId="syn-f05-proj"
+            coordinator={coordinator}
+          />
+        );
+      });
+
+      expect(diffSpy).toHaveBeenCalledTimes(1);
+
+      const setInputValue = (input: HTMLInputElement, val: string) => {
+        const setter = Object.getOwnPropertyDescriptor(
+          window.HTMLInputElement.prototype,
+          'value'
+        )?.set;
+        setter?.call(input, val);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      };
+
+      // 1. Start search A and fire its 180ms debounce so Request A is in flight
+      const searchInput = container.querySelector(
+        'input[aria-label="Search changed cells"]'
+      ) as HTMLInputElement;
+      expect(searchInput).not.toBeNull();
+
+      await act(async () => {
+        setInputValue(searchInput, 'SYN-QUERY-A');
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(185);
+      });
+
+      expect(diffSpy).toHaveBeenCalledTimes(2);
+      expect(diffSpy.mock.calls[1][2]).toMatchObject({ search: 'SYN-QUERY-A' });
+      expect(capturedSignalA?.aborted).toBe(false);
+
+      // 2. Type search B BEFORE Request A resolves -> immediately invalidates & aborts Request A
+      const searchInputWhileInFlight = container.querySelector(
+        'input[aria-label="Search changed cells"]'
+      ) as HTMLInputElement;
+      expect(searchInputWhileInFlight).not.toBeNull();
+
+      await act(async () => {
+        setInputValue(searchInputWhileInFlight, 'SYN-QUERY-B');
+      });
+
+      expect(capturedSignalA?.aborted).toBe(true);
+      expect(container.querySelector('[data-testid="diff-filter-pending"]')).not.toBeNull();
+
+      // 3. Resolve Request A INSIDE the 180ms debounce window (at +60ms, before B even dispatches!)
+      await act(async () => {
+        vi.advanceTimersByTime(60);
+        deferredA.resolve(stalePayloadA);
+        await Promise.resolve();
+      });
+
+      // Request B has not fired yet (only 60ms of 180ms elapsed), and stalePayloadA MUST NEVER render!
+      expect(diffSpy).toHaveBeenCalledTimes(2);
+      expect(container.textContent).not.toContain('SYN-STALE-SUBJ-A');
+      expect(container.textContent).not.toContain('SYN-STALE-PAYLOAD-A');
+      expect(container.textContent).not.toContain('77 matching');
+      expect(container.querySelector('[data-testid="diff-filter-pending"]')).not.toBeNull();
+
+      // 4. Advance past remaining 130ms debounce window -> Request B fires, then resolves
+      await act(async () => {
+        vi.advanceTimersByTime(130);
+      });
+      expect(diffSpy).toHaveBeenCalledTimes(3);
+      expect(diffSpy.mock.calls[2][2]).toMatchObject({ search: 'SYN-QUERY-B' });
+      expect(container.textContent).not.toContain('SYN-STALE-PAYLOAD-A');
+
+      await act(async () => {
+        deferredB.resolve(freshPayloadB);
+        await Promise.resolve();
+      });
+
+      expect(container.querySelector('[data-testid="diff-filter-pending"]')).toBeNull();
+      expect(container.textContent).not.toContain('SYN-STALE-SUBJ-A');
+      expect(container.textContent).not.toContain('SYN-STALE-PAYLOAD-A');
+      expect(container.textContent).toContain('SYN-FRESH-SUBJ-B');
+      expect(container.textContent).toContain('SYN-FRESH-PAYLOAD-B');
+      expect(
+        container.querySelector('[data-testid="diff-pagination-footer"]')?.textContent ?? ''
+      ).toContain('2 matching');
+
+      // 5. Start search C, then change selectedColumn before C resolves -> C immediately aborted & ignored
+      await act(async () => {
+        setInputValue(searchInputWhileInFlight, 'SYN-QUERY-C');
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(185);
+      });
+      expect(diffSpy).toHaveBeenCalledTimes(4);
+      expect(capturedSignalC?.aborted).toBe(false);
+
+      const colSelect = container.querySelector(
+        'select[aria-label="Filter by modified column"]'
+      ) as HTMLSelectElement;
+      await act(async () => {
+        colSelect.value = 'ARM';
+        colSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+
+      expect(capturedSignalC?.aborted).toBe(true);
+      await act(async () => {
+        deferredC.resolve(stalePayloadC);
+        await Promise.resolve();
+      });
+
+      expect(container.textContent).not.toContain('SYN-STALE-SUBJ-C');
+      expect(container.textContent).toContain('SYN-FRESH-COL-ARM');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

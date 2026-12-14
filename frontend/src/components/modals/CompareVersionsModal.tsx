@@ -125,6 +125,10 @@ function CompareVersionsModalInner({
 
   const [diffData, setDiffData] = useState<DatasetDiffResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(Boolean(initialBaseId && initialTargetId));
+  const [fullCompareLoading, setFullCompareLoading] = useState<boolean>(
+    Boolean(initialBaseId && initialTargetId)
+  );
+  const [filterPending, setFilterPending] = useState<boolean>(false);
   const [diagnosticError, setDiagnosticError] = useState<StructuredDiffDiagnostic | null>(null);
   const [showSubjectLists, setShowSubjectLists] = useState<boolean>(false);
 
@@ -146,8 +150,12 @@ function CompareVersionsModalInner({
       offset: number;
       colFilter?: string;
       search?: string;
+      isFilterRequest?: boolean;
     }) => {
       if (!params.baseId || !params.targetId) {
+        setLoading(false);
+        setFullCompareLoading(false);
+        setFilterPending(false);
         return;
       }
       void guardRef.current.run({
@@ -171,6 +179,12 @@ function CompareVersionsModalInner({
           ),
         onStart: () => {
           setLoading(true);
+          if (params.isFilterRequest) {
+            setFilterPending(true);
+          } else {
+            setFullCompareLoading(true);
+            setFilterPending(false);
+          }
           setDiagnosticError(null);
         },
         onSuccess: (response) => {
@@ -183,6 +197,8 @@ function CompareVersionsModalInner({
         },
         onSettled: () => {
           setLoading(false);
+          setFullCompareLoading(false);
+          setFilterPending(false);
         },
       });
     },
@@ -220,6 +236,8 @@ function CompareVersionsModalInner({
         },
         onSettled: () => {
           setLoading(false);
+          setFullCompareLoading(false);
+          setFilterPending(false);
         },
       });
     }
@@ -239,6 +257,8 @@ function CompareVersionsModalInner({
 
   const handleRunCompare = () => {
     clearPendingSearchDebounce();
+    guardRef.current.invalidate();
+    setFilterPending(false);
     const trimmedKey = keyColumnInput.trim();
     setAppliedKeyColumn(trimmedKey);
     setPageOffset(0);
@@ -249,13 +269,18 @@ function CompareVersionsModalInner({
       offset: 0,
       colFilter: columnFilter,
       search: searchQuery,
+      isFilterRequest: false,
     });
   };
 
   const handleSearchChange = (nextSearch: string) => {
     setSearchQuery(nextSearch);
     clearPendingSearchDebounce();
+    // Immediately invalidate & abort any in-flight request before the 180ms debounce fires
+    guardRef.current.invalidate();
     if (requiresServerFiltering) {
+      setLoading(true);
+      setFilterPending(true);
       searchDebounceRef.current = setTimeout(() => {
         searchDebounceRef.current = null;
         setPageOffset(0);
@@ -266,8 +291,12 @@ function CompareVersionsModalInner({
           offset: 0,
           colFilter: columnFilter,
           search: nextSearch,
+          isFilterRequest: true,
         });
       }, 180);
+    } else {
+      setLoading(false);
+      setFilterPending(false);
     }
   };
 
@@ -275,6 +304,7 @@ function CompareVersionsModalInner({
     if (e.key === 'Enter') {
       e.preventDefault();
       clearPendingSearchDebounce();
+      guardRef.current.invalidate();
       setPageOffset(0);
       executeComparison({
         baseId: baseDatasetId,
@@ -283,14 +313,19 @@ function CompareVersionsModalInner({
         offset: 0,
         colFilter: columnFilter,
         search: searchQuery,
+        isFilterRequest: Boolean(diffData),
       });
     }
   };
 
   const handleColumnFilterChange = (nextColumn: string) => {
     clearPendingSearchDebounce();
+    // Immediately invalidate & abort any in-flight request when selectedColumn changes
+    guardRef.current.invalidate();
     setColumnFilter(nextColumn);
     if (requiresServerFiltering) {
+      setLoading(true);
+      setFilterPending(true);
       setPageOffset(0);
       executeComparison({
         baseId: baseDatasetId,
@@ -299,12 +334,17 @@ function CompareVersionsModalInner({
         offset: 0,
         colFilter: nextColumn,
         search: searchQuery,
+        isFilterRequest: true,
       });
+    } else {
+      setLoading(false);
+      setFilterPending(false);
     }
   };
 
   const handlePageChange = (nextOffset: number) => {
     clearPendingSearchDebounce();
+    guardRef.current.invalidate();
     setPageOffset(nextOffset);
     executeComparison({
       baseId: baseDatasetId,
@@ -313,6 +353,7 @@ function CompareVersionsModalInner({
       offset: nextOffset,
       colFilter: columnFilter,
       search: searchQuery,
+      isFilterRequest: true,
     });
   };
 
@@ -465,7 +506,7 @@ function CompareVersionsModalInner({
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-6 space-y-5">
-          {loading && (
+          {fullCompareLoading && (
             <div className="py-16 flex flex-col items-center justify-center text-muted">
               <Loader2 className="w-7 h-7 animate-spin text-primary mb-3" />
               <p className="text-sm">Computing vectorized version diff...</p>
@@ -473,7 +514,7 @@ function CompareVersionsModalInner({
           )}
 
           {/* Defensive 400/422 Diagnostic Card */}
-          {!loading && diagnosticError && (
+          {!fullCompareLoading && diagnosticError && (
             <div
               role="alert"
               data-testid="diff-error-diagnostic"
@@ -540,7 +581,7 @@ function CompareVersionsModalInner({
           )}
 
           {/* Rich Diff Summary & Cell Table */}
-          {!loading && diffData && (
+          {!fullCompareLoading && diffData && (
             <>
               {/* Subject KPI Cards */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
@@ -708,7 +749,16 @@ function CompareVersionsModalInner({
               </div>
 
               {/* Cell-Level Changes Table */}
-              {diffData.total_cell_changes === 0 ? (
+              {filterPending ? (
+                <div
+                  data-testid="diff-filter-pending"
+                  aria-busy="true"
+                  className="py-10 flex items-center justify-center gap-2 border border-dashed border-border rounded-lg text-xs text-muted"
+                >
+                  <Loader2 className="w-4 h-4 animate-spin text-primary" />
+                  <span>Updating filtered cell changes...</span>
+                </div>
+              ) : diffData.total_cell_changes === 0 ? (
                 <div className="py-10 text-center border border-dashed border-border rounded-lg text-xs text-muted">
                   No cell-level value modifications across shared subjects and columns.
                 </div>

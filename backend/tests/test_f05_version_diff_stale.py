@@ -1451,3 +1451,372 @@ class TestF05CodexRound1Regressions:
         )
         assert auth_diff.status_code == 200
         assert auth_diff.json()["total_cell_changes"] == 11
+
+
+class TestF05CodexRound2Regressions:
+    """
+    Targeted 100% `SYN-*` regression tests for Codex Round 2 findings (`F1` P1 and `F2` P2).
+    """
+
+    def test_r2_f1_preserve_literal_na_strings_in_data_and_pk_across_csv_and_xlsx(
+        self,
+        client: TestClient,
+    ):
+        """
+        F1 (P1): Under the empty-cell-only missing policy (`keep_default_na=False`, `na_values=[""]`):
+        - CSV and XLSX `STATUS="NA"` -> `STATUS=""` (empty cell) reports `1` modified subject / cell
+          (`"NA" -> None`), while empty vs empty remains `0` changes (`NaN == NaN`).
+        - Literal non-empty strings (`"NA"`, `"UNK"`, `"N/A"`, `"null"`, `"NONE"`) in data columns
+          and `SUBJID="NA"` are preserved as real literal strings (never coerced to `NaN`).
+        - Truly empty or whitespace-only PK cells (`""`, `None`, `"   "`) still fail closed with
+          `422 NULL_OR_BLANK_PRIMARY_KEY`.
+        """
+        project_id = _create_project(client, "SYN-F05-R2-F1-LITERAL-NA")
+
+        # 1. CSV: STATUS="NA" -> STATUS="" (empty cell) and SUBJID="NA" valid lexical PK
+        csv_v1_ds = client.post(
+            "/api/datasets",
+            json={"name": "SYNTH_NA_CSV_V1", "project_id": project_id},
+        ).json()
+        raw_csv_v1 = (
+            b"SUBJID,STATUS,NOTE,SCORE\n"
+            b"SYN-01,NA,null,10.5\n"
+            b"NA,UNK,,20.0\n"
+            b"SYN-03,N/A,NONE,30.0\n"
+        )
+        assert (
+            client.post(
+                f"/api/datasets/{csv_v1_ds['id']}/files?project_id={project_id}",
+                files={"files": ("SYNTH_NA_CSV_V1.csv", io.BytesIO(raw_csv_v1), "text/csv")},
+            ).status_code
+            == 200
+        )
+
+        csv_v2_ds = client.post(
+            "/api/datasets",
+            json={
+                "name": "SYNTH_NA_CSV_V2",
+                "project_id": project_id,
+                "parent_dataset_id": csv_v1_ds["id"],
+            },
+        ).json()
+        raw_csv_v2 = (
+            b"SUBJID,STATUS,NOTE,SCORE\n"
+            b"SYN-01,,null,10.5\n"
+            b"NA,UNK,,20.0\n"
+            b"SYN-03,N/A,NONE,30.0\n"
+        )
+        assert (
+            client.post(
+                f"/api/datasets/{csv_v2_ds['id']}/files?project_id={project_id}",
+                files={"files": ("SYNTH_NA_CSV_V2.csv", io.BytesIO(raw_csv_v2), "text/csv")},
+            ).status_code
+            == 200
+        )
+
+        csv_resp = client.get(f"/api/datasets/{csv_v2_ds['id']}/diff?project_id={project_id}")
+        assert csv_resp.status_code == 200, csv_resp.text
+        csv_diff = csv_resp.json()
+        assert csv_diff["added_subjects"] == 0
+        assert csv_diff["removed_subjects"] == 0
+        assert csv_diff["modified_subjects"] == 1
+        assert csv_diff["unchanged_subjects"] == 2
+        assert csv_diff["total_cell_changes"] == 1
+        assert csv_diff["modified_subject_ids"] == ["SYN-01"]
+        assert csv_diff["cell_changes"] == [
+            {
+                "subject_id": "SYN-01",
+                "column": "STATUS",
+                "column_label": None,
+                "old_value": "NA",
+                "new_value": None,
+            }
+        ]
+
+        # 2. XLSX: STATUS="NA" -> empty cell (None / "") and SUBJID="NA" valid lexical PK
+        buf_x1 = io.BytesIO()
+        pd.DataFrame(
+            {
+                "SUBJID": ["SYN-01", "NA", "SYN-03"],
+                "STATUS": ["NA", "UNK", "N/A"],
+                "NOTE": ["null", None, "NONE"],
+                "SCORE": [10.5, 20.0, 30.0],
+            }
+        ).to_excel(buf_x1, index=False, engine="openpyxl")
+        buf_x1.seek(0)
+        xlsx_v1_ds = client.post(
+            "/api/datasets",
+            json={"name": "SYNTH_NA_XLSX_V1", "project_id": project_id},
+        ).json()
+        assert (
+            client.post(
+                f"/api/datasets/{xlsx_v1_ds['id']}/files?project_id={project_id}",
+                files={
+                    "files": (
+                        "SYNTH_NA_XLSX_V1.xlsx",
+                        buf_x1,
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    )
+                },
+            ).status_code
+            == 200
+        )
+
+        buf_x2 = io.BytesIO()
+        pd.DataFrame(
+            {
+                "SUBJID": ["SYN-01", "NA", "SYN-03"],
+                "STATUS": ["", "UNK", "N/A"],
+                "NOTE": ["null", None, "NONE"],
+                "SCORE": [10.5, 20.0, 30.0],
+            }
+        ).to_excel(buf_x2, index=False, engine="openpyxl")
+        buf_x2.seek(0)
+        xlsx_v2_ds = client.post(
+            "/api/datasets",
+            json={
+                "name": "SYNTH_NA_XLSX_V2",
+                "project_id": project_id,
+                "parent_dataset_id": xlsx_v1_ds["id"],
+            },
+        ).json()
+        assert (
+            client.post(
+                f"/api/datasets/{xlsx_v2_ds['id']}/files?project_id={project_id}",
+                files={
+                    "files": (
+                        "SYNTH_NA_XLSX_V2.xlsx",
+                        buf_x2,
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    )
+                },
+            ).status_code
+            == 200
+        )
+
+        xlsx_resp = client.get(f"/api/datasets/{xlsx_v2_ds['id']}/diff?project_id={project_id}")
+        assert xlsx_resp.status_code == 200, xlsx_resp.text
+        xlsx_diff = xlsx_resp.json()
+        assert xlsx_diff["modified_subjects"] == 1
+        assert xlsx_diff["unchanged_subjects"] == 2
+        assert xlsx_diff["total_cell_changes"] == 1
+        assert xlsx_diff["cell_changes"] == [
+            {
+                "subject_id": "SYN-01",
+                "column": "STATUS",
+                "column_label": None,
+                "old_value": "NA",
+                "new_value": None,
+            }
+        ]
+
+        # 3. Truly empty PK cell in CSV and XLSX still fails closed with 422 NULL_OR_BLANK_PRIMARY_KEY
+        empty_pk_csv = client.post(
+            "/api/datasets",
+            json={
+                "name": "SYNTH_EMPTY_PK_CSV",
+                "project_id": project_id,
+                "parent_dataset_id": csv_v1_ds["id"],
+            },
+        ).json()
+        client.post(
+            f"/api/datasets/{empty_pk_csv['id']}/files?project_id={project_id}",
+            files={
+                "files": (
+                    "SYNTH_EMPTY_PK_CSV.csv",
+                    io.BytesIO(b"SUBJID,STATUS,NOTE,SCORE\n,NA,null,10.5\n"),
+                    "text/csv",
+                )
+            },
+        )
+        empty_csv_diff = client.get(
+            f"/api/datasets/{empty_pk_csv['id']}/diff?project_id={project_id}"
+        )
+        assert empty_csv_diff.status_code == 422
+        assert empty_csv_diff.json()["code"] == "NULL_OR_BLANK_PRIMARY_KEY"
+
+        buf_empty_x = io.BytesIO()
+        pd.DataFrame({"SUBJID": ["SYN-01", None], "STATUS": ["NA", "UNK"]}).to_excel(
+            buf_empty_x, index=False, engine="openpyxl"
+        )
+        buf_empty_x.seek(0)
+        empty_pk_xlsx = client.post(
+            "/api/datasets",
+            json={
+                "name": "SYNTH_EMPTY_PK_XLSX",
+                "project_id": project_id,
+                "parent_dataset_id": xlsx_v1_ds["id"],
+            },
+        ).json()
+        client.post(
+            f"/api/datasets/{empty_pk_xlsx['id']}/files?project_id={project_id}",
+            files={
+                "files": (
+                    "SYNTH_EMPTY_PK_XLSX.xlsx",
+                    buf_empty_x,
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            },
+        )
+        empty_xlsx_diff = client.get(
+            f"/api/datasets/{empty_pk_xlsx['id']}/diff?project_id={project_id}"
+        )
+        assert empty_xlsx_diff.status_code == 422
+        assert empty_xlsx_diff.json()["code"] == "NULL_OR_BLANK_PRIMARY_KEY"
+
+    def test_r2_f2_branched_version_tree_no_sibling_stale_and_multi_tip_rederive(
+        self,
+        client: TestClient,
+        test_db,
+    ):
+        """
+        F2 (P2): In branched `VERSION_OF` tree `V1 -> V2A`, `V1 -> V2B`:
+        1. Linking `V1 -> V2B` marks direct derivations of `V1` stale, while leaving `DERIVED_2A`
+           (derived from sibling `V2A`) `is_stale=False`.
+        2. Linking `V2A -> V3A` marks `DERIVED_2A` (from `V2A`) and `DERIVED_1` (from `V1`)
+           `is_stale=True`, while sibling `DERIVED_2B` (from `V2B`) remains `is_stale=False`!
+        3. `re-derive` without `source_dataset_id`:
+           - On `DERIVED_2A` (`source_dataset_id=V2A`), resolves cleanly along unique linear
+             descendant path `V2A -> V3A` (`200 OK`, `source_dataset_id == V3A`).
+           - On `DERIVED_1` (`source_dataset_id=V1`), fails closed with `422 AMBIGUOUS_UPSTREAM_VERSION`
+             listing both distinct branch tips (`V2B`, `V3A`), succeeding once explicit
+             `source_dataset_id` is supplied.
+        """
+        project_id = _create_project(client, "SYN-F05-R2-F2-BRANCHED-STALE")
+
+        script_id = client.post(
+            "/api/scripts",
+            json={
+                "project_id": project_id,
+                "name": "synth_branch_filter",
+                "display_name": "SYNTH Branch Filter",
+                "description": "Filter AGE >= 50",
+                "code": (
+                    "import pandas as pd\n"
+                    "def transform(df: pd.DataFrame) -> pd.DataFrame:\n"
+                    "    return df[df['AGE'] >= 50].copy()\n"
+                ),
+            },
+        ).json()["id"]
+
+        v1 = _upload_csv_dataset(
+            client,
+            project_id=project_id,
+            name="SYNTH_BRANCH_V1",
+            df=pd.DataFrame({"SUBJID": ["SYN-01"], "AGE": [55]}),
+            version_name="v1.0",
+        )
+        derived_1 = client.post(
+            f"/api/datasets/{v1['id']}/derive?project_id={project_id}",
+            json={
+                "project_id": project_id,
+                "script_id": script_id,
+                "output_name": "SYNTH_DERIVED_1",
+            },
+        ).json()
+        assert derived_1["is_stale"] is False
+
+        # Branch A: V1 -> V2A, with DERIVED_2A from V2A
+        v2a = _upload_csv_dataset(
+            client,
+            project_id=project_id,
+            name="SYNTH_BRANCH_V2A",
+            df=pd.DataFrame({"SUBJID": ["SYN-01", "SYN-02"], "AGE": [55, 62]}),
+            version_name="v2.0-A",
+            parent_dataset_id=v1["id"],
+        )
+        derived_2a = client.post(
+            f"/api/datasets/{v2a['id']}/derive?project_id={project_id}",
+            json={
+                "project_id": project_id,
+                "script_id": script_id,
+                "output_name": "SYNTH_DERIVED_2A",
+            },
+        ).json()
+        assert derived_2a["is_stale"] is False
+
+        # Branch B: V1 -> V2B, with DERIVED_2B from V2B
+        v2b = _upload_csv_dataset(
+            client,
+            project_id=project_id,
+            name="SYNTH_BRANCH_V2B",
+            df=pd.DataFrame({"SUBJID": ["SYN-01", "SYN-03"], "AGE": [55, 70]}),
+            version_name="v2.0-B",
+            parent_dataset_id=v1["id"],
+        )
+        derived_2b = client.post(
+            f"/api/datasets/{v2b['id']}/derive?project_id={project_id}",
+            json={
+                "project_id": project_id,
+                "script_id": script_id,
+                "output_name": "SYNTH_DERIVED_2B",
+            },
+        ).json()
+        assert derived_2b["is_stale"] is False
+
+        # Creating sibling V1 -> V2B must NOT have marked DERIVED_2A stale!
+        assert (
+            client.get(f"/api/datasets/{derived_2a['id']}?project_id={project_id}").json()[
+                "is_stale"
+            ]
+            is False
+        )
+
+        # Clear DERIVED_1's stale flag in DB first so we prove linking V2A -> V3A specifically re-marks DERIVED_1 stale!
+        d1_row = test_db.query(Dataset).filter(Dataset.id == derived_1["id"]).one()
+        d1_row.is_stale = False
+        d1_row.stale_reason = None
+        test_db.commit()
+
+        # Upload V3A and link V2A -> V3A
+        v3a = _upload_csv_dataset(
+            client,
+            project_id=project_id,
+            name="SYNTH_BRANCH_V3A",
+            df=pd.DataFrame(
+                {"SUBJID": ["SYN-01", "SYN-02", "SYN-04"], "AGE": [55, 62, 68]}
+            ),
+            version_name="v3.0-A",
+            parent_dataset_id=v2a["id"],
+        )
+
+        d1_after = client.get(f"/api/datasets/{derived_1['id']}?project_id={project_id}").json()
+        d2a_after = client.get(f"/api/datasets/{derived_2a['id']}?project_id={project_id}").json()
+        d2b_after = client.get(f"/api/datasets/{derived_2b['id']}?project_id={project_id}").json()
+
+        assert d2a_after["is_stale"] is True
+        assert d1_after["is_stale"] is True
+        assert d2b_after["is_stale"] is False, (
+            f"Unrelated sibling DERIVED_2B was wrongly marked stale: {d2b_after}"
+        )
+        assert d2b_after["stale_reason"] is None
+
+        # Re-deriving DERIVED_2A (attached to V2A) without source_dataset_id resolves uniquely to V3A
+        rederive_2a = client.post(
+            f"/api/datasets/{derived_2a['id']}/re-derive?project_id={project_id}",
+            json={"project_id": project_id},
+        )
+        assert rederive_2a.status_code == 200, rederive_2a.text
+        assert rederive_2a.json()["is_stale"] is False
+        assert rederive_2a.json()["source_dataset_id"] == v3a["id"]
+        assert rederive_2a.json()["row_count"] == 3
+
+        # Re-deriving DERIVED_1 (attached to root V1 with tips V3A and V2B) without source_dataset_id fails closed 422
+        ambig_resp = client.post(
+            f"/api/datasets/{derived_1['id']}/re-derive?project_id={project_id}",
+            json={"project_id": project_id},
+        )
+        assert ambig_resp.status_code == 422, ambig_resp.text
+        ambig_body = ambig_resp.json()
+        assert ambig_body["code"] == "AMBIGUOUS_UPSTREAM_VERSION"
+        assert set(ambig_body["candidate_version_ids"]) == {v3a["id"], v2b["id"]}
+
+        # Providing explicit source_dataset_id=V3A succeeds cleanly
+        explicit_resp = client.post(
+            f"/api/datasets/{derived_1['id']}/re-derive?project_id={project_id}",
+            json={"project_id": project_id, "source_dataset_id": v3a["id"]},
+        )
+        assert explicit_resp.status_code == 200, explicit_resp.text
+        assert explicit_resp.json()["is_stale"] is False
+        assert explicit_resp.json()["source_dataset_id"] == v3a["id"]
+        assert explicit_resp.json()["row_count"] == 3
