@@ -1,0 +1,1002 @@
+"""
+Comprehensive 100% `SYN-*` / `SYNTH_*` test suite for `PIS-F05` (`qitong/ICDE#5` v1):
+- Single-column unique PK vectorized lock-version diff (`< 1.0s @ 5,000 × 30`, strict NaN-equivalence)
+- Defensive `HTTP 404/422` contracts (duplicate PK with Q2 no-leak, missing PK, null/blank PK,
+  composite PK rejection, cross-project isolation, self/multi-hop version cycles, scriptless re-derive)
+- Multi-hop DAG BFS stale propagation (including PR #27 multi-parent `DatasetLineage` edges)
+- Safe subprocess One-Click `Re-derive` & `RAW 0o444` cryptographic immutability
+
+All fixtures run inside `tmp_path` (`isolate_upload_and_secret_paths` autouse fixture) leaving zero
+residue in `backend/uploads/`.
+"""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+import stat
+import time
+from typing import Any, Dict, List, Tuple
+
+from fastapi.testclient import TestClient
+import numpy as np
+import pandas as pd
+import pytest
+
+import app.config as app_config
+from app.database import get_db
+from app.harness.workspace_guard import WorkspaceGuard
+from app.main import app
+from app.models.dataset import Dataset, DatasetFile, DatasetLineage, DatasetType
+from app.services.diff_calculator import DiffCalculator
+
+
+@pytest.fixture
+def client(test_db):
+    """TestClient bound to isolated in-memory SQLite `test_db` and `tmp_path` upload directory."""
+    def override_get_db():
+        try:
+            yield test_db
+        finally:
+            pass
+
+    app.dependency_overrides[get_db] = override_get_db
+    with TestClient(app) as test_client:
+        yield test_client
+    app.dependency_overrides.clear()
+
+    upload_dir = Path(app_config.UPLOAD_DIR)
+    if upload_dir.exists():
+        WorkspaceGuard.unlock_for_deletion(upload_dir)
+
+
+def _create_project(client: TestClient, name: str) -> str:
+    resp = client.post(
+        "/api/projects",
+        json={
+            "name": name,
+            "description": f"[SYNTHETIC TEST] Isolated project {name}",
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    return resp.json()["id"]
+
+
+def _upload_csv_dataset(
+    client: TestClient,
+    *,
+    project_id: str,
+    name: str,
+    df: pd.DataFrame,
+    version_name: str | None = None,
+    parent_dataset_id: str | None = None,
+    patient_id_column: str | None = None,
+) -> Dict[str, Any]:
+    payload: Dict[str, Any] = {
+        "name": name,
+        "project_id": project_id,
+    }
+    if version_name is not None:
+        payload["version_name"] = version_name
+    if parent_dataset_id is not None:
+        payload["parent_dataset_id"] = parent_dataset_id
+    if patient_id_column is not None:
+        payload["patient_id_column"] = patient_id_column
+
+    create_resp = client.post("/api/datasets", json=payload)
+    assert create_resp.status_code == 201, create_resp.text
+    ds = create_resp.json()
+
+    csv_bytes = df.to_csv(index=False).encode("utf-8")
+    files = {"files": (f"{name}.csv", io.BytesIO(csv_bytes), "text/csv")}
+    up_resp = client.post(
+        f"/api/datasets/{ds['id']}/files?project_id={project_id}",
+        files=files,
+    )
+    assert up_resp.status_code == 200, up_resp.text
+
+    get_resp = client.get(f"/api/datasets/{ds['id']}?project_id={project_id}")
+    assert get_resp.status_code == 200
+    return get_resp.json()
+
+
+def _build_synth_adsl_v1_and_v2() -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, Tuple[Any, Any]]]:
+    """
+    Build deterministic 100% synthetic lock-version pair:
+    - `SYNTH_ADSL_V1`: 80 subjects (`SYN-SUBJ-0001` .. `SYN-SUBJ-0080`)
+    - `SYNTH_ADSL_V2`:
+      * `-5` removed (`SYN-SUBJ-0001` .. `SYN-SUBJ-0005`)
+      * `+50` added (`SYN-SUBJ-0081` .. `SYN-SUBJ-0130`)
+      * `~12` modified among common subjects (`SYN-SUBJ-0006` .. `SYN-SUBJ-0017`: 8 `AGE` edits + 4 `ARM` edits)
+      * `+1` new column `BIOMARKER` (`PDL1_HIGH` / `PDL1_LOW`)
+    """
+    n_v1 = 80
+    v1_rows = []
+    for idx in range(1, n_v1 + 1):
+        v1_rows.append(
+            {
+                "SUBJID": f"SYN-SUBJ-{idx:04d}",
+                "AGE": 45 + (idx % 30),
+                "SEX": "M" if idx % 2 == 0 else "F",
+                "ARM": "SYN-ARM-EXP" if idx % 2 == 0 else "SYN-ARM-CTRL",
+                "RANDFL": "N" if idx % 10 == 0 else "Y",
+                "PPROTFL": "Y" if idx % 15 == 0 else "N",
+                "ECOG": idx % 3,  # 0, 1, 2
+            }
+        )
+    df_v1 = pd.DataFrame(v1_rows)
+
+    # Remove first 5 subjects (SYN-SUBJ-0001..0005)
+    df_v2_common = df_v1.iloc[5:].copy().reset_index(drop=True)
+
+    expected_changes: Dict[str, Tuple[Any, Any]] = {}
+    # Modify 12 subjects: first 8 modify AGE, next 4 modify ARM
+    for offset_idx in range(8):
+        subjid = df_v2_common.loc[offset_idx, "SUBJID"]
+        old_age = int(df_v2_common.loc[offset_idx, "AGE"])
+        new_age = old_age + 2
+        df_v2_common.loc[offset_idx, "AGE"] = new_age
+        expected_changes[f"{subjid}::AGE"] = (old_age, new_age)
+
+    for offset_idx in range(8, 12):
+        subjid = df_v2_common.loc[offset_idx, "SUBJID"]
+        old_arm = str(df_v2_common.loc[offset_idx, "ARM"])
+        new_arm = "SYN-ARM-CTRL" if old_arm == "SYN-ARM-EXP" else "SYN-ARM-EXP"
+        df_v2_common.loc[offset_idx, "ARM"] = new_arm
+        expected_changes[f"{subjid}::ARM"] = (old_arm, new_arm)
+
+    # Add 50 new subjects (SYN-SUBJ-0081..0130)
+    added_rows = []
+    for idx in range(81, 131):
+        added_rows.append(
+            {
+                "SUBJID": f"SYN-SUBJ-{idx:04d}",
+                "AGE": 50 + (idx % 25),
+                "SEX": "F" if idx % 2 == 0 else "M",
+                "ARM": "SYN-ARM-EXP" if idx % 3 != 0 else "SYN-ARM-CTRL",
+                "RANDFL": "Y",
+                "PPROTFL": "N",
+                "ECOG": idx % 2,  # 0 or 1 -> all enter FAS and SUBGROUP
+            }
+        )
+    df_v2 = pd.concat([df_v2_common, pd.DataFrame(added_rows)], ignore_index=True)
+    df_v2["BIOMARKER"] = [
+        "PDL1_HIGH" if i % 2 == 0 else "PDL1_LOW" for i in range(len(df_v2))
+    ]
+
+    return df_v1, df_v2, expected_changes
+
+
+class TestF05EndToEndVersionDiffStaleRederive:
+    """End-to-end functional verification of Diff, Multi-Hop BFS Stale, and One-Click Re-derive."""
+
+    def test_e2e_synth_adsl_v1_v2_diff_multihop_stale_and_rederive(
+        self,
+        client: TestClient,
+        test_db,
+    ):
+        project_id = _create_project(client, "SYN-F05-LOCK-E2E")
+        df_v1, df_v2, expected_changes = _build_synth_adsl_v1_and_v2()
+
+        # 1. Upload SYNTH_ADSL_V1 (RAW) and snapshot 0o444 + SHA-256
+        adsl_v1 = _upload_csv_dataset(
+            client,
+            project_id=project_id,
+            name="SYNTH_ADSL_V1",
+            df=df_v1,
+            version_name="v1.0",
+        )
+        v1_id = adsl_v1["id"]
+        v1_db_file = test_db.query(DatasetFile).filter(DatasetFile.dataset_id == v1_id).one()
+        v1_disk_path = Path(v1_db_file.file_path)
+        assert stat.S_IMODE(v1_disk_path.stat().st_mode) == 0o444
+        v1_sha_before = WorkspaceGuard.compute_sha256(v1_disk_path)
+
+        # Attach #17 clinical codebook Chinese labels to SYNTH_ADSL_V1
+        patch_vars = client.patch(
+            f"/api/datasets/{v1_id}/variables?project_id={project_id}",
+            json={
+                "variables": [
+                    {"column_name": "AGE", "label": "基线年龄"},
+                    {"column_name": "ARM", "label": "随机治疗组"},
+                ],
+            },
+        )
+        assert patch_vars.status_code == 200, patch_vars.text
+
+        # 2. Register FAS (hop 1) and SUBGROUP (hop 2) scripts and derive both
+        fas_script = client.post(
+            "/api/scripts",
+            json={
+                "project_id": project_id,
+                "name": "synth_build_fas",
+                "display_name": "Build SYNTH_FAS",
+                "description": "Filter RANDFL == 'Y' and PPROTFL != 'Y'",
+                "code": (
+                    "import pandas as pd\n"
+                    "def transform(df: pd.DataFrame) -> pd.DataFrame:\n"
+                    "    return df[(df['RANDFL'] == 'Y') & (df['PPROTFL'] != 'Y')].copy()\n"
+                ),
+            },
+        ).json()
+
+        subgrp_script = client.post(
+            "/api/scripts",
+            json={
+                "project_id": project_id,
+                "name": "synth_build_subgroup",
+                "display_name": "Build SYNTH_SUBGROUP",
+                "description": "Filter ECOG <= 1 from SYNTH_FAS",
+                "code": (
+                    "import pandas as pd\n"
+                    "def transform(df: pd.DataFrame) -> pd.DataFrame:\n"
+                    "    return df[df['ECOG'] <= 1].copy()\n"
+                ),
+            },
+        ).json()
+
+        fas_v1 = client.post(
+            f"/api/datasets/{v1_id}/derive?project_id={project_id}",
+            json={
+                "project_id": project_id,
+                "script_id": fas_script["id"],
+                "output_name": "SYNTH_FAS",
+            },
+        )
+        assert fas_v1.status_code == 201, fas_v1.text
+        fas_id = fas_v1.json()["id"]
+        expected_fas_v1_rows = int(((df_v1["RANDFL"] == "Y") & (df_v1["PPROTFL"] != "Y")).sum())
+        assert fas_v1.json()["row_count"] == expected_fas_v1_rows
+        assert fas_v1.json()["is_stale"] is False
+
+        subgrp_v1 = client.post(
+            f"/api/datasets/{fas_id}/derive?project_id={project_id}",
+            json={
+                "project_id": project_id,
+                "script_id": subgrp_script["id"],
+                "output_name": "SYNTH_SUBGROUP",
+            },
+        )
+        assert subgrp_v1.status_code == 201, subgrp_v1.text
+        subgrp_id = subgrp_v1.json()["id"]
+        expected_subgrp_v1_rows = int(
+            ((df_v1["RANDFL"] == "Y") & (df_v1["PPROTFL"] != "Y") & (df_v1["ECOG"] <= 1)).sum()
+        )
+        assert subgrp_v1.json()["row_count"] == expected_subgrp_v1_rows
+        assert subgrp_v1.json()["is_stale"] is False
+
+        # 3. Upload SYNTH_ADSL_V2 and link as new version of SYNTH_ADSL_V1 via PUT /relationship
+        adsl_v2_unlinked = _upload_csv_dataset(
+            client,
+            project_id=project_id,
+            name="SYNTH_ADSL_V2",
+            df=df_v2,
+            version_name="v2.0",
+        )
+        v2_id = adsl_v2_unlinked["id"]
+        v2_db_file = test_db.query(DatasetFile).filter(DatasetFile.dataset_id == v2_id).one()
+        v2_disk_path = Path(v2_db_file.file_path)
+        assert stat.S_IMODE(v2_disk_path.stat().st_mode) == 0o444
+        v2_sha_before = WorkspaceGuard.compute_sha256(v2_disk_path)
+
+        rel_resp = client.put(
+            f"/api/datasets/{v2_id}/relationship?project_id={project_id}",
+            json={
+                "project_id": project_id,
+                "relationship_type": "version",
+                "parent_dataset_id": v1_id,
+                "version_name": "v2.0",
+            },
+        )
+        assert rel_resp.status_code == 200, rel_resp.text
+
+        # 4. Verify exact Rich Diff counts, schema diff, #17 labels, and cell-level old->new values
+        diff_resp = client.get(f"/api/datasets/{v2_id}/diff?project_id={project_id}")
+        assert diff_resp.status_code == 200, diff_resp.text
+        diff = diff_resp.json()
+
+        assert diff["key_column"] == "SUBJID"
+        assert diff["old_dataset_id"] == v1_id
+        assert diff["new_dataset_id"] == v2_id
+        assert diff["old_row_count"] == 80
+        assert diff["new_row_count"] == 125
+        assert diff["added_subjects"] == 50
+        assert diff["removed_subjects"] == 5
+        assert diff["modified_subjects"] == 12
+        assert diff["unchanged_subjects"] == 63
+        assert diff["added_columns"] == ["BIOMARKER"]
+        assert diff["removed_columns"] == []
+        assert diff["total_cell_changes"] == 12
+        assert diff["returned_cell_changes"] == 12
+        assert diff["truncated"] is False
+        assert diff["column_labels"]["AGE"] == "基线年龄"
+        assert diff["column_labels"]["ARM"] == "随机治疗组"
+        assert diff["per_column_change_counts"] == {"AGE": 8, "ARM": 4}
+
+        actual_cell_map = {
+            f"{c['subject_id']}::{c['column']}": (c["old_value"], c["new_value"])
+            for c in diff["cell_changes"]
+        }
+        assert actual_cell_map == expected_changes
+        age_cell = next(c for c in diff["cell_changes"] if c["column"] == "AGE")
+        assert age_cell["column_label"] == "基线年龄"
+
+        # 5. Verify Multi-Hop DAG BFS Stale Propagation across hop 1 AND hop 2
+        fas_stale = client.get(f"/api/datasets/{fas_id}?project_id={project_id}").json()
+        subgrp_stale = client.get(f"/api/datasets/{subgrp_id}?project_id={project_id}").json()
+        assert fas_stale["is_stale"] is True
+        assert "SYNTH_ADSL_V2" in fas_stale["stale_reason"]
+        assert "hop 1" in fas_stale["stale_reason"]
+
+        assert subgrp_stale["is_stale"] is True
+        assert "SYNTH_ADSL_V2" in subgrp_stale["stale_reason"]
+        assert "hop 2" in subgrp_stale["stale_reason"]
+
+        # RAW datasets are never marked stale
+        assert client.get(f"/api/datasets/{v1_id}?project_id={project_id}").json()["is_stale"] is False
+        assert client.get(f"/api/datasets/{v2_id}?project_id={project_id}").json()["is_stale"] is False
+
+        # Lineage graph nodes expose is_stale and stale_reason
+        lin_graph = client.get(f"/api/datasets/{subgrp_id}/lineage?project_id={project_id}").json()
+        node_by_id = {n["id"]: n for n in lin_graph["nodes"]}
+        assert node_by_id[fas_id]["is_stale"] is True
+        assert node_by_id[fas_id]["stale_reason"] == fas_stale["stale_reason"]
+        assert node_by_id[subgrp_id]["is_stale"] is True
+        assert node_by_id[subgrp_id]["stale_reason"] == subgrp_stale["stale_reason"]
+
+        # 6. Attempting single-node Re-derive on hop-2 SUBGROUP while hop-1 FAS is stale -> 422 UPSTREAM_DATASET_STALE
+        out_of_order = client.post(f"/api/datasets/{subgrp_id}/re-derive?project_id={project_id}")
+        assert out_of_order.status_code == 422
+        assert out_of_order.json()["code"] == "UPSTREAM_DATASET_STALE"
+        assert out_of_order.json()["upstream_dataset_id"] == fas_id
+
+        # 7. Run One-Click Re-derive on SYNTH_FAS (hop 1) -> binds to V2, clears is_stale, keeps SUBGROUP stale
+        rederive_fas = client.post(f"/api/datasets/{fas_id}/re-derive?project_id={project_id}")
+        assert rederive_fas.status_code == 200, rederive_fas.text
+        fas_refreshed = rederive_fas.json()
+        expected_fas_v2_rows = int(((df_v2["RANDFL"] == "Y") & (df_v2["PPROTFL"] != "Y")).sum())
+        assert fas_refreshed["is_stale"] is False
+        assert fas_refreshed["stale_reason"] is None
+        assert fas_refreshed["source_dataset_id"] == v2_id
+        assert fas_refreshed["row_count"] == expected_fas_v2_rows
+        assert fas_refreshed["column_count"] == len(df_v2.columns)
+
+        # Ensure no ghost DERIVED_FROM edge from V1 lingers on SYNTH_FAS
+        fas_edges = (
+            test_db.query(DatasetLineage)
+            .filter(
+                DatasetLineage.child_id == fas_id,
+                DatasetLineage.relationship == "DERIVED_FROM",
+            )
+            .all()
+        )
+        assert [e.parent_id for e in fas_edges] == [v2_id]
+
+        # SUBGROUP (hop 2) must still be stale until recomputed against refreshed SYNTH_FAS
+        subgrp_still_stale = client.get(
+            f"/api/datasets/{subgrp_id}?project_id={project_id}"
+        ).json()
+        assert subgrp_still_stale["is_stale"] is True
+        assert "SYNTH_FAS" in subgrp_still_stale["stale_reason"]
+
+        # 8. Run One-Click Re-derive on SYNTH_SUBGROUP (hop 2) -> clears is_stale
+        rederive_subgrp = client.post(
+            f"/api/datasets/{subgrp_id}/re-derive?project_id={project_id}"
+        )
+        assert rederive_subgrp.status_code == 200, rederive_subgrp.text
+        subgrp_refreshed = rederive_subgrp.json()
+        expected_subgrp_v2_rows = int(
+            ((df_v2["RANDFL"] == "Y") & (df_v2["PPROTFL"] != "Y") & (df_v2["ECOG"] <= 1)).sum()
+        )
+        assert subgrp_refreshed["is_stale"] is False
+        assert subgrp_refreshed["stale_reason"] is None
+        assert subgrp_refreshed["row_count"] == expected_subgrp_v2_rows
+        assert subgrp_refreshed["column_count"] == len(df_v2.columns)
+
+        # 9. Verify RAW 0o444 permissions and SHA-256 digests are 100% unchanged
+        assert stat.S_IMODE(v1_disk_path.stat().st_mode) == 0o444
+        assert stat.S_IMODE(v2_disk_path.stat().st_mode) == 0o444
+        assert WorkspaceGuard.compute_sha256(v1_disk_path) == v1_sha_before
+        assert WorkspaceGuard.compute_sha256(v2_disk_path) == v2_sha_before
+
+    def test_multiparent_lineage_bfs_stale_and_cascade_rederive_and_codebook_pk(
+        self,
+        client: TestClient,
+        test_db,
+    ):
+        """
+        Verifies:
+        1. PR #27 multi-parent `DatasetLineage` (`DERIVED_FROM`) propagates `is_stale=True` across
+           multiple hops even when the updated version belongs to the secondary parent (`LAB`).
+        2. `cascade_upstream=True` topologically re-derives stale upstream `DERIVED` ancestors.
+        3. `#17` `DatasetVariable(clinical_role='primary_key')` resolves custom single-column PKs
+           on tables without `SUBJID`.
+        """
+        project_id = _create_project(client, "SYN-F05-MULTIPARENT-AND-PK")
+
+        # Part A: Custom #17 primary_key without SUBJID
+        df_reg_v1 = pd.DataFrame(
+            {
+                "SYN_REG_KEY": ["SYN-REG-01", "SYN-REG-02", "SYN-REG-03"],
+                "SCORE": [10, 20, 30],
+            }
+        )
+        df_reg_v2 = pd.DataFrame(
+            {
+                "SYN_REG_KEY": ["SYN-REG-01", "SYN-REG-02", "SYN-REG-04"],
+                "SCORE": [10, 25, 40],
+            }
+        )
+        reg_v1 = _upload_csv_dataset(
+            client,
+            project_id=project_id,
+            name="SYNTH_REG_V1",
+            df=df_reg_v1,
+        )
+        # Declare SYN_REG_KEY as primary_key via #17 Codebook on V1
+        pk_patch = client.patch(
+            f"/api/datasets/{reg_v1['id']}/variables?project_id={project_id}",
+            json={
+                "variables": [{"column_name": "SYN_REG_KEY", "clinical_role": "primary_key"}],
+            },
+        )
+        assert pk_patch.status_code == 200
+
+        reg_v2 = _upload_csv_dataset(
+            client,
+            project_id=project_id,
+            name="SYNTH_REG_V2",
+            df=df_reg_v2,
+            parent_dataset_id=reg_v1["id"],
+        )
+        reg_diff = client.get(f"/api/datasets/{reg_v2['id']}/diff?project_id={project_id}")
+        assert reg_diff.status_code == 200, reg_diff.text
+        assert reg_diff.json()["key_column"] == "SYN_REG_KEY"
+        assert reg_diff.json()["added_subjects"] == 1
+        assert reg_diff.json()["removed_subjects"] == 1
+        assert reg_diff.json()["modified_subjects"] == 1
+
+        # Part B: Multi-parent lineage BFS propagation + cascade_upstream re-derive
+        dm_v1 = _upload_csv_dataset(
+            client,
+            project_id=project_id,
+            name="SYNTH_DM_V1",
+            df=pd.DataFrame({"SUBJID": ["SYN-01", "SYN-02"], "AGE": [60, 70]}),
+        )
+        lab_v1 = _upload_csv_dataset(
+            client,
+            project_id=project_id,
+            name="SYNTH_LAB_V1",
+            df=pd.DataFrame({"SUBJID": ["SYN-01", "SYN-02"], "ALT": [22.0, 35.0]}),
+        )
+
+        script_id = client.post(
+            "/api/scripts",
+            json={
+                "project_id": project_id,
+                "name": "synth_age_filter",
+                "display_name": "Filter AGE >= 60",
+                "description": "Filter AGE >= 60",
+                "code": (
+                    "import pandas as pd\n"
+                    "def transform(df: pd.DataFrame) -> pd.DataFrame:\n"
+                    "    return df[df['AGE'] >= 60].copy()\n"
+                ),
+            },
+        ).json()["id"]
+
+        hop1_single = client.post(
+            f"/api/datasets/{dm_v1['id']}/derive?project_id={project_id}",
+            json={
+                "project_id": project_id,
+                "script_id": script_id,
+                "output_name": "SYNTH_HOP1",
+            },
+        ).json()
+        hop2_single = client.post(
+            f"/api/datasets/{hop1_single['id']}/derive?project_id={project_id}",
+            json={
+                "project_id": project_id,
+                "script_id": script_id,
+                "output_name": "SYNTH_HOP2",
+            },
+        ).json()
+
+        # Also create a dual-parent derived node + child linked to both DM_V1 and LAB_V1
+        dual_parent = client.post(
+            f"/api/datasets/{dm_v1['id']}/derive?project_id={project_id}",
+            json={
+                "project_id": project_id,
+                "script_id": script_id,
+                "output_name": "SYNTH_SAFETY_JOIN",
+            },
+        ).json()
+        test_db.add(
+            DatasetLineage(
+                parent_id=lab_v1["id"],
+                child_id=dual_parent["id"],
+                relationship="DERIVED_FROM",
+                script_id=script_id,
+            )
+        )
+        test_db.commit()
+        dual_child = client.post(
+            f"/api/datasets/{dual_parent['id']}/derive?project_id={project_id}",
+            json={
+                "project_id": project_id,
+                "script_id": script_id,
+                "output_name": "SYNTH_SAFETY_SUB",
+            },
+        ).json()
+
+        # Upload SYNTH_LAB_V2 as new version of secondary parent SYNTH_LAB_V1 -> both dual_parent and dual_child become stale!
+        _upload_csv_dataset(
+            client,
+            project_id=project_id,
+            name="SYNTH_LAB_V2",
+            df=pd.DataFrame({"SUBJID": ["SYN-01", "SYN-02", "SYN-03"], "ALT": [22.0, 38.0, 41.0]}),
+            parent_dataset_id=lab_v1["id"],
+        )
+        assert (
+            client.get(f"/api/datasets/{dual_parent['id']}?project_id={project_id}").json()[
+                "is_stale"
+            ]
+            is True
+        )
+        assert (
+            client.get(f"/api/datasets/{dual_child['id']}?project_id={project_id}").json()[
+                "is_stale"
+            ]
+            is True
+        )
+
+        # Multi-input re-derive rejects cleanly with 422 MULTI_INPUT_REDERIVE_UNSUPPORTED (no silent column loss)
+        multi_rederive = client.post(
+            f"/api/datasets/{dual_parent['id']}/re-derive?project_id={project_id}"
+        )
+        assert multi_rederive.status_code == 422
+        assert multi_rederive.json()["code"] == "MULTI_INPUT_REDERIVE_UNSUPPORTED"
+
+        # Upload SYNTH_DM_V2 and test cascade_upstream=True directly on hop2_single
+        _upload_csv_dataset(
+            client,
+            project_id=project_id,
+            name="SYNTH_DM_V2",
+            df=pd.DataFrame({"SUBJID": ["SYN-01", "SYN-02", "SYN-03"], "AGE": [60, 70, 68]}),
+            parent_dataset_id=dm_v1["id"],
+        )
+        assert (
+            client.get(f"/api/datasets/{hop1_single['id']}?project_id={project_id}").json()[
+                "is_stale"
+            ]
+            is True
+        )
+        assert (
+            client.get(f"/api/datasets/{hop2_single['id']}?project_id={project_id}").json()[
+                "is_stale"
+            ]
+            is True
+        )
+
+        cascade_resp = client.post(
+            f"/api/datasets/{hop2_single['id']}/re-derive?project_id={project_id}",
+            json={"project_id": project_id, "cascade_upstream": True},
+        )
+        assert cascade_resp.status_code == 200, cascade_resp.text
+        assert cascade_resp.json()["is_stale"] is False
+        assert cascade_resp.json()["row_count"] == 3
+        assert (
+            client.get(f"/api/datasets/{hop1_single['id']}?project_id={project_id}").json()[
+                "is_stale"
+            ]
+            is False
+        )
+
+
+class TestF05PerformanceAndNanEquivalence:
+    """5,000 × 30 synthetic lock-version benchmark (< 1.0s) and strict NaN-equivalence suite."""
+
+    def test_5000x30_benchmark_under_1s_and_strict_nan_equivalence(
+        self,
+        client: TestClient,
+    ):
+        rng = np.random.default_rng(20261214)
+        n_rows = 5000
+        subjids = [f"SYN-SUBJ-{i:05d}" for i in range(1, n_rows + 1)]
+
+        cols_v1: Dict[str, Any] = {"SUBJID": subjids}
+        # 14 continuous float columns with ~25% NaNs
+        for c_idx in range(1, 15):
+            arr = np.round(rng.normal(50.0, 12.0, size=n_rows), 3)
+            nan_mask = rng.random(size=n_rows) < 0.25
+            arr[nan_mask] = np.nan
+            cols_v1[f"SYN_NUM_{c_idx:02d}"] = arr
+
+        # 5 integer columns (will test int64 -> float64 promotion when V2 introduces 1 NaN!)
+        for c_idx in range(1, 6):
+            cols_v1[f"SYN_INT_{c_idx:02d}"] = rng.integers(10, 100, size=n_rows)
+
+        # 10 categorical/string columns with ~20% None/NaN
+        for c_idx in range(1, 11):
+            choices = rng.choice(["GRADE_0", "GRADE_1", "GRADE_2", "GRADE_3"], size=n_rows).astype(
+                object
+            )
+            na_mask = rng.random(size=n_rows) < 0.20
+            choices[na_mask] = None
+            cols_v1[f"SYN_CAT_{c_idx:02d}"] = choices
+
+        df_v1 = pd.DataFrame(cols_v1)
+        assert df_v1.shape == (5000, 30)
+
+        df_v2 = df_v1.copy(deep=True)
+
+        # Guarantee explicit dual-NaN cells remain NaN in both V1 and V2
+        df_v1.loc[0:99, "SYN_NUM_01"] = np.nan
+        df_v2.loc[0:99, "SYN_NUM_01"] = np.nan
+        df_v1.loc[0:99, "SYN_CAT_01"] = None
+        df_v2.loc[0:99, "SYN_CAT_01"] = np.nan
+
+        # Inject exact known changes on disjoint rows so we know exact modified subject & cell counts:
+        # 1) Row 200: NaN -> finite float (detected!)
+        df_v1.loc[200, "SYN_NUM_02"] = np.nan
+        df_v2.loc[200, "SYN_NUM_02"] = 88.125
+
+        # 2) Row 201: finite float -> NaN (detected!)
+        df_v1.loc[201, "SYN_NUM_03"] = 42.5
+        df_v2.loc[201, "SYN_NUM_03"] = np.nan
+
+        # 3) Row 202: int64 column in V1 gets 1 NaN in V2 (promoting whole column in V2 to float64!)
+        #    The other 4,999 rows (e.g. 15 vs 15.0) MUST produce 0 false positives!
+        df_v1.loc[202, "SYN_INT_01"] = 55
+        df_v2["SYN_INT_01"] = df_v2["SYN_INT_01"].astype(float)
+        df_v2.loc[202, "SYN_INT_01"] = np.nan
+
+        # 4) Row 203: string None -> string value
+        df_v1.loc[203, "SYN_CAT_02"] = None
+        df_v2.loc[203, "SYN_CAT_02"] = "GRADE_3"
+
+        # 5) Row 204: string value -> None
+        df_v1.loc[204, "SYN_CAT_03"] = "GRADE_1"
+        df_v2.loc[204, "SYN_CAT_03"] = None
+
+        # 6) Row 205: int column in V1 gets a string "PENDING" in V2 (promoting V2 column to object!)
+        df_v1.loc[205, "SYN_INT_02"] = 77
+        df_v2["SYN_INT_02"] = df_v2["SYN_INT_02"].astype(str)
+        df_v2.loc[205, "SYN_INT_02"] = "PENDING"
+
+        # Direct in-memory DiffCalculator benchmark
+        calc = DiffCalculator(patient_id_column="SUBJID")
+        t0 = time.perf_counter()
+        mem_diff = calc.calculate_dataframe_diff(df_v1, df_v2, limit=50)
+        mem_elapsed_s = time.perf_counter() - t0
+
+        assert mem_elapsed_s < 1.0, f"DataFrame diff took {mem_elapsed_s:.3f}s (>= 1.0s SLA)"
+        assert mem_diff["total_cell_changes"] == 6
+        assert mem_diff["modified_subjects"] == 6
+        assert mem_diff["unchanged_subjects"] == 5000 - 6
+
+        # Full HTTP endpoint benchmark (including CSV disk read + WorkspaceGuard RAW SHA checks)
+        project_id = _create_project(client, "SYN-F05-PERF-5000X30")
+        ds_v1 = _upload_csv_dataset(
+            client,
+            project_id=project_id,
+            name="SYNTH_LOCK_5000_V1",
+            df=df_v1,
+        )
+        ds_v2 = _upload_csv_dataset(
+            client,
+            project_id=project_id,
+            name="SYNTH_LOCK_5000_V2",
+            df=df_v2,
+            parent_dataset_id=ds_v1["id"],
+        )
+
+        http_t0 = time.perf_counter()
+        resp = client.get(
+            f"/api/datasets/{ds_v2['id']}/diff?project_id={project_id}&limit=4"
+        )
+        http_elapsed_s = time.perf_counter() - http_t0
+        assert resp.status_code == 200, resp.text
+        payload = resp.json()
+
+        print(
+            f"\n[F05-BENCHMARK] 5000x30 DataFrame diff={mem_elapsed_s * 1000:.2f}ms | "
+            f"Full HTTP /diff={http_elapsed_s * 1000:.2f}ms (server elapsed_ms={payload['elapsed_ms']}ms)"
+        )
+
+        assert http_elapsed_s < 1.0, f"HTTP 5000x30 diff took {http_elapsed_s:.3f}s (>= 1.0s SLA)"
+        assert payload["elapsed_ms"] < 1000.0
+        assert payload["total_cell_changes"] == 6
+        assert payload["returned_cell_changes"] == 4
+        assert payload["truncated"] is True
+        assert payload["modified_subjects"] == 6
+        assert payload["unchanged_subjects"] == 4994
+
+        # Fetch page 2 (offset=4, limit=4) -> remaining 2 changes, truncated=False
+        page2 = client.get(
+            f"/api/datasets/{ds_v2['id']}/diff?project_id={project_id}&limit=4&offset=4"
+        ).json()
+        assert page2["returned_cell_changes"] == 2
+        assert page2["truncated"] is False
+
+
+class TestF05NegativeDefensiveContracts:
+    """Negative and defensive 400/404/422 validation contracts for PIS-F05 v1."""
+
+    def test_duplicate_subjid_longitudinal_table_422_and_q2_zero_freetext_leak(
+        self,
+        client: TestClient,
+    ):
+        project_id = _create_project(client, "SYN-F05-NEG-DUP")
+        canary_note = "SYN_CANARY_LONGITUDINAL_FREE_TEXT_998877"
+        canary_subjid = "SYN-CANARY-DUP-SUBJ-0001"
+
+        df_long_v1 = pd.DataFrame(
+            {
+                "SUBJID": [canary_subjid, canary_subjid, "SYN-SUBJ-0002"],
+                "VISIT": ["WEEK_0", "WEEK_4", "WEEK_0"],
+                "CLIN_NOTE": [canary_note, "SYN_FOLLOWUP_NOTE", "SYN_BASELINE_NOTE"],
+            }
+        )
+        df_long_v2 = pd.DataFrame(
+            {
+                "SUBJID": [canary_subjid, canary_subjid, "SYN-SUBJ-0002", "SYN-SUBJ-0002"],
+                "VISIT": ["WEEK_0", "WEEK_4", "WEEK_0", "WEEK_4"],
+                "CLIN_NOTE": [canary_note, "SYN_FOLLOWUP_EDITED", "SYN_BASELINE_NOTE", canary_note],
+            }
+        )
+
+        v1 = _upload_csv_dataset(
+            client, project_id=project_id, name="SYNTH_LONG_V1", df=df_long_v1
+        )
+        v2 = _upload_csv_dataset(
+            client,
+            project_id=project_id,
+            name="SYNTH_LONG_V2",
+            df=df_long_v2,
+            parent_dataset_id=v1["id"],
+        )
+
+        resp = client.get(f"/api/datasets/{v2['id']}/diff?project_id={project_id}")
+        assert resp.status_code == 422
+        body = resp.json()
+        assert body["code"] == "DUPLICATE_PRIMARY_KEY_VALUES"
+        assert body["duplicate_key_count"] == 2
+        assert body["old_duplicate_key_count"] == 1
+        assert body["new_duplicate_key_count"] == 2
+        assert body["old_row_count"] == 3
+        assert body["new_row_count"] == 4
+        assert "VISIT" in body["candidate_extra_columns"]
+
+        # Q2 No-Leak Discipline: neither free-text cell values nor raw subject IDs are dumped
+        raw_error_text = resp.text
+        assert canary_note not in raw_error_text
+        assert canary_subjid not in raw_error_text
+
+    def test_missing_pk_null_pk_and_composite_pk_rejected_422(
+        self,
+        client: TestClient,
+    ):
+        project_id = _create_project(client, "SYN-F05-NEG-PK")
+
+        # 1. Missing PK column (table has PAT_CODE instead of SUBJID)
+        v1_no_subjid = _upload_csv_dataset(
+            client,
+            project_id=project_id,
+            name="SYNTH_NO_SUBJID_V1",
+            df=pd.DataFrame({"PAT_CODE": ["SYN-1", "SYN-2"], "AGE": [50, 60]}),
+        )
+        v2_no_subjid = _upload_csv_dataset(
+            client,
+            project_id=project_id,
+            name="SYNTH_NO_SUBJID_V2",
+            df=pd.DataFrame({"PAT_CODE": ["SYN-1", "SYN-2"], "AGE": [50, 61]}),
+            parent_dataset_id=v1_no_subjid["id"],
+        )
+
+        missing_resp = client.get(
+            f"/api/datasets/{v2_no_subjid['id']}/diff?project_id={project_id}"
+        )
+        assert missing_resp.status_code == 422
+        assert missing_resp.json()["code"] == "MISSING_PRIMARY_KEY_COLUMN"
+        assert "PAT_CODE" in missing_resp.json()["available_shared_columns"]
+
+        # Supplying explicit single key_column=PAT_CODE succeeds cleanly!
+        explicit_ok = client.get(
+            f"/api/datasets/{v2_no_subjid['id']}/diff?project_id={project_id}&key_column=PAT_CODE"
+        )
+        assert explicit_ok.status_code == 200
+        assert explicit_ok.json()["modified_subjects"] == 1
+
+        # 2. Null / blank PK values
+        v1_null_pk = _upload_csv_dataset(
+            client,
+            project_id=project_id,
+            name="SYNTH_NULL_PK_V1",
+            df=pd.DataFrame({"SUBJID": ["SYN-01", None], "AGE": [45, 52]}),
+        )
+        v2_null_pk = _upload_csv_dataset(
+            client,
+            project_id=project_id,
+            name="SYNTH_NULL_PK_V2",
+            df=pd.DataFrame({"SUBJID": ["SYN-01", "   "], "AGE": [45, 53]}),
+            parent_dataset_id=v1_null_pk["id"],
+        )
+        null_resp = client.get(f"/api/datasets/{v2_null_pk['id']}/diff?project_id={project_id}")
+        assert null_resp.status_code == 422
+        assert null_resp.json()["code"] == "NULL_OR_BLANK_PRIMARY_KEY"
+        assert null_resp.json()["old_null_or_blank_count"] == 1
+        assert null_resp.json()["new_null_or_blank_count"] == 1
+
+        # 3. Composite PK requests (comma, plus, repeated query param, and POST JSON array)
+        for bad_url in (
+            f"/api/datasets/{v2_no_subjid['id']}/diff?project_id={project_id}&key_column=SUBJID,AESEQ",
+            f"/api/datasets/{v2_no_subjid['id']}/diff?project_id={project_id}&key_column=SUBJID%2BAESEQ",
+            f"/api/datasets/{v2_no_subjid['id']}/diff?project_id={project_id}&key_column=SUBJID&key_column=AESEQ",
+        ):
+            comp_resp = client.get(bad_url)
+            assert comp_resp.status_code == 422, bad_url
+            assert comp_resp.json()["code"] == "COMPOSITE_PRIMARY_KEY_UNSUPPORTED"
+
+        post_comp = client.post(
+            f"/api/datasets/{v2_no_subjid['id']}/diff",
+            json={
+                "project_id": project_id,
+                "key_column": ["SUBJID", "AESEQ"],
+            },
+        )
+        assert post_comp.status_code == 422
+        assert post_comp.json()["code"] == "COMPOSITE_PRIMARY_KEY_UNSUPPORTED"
+
+    def test_cross_project_cycles_and_scriptless_rederive_rejected(
+        self,
+        client: TestClient,
+    ):
+        proj_a = _create_project(client, "SYN-F05-PROJ-A")
+        proj_b = _create_project(client, "SYN-F05-PROJ-B")
+
+        ds_a1 = _upload_csv_dataset(
+            client,
+            project_id=proj_a,
+            name="SYNTH_A_V1",
+            df=pd.DataFrame({"SUBJID": ["SYN-A1"], "AGE": [50]}),
+        )
+        ds_a2 = _upload_csv_dataset(
+            client,
+            project_id=proj_a,
+            name="SYNTH_A_V2",
+            df=pd.DataFrame({"SUBJID": ["SYN-A1"], "AGE": [51]}),
+            parent_dataset_id=ds_a1["id"],
+        )
+        ds_b1 = _upload_csv_dataset(
+            client,
+            project_id=proj_b,
+            name="SYNTH_B_V1",
+            df=pd.DataFrame({"SUBJID": ["SYN-B1"], "AGE": [60]}),
+        )
+
+        # 1. Missing project_id -> 422 PROJECT_SCOPE_REQUIRED
+        assert client.get(f"/api/datasets/{ds_a2['id']}/diff").status_code == 422
+        assert client.post(f"/api/datasets/{ds_a2['id']}/re-derive").status_code == 422
+
+        # 2. Cross-project diff -> 404 (wrong project scope) & 422 (cross-project base_dataset_id)
+        assert (
+            client.get(f"/api/datasets/{ds_a2['id']}/diff?project_id={proj_b}").status_code == 404
+        )
+        cross_base = client.get(
+            f"/api/datasets/{ds_a2['id']}/diff?project_id={proj_a}&base_dataset_id={ds_b1['id']}"
+        )
+        assert cross_base.status_code == 422
+        assert cross_base.json()["code"] == "CROSS_PROJECT_DIFF_FORBIDDEN"
+
+        # 3. Cross-project version link -> 422
+        cross_link = client.put(
+            f"/api/datasets/{ds_b1['id']}/relationship?project_id={proj_b}",
+            json={
+                "project_id": proj_b,
+                "relationship_type": "version",
+                "parent_dataset_id": ds_a1["id"],
+            },
+        )
+        assert cross_link.status_code == 422
+
+        # 4. Self-version link & 2-hop version cycle -> 422 VERSION_CYCLE_DETECTED
+        self_link = client.put(
+            f"/api/datasets/{ds_a1['id']}/relationship?project_id={proj_a}",
+            json={
+                "project_id": proj_a,
+                "relationship_type": "version",
+                "parent_dataset_id": ds_a1["id"],
+            },
+        )
+        assert self_link.status_code == 422
+        assert self_link.json()["code"] == "VERSION_CYCLE_DETECTED"
+
+        cycle_link = client.put(
+            f"/api/datasets/{ds_a1['id']}/relationship?project_id={proj_a}",
+            json={
+                "project_id": proj_a,
+                "relationship_type": "version",
+                "parent_dataset_id": ds_a2["id"],
+            },
+        )
+        assert cycle_link.status_code == 422
+        assert cycle_link.json()["code"] == "VERSION_CYCLE_DETECTED"
+
+        # 5. Manual derived dataset without script -> 422 REDERIVE_SCRIPT_REQUIRED
+        manual_derived = _upload_csv_dataset(
+            client,
+            project_id=proj_a,
+            name="SYNTH_MANUAL_DERIVED",
+            df=pd.DataFrame({"SUBJID": ["SYN-A1"], "AGE": [50]}),
+        )
+        set_manual = client.put(
+            f"/api/datasets/{manual_derived['id']}/relationship?project_id={proj_a}",
+            json={
+                "project_id": proj_a,
+                "relationship_type": "derived",
+                "source_dataset_id": ds_a1["id"],
+                "is_manual": True,
+            },
+        )
+        assert set_manual.status_code == 200
+
+        no_script_rederive = client.post(
+            f"/api/datasets/{manual_derived['id']}/re-derive?project_id={proj_a}"
+        )
+        assert no_script_rederive.status_code == 422
+        assert no_script_rederive.json()["code"] == "REDERIVE_SCRIPT_REQUIRED"
+
+        # 6. RAW dataset re-derive -> 422 REDERIVE_NON_DERIVED_DATASET
+        raw_rederive = client.post(
+            f"/api/datasets/{ds_a1['id']}/re-derive?project_id={proj_a}"
+        )
+        assert raw_rederive.status_code == 422
+        assert raw_rederive.json()["code"] == "REDERIVE_NON_DERIVED_DATASET"
+
+        # 7. Cross-project re-derive -> 422 CROSS_PROJECT_REDERIVE_FORBIDDEN
+        cross_rederive = client.post(
+            f"/api/datasets/{manual_derived['id']}/re-derive?project_id={proj_b}"
+        )
+        assert cross_rederive.status_code == 422
+
+        # 8. Failed script execution during re-derive (V3 dropped AGE column) preserves existing derived files & is_stale=True
+        age_script = client.post(
+            "/api/scripts",
+            json={
+                "project_id": proj_a,
+                "name": "synth_need_age",
+                "display_name": "Need AGE",
+                "description": "Filter AGE >= 50",
+                "code": (
+                    "import pandas as pd\n"
+                    "def transform(df: pd.DataFrame) -> pd.DataFrame:\n"
+                    "    return df[df['AGE'] >= 50].copy()\n"
+                ),
+            },
+        ).json()
+        derived_from_a2 = client.post(
+            f"/api/datasets/{ds_a2['id']}/derive?project_id={proj_a}",
+            json={
+                "project_id": proj_a,
+                "script_id": age_script["id"],
+                "output_name": "SYNTH_A_DERIVED",
+            },
+        ).json()
+        _upload_csv_dataset(
+            client,
+            project_id=proj_a,
+            name="SYNTH_A_V3_NO_AGE",
+            df=pd.DataFrame({"SUBJID": ["SYN-A1"], "SCORE_ONLY": [99]}),
+            parent_dataset_id=ds_a2["id"],
+        )
+        failed_rederive = client.post(
+            f"/api/datasets/{derived_from_a2['id']}/re-derive?project_id={proj_a}"
+        )
+        assert failed_rederive.status_code == 422
+        assert failed_rederive.json()["code"] == "REDERIVE_EXECUTION_FAILED"
+        still_intact = client.get(
+            f"/api/datasets/{derived_from_a2['id']}?project_id={proj_a}"
+        ).json()
+        assert still_intact["is_stale"] is True
+        assert still_intact["row_count"] == 1

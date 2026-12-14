@@ -1,5 +1,5 @@
 from pydantic import BaseModel, Field
-from typing import Optional, List, Any, Literal
+from typing import Optional, List, Any, Dict, Literal, Union
 from datetime import datetime
 
 
@@ -132,3 +132,69 @@ class AssignProjectRequest(BaseModel):
     """Explicit manual assignment of a legacy unassigned (`project_id IS NULL`) asset."""
     project_id: str = Field(..., min_length=1, max_length=36)
     explicit_linked_dataset_ids: Optional[List[str]] = None
+
+
+class CellChangeItem(BaseModel):
+    """Single modified cell between two single-column-PK dataset versions."""
+    subject_id: str
+    column: str
+    column_label: Optional[str] = None
+    old_value: Any = None
+    new_value: Any = None
+
+
+class DatasetDiffRequest(BaseModel):
+    """Optional JSON body for `POST /api/datasets/{dataset_id}/diff`."""
+    project_id: Optional[str] = None
+    base_dataset_id: Optional[str] = None
+    key_column: Optional[Union[str, List[str]]] = None
+    key_columns: Optional[List[str]] = None
+    limit: int = Field(500, ge=1, le=5000)
+    offset: int = Field(0, ge=0)
+    column_filter: Optional[str] = None
+    search: Optional[str] = None
+
+
+class DatasetDiffResponse(BaseModel):
+    """Rich vectorized version diff payload (`PIS-F05` v1)."""
+    project_id: str
+    old_dataset_id: str
+    old_dataset_name: str
+    old_version_name: Optional[str] = None
+    new_dataset_id: str
+    new_dataset_name: str
+    new_version_name: Optional[str] = None
+    key_column: str
+    key_column_label: Optional[str] = None
+    old_row_count: int
+    new_row_count: int
+    old_column_count: int
+    new_column_count: int
+    added_subjects: int
+    removed_subjects: int
+    modified_subjects: int
+    unchanged_subjects: int
+    added_columns: List[str] = []
+    removed_columns: List[str] = []
+    common_columns: List[str] = []
+    column_labels: Dict[str, Optional[str]] = {}
+    per_column_change_counts: Dict[str, int] = {}
+    added_subject_ids: List[str] = []
+    removed_subject_ids: List[str] = []
+    modified_subject_ids: List[str] = []
+    subject_ids_truncated: bool = False
+    cell_changes: List[CellChangeItem] = []
+    total_cell_changes: int
+    filtered_cell_changes: int
+    returned_cell_changes: int
+    truncated: bool
+    offset: int
+    limit: int
+    elapsed_ms: float
+
+
+class ReDeriveDatasetRequest(BaseModel):
+    """Request schema for `POST /api/datasets/{dataset_id}/re-derive`."""
+    project_id: Optional[str] = None
+    source_dataset_id: Optional[str] = None
+    cascade_upstream: bool = False

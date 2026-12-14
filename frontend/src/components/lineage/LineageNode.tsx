@@ -15,6 +15,7 @@ interface LineageNodeProps {
   scriptName?: string | null;
   isFocused: boolean;
   isStale?: boolean;
+  staleReason?: string | null;
   x: number;
   y: number;
   onClick: (id: string) => void;
@@ -30,6 +31,7 @@ export function LineageNode({
   scriptName,
   isFocused,
   isStale,
+  staleReason,
   x,
   y,
   onClick,
@@ -71,7 +73,11 @@ export function LineageNode({
     `${name} (${type})`,
     subtitle,
     scriptName ? `Script: ${scriptName}` : null,
-    isStale ? 'Status: Stale' : null,
+    isStale
+      ? staleReason
+        ? `Status: Stale — ${staleReason}`
+        : 'Status: Stale'
+      : null,
   ]
     .filter(Boolean)
     .join('\n');
@@ -145,10 +151,34 @@ export function LineageNode({
         {subtitle}
       </text>
 
-      {/* Stale warning icon */}
+      {/* Yellow STALE pill badge + icon */}
       {isStale && (
-        <g transform={`translate(${LINEAGE_NODE_WIDTH - 20}, 6)`}>
-          <AlertTriangle size={13} color={isFocused ? '#FEF3C7' : '#F59E0B'} />
+        <g
+          transform={`translate(${LINEAGE_NODE_WIDTH - 62}, 6)`}
+          data-testid={`lineage-stale-badge-${id}`}
+        >
+          <rect
+            width={54}
+            height={15}
+            rx={4}
+            fill="#FEF3C7"
+            stroke="#F59E0B"
+            strokeWidth={1}
+          />
+          <g transform="translate(4, 2)">
+            <AlertTriangle size={10.5} color="#B45309" />
+          </g>
+          <text
+            x={33}
+            y={10.5}
+            fill="#92400E"
+            fontSize={8}
+            fontWeight={700}
+            fontFamily="Inter, system-ui, sans-serif"
+            textAnchor="middle"
+          >
+            STALE
+          </text>
         </g>
       )}
 

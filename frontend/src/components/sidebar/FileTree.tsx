@@ -14,6 +14,7 @@ import {
   Plus,
   ArchiveRestore,
   AlertCircle,
+  AlertTriangle,
 } from 'lucide-react';
 import type { Dataset, DatasetFile, Script } from '../../types';
 import { ScriptCreateModal } from '../modals';
@@ -33,6 +34,9 @@ interface TreeItemProps {
   icon: React.ReactNode;
   label: string;
   badge?: string;
+  isStale?: boolean;
+  staleReason?: string | null;
+  staleTestId?: string;
   onClick?: () => void;
   onToggle?: () => void;
   hasChildren?: boolean;
@@ -46,6 +50,9 @@ function TreeItem({
   icon,
   label,
   badge,
+  isStale = false,
+  staleReason,
+  staleTestId,
   onClick,
   onToggle,
   hasChildren = true,
@@ -56,6 +63,7 @@ function TreeItem({
   return (
     <button
       onClick={onClick}
+      title={isStale && staleReason ? `${label} — Stale: ${staleReason}` : label}
       className={`w-full flex items-center gap-2 px-2 py-1.5 text-left text-sm
         transition-colors duration-100 rounded-md group
         ${
@@ -84,6 +92,16 @@ function TreeItem({
       )}
       {icon}
       <span className="truncate flex-1">{label}</span>
+      {isStale && (
+        <span
+          data-testid={staleTestId}
+          title={staleReason || 'Dataset is stale — upstream version updated'}
+          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300 text-[10px] font-semibold shrink-0"
+        >
+          <AlertTriangle size={10} className="text-amber-700" />
+          Stale
+        </span>
+      )}
       {badge && <span className="text-xs text-muted">{badge}</span>}
     </button>
   );
@@ -435,6 +453,8 @@ function DerivedDatasetsFolder({
     }
   };
 
+  const hasStaleChild = derivedEntries.some((entry) => entry.dataset.is_stale);
+
   return (
     <div>
       <TreeItem
@@ -449,6 +469,10 @@ function DerivedDatasetsFolder({
         }
         label="derived"
         badge={`${derivedEntries.length}`}
+        isStale={!isExpanded && hasStaleChild}
+        staleReason={
+          hasStaleChild ? 'Contains stale derived dataset(s) requiring re-derive' : null
+        }
         onClick={handleToggle}
         onToggle={handleToggle}
         hasChildren={true}
@@ -517,6 +541,9 @@ function DerivedDatasetItem({
         }
         label={dataset.name}
         badge={dataset.is_manual ? 'Manual' : undefined}
+        isStale={dataset.is_stale}
+        staleReason={dataset.stale_reason}
+        staleTestId={`tree-stale-badge-${dataset.id}`}
         onClick={handleClick}
         onToggle={handleToggle}
         hasChildren={visibleFiles.length > 0}
