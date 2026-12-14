@@ -151,6 +151,13 @@ _RFC3986_SCHEME_CHARS = frozenset(
 )
 _URL_AUTHORITY_STOP_CHARS = frozenset("/?# \t\r\n'\"<>)[],;\\")
 _PEM_LABEL_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ")
+_PEM_BEGIN_PREFIX: str = "-----BEGIN "
+_PEM_END_PREFIX: str = "-----END "
+_PEM_KEY_SUFFIX: str = "PRIVATE KEY-----"
+_PEM_LABEL_WINDOW: int = 48
+_PEM_MAX_LABEL_LEN: int = _PEM_LABEL_WINDOW - len(_PEM_KEY_SUFFIX)  # 32 chars
+_PEM_MAX_BEGIN_BANNER_LEN: int = len(_PEM_BEGIN_PREFIX) + _PEM_LABEL_WINDOW  # 59 chars
+_PEM_STREAM_TAIL_OVERLAP: int = 80
 
 # HTTP Bearer / Basic scheme credentials (literal keyword prefix -> O(N), CJK-safe ASCII boundary)
 _BEARER_BASIC_RE = re.compile(
@@ -239,17 +246,93 @@ _DANGLING_VALUE_KEYWORDS = frozenset(
 )
 
 
+def _find_pem_begin_banner(text: str, start: int = 0) -> Optional[tuple[int, int]]:
+    """Locate earliest `-----BEGIN <LABEL>PRIVATE KEY-----` at or after `start` in `O(N)`."""
+    n = len(text)
+    cursor = max(0, start)
+    while cursor < n:
+        b_idx = text.find(_PEM_BEGIN_PREFIX, cursor)
+        if b_idx == -1:
+            return None
+        label_start = b_idx + len(_PEM_BEGIN_PREFIX)
+        k_idx = text.find(
+            _PEM_KEY_SUFFIX,
+            label_start,
+            min(n, label_start + _PEM_LABEL_WINDOW),
+        )
+        if k_idx == -1:
+            cursor = label_start
+            continue
+        label = text[label_start:k_idx]
+        if any(ch not in _PEM_LABEL_CHARS for ch in label):
+            cursor = label_start
+            continue
+        return b_idx, k_idx + len(_PEM_KEY_SUFFIX)
+    return None
+
+
+def _find_pem_end_banner(text: str, start: int = 0) -> Optional[tuple[int, int]]:
+    """Locate earliest `-----END <LABEL>PRIVATE KEY-----` at or after `start` in `O(N)`."""
+    n = len(text)
+    cursor = max(0, start)
+    while cursor < n:
+        e_idx = text.find(_PEM_END_PREFIX, cursor)
+        if e_idx == -1:
+            return None
+        e_label_start = e_idx + len(_PEM_END_PREFIX)
+        ek_idx = text.find(
+            _PEM_KEY_SUFFIX,
+            e_label_start,
+            min(n, e_label_start + _PEM_LABEL_WINDOW),
+        )
+        if ek_idx != -1 and all(
+            ch in _PEM_LABEL_CHARS for ch in text[e_label_start:ek_idx]
+        ):
+            return e_idx, ek_idx + len(_PEM_KEY_SUFFIX)
+        cursor = e_label_start
+    return None
+
+
+def _is_partial_pem_begin_banner(candidate: str) -> bool:
+    """Return True if `candidate` is a non-empty proper prefix of a valid PEM `BEGIN` banner."""
+    if not candidate or len(candidate) >= _PEM_MAX_BEGIN_BANNER_LEN:
+        return False
+    if len(candidate) <= len(_PEM_BEGIN_PREFIX):
+        return _PEM_BEGIN_PREFIX.startswith(candidate)
+    if not candidate.startswith(_PEM_BEGIN_PREFIX):
+        return False
+    rest = candidate[len(_PEM_BEGIN_PREFIX) :]
+    if len(rest) <= _PEM_MAX_LABEL_LEN and all(ch in _PEM_LABEL_CHARS for ch in rest):
+        return True
+    min_k = max(0, len(rest) - len(_PEM_KEY_SUFFIX) + 1)
+    max_k = min(len(rest), _PEM_MAX_LABEL_LEN + 1)
+    for k in range(min_k, max_k):
+        if _PEM_KEY_SUFFIX.startswith(rest[k:]) and all(
+            ch in _PEM_LABEL_CHARS for ch in rest[:k]
+        ):
+            return True
+    return False
+
+
+def _find_partial_pem_begin_tail(buf: str) -> Optional[int]:
+    """If `buf` ends with an incomplete `-----BEGIN <LABEL>PRIVATE KEY-----` prefix, return its index."""
+    n = len(buf)
+    start = max(0, n - (_PEM_MAX_BEGIN_BANNER_LEN - 1))
+    idx = buf.find("-", start)
+    while idx != -1:
+        if _is_partial_pem_begin_banner(buf[idx:]):
+            return idx
+        idx = buf.find("-", idx + 1)
+    return None
+
+
 def _scrub_pem_private_keys_linear(text: str) -> str:
     r"""
     Scrub closed and unclosed PEM private key blocks in strict `O(N)` linear time
     using bounded `str.find` without regex `[\s\S]*?` backtracking.
     """
-    if "-----BEGIN " not in text or "PRIVATE KEY-----" not in text:
+    if _PEM_BEGIN_PREFIX not in text or _PEM_KEY_SUFFIX not in text:
         return text
-
-    begin_prefix = "-----BEGIN "
-    key_suffix = "PRIVATE KEY-----"
-    end_prefix = "-----END "
 
     n = len(text)
     cursor = 0
@@ -257,47 +340,21 @@ def _scrub_pem_private_keys_linear(text: str) -> str:
     out_parts: List[str] = []
 
     while cursor < n:
-        b_idx = text.find(begin_prefix, cursor)
-        if b_idx == -1:
+        begin_match = _find_pem_begin_banner(text, cursor)
+        if begin_match is None:
             break
+        b_idx, hdr_end = begin_match
 
-        label_start = b_idx + len(begin_prefix)
-        # PEM key type labels (e.g. "RSA ", "EC ", "OPENSSH ", "ENCRYPTED ") are < 48 chars
-        k_idx = text.find(key_suffix, label_start, min(n, label_start + 48))
-        if k_idx == -1:
-            cursor = label_start
-            continue
-
-        label = text[label_start:k_idx]
-        if any(ch not in _PEM_LABEL_CHARS for ch in label):
-            cursor = label_start
-            continue
-
-        hdr_end = k_idx + len(key_suffix)
         out_parts.append(text[last_emit:b_idx])
         out_parts.append(REDACTED_VALUE)
 
-        # Locate matching `-----END <LABEL>PRIVATE KEY-----` linearly
-        search_end = hdr_end
-        closed_end_pos = -1
-        while search_end < n:
-            e_idx = text.find(end_prefix, search_end)
-            if e_idx == -1:
-                break
-            e_label_start = e_idx + len(end_prefix)
-            ek_idx = text.find(key_suffix, e_label_start, min(n, e_label_start + 48))
-            if ek_idx != -1 and all(
-                ch in _PEM_LABEL_CHARS for ch in text[e_label_start:ek_idx]
-            ):
-                closed_end_pos = ek_idx + len(key_suffix)
-                break
-            search_end = e_label_start
-
-        if closed_end_pos == -1:
+        end_match = _find_pem_end_banner(text, hdr_end)
+        if end_match is None:
             # Unclosed/truncated PEM private key block: redact through end of string in O(1)
             last_emit = n
             break
 
+        _, closed_end_pos = end_match
         last_emit = closed_end_pos
         cursor = closed_end_pos
 
@@ -464,50 +521,73 @@ class SecretScrubber:
         return sanitized
 
     @classmethod
-    def scrub_data(
+    def _scrub_data_tracked(
         cls,
         value: Any,
         *,
         _depth: int = 0,
         _json_depth: int = 0,
-    ) -> Any:
+    ) -> tuple[Any, bool]:
         """
-        Recursively apply Layer 1 (sensitive dict keys & multi-layer JSON decoding up to
-        `MAX_JSON_DECODE_DEPTH = 6`) + Layer 2 (`O(N)` string scrubbing) across arbitrary
-        Python / JSON data structures while preserving numeric types.
+        Internal recursive dual-layer scrubber returning `(scrubbed_value, was_redacted)`.
+        When a JSON-encoded string produces zero redactions across Layer 1 and Layer 2,
+        `was_redacted` is `False` and the exact original string formatting is preserved.
         """
         if value is None or isinstance(value, (bool, int, float)):
-            return value
+            return value, False
 
         if _depth > 32:
-            return cls.scrub_string(str(value))
+            raw_s = str(value)
+            scrubbed_s = cls.scrub_string(raw_s)
+            return scrubbed_s, (scrubbed_s != value)
 
         if isinstance(value, Mapping):
             cleaned_dict: dict[str, Any] = {}
+            changed = False
             for raw_k, raw_v in value.items():
                 key_str = str(raw_k)
                 safe_key = cls.scrub_string(key_str)
+                if safe_key != raw_k:
+                    changed = True
                 if cls.is_sensitive_key(key_str, raw_v):
                     cleaned_dict[safe_key] = REDACTED_VALUE
+                    if raw_v != REDACTED_VALUE:
+                        changed = True
                 else:
-                    cleaned_dict[safe_key] = cls.scrub_data(
+                    sub_val, sub_changed = cls._scrub_data_tracked(
                         raw_v,
                         _depth=_depth + 1,
                         _json_depth=_json_depth,
                     )
-            return cleaned_dict
+                    cleaned_dict[safe_key] = sub_val
+                    if sub_changed:
+                        changed = True
+            return cleaned_dict, changed
 
         if isinstance(value, list):
-            return [
-                cls.scrub_data(item, _depth=_depth + 1, _json_depth=_json_depth)
-                for item in value
-            ]
+            cleaned_list: list[Any] = []
+            changed = False
+            for item in value:
+                sub_item, sub_changed = cls._scrub_data_tracked(
+                    item,
+                    _depth=_depth + 1,
+                    _json_depth=_json_depth,
+                )
+                cleaned_list.append(sub_item)
+                if sub_changed:
+                    changed = True
+            return cleaned_list, changed
 
         if isinstance(value, tuple):
-            return [
-                cls.scrub_data(item, _depth=_depth + 1, _json_depth=_json_depth)
-                for item in value
-            ]
+            cleaned_tuple_list: list[Any] = []
+            for item in value:
+                sub_item, _ = cls._scrub_data_tracked(
+                    item,
+                    _depth=_depth + 1,
+                    _json_depth=_json_depth,
+                )
+                cleaned_tuple_list.append(sub_item)
+            return cleaned_tuple_list, True
 
         if isinstance(value, str):
             if _json_depth < MAX_JSON_DECODE_DEPTH:
@@ -520,15 +600,16 @@ class SecretScrubber:
                     except (json.JSONDecodeError, TypeError, ValueError):
                         parsed = None
                     if isinstance(parsed, (Mapping, list)):
-                        re_dumped = json.dumps(
-                            cls.scrub_data(
-                                parsed,
-                                _depth=_depth + 1,
-                                _json_depth=_json_depth + 1,
-                            ),
-                            ensure_ascii=False,
+                        scrubbed_parsed, inner_changed = cls._scrub_data_tracked(
+                            parsed,
+                            _depth=_depth + 1,
+                            _json_depth=_json_depth + 1,
                         )
-                        return cls.scrub_string(re_dumped)
+                        if not inner_changed:
+                            layer2_str = cls.scrub_string(value)
+                            return layer2_str, (layer2_str != value)
+                        re_dumped = json.dumps(scrubbed_parsed, ensure_ascii=False)
+                        return cls.scrub_string(re_dumped), True
                 elif (
                     len(stripped) >= 2
                     and stripped.startswith('"')
@@ -539,21 +620,47 @@ class SecretScrubber:
                     except (json.JSONDecodeError, TypeError, ValueError):
                         decoded_str = None
                     if isinstance(decoded_str, str) and decoded_str != value:
-                        scrubbed_inner = cls.scrub_data(
+                        scrubbed_inner, inner_changed = cls._scrub_data_tracked(
                             decoded_str,
                             _depth=_depth + 1,
                             _json_depth=_json_depth + 1,
                         )
+                        if not inner_changed:
+                            layer2_str = cls.scrub_string(value)
+                            return layer2_str, (layer2_str != value)
                         inner_str = (
                             scrubbed_inner
                             if isinstance(scrubbed_inner, str)
                             else json.dumps(scrubbed_inner, ensure_ascii=False)
                         )
                         re_encoded = json.dumps(inner_str, ensure_ascii=False)
-                        return cls.scrub_string(re_encoded)
-            return cls.scrub_string(value)
+                        return cls.scrub_string(re_encoded), True
+            layer2_val = cls.scrub_string(value)
+            return layer2_val, (layer2_val != value)
 
-        return cls.scrub_string(str(value))
+        fallback_str = cls.scrub_string(str(value))
+        return fallback_str, True
+
+    @classmethod
+    def scrub_data(
+        cls,
+        value: Any,
+        *,
+        _depth: int = 0,
+        _json_depth: int = 0,
+    ) -> Any:
+        """
+        Recursively apply Layer 1 (sensitive dict keys & multi-layer JSON decoding up to
+        `MAX_JSON_DECODE_DEPTH = 6`) + Layer 2 (`O(N)` string scrubbing) across arbitrary
+        Python / JSON data structures while preserving numeric types and exact non-secret
+        JSON string formatting.
+        """
+        scrubbed_value, _ = cls._scrub_data_tracked(
+            value,
+            _depth=_depth,
+            _json_depth=_json_depth,
+        )
+        return scrubbed_value
 
     @classmethod
     def scrub_text_with_limit(
@@ -733,6 +840,8 @@ class StreamingSecretScrubber:
         self._max_buffer_chars = max(self._holdback_chars * 2, int(max_buffer_chars))
         self._pending: str = ""
         self._raw_parts: List[str] = []
+        self._in_pem_block: bool = False
+        self._pem_tail: str = ""
 
     @property
     def raw_joined_text(self) -> str:
@@ -773,6 +882,59 @@ class StreamingSecretScrubber:
 
         return True
 
+    def _ingest_chunk(self, chunk: str) -> None:
+        """
+        Stateful `O(N)` PEM private-key suppression across arbitrary chunk sizes and
+        buffer lengths (`100B` to `50KB+`), using an `80`-char rolling tail overlap buffer
+        to detect split `-----END <LABEL>PRIVATE KEY-----` banners across 1-byte boundaries.
+        """
+        text = chunk
+        while text:
+            if self._in_pem_block:
+                combined = self._pem_tail + text
+                end_match = _find_pem_end_banner(combined, 0)
+                if end_match is None:
+                    if len(combined) > _PEM_STREAM_TAIL_OVERLAP:
+                        self._pem_tail = combined[-_PEM_STREAM_TAIL_OVERLAP:]
+                    else:
+                        self._pem_tail = combined
+                    return
+                _, closed_end_pos = end_match
+                self._in_pem_block = False
+                self._pem_tail = ""
+                text = combined[closed_end_pos:]
+                continue
+
+            prev_len = len(self._pending)
+            self._pending += text
+            text = ""
+            scan_start = max(0, prev_len - _PEM_MAX_BEGIN_BANNER_LEN)
+            begin_match = _find_pem_begin_banner(self._pending, scan_start)
+            while begin_match is not None:
+                b_idx, hdr_end = begin_match
+                end_match = _find_pem_end_banner(self._pending, hdr_end)
+                if end_match is not None:
+                    _, closed_end_pos = end_match
+                    self._pending = (
+                        self._pending[:b_idx]
+                        + REDACTED_VALUE
+                        + self._pending[closed_end_pos:]
+                    )
+                    begin_match = _find_pem_begin_banner(
+                        self._pending,
+                        b_idx + len(REDACTED_VALUE),
+                    )
+                else:
+                    pem_body = self._pending[hdr_end:]
+                    self._pending = self._pending[:b_idx] + REDACTED_VALUE
+                    self._in_pem_block = True
+                    self._pem_tail = (
+                        pem_body[-_PEM_STREAM_TAIL_OVERLAP:]
+                        if len(pem_body) > _PEM_STREAM_TAIL_OVERLAP
+                        else pem_body
+                    )
+                    break
+
     def _find_safe_cut_index(self) -> int:
         buf = self._pending
         n = len(buf)
@@ -781,24 +943,10 @@ class StreamingSecretScrubber:
 
         upper_bound = n - self._holdback_chars
 
-        # Do not cut past an unclosed `-----BEGIN` marker while buffer is within `max_buffer_chars`
-        begin_pos = buf.find("-----BEGIN")
-        if begin_pos != -1:
-            end_pos = buf.find("PRIVATE KEY-----", begin_pos + 10)
-            has_closed_pem = False
-            if end_pos != -1:
-                close_hdr = buf.find("-----END ", end_pos + 16)
-                if close_hdr != -1 and buf.find("PRIVATE KEY-----", close_hdr + 9) != -1:
-                    has_closed_pem = True
-            if not has_closed_pem:
-                if n <= self._max_buffer_chars:
-                    upper_bound = min(upper_bound, begin_pos)
-                else:
-                    # Buffer exceeded cap on an unclosed PEM block: scrub in place so redaction completes
-                    self._pending = SecretScrubber.scrub_string(buf)
-                    buf = self._pending
-                    n = len(buf)
-                    upper_bound = max(0, n - self._holdback_chars)
+        # Never split an incomplete `-----BEGIN <LABEL>PRIVATE KEY-----` prefix at buffer tail
+        partial_pem_pos = _find_partial_pem_begin_tail(buf)
+        if partial_pem_pos is not None:
+            upper_bound = min(upper_bound, partial_pem_pos)
 
         if upper_bound <= 0:
             return 0
@@ -813,7 +961,11 @@ class StreamingSecretScrubber:
         if n > self._max_buffer_chars:
             self._pending = SecretScrubber.scrub_string(buf)
             if len(self._pending) > self._max_buffer_chars:
-                return len(self._pending) - self._holdback_chars
+                fallback_cut = len(self._pending) - self._holdback_chars
+                partial_after_scrub = _find_partial_pem_begin_tail(self._pending)
+                if partial_after_scrub is not None:
+                    fallback_cut = min(fallback_cut, partial_after_scrub)
+                return max(0, fallback_cut)
 
         return 0
 
@@ -822,7 +974,7 @@ class StreamingSecretScrubber:
         if not chunk:
             return ""
         self._raw_parts.append(chunk)
-        self._pending += chunk
+        self._ingest_chunk(chunk)
 
         cut_idx = self._find_safe_cut_index()
         if cut_idx <= 0:
@@ -833,7 +985,9 @@ class StreamingSecretScrubber:
         return SecretScrubber.scrub_string(ready_raw)
 
     def flush(self) -> str:
-        """Flush and scrub all remaining buffered text at turn / tool / approval boundaries."""
+        """Flush and scrub all remaining buffered text at turn / tool / approval / error boundaries."""
+        self._in_pem_block = False
+        self._pem_tail = ""
         if not self._pending:
             return ""
         remaining = self._pending

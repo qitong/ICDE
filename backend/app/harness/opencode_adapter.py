@@ -1097,6 +1097,13 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
             )
 
         except ReadOnlyDatasetViolationError as exc:
+            flushed_on_err = stream_scrubber.flush()
+            if flushed_on_err:
+                yield HarnessEvent.content_chunk(
+                    flushed_on_err,
+                    conversation_id=conversation.id,
+                    message_id=assistant_msg.id,
+                )
             raw_tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
             logger.warning(
                 "RAW dataset violation blocked: %s",
@@ -1115,7 +1122,7 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                 raw_error_text=raw_tb,
                 tool_name="workspace_guard",
             )
-            audit_service.finalize_turn(
+            finalized_err_audit = audit_service.finalize_turn(
                 turn_audit,
                 model_name=assistant_msg.model or request.provider or "unknown",
                 execution_mode="opencode_harness",
@@ -1126,6 +1133,8 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                 error_code="RAW_DATASET_VIOLATION",
                 raw_error_summary=raw_tb,
             )
+            assistant_msg.tokens_used = finalized_err_audit.total_tokens
+            db.commit()
             yield HarnessEvent.error_event(
                 safe_err,
                 code="RAW_DATASET_VIOLATION",
@@ -1133,6 +1142,13 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                 message_id=assistant_msg.id,
             )
         except ValueError as exc:
+            flushed_on_err = stream_scrubber.flush()
+            if flushed_on_err:
+                yield HarnessEvent.content_chunk(
+                    flushed_on_err,
+                    conversation_id=conversation.id,
+                    message_id=assistant_msg.id,
+                )
             raw_tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
             err_code, safe_err = classify_and_sanitize_chat_error(
                 exc,
@@ -1150,7 +1166,7 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                 raw_error_text=raw_tb,
                 tool_name="configuration_error",
             )
-            audit_service.finalize_turn(
+            finalized_err_audit = audit_service.finalize_turn(
                 turn_audit,
                 model_name=assistant_msg.model or request.provider or "unknown",
                 execution_mode="opencode_harness",
@@ -1161,6 +1177,8 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                 error_code=err_code,
                 raw_error_summary=raw_tb,
             )
+            assistant_msg.tokens_used = finalized_err_audit.total_tokens
+            db.commit()
             yield HarnessEvent.error_event(
                 safe_err,
                 code=err_code,
@@ -1168,6 +1186,13 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                 message_id=assistant_msg.id,
             )
         except Exception as exc:
+            flushed_on_err = stream_scrubber.flush()
+            if flushed_on_err:
+                yield HarnessEvent.content_chunk(
+                    flushed_on_err,
+                    conversation_id=conversation.id,
+                    message_id=assistant_msg.id,
+                )
             raw_tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
             scrubbed_log = sanitize_diagnostic_message(
                 str(exc),
@@ -1187,7 +1212,7 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                 raw_error_text=raw_tb,
                 tool_name="harness_exception",
             )
-            audit_service.finalize_turn(
+            finalized_err_audit = audit_service.finalize_turn(
                 turn_audit,
                 model_name=assistant_msg.model or request.provider or "unknown",
                 execution_mode="opencode_harness",
@@ -1198,6 +1223,8 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                 error_code="HARNESS_RUNTIME_ERROR",
                 raw_error_summary=raw_tb,
             )
+            assistant_msg.tokens_used = finalized_err_audit.total_tokens
+            db.commit()
             yield HarnessEvent.error_event(
                 safe_err,
                 code="HARNESS_RUNTIME_ERROR",

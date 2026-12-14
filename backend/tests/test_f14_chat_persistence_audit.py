@@ -1741,3 +1741,359 @@ def test_f14_r1_p2_1_multistep_provider_token_usage_aggregation_without_double_c
     assert export_data["summary"]["total_tokens"] == 76
 
     engine.dispose()
+
+
+# ==============================================================================
+# Round 2 Codex Regression Suite (R2 P1-1 Part A, R2 P1-1 Part B, R2 P2-1)
+# ==============================================================================
+
+
+def _chunk_string(raw: str, size: int) -> List[str]:
+    if size <= 0:
+        return [raw]
+    return [raw[i : i + size] for i in range(0, len(raw), size)]
+
+
+def test_f14_r2_p1_1a_stateful_25kb_pem_suppression_closed_and_unclosed_in_sse_and_sqlite(
+    tmp_path: Path,
+):
+    """
+    R2 P1-1 Part A Regression: >20KB (25,000 chars) closed AND unclosed PEM private key blocks
+    containing 'SYN-PEM-SECRET-TAIL' at offset 18,000 (past the 16,384-char cap), streamed in
+    1, 64, and 1024-byte chunks through StreamingSecretScrubber and harness SSE, must NEVER
+    leak 'SYN-PEM-SECRET-TAIL' in any SSE frame or SQLite table, must emit '[REDACTED]' once,
+    and must preserve safe trailing text after '-----END ... PRIVATE KEY-----'.
+    """
+    canary_tail = "SYN-PEM-SECRET-TAIL"
+    pem_prefix_18k = "A" * 18000
+    pem_suffix_pad = "B" * (25000 - 18000 - len(canary_tail))
+    pem_body_25k = pem_prefix_18k + canary_tail + pem_suffix_pad
+    assert len(pem_body_25k) == 25000
+    assert pem_body_25k.index(canary_tail) == 18000
+
+    closed_raw = (
+        "Clinical pre-key note: -----BEGIN RSA PRIVATE KEY-----\n"
+        + pem_body_25k
+        + "\n-----END RSA PRIVATE KEY----- post-key safe clinical summary."
+    )
+    unclosed_raw = (
+        "Clinical pre-key note: -----BEGIN RSA PRIVATE KEY-----\n" + pem_body_25k
+    )
+
+    # 1. Unit invariant across closed & unclosed 25KB PEM blocks and chunk sizes (1, 64, 1024)
+    for label, raw_input in (("closed_25kb", closed_raw), ("unclosed_25kb", unclosed_raw)):
+        expected = SecretScrubber.scrub_string(raw_input)
+        assert canary_tail not in expected
+        assert expected.count("[REDACTED]") == 1
+        if label == "closed_25kb":
+            assert expected.endswith(" post-key safe clinical summary.")
+
+        for chunk_size in (1, 64, 1024):
+            scrubber = StreamingSecretScrubber()
+            emitted_frames: List[str] = []
+            for ch in _chunk_string(raw_input, chunk_size):
+                out_delta = scrubber.feed(ch)
+                assert canary_tail not in out_delta, (
+                    f"Canary leaked in feed() for {label} at chunk_size={chunk_size}"
+                )
+                emitted_frames.append(out_delta)
+            flushed = scrubber.flush()
+            assert canary_tail not in flushed, (
+                f"Canary leaked in flush() for {label} at chunk_size={chunk_size}"
+            )
+            emitted_frames.append(flushed)
+
+            joined_stream = "".join(emitted_frames)
+            assert joined_stream == expected, (
+                f"Streaming mismatch for {label} at chunk_size={chunk_size}: "
+                f"{joined_stream!r} != {expected!r}"
+            )
+            assert joined_stream.count("[REDACTED]") == 1
+            assert scrubber.full_scrubbed_text() == expected
+
+    # Also verify minimum holdback_chars=32 with 1-byte splits across BEGIN and END banners
+    small_holdback_scrubber = StreamingSecretScrubber(holdback_chars=32, max_buffer_chars=128)
+    small_out = "".join(small_holdback_scrubber.feed(c) for c in _chunk_string(closed_raw, 1))
+    small_out += small_holdback_scrubber.flush()
+    assert small_out == SecretScrubber.scrub_string(closed_raw)
+    assert canary_tail not in small_out
+
+    # 2. End-to-end Harness SSE + full SQLite disk verification for closed & unclosed 25KB PEM
+    db_path = tmp_path / "syn_f14_r2_pem.sqlite"
+    upload_dir = tmp_path / "syn_uploads_r2_pem"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    engine, SessionCls, db_url = _create_file_sqlite_session(db_path)
+    seed_db = SessionCls()
+    project, _, _ = _seed_syn_project_with_dataset_and_script(seed_db, upload_dir)
+    project_id = project.id
+    seed_db.close()
+
+    async def turn_closed_25kb_pem(**kwargs):
+        # Split BEGIN and END banners at 1-byte granularity and body in 64-byte chunks
+        head_end = 70
+        tail_start = len(closed_raw) - 90
+        for c in _chunk_string(closed_raw[:head_end], 1):
+            yield {"type": "text_delta", "delta": c}
+        for c in _chunk_string(closed_raw[head_end:tail_start], 64):
+            yield {"type": "text_delta", "delta": c}
+        for c in _chunk_string(closed_raw[tail_start:], 1):
+            yield {"type": "text_delta", "delta": c}
+
+    async def turn_unclosed_25kb_pem(**kwargs):
+        for c in _chunk_string(unclosed_raw[:70], 1):
+            yield {"type": "text_delta", "delta": c}
+        for c in _chunk_string(unclosed_raw[70:], 64):
+            yield {"type": "text_delta", "delta": c}
+
+    adapter = OpenCodeHarnessAdapter(
+        transport=_ScriptedOpenCodeTransport([turn_closed_25kb_pem, turn_unclosed_25kb_pem]),
+        database_url=db_url,
+        upload_dir=upload_dir,
+    )
+    client = _build_client(SessionCls, adapter)
+
+    r_closed = client.post(
+        "/api/chat/stream",
+        json={
+            "message": "Stream closed 25KB PEM synthetic block",
+            "project_id": project_id,
+            "provider": "openai",
+            "mode": "harness",
+        },
+    )
+    assert r_closed.status_code == 200
+    assert canary_tail not in r_closed.text
+    closed_frames = _parse_sse_frames(r_closed.text)
+    conv_id = next(f["conversation_id"] for f in closed_frames if f.get("conversation_id"))
+    closed_sse_text = "".join(
+        f.get("content") or f.get("delta") or ""
+        for f in closed_frames
+        if f.get("type") in ("content", "text_delta")
+    )
+    assert closed_sse_text == (
+        "Clinical pre-key note: [REDACTED] post-key safe clinical summary."
+    )
+    assert closed_sse_text.count("[REDACTED]") == 1
+
+    r_unclosed = client.post(
+        "/api/chat/stream",
+        json={
+            "message": "Stream unclosed 25KB PEM synthetic block",
+            "conversation_id": conv_id,
+            "project_id": project_id,
+            "provider": "openai",
+            "mode": "harness",
+        },
+    )
+    assert r_unclosed.status_code == 200
+    assert canary_tail not in r_unclosed.text
+    unclosed_frames = _parse_sse_frames(r_unclosed.text)
+    unclosed_sse_text = "".join(
+        f.get("content") or f.get("delta") or ""
+        for f in unclosed_frames
+        if f.get("type") in ("content", "text_delta")
+    )
+    assert unclosed_sse_text == "Clinical pre-key note: [REDACTED]"
+    assert unclosed_sse_text.count("[REDACTED]") == 1
+
+    for suffix in ("", "/audit", "/audit/export"):
+        check_res = client.get(
+            f"/api/chat/conversations/{conv_id}{suffix}",
+            params={"project_id": project_id},
+        )
+        assert check_res.status_code == 200
+        assert canary_tail not in check_res.text
+
+    engine.dispose()
+    _assert_zero_canary_hits_in_sqlite_file(
+        db_path,
+        [canary_tail, "-----BEGIN RSA PRIVATE KEY-----"],
+    )
+
+
+def test_f14_r2_p1_1b_midstream_exception_flushes_partial_answer_before_error_sse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """
+    R2 P1-1 Part B Regression: Mid-stream exception after emitting 'SYN-PARTIAL-ANSWER'
+    (held inside StreamingSecretScrubber's 256-char buffer) in BOTH OpenCode harness stream
+    and direct/degraded fallback chat stream MUST flush 'SYN-PARTIAL-ANSWER' as a
+    content/text_delta SSE frame strictly BEFORE yielding the 'error' SSE frame.
+    """
+    db_path = tmp_path / "syn_f14_r2_partial_err.sqlite"
+    upload_dir = tmp_path / "syn_uploads_r2_partial_err"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    engine, SessionCls, db_url = _create_file_sqlite_session(db_path)
+    seed_db = SessionCls()
+    project, _, _ = _seed_syn_project_with_dataset_and_script(seed_db, upload_dir)
+    project_id = project.id
+    seed_db.close()
+
+    # 1. Harness SSE mid-stream exception after short partial text (< 256 holdback)
+    async def harness_midstream_crash(**kwargs):
+        yield {"type": "text_delta", "delta": "SYN-PARTIAL-ANSWER"}
+        raise RuntimeError("Synthetic mid-stream harness transport disconnect")
+
+    harness_adapter = OpenCodeHarnessAdapter(
+        transport=_ScriptedOpenCodeTransport([harness_midstream_crash]),
+        database_url=db_url,
+        upload_dir=upload_dir,
+    )
+    harness_client = _build_client(SessionCls, harness_adapter)
+
+    h_res = harness_client.post(
+        "/api/chat/stream",
+        json={
+            "message": "Trigger harness mid-stream exception after partial text",
+            "project_id": project_id,
+            "provider": "openai",
+            "mode": "harness",
+        },
+    )
+    assert h_res.status_code == 200
+    h_frames = _parse_sse_frames(h_res.text)
+    h_content_indices = [
+        idx
+        for idx, f in enumerate(h_frames)
+        if f.get("type") in ("content", "text_delta")
+        and "SYN-PARTIAL-ANSWER" in (f.get("content") or f.get("delta") or "")
+    ]
+    h_error_indices = [idx for idx, f in enumerate(h_frames) if f.get("type") == "error"]
+    assert len(h_content_indices) == 1, f"Expected flushed partial content frame in {h_frames}"
+    assert len(h_error_indices) == 1, f"Expected trailing error frame in {h_frames}"
+    assert h_content_indices[0] < h_error_indices[0], (
+        f"Partial content must appear BEFORE error frame: {h_frames}"
+    )
+
+    h_conv_id = next(f["conversation_id"] for f in h_frames if f.get("conversation_id"))
+    h_conv_body = harness_client.get(
+        f"/api/chat/conversations/{h_conv_id}",
+        params={"project_id": project_id},
+    ).json()
+    h_assistant_msgs = [m for m in h_conv_body["messages"] if m["role"] == "assistant"]
+    assert len(h_assistant_msgs) == 1
+    assert h_assistant_msgs[0]["content"] == "SYN-PARTIAL-ANSWER"
+    assert h_assistant_msgs[0]["status"] == "error"
+
+    # 2. Direct & Degraded Fallback SSE mid-stream exception (`routers/chat.py`)
+    class _MidstreamCrashDirectProvider(_SyntheticDirectProvider):
+        async def stream_chat(
+            self,
+            messages: List[LLMMessage],
+            temperature: float = 0.7,
+            max_tokens: Optional[int] = None,
+        ) -> AsyncIterator[str]:
+            yield "SYN-PARTIAL-ANSWER"
+            raise RuntimeError("Synthetic mid-stream LLM provider drop")
+
+    monkeypatch.setattr(
+        LLMService,
+        "get_provider",
+        lambda self, provider_name=None: _MidstreamCrashDirectProvider(
+            api_key="sk-syn-mock",
+            model="syn-gpt-4o-fallback",
+        ),
+    )
+
+    unavailable_adapter = OpenCodeHarnessAdapter(
+        transport=_UnavailableOpenCodeTransport(),
+        database_url=db_url,
+        upload_dir=upload_dir,
+    )
+    fallback_client = _build_client(SessionCls, unavailable_adapter)
+
+    for mode_val in ("harness", "chat"):
+        fb_res = fallback_client.post(
+            "/api/chat/stream",
+            json={
+                "message": f"Trigger {mode_val} fallback mid-stream exception",
+                "project_id": project_id,
+                "provider": "openai",
+                "mode": mode_val,
+            },
+        )
+        assert fb_res.status_code == 200
+        fb_frames = _parse_sse_frames(fb_res.text)
+        fb_content_indices = [
+            idx
+            for idx, f in enumerate(fb_frames)
+            if f.get("type") in ("content", "text_delta")
+            and "SYN-PARTIAL-ANSWER" in (f.get("content") or f.get("delta") or "")
+        ]
+        fb_error_indices = [idx for idx, f in enumerate(fb_frames) if f.get("type") == "error"]
+        assert len(fb_content_indices) == 1, (
+            f"Expected flushed partial content frame for mode={mode_val} in {fb_frames}"
+        )
+        assert len(fb_error_indices) == 1, (
+            f"Expected error frame for mode={mode_val} in {fb_frames}"
+        )
+        assert fb_content_indices[0] < fb_error_indices[0], (
+            f"Partial content must appear BEFORE error frame for mode={mode_val}: {fb_frames}"
+        )
+
+        fb_conv_id = next(
+            f["conversation_id"] for f in fb_frames if f.get("conversation_id")
+        )
+        fb_conv_body = fallback_client.get(
+            f"/api/chat/conversations/{fb_conv_id}",
+            params={"project_id": project_id},
+        ).json()
+        fb_assistant_msgs = [m for m in fb_conv_body["messages"] if m["role"] == "assistant"]
+        assert len(fb_assistant_msgs) == 1
+        assert fb_assistant_msgs[0]["content"] == "SYN-PARTIAL-ANSWER"
+        assert fb_assistant_msgs[0]["status"] == "error"
+
+    engine.dispose()
+
+
+def test_f14_r2_p2_1_preserve_exact_non_secret_json_bytes_and_redact_secret_json():
+    """
+    R2 P2-1 Regression: Non-secret compact/custom-formatted JSON strings must be preserved
+    100% byte-for-byte without json.dumps whitespace mutation across chunk sizes (1, 3, 5, 7,
+    1024, full), while secret-bearing JSON strings are still redacted across 1-byte splits.
+    """
+    non_secret_cases = [
+        '{"name":"SYN-safe"}',
+        '{"name":"SYN-safe","items":[1,2,3]}',
+        '{"z_first":true,"a_second":{"nested_compact":[10,20,30],"prompt_tokens":64}}',
+        '  {\n  "name": "SYN-indented",\n  "items": [1,2,3]\n}\n',
+        json.dumps('{"inner_compact":"SYN-safe","arr":[1,2]}'),
+    ]
+
+    for raw_json in non_secret_cases:
+        assert SecretScrubber.scrub_string(raw_json) == raw_json
+        assert SecretScrubber.scrub_data(raw_json) == raw_json
+        assert SecretScrubber.scrub_text_with_limit(raw_json).text == raw_json
+
+        for chunk_size in (1, 3, 5, 7, 1024, len(raw_json)):
+            scrubber = StreamingSecretScrubber()
+            streamed = "".join(scrubber.feed(c) for c in _chunk_string(raw_json, chunk_size))
+            streamed += scrubber.flush()
+            assert streamed == raw_json, (
+                f"Non-secret JSON mutated at chunk_size={chunk_size}: "
+                f"{streamed!r} != {raw_json!r}"
+            )
+            assert streamed == SecretScrubber.scrub_string(raw_json)
+            assert scrubber.full_scrubbed_text() == raw_json
+
+    secret_cases = [
+        ('{"name":"SYN-safe","api_key":"syn-json-secret"}', "syn-json-secret"),
+        ('{"api_key":"syn-secret-123","name":"SYN-safe"}', "syn-secret-123"),
+    ]
+    for secret_json, canary in secret_cases:
+        for chunk_size in (1, 3, 5, 7, 1024, len(secret_json)):
+            scrubber = StreamingSecretScrubber()
+            streamed = "".join(scrubber.feed(c) for c in _chunk_string(secret_json, chunk_size))
+            streamed += scrubber.flush()
+            assert canary not in streamed, (
+                f"Secret '{canary}' leaked at chunk_size={chunk_size}: {streamed!r}"
+            )
+            assert "[REDACTED]" in streamed
+            assert "SYN-safe" in streamed
+            parsed = json.loads(streamed)
+            assert parsed["name"] == "SYN-safe"
+            assert parsed["api_key"] == "[REDACTED]"
+            assert canary not in scrubber.full_scrubbed_text()

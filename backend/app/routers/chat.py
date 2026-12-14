@@ -480,7 +480,7 @@ async def stream_message(
                     raw_error_text=raw_err_text,
                     tool_name="llm_stream_error",
                 )
-            audit_service.finalize_turn(
+            finalized_direct_audit = audit_service.finalize_turn(
                 turn_audit,
                 model_name=resolved_model,
                 execution_mode=active_exec_mode or "direct_llm",
@@ -491,6 +491,9 @@ async def stream_message(
                 error_code=err_code,
                 raw_error_summary=raw_err_text,
             )
+            if assistant_row is not None and assistant_row.tokens_used is None:
+                assistant_row.tokens_used = finalized_direct_audit.total_tokens
+                db.commit()
 
         try:
             async for chunk, conversation_id, message_id in llm_service.stream_chat(
@@ -528,6 +531,15 @@ async def stream_message(
             yield f"data: {json.dumps({'type': 'done'}, ensure_ascii=False)}\n\n"
 
         except ValueError as e:
+            flushed_on_err = direct_stream_scrubber.flush()
+            if flushed_on_err:
+                tail_data = {
+                    "type": "content",
+                    "content": flushed_on_err,
+                    "conversation_id": captured_conv_id,
+                    "message_id": captured_msg_id,
+                }
+                yield f"data: {json.dumps(tail_data, ensure_ascii=False)}\n\n"
             raw_tb = "".join(traceback.format_exception(type(e), e, e.__traceback__))
             code, safe_msg = classify_chat_stream_error(e)
             safe_code = normalize_error_code(code, default="CONFIGURATION_ERROR")
@@ -535,6 +547,15 @@ async def stream_message(
             error_data = {"type": "error", "code": safe_code, "error": safe_msg}
             yield f"data: {json.dumps(error_data, ensure_ascii=False)}\n\n"
         except Exception as e:
+            flushed_on_err = direct_stream_scrubber.flush()
+            if flushed_on_err:
+                tail_data = {
+                    "type": "content",
+                    "content": flushed_on_err,
+                    "conversation_id": captured_conv_id,
+                    "message_id": captured_msg_id,
+                }
+                yield f"data: {json.dumps(tail_data, ensure_ascii=False)}\n\n"
             raw_tb = "".join(traceback.format_exception(type(e), e, e.__traceback__))
             code, safe_msg = classify_chat_stream_error(e)
             safe_code = normalize_error_code(code, default="LLM_STREAM_ERROR")
