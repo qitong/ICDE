@@ -2603,3 +2603,254 @@ def test_f14_r4_p1_1_exhaustive_1_char_per_tool_call_interleaved_fuzz_all_secret
 
     engine.dispose()
     _assert_zero_canary_hits_in_sqlite_file(db_path, canaries)
+
+
+# ==============================================================================
+# Round 5 Codex Regression Suite (Long Sensitive Values >16KB & True O(N) <60ms)
+# ==============================================================================
+
+
+def test_f14_r5_p1_1_over_16kb_sensitive_quoted_and_unquoted_values_across_tool_call_zero_leak(
+    tmp_path: Path,
+):
+    """
+    R5 P1-1 Regression:
+    1. Streaming `{"custom_api_key": "` + 17KB + `SYN-LONG-JSON-SECRET-888` -> `tool_call` ->
+       `", "safe": "SYN-OK"}` through full `/api/chat/stream` harness SSE must yield 0 hits of
+       `SYN-LONG-JSON-SECRET-888` in raw SSE and SQLite while emitting valid JSON
+       `{"custom_api_key": "[REDACTED]", "safe": "SYN-OK"}`.
+    2. 20KB unquoted `Bearer `, `sk-`, `my_secret_token=`, and `https://user:...` tokens split
+       across `tool_call` must also suppress 100% of post-16KB secret tails in SSE and SQLite.
+    """
+    # Direct Layer-2 dynamic `is_sensitive_key` check
+    raw_dyn = (
+        'custom_api_key=syn-dyn-1 my_secret_token="syn-dyn-2" '
+        'db_password=\'syn-dyn-3\' {\\"custom_secret\\": \\"syn-dyn-4\\"} '
+        'prompt_tokens=512 token_source="provider"'
+    )
+    scrubbed_dyn = SecretScrubber.scrub_string(raw_dyn)
+    for c in ("syn-dyn-1", "syn-dyn-2", "syn-dyn-3", "syn-dyn-4"):
+        assert c not in scrubbed_dyn
+    assert "prompt_tokens=512" in scrubbed_dyn
+    assert 'token_source="provider"' in scrubbed_dyn
+
+    db_path = tmp_path / "syn_f14_r5_long_val.sqlite"
+    upload_dir = tmp_path / "syn_uploads_r5_1"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    engine, SessionCls, db_url = _create_file_sqlite_session(db_path)
+    seed_db = SessionCls()
+    project, _, _ = _seed_syn_project_with_dataset_and_script(seed_db, upload_dir)
+    project_id = project.id
+    seed_db.close()
+
+    canary_json = "SYN-LONG-JSON-SECRET-888"
+    canary_bearer = "SYN-LONG-BEARER-TAIL-999"
+    canary_sk = "SYN-LONG-SK-TAIL-777"
+    canary_kv = "SYN-LONG-UNQUOTED-KV-666"
+    canary_url = "SYN-LONG-URL-TAIL-555"
+    all_canaries = [canary_json, canary_bearer, canary_sk, canary_kv, canary_url]
+
+    async def turn_1_long_quoted_custom_api_key_json(**kwargs):
+        yield {
+            "type": "text_delta",
+            "delta": '{"custom_api_key": "' + ("A" * 17000) + canary_json,
+        }
+        yield {
+            "type": "tool_call",
+            "call_id": "syn-r5-tool-json",
+            "tool_name": "icde_inspect_dataset",
+            "status": "completed",
+            "summary": "SYN R5 tool inside >16KB JSON value",
+            "arguments": {},
+        }
+        yield {
+            "type": "text_delta",
+            "delta": '", "safe": "SYN-OK"}',
+        }
+
+    async def turn_2_long_unquoted_tokens_across_tool_calls(**kwargs):
+        yield {"type": "text_delta", "delta": "Lead Bearer " + ("A" * 20000)}
+        yield {
+            "type": "tool_call",
+            "call_id": "syn-r5-tool-u1",
+            "tool_name": "icde_inspect_dataset",
+            "status": "completed",
+            "summary": "SYN R5 tool u1",
+            "arguments": {},
+        }
+        yield {"type": "text_delta", "delta": canary_bearer + " mid sk-" + ("B" * 20000)}
+        yield {
+            "type": "tool_call",
+            "call_id": "syn-r5-tool-u2",
+            "tool_name": "icde_inspect_dataset",
+            "status": "completed",
+            "summary": "SYN R5 tool u2",
+            "arguments": {},
+        }
+        yield {
+            "type": "text_delta",
+            "delta": canary_sk + " my_secret_token=" + ("C" * 20000),
+        }
+        yield {
+            "type": "tool_call",
+            "call_id": "syn-r5-tool-u3",
+            "tool_name": "icde_inspect_dataset",
+            "status": "completed",
+            "summary": "SYN R5 tool u3",
+            "arguments": {},
+        }
+        yield {
+            "type": "text_delta",
+            "delta": canary_kv + " https://synlongu:" + ("D" * 20000),
+        }
+        yield {
+            "type": "tool_call",
+            "call_id": "syn-r5-tool-u4",
+            "tool_name": "icde_inspect_dataset",
+            "status": "completed",
+            "summary": "SYN R5 tool u4",
+            "arguments": {},
+        }
+        yield {
+            "type": "text_delta",
+            "delta": canary_url + "@example.invalid/x tail-ok",
+        }
+
+    adapter = OpenCodeHarnessAdapter(
+        transport=_ScriptedOpenCodeTransport(
+            [turn_1_long_quoted_custom_api_key_json, turn_2_long_unquoted_tokens_across_tool_calls]
+        ),
+        database_url=db_url,
+        upload_dir=upload_dir,
+    )
+    client = _build_client(SessionCls, adapter)
+
+    # 1. Exact Codex R5 P1-1 Repro
+    r1 = client.post(
+        "/api/chat/stream",
+        json={
+            "message": "Run R5 >16KB custom_api_key JSON value split across tool_call",
+            "project_id": project_id,
+            "provider": "openai",
+            "mode": "harness",
+        },
+    )
+    assert r1.status_code == 200
+    assert canary_json not in r1.text, f"Canary '{canary_json}' leaked in R5 raw SSE!"
+
+    f1 = _parse_sse_frames(r1.text)
+    conv_id = next(f["conversation_id"] for f in f1 if f.get("conversation_id"))
+    rejoined_json = "".join(
+        f.get("content") or f.get("delta") or ""
+        for f in f1
+        if f.get("type") in ("content", "text_delta")
+    )
+    assert rejoined_json == '{"custom_api_key": "[REDACTED]", "safe": "SYN-OK"}'
+    parsed_rejoined = json.loads(rejoined_json)
+    assert parsed_rejoined == {"custom_api_key": "[REDACTED]", "safe": "SYN-OK"}
+
+    # 2. 20KB unquoted Bearer / sk- / custom KV / URL userinfo tokens split across tool_calls
+    r2 = client.post(
+        "/api/chat/stream",
+        json={
+            "message": "Run R5 20KB unquoted tokens split across tool_calls",
+            "conversation_id": conv_id,
+            "project_id": project_id,
+            "provider": "openai",
+            "mode": "harness",
+        },
+    )
+    assert r2.status_code == 200
+    for canary in all_canaries:
+        assert canary not in r2.text, f"Canary '{canary}' leaked in R5 Turn 2 SSE!"
+
+    f2 = _parse_sse_frames(r2.text)
+    rejoined_u = "".join(
+        f.get("content") or f.get("delta") or ""
+        for f in f2
+        if f.get("type") in ("content", "text_delta")
+    )
+    assert rejoined_u == (
+        "Lead Bearer [REDACTED] mid [REDACTED] my_secret_token=[REDACTED] "
+        "https://[REDACTED]@example.invalid/x tail-ok"
+    )
+
+    for suffix in ("", "/audit", "/audit/export"):
+        check_res = client.get(
+            f"/api/chat/conversations/{conv_id}{suffix}",
+            params={"project_id": project_id},
+        )
+        assert check_res.status_code == 200
+        for canary in all_canaries:
+            assert canary not in check_res.text
+
+    engine.dispose()
+    _assert_zero_canary_hits_in_sqlite_file(db_path, all_canaries + ["synlongu"])
+
+
+def test_f14_r5_p1_2_true_on_streaming_150kb_and_1byte_30kb_unmatched_brace_benchmarks():
+    """
+    R5 P1-2 Performance Regression:
+    1. Stream 150KB plain ASCII, 150KB URL text, and 150KB prose across StreamingSecretScrubber
+       at chunk sizes (64, 1024, 153600) -> each MUST finish in < 60 ms.
+    2. Stream 30KB unmatched brace `"if (a > 0) {\\n" + ("A" * 100 + " ") * 300` 1 single byte
+       at a time (30,313 `feed(ch)` calls + `flush()`) -> MUST finish in < 100 ms and preserve
+       exact text byte-for-byte.
+    """
+    size_150kb = 150 * 1024  # 153,600 bytes
+
+    plain_150kb = "a" * size_150kb
+    url_mid = " https://synu:synp@example.invalid/x "
+    pad_half = (size_150kb - len(url_mid)) // 2
+    url_150kb = ("clinical note word " * (pad_half // 19)) + url_mid + (
+        "summary observation " * (pad_half // 20)
+    )
+    prose_150kb = ("Synthetic clinical cohort sentence with safe numbers 12345. " * 2600)[
+        :size_150kb
+    ]
+
+    # Warm regex & scanner caches once
+    warm = StreamingSecretScrubber()
+    warm.feed("warmup https://u:p@example.invalid/x ")
+    warm.flush()
+
+    stream_150kb_cases = [
+        ("plain_150kb", plain_150kb, plain_150kb, []),
+        ("url_150kb", url_150kb, SecretScrubber.scrub_string(url_150kb), ["synu", "synp"]),
+        ("prose_150kb", prose_150kb, prose_150kb, []),
+    ]
+
+    for case_name, raw_payload, expected_out, forbidden in stream_150kb_cases:
+        for chunk_size in (64, 1024, 153600):
+            chunks = _chunk_string(raw_payload, chunk_size)
+            t0 = time.perf_counter()
+            scrubber = StreamingSecretScrubber()
+            parts = [scrubber.feed(c) for c in chunks]
+            parts.append(scrubber.flush())
+            joined = "".join(parts)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+            assert elapsed_ms < 60.0, (
+                f"Streaming 150KB case '{case_name}' (chunk_size={chunk_size}) took "
+                f"{elapsed_ms:.2f}ms (must be < 60ms)"
+            )
+            assert joined == expected_out
+            for lit in forbidden:
+                assert lit not in joined
+
+    # 30KB unmatched brace streamed 1 single byte at a time (30,313 feed() calls + flush())
+    unmatched_brace_30kb = "if (a > 0) {\n" + (("A" * 100 + " ") * 300)
+    assert len(unmatched_brace_30kb) == 30313
+
+    t0 = time.perf_counter()
+    brace_scrubber = StreamingSecretScrubber()
+    brace_parts = [brace_scrubber.feed(ch) for ch in unmatched_brace_30kb]
+    brace_parts.append(brace_scrubber.flush())
+    brace_out = "".join(brace_parts)
+    brace_elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    assert brace_elapsed_ms < 100.0, (
+        f"1-byte 30KB unmatched-brace stream took {brace_elapsed_ms:.2f}ms (must be < 100ms)"
+    )
+    assert brace_out == unmatched_brace_30kb

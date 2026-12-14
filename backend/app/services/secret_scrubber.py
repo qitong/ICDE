@@ -44,6 +44,9 @@ MAX_PAYLOAD_BYTES: int = 100 * 1024  # 102,400 bytes
 MAX_JSON_DECODE_DEPTH: int = 6
 STREAM_HOLDBACK_CHARS: int = 256
 MAX_STREAM_BUFFER_CHARS: int = 16 * 1024  # 16,384 chars cap for unclosed PEM / non-whitespace runs
+_STREAM_BATCH_EMIT_CHARS: int = 2048
+_MAX_JSON_HOLDBACK_WINDOW: int = 2048
+_LONG_SENSITIVE_QUOTE_TRIGGER_CHARS: int = 1024
 
 REDACTED_VALUE: str = "[REDACTED]"
 REDACTED_PATH_VALUE: str = "<REDACTED_PATH>"
@@ -178,24 +181,20 @@ _KNOWN_TOKEN_PREFIX_RE = re.compile(
     r")"
 )
 
-# Inline key=value / "key": "value" / \"key\": \"value\" assignments (strict O(N): anchored on
-# literal keyword with zero optional prefix before keyword and disjoint value/escape classes)
-_KV_SECRET_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_.-])"
-    r"(api[_-]?key|x[_-]?api[_-]?key|openai[_-]?api[_-]?key|anthropic[_-]?api[_-]?key|"
-    r"gemini[_-]?api[_-]?key|kimi[_-]?api[_-]?key|moonshot[_-]?api[_-]?key|"
-    r"access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|"
-    r"x[_-]icde[_-]trial[_-]token|trial[_-]auth[_-]token|icde[_-]auth[_-]token|"
-    r"client[_-]?secret|secret[_-]?key|access[_-]?key|private[_-]?key|session[_-]?key|"
-    r"encryption[_-]?key|llm[_-]?encryption[_-]?key|"
-    r"password|passwd|pwd|icde[_-]auth[_-]password|opencode[_-]server[_-]password|"
-    r"proxy[_-]?authorization|authorization|set[_-]?cookie|cookie|secret|token)"
+# Inline key=value / "key": "value" / \"key\": \"value\" header matcher (strict O(N):
+# anchored at identifier start `(?<![A-Za-z0-9_.-])` with bounded single char class `{1,95}`
+# and validated dynamically via `SecretScrubber.is_sensitive_key`)
+_KV_KEY_HEADER_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])"
+    r"([A-Za-z][A-Za-z0-9_-]{1,95})"
     r"((?:\\*['\"])?)"
     r"([ \t]*[=:][ \t]*)"
     r"((?:\\*['\"])?)"
-    r"(?!\[REDACTED\]|<REDACTED_PATH>)"
-    r"([^\s'\"\\,;}{)\]]+(?:\\+[^'\"\s\\,;}{)\]][^\s'\"\\,;}{)\]]*)*)"
 )
+
+_UNQUOTED_VALUE_STOP_CHARS = frozenset(" \t\r\n'\"\\,;}{)]")
+_PATH_TOKEN_STOP_CHARS = frozenset(" \t\r\n'\"\\,;}{)]>")
+_URL_USERINFO_SUPPRESS_STOPS = frozenset("@/?# \t\r\n'\"<>)[],;\\")
 
 # Personal host home directory paths (macOS / Linux / Windows)
 # Disjoint `/` vs segment characters -> strict O(N), leaves adjacent CJK characters intact
@@ -476,30 +475,141 @@ class SecretScrubber:
             return True
         return False
 
-    @staticmethod
-    def _replace_kv_secret(match: re.Match[str]) -> str:
-        key_name, key_close_q, sep, val_open_q, raw_val = match.groups()
+    @classmethod
+    def _is_already_redacted_kv_value(
+        cls,
+        norm_key: str,
+        raw_val: str,
+        text: str,
+        val_end: int,
+    ) -> bool:
         if (
-            raw_val in (REDACTED_VALUE, REDACTED_PATH_VALUE)
+            not raw_val
+            or raw_val in (REDACTED_VALUE, REDACTED_PATH_VALUE)
             or raw_val.startswith("[REDACTED")
             or raw_val.startswith("<REDACTED_PATH")
         ):
-            return match.group(0)
+            return True
+        if norm_key in ("authorization", "proxy_authorization"):
+            low = raw_val.lower()
+            if low in ("bearer", "basic"):
+                tail = text[val_end : val_end + 24].lstrip()
+                if tail.startswith(REDACTED_VALUE):
+                    return True
+            elif low.startswith(("bearer ", "basic ")):
+                rest = raw_val.split(None, 1)
+                if len(rest) == 2 and rest[1].lstrip().startswith(REDACTED_VALUE):
+                    return True
+        return False
 
-        norm_key = SecretScrubber.normalize_key(key_name)
-        if norm_key in SAFE_TOKEN_METRIC_KEYS:
-            return match.group(0)
+    @classmethod
+    def _scrub_kv_secrets_linear(cls, text: str) -> str:
+        """
+        Strict `O(N)` linear key-value assignment scrubber dynamically backed by
+        `SecretScrubber.is_sensitive_key` across unquoted, quoted (`"..."`/`'...'`),
+        and multi-backslash-escaped (`\\"key\\": \\"value\\"`) assignments.
+        """
+        n = len(text)
+        skip_until = 0
+        last_emit = 0
+        out_parts: List[str] = []
 
-        # Preserve already-scrubbed `"Authorization": "Bearer [REDACTED]"`
-        if norm_key in ("authorization", "proxy_authorization") and raw_val.lower() in (
-            "bearer",
-            "basic",
-        ):
-            tail = match.string[match.end(5) : match.end(5) + 24].lstrip()
-            if tail.startswith(REDACTED_VALUE):
-                return match.group(0)
+        for match in _KV_KEY_HEADER_RE.finditer(text):
+            if match.start() < skip_until:
+                continue
 
-        return f"{key_name}{key_close_q}{sep}{val_open_q}{REDACTED_VALUE}"
+            key_name, key_close_q, sep, val_open_q = match.groups()
+            norm_key = cls.normalize_key(key_name)
+            if norm_key in SAFE_TOKEN_METRIC_KEYS:
+                continue
+
+            # Fast preliminary check before extracting value
+            if not cls.is_sensitive_key(key_name):
+                continue
+
+            val_start = match.end()
+            if val_start >= n:
+                break
+
+            if val_open_q in ('"', "'"):
+                # Unescaped quote: scan linearly to matching unescaped quote (or EOF if unclosed)
+                escaped = False
+                val_end = n
+                i = val_start
+                while i < n:
+                    ch = text[i]
+                    if escaped:
+                        escaped = False
+                    elif ch == "\\":
+                        escaped = True
+                    elif ch == val_open_q:
+                        val_end = i
+                        break
+                    i += 1
+                raw_val = text[val_start:val_end]
+                if cls._is_already_redacted_kv_value(norm_key, raw_val, text, val_end):
+                    skip_until = min(n, val_end + 1)
+                    continue
+                out_parts.append(text[last_emit:val_start])
+                out_parts.append(REDACTED_VALUE)
+                last_emit = val_end
+                skip_until = min(n, val_end + 1)
+            elif val_open_q:
+                # Backslash-escaped quote delimiter (e.g. `\"` or `\\\"`)
+                close_idx = text.find(val_open_q, val_start)
+                # Also bound at unescaped outer quote or newline if malformed
+                unquoted_stop = text.find('"', val_start)
+                if close_idx != -1:
+                    val_end = close_idx
+                elif unquoted_stop != -1 and (unquoted_stop == 0 or text[unquoted_stop - 1] != "\\"):
+                    val_end = unquoted_stop
+                else:
+                    val_end = n
+                raw_val = text[val_start:val_end]
+                if cls._is_already_redacted_kv_value(norm_key, raw_val, text, val_end):
+                    skip_until = min(n, val_end + len(val_open_q))
+                    continue
+                out_parts.append(text[last_emit:val_start])
+                out_parts.append(REDACTED_VALUE)
+                last_emit = val_end
+                skip_until = min(n, val_end + len(val_open_q))
+            else:
+                # Unquoted value: consume contiguous token up to delimiter
+                i = val_start
+                while i < n:
+                    ch = text[i]
+                    if ch in _UNQUOTED_VALUE_STOP_CHARS:
+                        if ch == "\\" and i + 1 < n and text[i + 1] not in _UNQUOTED_VALUE_STOP_CHARS:
+                            i += 2
+                            continue
+                        break
+                    i += 1
+                val_end = i
+                raw_val = text[val_start:val_end]
+                if not raw_val:
+                    continue
+                # Respect integer/float exemptions on `*_token` / `*_tokens` keys
+                if raw_val.isdigit() and not cls.is_sensitive_key(key_name, int(raw_val)):
+                    skip_until = val_end
+                    continue
+                if raw_val in ("true", "false", "null", "None", "True", "False") and not (
+                    norm_key in SENSITIVE_EXACT_KEYS or norm_key.endswith(SENSITIVE_KEY_SUFFIXES)
+                ):
+                    skip_until = val_end
+                    continue
+                if cls._is_already_redacted_kv_value(norm_key, raw_val, text, val_end):
+                    skip_until = val_end
+                    continue
+                out_parts.append(text[last_emit:val_start])
+                out_parts.append(REDACTED_VALUE)
+                last_emit = val_end
+                skip_until = val_end
+
+        if not out_parts:
+            return text
+        if last_emit < n:
+            out_parts.append(text[last_emit:])
+        return "".join(out_parts)
 
     @classmethod
     def scrub_string(cls, text: str) -> str:
@@ -513,7 +623,7 @@ class SecretScrubber:
         sanitized = _BEARER_BASIC_RE.sub(rf"\1 {REDACTED_VALUE}", sanitized)
         sanitized = _KNOWN_TOKEN_PREFIX_RE.sub(REDACTED_VALUE, sanitized)
         if ":" in sanitized or "=" in sanitized:
-            sanitized = _KV_SECRET_RE.sub(cls._replace_kv_secret, sanitized)
+            sanitized = cls._scrub_kv_secrets_linear(sanitized)
         if "/Users/" in sanitized or "/home/" in sanitized:
             sanitized = _UNIX_PERSONAL_PATH_RE.sub(REDACTED_PATH_VALUE, sanitized)
         if ":\\" in sanitized:
@@ -649,7 +759,9 @@ class SecretScrubber:
                         re_encoded = json.dumps(inner_str, ensure_ascii=False)
                         return f"{leading_ws}{cls.scrub_string(re_encoded)}{trailing_ws}", True
 
-                if "{" in stripped or "[" in stripped:
+                if ("{" in stripped or "[" in stripped) and (
+                    ":" in stripped or '\\"' in stripped
+                ):
                     span_scrubbed, span_changed = cls._scrub_embedded_json_spans(
                         value,
                         _depth=_depth,
@@ -994,10 +1106,53 @@ class StreamingSecretScrubber:
     ) -> None:
         self._holdback_chars = max(32, int(holdback_chars))
         self._max_buffer_chars = max(self._holdback_chars * 2, int(max_buffer_chars))
-        self._pending: str = ""
+        self._emit_batch_threshold = min(
+            self._max_buffer_chars,
+            self._holdback_chars + _STREAM_BATCH_EMIT_CHARS,
+        )
+        self._pending_parts: List[str] = []
+        self._pending_len: int = 0
+        self._next_scan_len: int = self._emit_batch_threshold
+        self._pem_scanned_len: int = 0
         self._raw_parts: List[str] = []
         self._in_pem_block: bool = False
         self._pem_tail: str = ""
+        self._suppress_quote_delim: Optional[str] = None
+        self._suppress_quote_escaped: bool = False
+        self._suppress_quote_tail: str = ""
+        self._suppress_unquoted_token: bool = False
+        self._suppress_unquoted_stops: frozenset[str] = _UNQUOTED_VALUE_STOP_CHARS
+
+    def _get_pending_str(self) -> str:
+        if not self._pending_parts:
+            return ""
+        if len(self._pending_parts) == 1:
+            return self._pending_parts[0]
+        joined = "".join(self._pending_parts)
+        self._pending_parts = [joined]
+        self._pending_len = len(joined)
+        return joined
+
+    def _set_pending_str(self, val: str) -> None:
+        if val:
+            self._pending_parts = [val]
+            self._pending_len = len(val)
+        else:
+            self._pending_parts = []
+            self._pending_len = 0
+        self._next_scan_len = max(
+            self._emit_batch_threshold,
+            min(self._max_buffer_chars + 1, self._pending_len + _STREAM_BATCH_EMIT_CHARS),
+        )
+        self._pem_scanned_len = min(self._pem_scanned_len, self._pending_len)
+
+    @property
+    def _pending(self) -> str:
+        return self._get_pending_str()
+
+    @_pending.setter
+    def _pending(self, val: str) -> None:
+        self._set_pending_str(val)
 
     @property
     def raw_joined_text(self) -> str:
@@ -1011,16 +1166,58 @@ class StreamingSecretScrubber:
         return SecretScrubber.scrub_text_with_limit(joined, max_bytes=max_bytes).text
 
     @staticmethod
-    def _is_balanced_json_prefix(text: str, cut_idx: int) -> bool:
+    def _looks_like_rfc8259_container_open(text: str, open_idx: int, limit: int) -> bool:
         """
-        Return True iff `text[:cut_idx]` has zero unclosed `{` / `[` containers and is not
-        currently inside an unclosed double-quoted string literal (`"`).
+        Return True if `text[open_idx]` (`{` or `[`) is followed by a plausible RFC-8259
+        JSON token rather than C/JS/prose braces like `if (a > 0) {\nAAAA`.
         """
+        open_ch = text[open_idx]
+        j = open_idx + 1
+        while j < limit and text[j] in (" ", "\t", "\r", "\n"):
+            j += 1
+        if j >= limit:
+            # Right at buffer boundary before next token arrives: conservatively treat as JSON
+            return True
+        nxt = text[j]
+        if open_ch == "{":
+            return nxt in ('"', "}")
+        return nxt in (
+            '"',
+            "{",
+            "[",
+            "]",
+            "-",
+            "0",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "t",
+            "f",
+            "n",
+        )
+
+    @classmethod
+    def _is_balanced_json_prefix(cls, text: str, cut_idx: int) -> bool:
+        """
+        Return True iff the bounded trailing window of `text[:cut_idx]` (`<= 2,048` chars)
+        has zero unclosed RFC-8259 JSON `{` / `[` containers and is not inside an unclosed `"`.
+        """
+        limit = min(len(text), cut_idx)
+        start = max(0, limit - _MAX_JSON_HOLDBACK_WINDOW)
+        window = text[start:limit]
+        if '"' not in window and "{" not in window and "[" not in window:
+            return True
+
         depth = 0
         in_dq = False
         escaped = False
-        limit = min(len(text), cut_idx)
-        for i in range(limit):
+        for i in range(start, limit):
             ch = text[i]
             if in_dq:
                 if escaped:
@@ -1033,7 +1230,8 @@ class StreamingSecretScrubber:
                 if ch == '"':
                     in_dq = True
                 elif ch in ("{", "["):
-                    depth += 1
+                    if depth > 0 or cls._looks_like_rfc8259_container_open(text, i, limit):
+                        depth += 1
                 elif ch in ("}", "]"):
                     if depth > 0:
                         depth -= 1
@@ -1042,11 +1240,12 @@ class StreamingSecretScrubber:
     @staticmethod
     def _is_safe_prefix_end_local(text: str, cut_idx: int) -> bool:
         """
-        `O(1)` local suffix check verifying `text[:cut_idx]` does not end on an incomplete
-        PEM `BEGIN` banner, a dangling operator/quote/escape (`=`, `:`, `'`, `"`, `\\`),
-        `Bearer`/`Basic`, or any sensitive key name (`SecretScrubber.is_sensitive_key`).
+        Strict `O(1)` local suffix check (never slices `text[:cut_idx]`!) verifying `cut_idx`
+        does not end on an incomplete PEM `BEGIN` banner, dangling operator/quote/escape,
+        `Bearer`/`Basic`, or any `SecretScrubber.is_sensitive_key` identifier.
         """
-        if _find_partial_pem_begin_tail(text[:cut_idx]) is not None:
+        pem_window = text[max(0, cut_idx - _PEM_MAX_BEGIN_BANNER_LEN) : cut_idx]
+        if "-" in pem_window and _find_partial_pem_begin_tail(pem_window) is not None:
             return False
 
         tail_window = text[max(0, cut_idx - 96) : cut_idx].rstrip(" \t\r\n")
@@ -1056,7 +1255,6 @@ class StreamingSecretScrubber:
         if tail_window[-1] in (":", "=", "'", '"', "\\"):
             return False
 
-        # Extract the last ASCII word token before the whitespace boundary
         i = len(tail_window) - 1
         while i >= 0 and (tail_window[i].isalnum() or tail_window[i] in ("_", "-")):
             i -= 1
@@ -1071,10 +1269,6 @@ class StreamingSecretScrubber:
 
     @classmethod
     def _is_safe_prefix_end(cls, text: str, cut_idx: int) -> bool:
-        """
-        Verify `text[:cut_idx]` ends on whitespace AND is outside any unclosed JSON object/array,
-        double-quoted string, incomplete PEM `BEGIN` banner, or dangling credential keyword/operator.
-        """
         if cut_idx <= 0 or cut_idx > len(text):
             return False
         if text[cut_idx - 1] not in (" ", "\n", "\t", "\r"):
@@ -1086,8 +1280,8 @@ class StreamingSecretScrubber:
     @classmethod
     def _find_last_safe_cut_index(cls, buf: str, max_cut_idx: int) -> int:
         """
-        Single-pass `O(N)` scanner returning the largest `cut_idx <= max_cut_idx` where
-        `buf[:cut_idx]` ends on safe top-level whitespace (`_is_safe_prefix_end` is True).
+        Bounded `O(1)` (`<= 2,048` chars) scanner returning the largest `cut_idx <= max_cut_idx`
+        where `buf[:cut_idx]` ends on safe top-level whitespace.
         """
         limit = min(len(buf), max_cut_idx)
         if limit <= 0:
@@ -1099,12 +1293,34 @@ class StreamingSecretScrubber:
         if limit <= 0:
             return 0
 
+        win_start = max(0, limit - _MAX_JSON_HOLDBACK_WINDOW)
+        window = buf[win_start:limit]
+
+        # Fast C-level backward search when no JSON containers or double quotes exist in window
+        if '"' not in window and "{" not in window and "[" not in window:
+            idx = limit
+            while idx > win_start:
+                ws_pos = max(
+                    buf.rfind(" ", win_start, idx),
+                    buf.rfind("\n", win_start, idx),
+                    buf.rfind("\t", win_start, idx),
+                    buf.rfind("\r", win_start, idx),
+                )
+                if ws_pos == -1:
+                    return 0
+                cut_pos = ws_pos + 1
+                if cls._is_safe_prefix_end_local(buf, cut_pos):
+                    return cut_pos
+                idx = ws_pos
+            return 0
+
         depth = 0
         in_dq = False
         escaped = False
         best_cut = 0
 
-        for i, ch in enumerate(buf):
+        for i in range(win_start, limit):
+            ch = buf[i]
             if in_dq:
                 if escaped:
                     escaped = False
@@ -1116,14 +1332,13 @@ class StreamingSecretScrubber:
                 if ch == '"':
                     in_dq = True
                 elif ch in ("{", "["):
-                    depth += 1
+                    if depth > 0 or cls._looks_like_rfc8259_container_open(buf, i, len(buf)):
+                        depth += 1
                 elif ch in ("}", "]"):
                     if depth > 0:
                         depth -= 1
 
             cut_pos = i + 1
-            if cut_pos > limit:
-                break
             if (
                 depth == 0
                 and not in_dq
@@ -1134,51 +1349,164 @@ class StreamingSecretScrubber:
 
         return best_cut
 
-    def _ingest_chunk(self, chunk: str) -> None:
+    @staticmethod
+    def _find_unclosed_sensitive_quote(buf: str) -> Optional[tuple[int, str, bool]]:
         """
-        Stateful `O(N)` PEM private-key suppression across arbitrary chunk sizes and
-        buffer lengths (`100B` to `50KB+`), using an `80`-char rolling tail overlap buffer
-        to detect split `-----END <LABEL>PRIVATE KEY-----` banners across 1-byte boundaries.
+        If `buf` currently ends inside an unclosed quoted value assigned to a sensitive key,
+        return `(val_start_idx, quote_delim, trailing_escape_active)`.
         """
-        text = chunk
-        while text:
+        if ('"' not in buf and "'" not in buf) or (":" not in buf and "=" not in buf):
+            return None
+        n = len(buf)
+        skip_until = 0
+        for m in _KV_KEY_HEADER_RE.finditer(buf):
+            if m.start() < skip_until:
+                continue
+            key_name, _, _, val_open_q = m.groups()
+            if not val_open_q or not SecretScrubber.is_sensitive_key(key_name):
+                continue
+            val_start = m.end()
+            if val_open_q in ('"', "'"):
+                escaped = False
+                closed_at = -1
+                i = val_start
+                while i < n:
+                    ch = buf[i]
+                    if escaped:
+                        escaped = False
+                    elif ch == "\\":
+                        escaped = True
+                    elif ch == val_open_q:
+                        closed_at = i
+                        break
+                    i += 1
+                if closed_at == -1:
+                    return val_start, val_open_q, escaped
+                skip_until = closed_at + 1
+            else:
+                close_pos = buf.find(val_open_q, val_start)
+                if close_pos == -1:
+                    trailing_bs = len(buf) - len(buf.rstrip("\\"))
+                    return val_start, val_open_q, (trailing_bs > 0)
+                skip_until = close_pos + len(val_open_q)
+        return None
+
+    def _consume_active_suppression(self, text: str) -> str:
+        """
+        Consume incoming characters while stateful long-value suppression (`_in_pem_block`,
+        `_suppress_quote_delim`, or `_suppress_unquoted_token`) is armed, returning any
+        unsuppressed suffix after the closing banner/quote/delimiter.
+        """
+        cur = text
+        while cur:
             if self._in_pem_block:
-                combined = self._pem_tail + text
+                combined = self._pem_tail + cur
+                if _PEM_END_PREFIX not in combined:
+                    self._pem_tail = (
+                        combined[-_PEM_STREAM_TAIL_OVERLAP:]
+                        if len(combined) > _PEM_STREAM_TAIL_OVERLAP
+                        else combined
+                    )
+                    return ""
                 end_match = _find_pem_end_banner(combined, 0)
                 if end_match is None:
-                    if len(combined) > _PEM_STREAM_TAIL_OVERLAP:
-                        self._pem_tail = combined[-_PEM_STREAM_TAIL_OVERLAP:]
-                    else:
-                        self._pem_tail = combined
-                    return
+                    self._pem_tail = (
+                        combined[-_PEM_STREAM_TAIL_OVERLAP:]
+                        if len(combined) > _PEM_STREAM_TAIL_OVERLAP
+                        else combined
+                    )
+                    return ""
                 _, closed_end_pos = end_match
                 self._in_pem_block = False
                 self._pem_tail = ""
-                text = combined[closed_end_pos:]
+                cur = combined[closed_end_pos:]
                 continue
 
-            prev_len = len(self._pending)
-            self._pending += text
-            text = ""
-            scan_start = max(0, prev_len - _PEM_MAX_BEGIN_BANNER_LEN)
-            begin_match = _find_pem_begin_banner(self._pending, scan_start)
+            if self._suppress_quote_delim is not None:
+                delim = self._suppress_quote_delim
+                if len(delim) == 1:
+                    search_pos = 0
+                    if self._suppress_quote_escaped:
+                        self._suppress_quote_escaped = False
+                        search_pos = 1
+                    found_close = -1
+                    q_idx = cur.find(delim, search_pos)
+                    while q_idx != -1:
+                        bs = 0
+                        k = q_idx - 1
+                        while k >= search_pos and cur[k] == "\\":
+                            bs += 1
+                            k -= 1
+                        if bs % 2 == 0:
+                            found_close = q_idx
+                            break
+                        q_idx = cur.find(delim, q_idx + 1)
+                    if found_close == -1:
+                        rem = cur[search_pos:]
+                        if rem:
+                            trailing_bs = len(rem) - len(rem.rstrip("\\"))
+                            self._suppress_quote_escaped = (trailing_bs % 2 == 1)
+                        return ""
+                    self._suppress_quote_delim = None
+                    self._suppress_quote_escaped = False
+                    # Include the closing quote `delim` so JSON structure stays 100% valid!
+                    cur = cur[found_close:]
+                    continue
+                else:
+                    combined_q = self._suppress_quote_tail + cur
+                    c_idx = combined_q.find(delim)
+                    if c_idx == -1:
+                        keep = len(delim)
+                        self._suppress_quote_tail = (
+                            combined_q[-keep:] if len(combined_q) > keep else combined_q
+                        )
+                        return ""
+                    self._suppress_quote_delim = None
+                    self._suppress_quote_tail = ""
+                    self._suppress_quote_escaped = False
+                    cur = combined_q[c_idx:]
+                    continue
+
+            if self._suppress_unquoted_token:
+                stops = self._suppress_unquoted_stops
+                stop_idx = -1
+                for i, ch in enumerate(cur):
+                    if ch in stops:
+                        stop_idx = i
+                        break
+                if stop_idx == -1:
+                    return ""
+                self._suppress_unquoted_token = False
+                self._suppress_unquoted_stops = _UNQUOTED_VALUE_STOP_CHARS
+                cur = cur[stop_idx:]
+                continue
+
+            break
+        return cur
+
+    def _compact_and_scan_suppression(self) -> str:
+        """
+        Compact `_pending_parts` into a single string, collapse any complete or unclosed
+        PEM `BEGIN` banners, and engage stateful quotesuppression on long (`>= 1,024`-char)
+        unclosed sensitive quoted values before they can cross the `2,048`-char window.
+        """
+        buf = self._get_pending_str()
+        if not buf:
+            return ""
+
+        scan_start = max(0, self._pem_scanned_len - _PEM_MAX_BEGIN_BANNER_LEN)
+        if _PEM_BEGIN_PREFIX in buf[scan_start:]:
+            begin_match = _find_pem_begin_banner(buf, scan_start)
             while begin_match is not None:
                 b_idx, hdr_end = begin_match
-                end_match = _find_pem_end_banner(self._pending, hdr_end)
+                end_match = _find_pem_end_banner(buf, hdr_end)
                 if end_match is not None:
                     _, closed_end_pos = end_match
-                    self._pending = (
-                        self._pending[:b_idx]
-                        + REDACTED_VALUE
-                        + self._pending[closed_end_pos:]
-                    )
-                    begin_match = _find_pem_begin_banner(
-                        self._pending,
-                        b_idx + len(REDACTED_VALUE),
-                    )
+                    buf = buf[:b_idx] + REDACTED_VALUE + buf[closed_end_pos:]
+                    begin_match = _find_pem_begin_banner(buf, b_idx + len(REDACTED_VALUE))
                 else:
-                    pem_body = self._pending[hdr_end:]
-                    self._pending = self._pending[:b_idx] + REDACTED_VALUE
+                    pem_body = buf[hdr_end:]
+                    buf = buf[:b_idx] + REDACTED_VALUE
                     self._in_pem_block = True
                     self._pem_tail = (
                         pem_body[-_PEM_STREAM_TAIL_OVERLAP:]
@@ -1186,28 +1514,97 @@ class StreamingSecretScrubber:
                         else pem_body
                     )
                     break
+            self._set_pending_str(buf)
+        self._pem_scanned_len = len(buf)
 
-    def _find_safe_cut_index(self) -> int:
-        buf = self._pending
-        n = len(buf)
-        if n <= self._holdback_chars:
+        if (
+            not self._in_pem_block
+            and self._suppress_quote_delim is None
+            and len(buf) >= _LONG_SENSITIVE_QUOTE_TRIGGER_CHARS
+            and ('"' in buf or "'" in buf)
+            and (":" in buf or "=" in buf)
+        ):
+            unclosed_q = self._find_unclosed_sensitive_quote(buf)
+            if unclosed_q is not None:
+                val_start, q_delim, q_escaped = unclosed_q
+                if len(buf) - val_start >= _LONG_SENSITIVE_QUOTE_TRIGGER_CHARS:
+                    collapsed = buf[:val_start] + REDACTED_VALUE
+                    self._set_pending_str(collapsed)
+                    self._suppress_quote_delim = q_delim
+                    self._suppress_quote_escaped = q_escaped
+                    self._suppress_quote_tail = "\\" if (len(q_delim) > 1 and q_escaped) else ""
+                    return collapsed
+            # Scrub any already-closed long sensitive quoted values in place before window cutting
+            scrubbed_closed_kv = SecretScrubber._scrub_kv_secrets_linear(buf)
+            if scrubbed_closed_kv != buf:
+                self._set_pending_str(scrubbed_closed_kv)
+                buf = scrubbed_closed_kv
+
+        return buf
+
+    def _handle_overflow_buffer(self, buf: str) -> int:
+        """
+        Handle `len(buf) > self._max_buffer_chars` without leaking long unclosed quoted or
+        unquoted secrets (`custom_api_key`, `Bearer `, `sk-`, `https://user:...`, `/Users/...`).
+        """
+        # 1. Check any unclosed quoted sensitive value regardless of body length
+        unclosed_q = self._find_unclosed_sensitive_quote(buf)
+        if unclosed_q is not None:
+            val_start, q_delim, q_escaped = unclosed_q
+            collapsed = buf[:val_start] + REDACTED_VALUE
+            self._set_pending_str(collapsed)
+            self._suppress_quote_delim = q_delim
+            self._suppress_quote_escaped = q_escaped
+            self._suppress_quote_tail = "\\" if (len(q_delim) > 1 and q_escaped) else ""
+            if len(collapsed) > self._max_buffer_chars:
+                return len(collapsed)
             return 0
 
-        upper_bound = n - self._holdback_chars
-        safe_cut = self._find_last_safe_cut_index(buf, upper_bound)
-        if safe_cut > 0:
-            return safe_cut
+        # 2. Check unclosed URL userinfo (`https://user:AAAA...` before `@host` arrives)
+        last_ws = max(
+            buf.rfind(" "),
+            buf.rfind("\n"),
+            buf.rfind("\t"),
+            buf.rfind("\r"),
+        )
+        tok_start = last_ws + 1
+        tail_tok = buf[tok_start:]
+        sep_rel = tail_tok.find("://")
+        if sep_rel != -1:
+            sep_abs = tok_start + sep_rel
+            if _has_valid_preceding_url_scheme(buf, sep_abs):
+                after_scheme = buf[sep_abs + 3 :]
+                if "@" not in after_scheme and not any(
+                    ch in _URL_AUTHORITY_STOP_CHARS for ch in after_scheme
+                ):
+                    collapsed = buf[: sep_abs + 3] + REDACTED_VALUE
+                    self._set_pending_str(collapsed)
+                    self._suppress_unquoted_token = True
+                    self._suppress_unquoted_stops = _URL_USERINFO_SUPPRESS_STOPS
+                    return len(collapsed) if len(collapsed) > self._max_buffer_chars else 0
 
-        # Fallback if a single continuous non-whitespace / unclosed run exceeds `max_buffer_chars`
-        if n > self._max_buffer_chars:
-            self._pending = SecretScrubber.scrub_string(buf)
-            if len(self._pending) > self._max_buffer_chars:
-                fallback_cut = len(self._pending) - self._holdback_chars
-                partial_after_scrub = _find_partial_pem_begin_tail(self._pending)
-                if partial_after_scrub is not None:
-                    fallback_cut = min(fallback_cut, partial_after_scrub)
-                return max(0, fallback_cut)
+        # 3. Check active unquoted secret token (`Bearer AAAA...`, `sk-AAAA...`, `key=AAAA...`, `/Users/AAAA...`)
+        scrubbed = SecretScrubber.scrub_string(buf)
+        if not buf.endswith((REDACTED_VALUE, REDACTED_PATH_VALUE)) and scrubbed.endswith(
+            (REDACTED_VALUE, REDACTED_PATH_VALUE)
+        ):
+            self._set_pending_str(scrubbed)
+            self._suppress_unquoted_token = True
+            self._suppress_unquoted_stops = (
+                _PATH_TOKEN_STOP_CHARS
+                if scrubbed.endswith(REDACTED_PATH_VALUE)
+                else _UNQUOTED_VALUE_STOP_CHARS
+            )
+            return len(scrubbed) if len(scrubbed) > self._max_buffer_chars else 0
 
+        # 4. Ordinary non-secret continuous run > `max_buffer_chars`
+        self._set_pending_str(scrubbed)
+        if len(scrubbed) > self._max_buffer_chars:
+            fallback_cut = len(scrubbed) - self._holdback_chars
+            partial_after_scrub = _find_partial_pem_begin_tail(scrubbed)
+            if partial_after_scrub is not None:
+                fallback_cut = min(fallback_cut, partial_after_scrub)
+            return max(0, fallback_cut)
         return 0
 
     def feed(self, chunk: str) -> str:
@@ -1215,61 +1612,113 @@ class StreamingSecretScrubber:
         if not chunk:
             return ""
         self._raw_parts.append(chunk)
-        self._ingest_chunk(chunk)
 
-        cut_idx = self._find_safe_cut_index()
-        if cut_idx <= 0:
+        remaining_in = chunk
+        if (
+            self._in_pem_block
+            or self._suppress_quote_delim is not None
+            or self._suppress_unquoted_token
+        ):
+            remaining_in = self._consume_active_suppression(chunk)
+            if not remaining_in:
+                return ""
+
+        self._pending_parts.append(remaining_in)
+        self._pending_len += len(remaining_in)
+
+        # O(1) batching fast path: zero bytes are emitted below `_next_scan_len`,
+        # so compaction/scanning only runs once per ~2KB batch or upon `flush()`!
+        if self._pending_len < self._next_scan_len:
             return ""
 
-        ready_raw = self._pending[:cut_idx]
-        self._pending = self._pending[cut_idx:]
+        buf = self._compact_and_scan_suppression()
+        if self._in_pem_block or self._suppress_quote_delim is not None:
+            if len(buf) <= self._holdback_chars:
+                return ""
+
+        n = len(buf)
+        if n <= self._holdback_chars:
+            self._next_scan_len = max(
+                self._emit_batch_threshold,
+                min(self._max_buffer_chars + 1, n + _STREAM_BATCH_EMIT_CHARS),
+            )
+            return ""
+
+        upper_bound = n - self._holdback_chars
+        cut_idx = self._find_last_safe_cut_index(buf, upper_bound)
+        if cut_idx <= 0 and n > self._max_buffer_chars:
+            cut_idx = self._handle_overflow_buffer(buf)
+            buf = self._get_pending_str()
+            n = len(buf)
+
+        if cut_idx <= 0:
+            self._next_scan_len = min(self._max_buffer_chars + 1, n + _STREAM_BATCH_EMIT_CHARS)
+            return ""
+
+        ready_raw = buf[:cut_idx]
+        self._set_pending_str(buf[cut_idx:])
         return self._scrub_chunk_preserving_json(ready_raw)
 
     @staticmethod
     def _scrub_chunk_preserving_json(chunk: str) -> str:
-        scrubbed_val = SecretScrubber.scrub_data(chunk)
-        scrubbed_str = (
-            scrubbed_val
-            if isinstance(scrubbed_val, str)
-            else json.dumps(scrubbed_val, ensure_ascii=False)
-        )
-        return SecretScrubber.scrub_string(scrubbed_str)
+        if ("{" in chunk or "[" in chunk or chunk.lstrip().startswith('"')) and (
+            ":" in chunk or '\\"' in chunk
+        ):
+            scrubbed_val = SecretScrubber.scrub_data(chunk)
+            scrubbed_str = (
+                scrubbed_val
+                if isinstance(scrubbed_val, str)
+                else json.dumps(scrubbed_val, ensure_ascii=False)
+            )
+            return SecretScrubber.scrub_string(scrubbed_str)
+        return SecretScrubber.scrub_string(chunk)
 
     def flush(self, *, terminal: bool = True) -> str:
         """
         Flush and scrub buffered text at turn (`terminal=True`) or mid-turn interleaved event
         (`terminal=False`) boundaries.
-
-        When `terminal=False`, NEVER flushes unfinished non-whitespace tokens or unclosed
-        constructs (`buf[last_safe_ws:]`), guaranteeing provable immunity against arbitrary
-        1-byte interleaved `tool_call` splits across all credential families.
         """
+        buf = self._compact_and_scan_suppression()
+
         if terminal:
             self._in_pem_block = False
             self._pem_tail = ""
-            if not self._pending:
+            self._suppress_quote_delim = None
+            self._suppress_quote_escaped = False
+            self._suppress_quote_tail = ""
+            self._suppress_unquoted_token = False
+            self._suppress_unquoted_stops = _UNQUOTED_VALUE_STOP_CHARS
+            if not buf:
                 return ""
-            remaining = self._pending
-            self._pending = ""
-            return self._scrub_chunk_preserving_json(remaining)
+            self._set_pending_str("")
+            return self._scrub_chunk_preserving_json(buf)
 
-        if not self._pending:
+        if not buf:
             return ""
 
-        # Active PEM suppression: `_pending` already ends with `[REDACTED]`; emit `prefix + [REDACTED]`
-        # once (unless inside an unclosed JSON container) while keeping `_in_pem_block` & `_pem_tail` armed!
-        if self._in_pem_block:
-            if not self._is_balanced_json_prefix(self._pending, len(self._pending)):
+        # Active PEM or unquoted-token suppression: `buf` already ends with `[REDACTED]`;
+        # emit `prefix + [REDACTED]` once (unless inside an unclosed JSON container) while
+        # keeping active suppression armed across `tool_call`!
+        if self._in_pem_block or self._suppress_unquoted_token:
+            if not self._is_balanced_json_prefix(buf, len(buf)):
                 return ""
-            ready_pem_prefix = self._pending
-            self._pending = ""
-            return self._scrub_chunk_preserving_json(ready_pem_prefix)
+            self._set_pending_str("")
+            return self._scrub_chunk_preserving_json(buf)
 
-        buf = self._pending
+        # Active quoted sensitive-value suppression: keep unclosed JSON/quote prefix buffered
+        # until matching closing quote arrives (unless prefix itself > max_buffer_chars)
+        if self._suppress_quote_delim is not None:
+            last_safe = self._find_last_safe_cut_index(buf, len(buf))
+            if last_safe <= 0:
+                return ""
+            ready_q = buf[:last_safe]
+            self._set_pending_str(buf[last_safe:])
+            return self._scrub_chunk_preserving_json(ready_q)
+
         last_safe_ws = self._find_last_safe_cut_index(buf, len(buf))
         if last_safe_ws <= 0:
             return ""
 
         ready_prefix = buf[:last_safe_ws]
-        self._pending = buf[last_safe_ws:]
+        self._set_pending_str(buf[last_safe_ws:])
         return self._scrub_chunk_preserving_json(ready_prefix)
