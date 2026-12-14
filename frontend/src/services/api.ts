@@ -27,6 +27,15 @@ import type {
   CodebookExportFormat,
   DatasetVariableUpdateItem,
   DatasetVariablesResponse,
+  CohortConfirmRequest,
+  CohortConfirmResponse,
+  CohortConsortSummary,
+  CohortCriterionInput,
+  CohortDateAdjudicationInput,
+  CohortDraftCompareResponse,
+  CohortDraftDetail,
+  CohortDraftSummary,
+  CohortNLParseResponse,
 } from '../types';
 
 const API_BASE_URL = ((import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '').replace(/\/$/, '');
@@ -560,6 +569,210 @@ export const api = {
       response.headers.get('Content-Type') ||
       (format === 'csv' ? 'text/csv; charset=utf-8' : 'application/json; charset=utf-8');
     return { content, filename, contentType };
+  },
+
+  // Structured Cohort Builder, CONSORT Waterfall & Partial-Date Adjudication (PIS-F06 / ICDE#6)
+  async parseCohortNaturalLanguage(
+    datasetId: string,
+    payload: { prompt: string; file_id?: string; subject_key?: string },
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<CohortNLParseResponse> {
+    const scopedId = requireClientProjectScope(projectId, 'parseCohortNaturalLanguage');
+    const params = new URLSearchParams({ project_id: scopedId });
+    const response = await fetch(
+      `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/cohorts/nl-parse?${params.toString()}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...payload, project_id: scopedId }),
+        signal,
+      }
+    );
+    return handleResponse<CohortNLParseResponse>(response);
+  },
+
+  async previewDatasetCohort(
+    datasetId: string,
+    payload: {
+      criteria: CohortCriterionInput[];
+      file_id?: string;
+      subject_key?: string;
+      adjudications?: Array<Record<string, unknown>>;
+    },
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<CohortConsortSummary> {
+    const scopedId = requireClientProjectScope(projectId, 'previewDatasetCohort');
+    const params = new URLSearchParams({ project_id: scopedId });
+    const response = await fetch(
+      `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/cohorts/preview?${params.toString()}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...payload, project_id: scopedId }),
+        signal,
+      }
+    );
+    return handleResponse<CohortConsortSummary>(response);
+  },
+
+  async createCohortDraft(
+    datasetId: string,
+    payload: {
+      name: string;
+      description?: string;
+      nl_prompt?: string;
+      file_id?: string;
+      subject_key?: string;
+      criteria: CohortCriterionInput[];
+    },
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<CohortDraftDetail> {
+    const scopedId = requireClientProjectScope(projectId, 'createCohortDraft');
+    const params = new URLSearchParams({ project_id: scopedId });
+    const response = await fetch(
+      `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/cohorts/drafts?${params.toString()}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...payload, project_id: scopedId }),
+        signal,
+      }
+    );
+    return handleResponse<CohortDraftDetail>(response);
+  },
+
+  async listCohortDrafts(
+    datasetId: string,
+    projectId: string,
+    options?: { fileId?: string },
+    signal?: AbortSignal
+  ): Promise<CohortDraftSummary[]> {
+    const scopedId = requireClientProjectScope(projectId, 'listCohortDrafts');
+    const params = new URLSearchParams({ project_id: scopedId });
+    if (options?.fileId) {
+      params.set('file_id', options.fileId);
+    }
+    const response = await fetch(
+      `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/cohorts/drafts?${params.toString()}`,
+      { signal }
+    );
+    return handleResponse<CohortDraftSummary[]>(response);
+  },
+
+  async getCohortDraft(
+    draftId: string,
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<CohortDraftDetail> {
+    const scopedId = requireClientProjectScope(projectId, 'getCohortDraft');
+    const params = new URLSearchParams({ project_id: scopedId });
+    const response = await fetch(
+      `${API_BASE_URL}/api/cohorts/drafts/${encodeURIComponent(draftId)}?${params.toString()}`,
+      { signal }
+    );
+    return handleResponse<CohortDraftDetail>(response);
+  },
+
+  async updateCohortDraft(
+    draftId: string,
+    payload: {
+      name?: string;
+      description?: string;
+      nl_prompt?: string;
+      file_id?: string;
+      subject_key?: string;
+      criteria?: CohortCriterionInput[];
+    },
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<CohortDraftDetail> {
+    const scopedId = requireClientProjectScope(projectId, 'updateCohortDraft');
+    const params = new URLSearchParams({ project_id: scopedId });
+    const response = await fetch(
+      `${API_BASE_URL}/api/cohorts/drafts/${encodeURIComponent(draftId)}?${params.toString()}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...payload, project_id: scopedId }),
+        signal,
+      }
+    );
+    return handleResponse<CohortDraftDetail>(response);
+  },
+
+  async deleteCohortDraft(
+    draftId: string,
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const scopedId = requireClientProjectScope(projectId, 'deleteCohortDraft');
+    const params = new URLSearchParams({ project_id: scopedId });
+    const response = await fetch(
+      `${API_BASE_URL}/api/cohorts/drafts/${encodeURIComponent(draftId)}?${params.toString()}`,
+      {
+        method: 'DELETE',
+        signal,
+      }
+    );
+    return handleResponse<void>(response);
+  },
+
+  async upsertCohortDateAdjudications(
+    draftId: string,
+    items: CohortDateAdjudicationInput[],
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<CohortDraftDetail> {
+    const scopedId = requireClientProjectScope(projectId, 'upsertCohortDateAdjudications');
+    const params = new URLSearchParams({ project_id: scopedId });
+    const response = await fetch(
+      `${API_BASE_URL}/api/cohorts/drafts/${encodeURIComponent(draftId)}/adjudications?${params.toString()}`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ project_id: scopedId, items }),
+        signal,
+      }
+    );
+    return handleResponse<CohortDraftDetail>(response);
+  },
+
+  async compareCohortDrafts(
+    v1DraftId: string,
+    v2DraftId: string,
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<CohortDraftCompareResponse> {
+    const scopedId = requireClientProjectScope(projectId, 'compareCohortDrafts');
+    const params = new URLSearchParams({ project_id: scopedId });
+    const response = await fetch(
+      `${API_BASE_URL}/api/cohorts/drafts/${encodeURIComponent(v1DraftId)}/compare/${encodeURIComponent(v2DraftId)}?${params.toString()}`,
+      { signal }
+    );
+    return handleResponse<CohortDraftCompareResponse>(response);
+  },
+
+  async confirmCohortDraft(
+    draftId: string,
+    payload: CohortConfirmRequest,
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<CohortConfirmResponse> {
+    const scopedId = requireClientProjectScope(projectId, 'confirmCohortDraft');
+    const params = new URLSearchParams({ project_id: scopedId });
+    const response = await fetch(
+      `${API_BASE_URL}/api/cohorts/drafts/${encodeURIComponent(draftId)}/confirm?${params.toString()}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...payload, project_id: scopedId }),
+        signal,
+      }
+    );
+    return handleResponse<CohortConfirmResponse>(response);
   },
 
   // Scripts

@@ -58,6 +58,7 @@ import app.config as app_config
 from app.harness.approval_store import HarnessApprovalRecord
 from app.harness.workspace_guard import WorkspaceGuard
 from app.models.chat import ChatMessage, Conversation
+from app.models.cohort import CohortDateAdjudication, CohortDraft
 from app.models.dataset import Dataset, DatasetFile, DatasetLineage, DatasetType
 from app.models.dataset_variable import DatasetVariable
 from app.models.project import Project
@@ -1024,7 +1025,25 @@ class DeletionCoordinator:
             dataset = datasets[0]
             ds_id = dataset.id
             bind = self.db.get_bind()
-            if sa_inspect(bind).has_table(DatasetVariable.__tablename__):
+            inspector = sa_inspect(bind)
+            if inspector.has_table(CohortDraft.__tablename__):
+                draft_ids = [
+                    row[0]
+                    for row in self.db.query(CohortDraft.id)
+                    .filter(CohortDraft.dataset_id == ds_id)
+                    .all()
+                ]
+                if draft_ids and inspector.has_table(CohortDateAdjudication.__tablename__):
+                    self.db.query(CohortDateAdjudication).filter(
+                        CohortDateAdjudication.draft_id.in_(draft_ids)
+                    ).delete(synchronize_session="fetch")
+                self.db.query(CohortDraft).filter(
+                    CohortDraft.confirmed_dataset_id == ds_id
+                ).update({CohortDraft.confirmed_dataset_id: None}, synchronize_session="fetch")
+                self.db.query(CohortDraft).filter(CohortDraft.dataset_id == ds_id).delete(
+                    synchronize_session="fetch"
+                )
+            if inspector.has_table(DatasetVariable.__tablename__):
                 self.db.query(DatasetVariable).filter(
                     DatasetVariable.dataset_id == ds_id
                 ).delete(synchronize_session="fetch")
@@ -1097,7 +1116,35 @@ class DeletionCoordinator:
             )
 
         bind = self.db.get_bind()
-        if sa_inspect(bind).has_table(HarnessApprovalRecord.__tablename__):
+        inspector = sa_inspect(bind)
+        if inspector.has_table(CohortDateAdjudication.__tablename__):
+            adj_filters = [CohortDateAdjudication.project_id == target_id]
+            if inspector.has_table(CohortDraft.__tablename__):
+                draft_filters = [CohortDraft.project_id == target_id]
+                if dataset_ids:
+                    draft_filters.append(CohortDraft.dataset_id.in_(dataset_ids))
+                scoped_draft_ids = [
+                    row[0]
+                    for row in self.db.query(CohortDraft.id).filter(or_(*draft_filters)).all()
+                ]
+                if scoped_draft_ids:
+                    adj_filters.append(CohortDateAdjudication.draft_id.in_(scoped_draft_ids))
+            self.db.query(CohortDateAdjudication).filter(or_(*adj_filters)).delete(
+                synchronize_session="fetch"
+            )
+        if inspector.has_table(CohortDraft.__tablename__):
+            draft_del_filters = [CohortDraft.project_id == target_id]
+            if dataset_ids:
+                draft_del_filters.append(CohortDraft.dataset_id.in_(dataset_ids))
+            if script_ids:
+                self.db.query(CohortDraft).filter(
+                    CohortDraft.confirmed_script_id.in_(script_ids)
+                ).update({CohortDraft.confirmed_script_id: None}, synchronize_session="fetch")
+            self.db.query(CohortDraft).filter(or_(*draft_del_filters)).delete(
+                synchronize_session="fetch"
+            )
+
+        if inspector.has_table(HarnessApprovalRecord.__tablename__):
             approval_filters = [HarnessApprovalRecord.project_id == target_id]
             if conv_ids:
                 approval_filters.append(HarnessApprovalRecord.conversation_id.in_(conv_ids))

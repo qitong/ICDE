@@ -1,0 +1,1061 @@
+"""
+100% Synthetic (`^SYN-`) whitebox & blackbox test suite for `PIS-F06` (`qitong/ICDE#6`):
+- 100-subject `SYN_ADSL_CONSORT_100` mathematical conservation & dual-track marginal hit count (`-5` vs `8/100`)
+- Incomplete/partial clinical date `待评估组` manual adjudication lifecycle, `Confirm` `422` block,
+  standalone `.py` script 100% reproducibility, and `step_signature_sha256` auto-invalidation on threshold edits
+- `#17` free-text (`text`) hard `422 FREE_TEXT_COLUMN_REQUIRES_STRUCTURED_FLAG` gate across `nl-parse`, `preview`, and `drafts`
+- Fixed `All Inclusions -> All Exclusions` ordering
+- Fail-closed `HTTP 422` validation (`UNKNOWN_COLUMN`, `DUPLICATE_SUBJECT_KEY`, lexical `"001"` vs `"1"`,
+  operator injection, `TYPE_MISMATCH`, `INVALID_DATE_LITERAL` incl. `"2025-02-30"`) and static zero-`eval/exec` verification
+- Multi-draft `v1 <-> v2` comparison, `#3` cross-project `404` isolation, `DeletionCoordinator` cascade cleanup,
+  `ICDE_TRIAL_MODE=1` `401` zero-write gate, and `RAW 0o444` + SHA-256 invariance.
+"""
+
+from __future__ import annotations
+
+import ast
+import base64
+import io
+import os
+from pathlib import Path
+import stat
+from typing import Any, Dict, List, Tuple
+
+from fastapi.testclient import TestClient
+import pandas as pd
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.database import get_db, init_db
+from app.harness.workspace_guard import WorkspaceGuard
+from app.main import create_app
+from app.models.cohort import CohortDateAdjudication, CohortDraft
+from app.models.dataset import Dataset, DatasetLineage
+from app.models.script import Script
+from app.services.script_executor import ScriptExecutor
+
+
+def _build_syn_adsl_consort_100_csv() -> str:
+    """
+    Construct deterministic 100-subject synthetic `SYN_ADSL_CONSORT_100.csv` (`SYN-SUBJ-0001..0100`):
+    - `0001..0006` (6): `RANDFL=N` (`0001..0002` also `PPROTFL=Y`)
+    - `0007..0008` (2): `RANDFL=""` (NaN missing)
+    - `0009..0010` (2): `RANDFL="UNK"` (`#17` declared missing sentinel)
+    - `0011..0014` (4): `RANDFL=Y`, `AGE` outside `[18, 75]` (`16, 17, 79, 81`; `0011` also `PPROTFL=Y`)
+    - `0015` (1): `RANDFL=Y`, `AGE=""` (NaN missing)
+    - `0016` (1): `RANDFL=Y`, `AGE="999"` (`#17` declared numeric missing sentinel)
+    - `0017..0018` (2): `RANDDT=""` (NaN missing)
+    - `0019..0020` (2): `RANDDT="UNK"` (`#17` declared date missing sentinel)
+    - `0021..0023` (3): partial clinical dates:
+        * `0021`: `RANDDT="2025-06"`, `PPROTFL="N"`
+        * `0022`: `RANDDT="2025-UNK"`, `PPROTFL="Y"` (downstream exclusion trap for `pass_step` verification!)
+        * `0023`: `RANDDT="2025"`, `PPROTFL="N"`
+    - `0024..0025` (2): `RANDDT="2024-11-15"` (complete valid date < `2025-01-01`)
+    - `0026..0030` (5): `PRIOR_CHEMO="Y"`, `PPROTFL="N"`
+    - `0031` (1): `PRIOR_CHEMO=""` (NaN missing)
+    - `0032..0035` (4): `PPROTFL="Y"`
+    - `0036` (1): `PPROTFL="UNK"` (`#17` declared missing sentinel)
+    - `0037..0100` (64): clean eligible subjects (`0037..0068` `AGE=48`, `0069..0100` `AGE=66`)
+    Total `PPROTFL == "Y"` across full `N0=100`: `2 + 1 + 1 + 4 = 8` (`8 / 100`).
+    """
+    rows: List[str] = ["SUBJID,RANDFL,AGE,RANDDT,PRIOR_CHEMO,PPROTFL,MED_HIST_NOTE"]
+
+    for idx in range(1, 101):
+        sid = f"SYN-SUBJ-{idx:04d}"
+        randfl = "Y"
+        age = "48" if idx <= 68 else "66"
+        randdt = "2025-05-20"
+        prior_chemo = "N"
+        pprotfl = "N"
+        note = f"SYN clinical history summary for {sid}"
+
+        if 1 <= idx <= 6:
+            randfl = "N"
+            if idx in (1, 2):
+                pprotfl = "Y"
+        elif idx in (7, 8):
+            randfl = ""
+        elif idx in (9, 10):
+            randfl = "UNK"
+        elif idx == 11:
+            age = "16"
+            pprotfl = "Y"
+        elif idx == 12:
+            age = "17"
+        elif idx == 13:
+            age = "79"
+        elif idx == 14:
+            age = "81"
+        elif idx == 15:
+            age = ""
+        elif idx == 16:
+            age = "999"
+        elif idx in (17, 18):
+            randdt = ""
+        elif idx in (19, 20):
+            randdt = "UNK"
+        elif idx == 21:
+            randdt = "2025-06"
+        elif idx == 22:
+            randdt = "2025-UNK"
+            pprotfl = "Y"
+        elif idx == 23:
+            randdt = "2025"
+        elif idx in (24, 25):
+            randdt = "2024-11-15"
+        elif 26 <= idx <= 30:
+            prior_chemo = "Y"
+        elif idx == 31:
+            prior_chemo = ""
+        elif 32 <= idx <= 35:
+            pprotfl = "Y"
+        elif idx == 36:
+            pprotfl = "UNK"
+
+        rows.append(f"{sid},{randfl},{age},{randdt},{prior_chemo},{pprotfl},{note}")
+
+    return "\n".join(rows) + "\n"
+
+
+@pytest.fixture
+def f06_app_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Isolated FastAPI TestClient + file-backed SQLite DB + tmp_path uploads (0 workspace residue)."""
+    import app.config as app_config
+    import app.routers.datasets as datasets_router_mod
+    import app.routers.projects as projects_router_mod
+
+    db_path = tmp_path / "syn_f06_cohort.sqlite"
+    upload_dir = tmp_path / "syn_uploads"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(app_config, "UPLOAD_DIR", upload_dir)
+    monkeypatch.setattr(datasets_router_mod, "UPLOAD_DIR", upload_dir)
+    if hasattr(projects_router_mod, "UPLOAD_DIR"):
+        monkeypatch.setattr(projects_router_mod, "UPLOAD_DIR", upload_dir)
+
+    engine = create_engine(
+        f"sqlite:///{db_path}",
+        connect_args={"check_same_thread": False},
+    )
+    init_db(engine)
+    SessionTesting = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+    app = create_app(static_dir=tmp_path / "nonexistent_static")
+
+    def override_get_db():
+        session = SessionTesting()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+
+    with TestClient(app) as client:
+        yield {
+            "client": client,
+            "engine": engine,
+            "SessionLocal": SessionTesting,
+            "db_path": db_path,
+            "upload_dir": upload_dir,
+        }
+
+    WorkspaceGuard.unlock_for_deletion(upload_dir)
+    engine.dispose()
+
+
+def _setup_syn_100_dataset(client: TestClient, project_name: str = "SYN-ONCO-F06-TRIAL") -> Tuple[Dict, Dict, Dict]:
+    proj_resp = client.post("/api/projects", json={"name": project_name})
+    assert proj_resp.status_code == 201, proj_resp.text
+    project = proj_resp.json()
+    pid = project["id"]
+
+    ds_resp = client.post(
+        "/api/datasets",
+        json={
+            "name": "SYN_ADSL_CONSORT_100",
+            "description": "100-subject synthetic CONSORT verification table",
+            "project_id": pid,
+            "patient_id_column": "SUBJID",
+            "study_name": "SYN-F06",
+            "version_name": "v1.0",
+        },
+    )
+    assert ds_resp.status_code == 201, ds_resp.text
+    dataset = ds_resp.json()
+    ds_id = dataset["id"]
+
+    csv_bytes = _build_syn_adsl_consort_100_csv().encode("utf-8")
+    up_resp = client.post(
+        f"/api/datasets/{ds_id}/files?project_id={pid}",
+        files=[("files", ("SYN_ADSL_CONSORT_100.csv", io.BytesIO(csv_bytes), "text/csv"))],
+    )
+    assert up_resp.status_code == 200, up_resp.text
+    ds_file = up_resp.json()[0]
+
+    # Configure `#17` DatasetVariable overlays (`effective_data_type`, Chinese `label`, `missing_codes`)
+    patch_resp = client.patch(
+        f"/api/datasets/{ds_id}/variables?project_id={pid}&file_id={ds_file['id']}",
+        json={
+            "variables": [
+                {
+                    "column_name": "SUBJID",
+                    "effective_data_type": "identifier",
+                    "clinical_role": "primary_key",
+                    "label": "受试者唯一编号",
+                },
+                {
+                    "column_name": "RANDFL",
+                    "effective_data_type": "categorical",
+                    "clinical_role": "general",
+                    "label": "随机化标志",
+                    "value_labels": {"Y": "已随机", "N": "未随机"},
+                    "missing_codes": ["UNK"],
+                },
+                {
+                    "column_name": "AGE",
+                    "effective_data_type": "numeric",
+                    "clinical_role": "baseline_covariate",
+                    "label": "基线年龄",
+                    "unit": "岁",
+                    "missing_codes": ["999"],
+                },
+                {
+                    "column_name": "RANDDT",
+                    "effective_data_type": "date",
+                    "clinical_role": "visit_time",
+                    "label": "随机化日期",
+                    "missing_codes": ["UNK"],
+                },
+                {
+                    "column_name": "PRIOR_CHEMO",
+                    "effective_data_type": "categorical",
+                    "clinical_role": "baseline_covariate",
+                    "label": "既往化疗标志",
+                    "value_labels": {"Y": "有", "N": "无"},
+                },
+                {
+                    "column_name": "PPROTFL",
+                    "effective_data_type": "categorical",
+                    "clinical_role": "general",
+                    "label": "重大方案违背",
+                    "value_labels": {"Y": "是", "N": "否"},
+                    "missing_codes": ["UNK"],
+                },
+                {
+                    "column_name": "MED_HIST_NOTE",
+                    "effective_data_type": "text",
+                    "clinical_role": "general",
+                    "label": "既往病史自由文本",
+                },
+            ]
+        },
+    )
+    assert patch_resp.status_code == 200, patch_resp.text
+    return project, dataset, ds_file
+
+
+class TestF06ConsortConservation100:
+    """1. 100-subject `SYN_ADSL_CONSORT_100` conservation, `#17` missing codes, and `-5` vs `8/100` dual-track marginal counts."""
+
+    def test_100_subject_trunk_exclusivity_missing_branch_and_n0_marginal_hit(self, f06_app_env):
+        client: TestClient = f06_app_env["client"]
+        project, dataset, ds_file = _setup_syn_100_dataset(client)
+        pid, ds_id = project["id"], dataset["id"]
+
+        raw_file_path = f06_app_env["upload_dir"] / ds_id / ds_file["file_name"]
+        sha_before = WorkspaceGuard.compute_sha256(raw_file_path)
+        mode_before = stat.S_IMODE(raw_file_path.stat().st_mode)
+        assert mode_before == 0o444
+
+        resp = client.post(
+            f"/api/datasets/{ds_id}/cohorts/preview?project_id={pid}",
+            json={
+                "criteria": [
+                    {"step_id": "inc_rand", "criterion_type": "inclusion", "column_name": "RANDFL", "operator": "eq", "value": "Y"},
+                    {"step_id": "inc_age", "criterion_type": "inclusion", "column_name": "AGE", "operator": "between", "value": [18, 75]},
+                    {"step_id": "exc_chemo", "criterion_type": "exclusion", "column_name": "PRIOR_CHEMO", "operator": "eq", "value": "Y"},
+                    {"step_id": "exc_pprot", "criterion_type": "exclusion", "column_name": "PPROTFL", "operator": "eq", "value": "Y"},
+                ]
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+
+        assert data["n0"] == 100
+        assert data["n_final"] == 72
+        assert data["total_rule_excluded_count"] == 20  # 6 + 4 + 5 + 5
+        assert data["total_missing_excluded_count"] == 8  # 4 + 2 + 1 + 1
+        assert data["total_pending_adjudication_count"] == 0
+        assert data["total_partial_date_excluded_count"] == 0
+        assert data["conservation_holds"] is True
+
+        steps = data["steps"]
+        assert len(steps) == 4
+
+        # Step 1: RANDFL == 'Y' -> 6 'N' rule-excluded, 4 missing (2 NaN + 2 'UNK')
+        s1 = steps[0]
+        assert (s1["n_in"], s1["n_out"], s1["rule_excluded_count"], s1["missing_excluded_count"]) == (100, 90, 6, 4)
+        assert {x["subject_id"] for x in s1["missing_subjects"]} == {
+            "SYN-SUBJ-0007",
+            "SYN-SUBJ-0008",
+            "SYN-SUBJ-0009",
+            "SYN-SUBJ-0010",
+        }
+
+        # Step 2: AGE between [18, 75] -> 4 rule-excluded, 2 missing (1 NaN + 1 '999')
+        s2 = steps[1]
+        assert (s2["n_in"], s2["n_out"], s2["rule_excluded_count"], s2["missing_excluded_count"]) == (90, 84, 4, 2)
+
+        # Step 3: Exclude PRIOR_CHEMO == 'Y' -> 5 rule-excluded, 1 missing
+        s3 = steps[2]
+        assert (s3["n_in"], s3["n_out"], s3["rule_excluded_count"], s3["missing_excluded_count"]) == (84, 78, 5, 1)
+
+        # Step 4: Exclude PPROTFL == 'Y' -> sequential trunk deducts -5, while full-source N0 marginal hit is 8 / 100!
+        s4 = steps[3]
+        assert s4["n_in"] == 78
+        assert s4["rule_excluded_count"] == 5
+        assert s4["missing_excluded_count"] == 1
+        assert s4["n_out"] == 72
+        assert s4["n0"] == 100
+        assert s4["marginal_hit_count"] == 8
+        assert s4["marginal_rule_excluded_count"] == 8
+        assert s4["marginal_missing_count"] == 1
+
+        # Preview must perform zero DB writes and preserve RAW 0o444 + SHA-256
+        with f06_app_env["SessionLocal"]() as db:
+            assert db.query(CohortDraft).count() == 0
+        assert stat.S_IMODE(raw_file_path.stat().st_mode) == 0o444
+        assert WorkspaceGuard.compute_sha256(raw_file_path) == sha_before
+
+
+class TestF06PartialDateAdjudicationLifecycle:
+    """2. Partial clinical dates -> `待评估组` -> `422` Confirm block -> manual adjudication -> `.py` equivalence -> threshold-edit invalidation."""
+
+    def test_partial_date_pending_confirm_block_adjudication_script_equivalence_and_invalidation(
+        self,
+        f06_app_env,
+    ):
+        client: TestClient = f06_app_env["client"]
+        project, dataset, ds_file = _setup_syn_100_dataset(client)
+        pid, ds_id = project["id"], dataset["id"]
+        raw_file_path = f06_app_env["upload_dir"] / ds_id / ds_file["file_name"]
+        sha_before = WorkspaceGuard.compute_sha256(raw_file_path)
+
+        create_resp = client.post(
+            f"/api/datasets/{ds_id}/cohorts/drafts?project_id={pid}",
+            json={
+                "name": "SYN-FAS-DateAdjudication-v1",
+                "criteria": [
+                    {"step_id": "inc_rand", "criterion_type": "inclusion", "column_name": "RANDFL", "operator": "eq", "value": "Y"},
+                    {"step_id": "inc_age", "criterion_type": "inclusion", "column_name": "AGE", "operator": "between", "value": [18, 75]},
+                    {"step_id": "inc_randdt", "criterion_type": "inclusion", "column_name": "RANDDT", "operator": "gte", "value": "2025-01-01"},
+                    {"step_id": "exc_chemo", "criterion_type": "exclusion", "column_name": "PRIOR_CHEMO", "operator": "eq", "value": "Y"},
+                    {"step_id": "exc_pprot", "criterion_type": "exclusion", "column_name": "PPROTFL", "operator": "eq", "value": "Y"},
+                ],
+            },
+        )
+        assert create_resp.status_code == 201, create_resp.text
+        draft = create_resp.json()
+        draft_id = draft["id"]
+        consort = draft["consort"]
+
+        # Verify RANDDT step strictly separates 4 Missing (2 NaN + 2 'UNK') vs 3 Pending Partial Dates ("2025-06", "2025-UNK", "2025")
+        dt_step = next(s for s in consort["steps"] if s["step_id"] == "inc_randdt")
+        assert dt_step["n_in"] == 84
+        assert dt_step["missing_excluded_count"] == 4
+        assert dt_step["partial_date_pending_count"] == 3
+        assert dt_step["rule_excluded_count"] == 2
+        assert dt_step["n_out"] == 75
+        pending_map = {
+            item["subject_id"]: item["raw_value"]
+            for item in dt_step["partial_date_pending_subjects"]
+        }
+        assert pending_map == {
+            "SYN-SUBJ-0021": "2025-06",
+            "SYN-SUBJ-0022": "2025-UNK",
+            "SYN-SUBJ-0023": "2025",
+        }
+        assert consort["total_pending_adjudication_count"] == 3
+        assert consort["confirm_ready"] is False
+
+        # 2a. Confirm MUST fail closed with HTTP 422 UNRESOLVED_PARTIAL_DATE_ADJUDICATION and zero DB/disk writes
+        blocked_confirm = client.post(
+            f"/api/cohorts/drafts/{draft_id}/confirm?project_id={pid}",
+            json={"output_dataset_name": "SYN_SHOULD_NOT_CREATE"},
+        )
+        assert blocked_confirm.status_code == 422, blocked_confirm.text
+        blocked_body = blocked_confirm.json()
+        assert blocked_body["code"] == "UNRESOLVED_PARTIAL_DATE_ADJUDICATION"
+        assert blocked_body["pending_count"] == 3
+        assert set(blocked_body["pending_subject_ids"]) == {
+            "SYN-SUBJ-0021",
+            "SYN-SUBJ-0022",
+            "SYN-SUBJ-0023",
+        }
+        with f06_app_env["SessionLocal"]() as db:
+            assert db.query(Dataset).filter(Dataset.name == "SYN_SHOULD_NOT_CREATE").first() is None
+            assert db.query(Script).count() == 0
+
+        # 2b. Invalid adjudication target (a Missing NaN subject or wrong raw_date_value) & invalid decision -> HTTP 422
+        bad_target = client.put(
+            f"/api/cohorts/drafts/{draft_id}/adjudications?project_id={pid}",
+            json={
+                "items": [
+                    {
+                        "step_id": "inc_randdt",
+                        "subject_id": "SYN-SUBJ-0017",  # NaN missing, NOT partial date!
+                        "decision": "pass_step",
+                    }
+                ]
+            },
+        )
+        assert bad_target.status_code == 422
+        assert bad_target.json()["code"] == "INVALID_ADJUDICATION_TARGET"
+
+        bad_decision = client.put(
+            f"/api/cohorts/drafts/{draft_id}/adjudications?project_id={pid}",
+            json={
+                "items": [
+                    {
+                        "step_id": "inc_randdt",
+                        "subject_id": "SYN-SUBJ-0021",
+                        "decision": "auto_impute_first_of_month",
+                    }
+                ]
+            },
+        )
+        assert bad_decision.status_code == 422
+        assert bad_decision.json()["code"] == "INVALID_ADJUDICATION_DECISION"
+
+        # 2c. Adjudicate all 3 partial-date subjects:
+        # - SYN-SUBJ-0021 ("2025-06") -> pass_step (survives all downstream exclusions -> enters final cohort!)
+        # - SYN-SUBJ-0022 ("2025-UNK") -> pass_step (MUST STILL BE EXCLUDED downstream by PPROTFL == 'Y'!)
+        # - SYN-SUBJ-0023 ("2025") -> exclude_at_step (counted in partial_date_excluded_count = 1)
+        adj_resp = client.put(
+            f"/api/cohorts/drafts/{draft_id}/adjudications?project_id={pid}",
+            json={
+                "items": [
+                    {
+                        "step_id": "inc_randdt",
+                        "subject_id": "SYN-SUBJ-0021",
+                        "raw_date_value": "2025-06",
+                        "decision": "pass_step",
+                        "note": "SYN CRF audit: randomized June 2025 (>= 2025-01-01)",
+                    },
+                    {
+                        "step_id": "inc_randdt",
+                        "subject_id": "SYN-SUBJ-0022",
+                        "raw_date_value": "2025-UNK",
+                        "decision": "pass_step",
+                        "note": "SYN CRF audit: randomized in 2025, proceed to downstream checks",
+                    },
+                    {
+                        "step_id": "inc_randdt",
+                        "subject_id": "SYN-SUBJ-0023",
+                        "raw_date_value": "2025",
+                        "decision": "exclude_at_step",
+                        "note": "SYN CRF audit: unverified partial year excluded by PI",
+                    },
+                ]
+            },
+        )
+        assert adj_resp.status_code == 200, adj_resp.text
+        adj_detail = adj_resp.json()
+        adj_consort = adj_detail["consort"]
+
+        assert adj_consort["total_pending_adjudication_count"] == 0
+        assert adj_consort["total_partial_date_excluded_count"] == 1
+        assert adj_consort["confirm_ready"] is True
+        assert adj_consort["conservation_holds"] is True
+
+        pprot_step = next(s for s in adj_consort["steps"] if s["step_id"] == "exc_pprot")
+        pprot_excl_ids = {x["subject_id"] for x in pprot_step["rule_excluded_subjects"]}
+        # SYN-SUBJ-0022 passed `inc_randdt` via `pass_step` and WAS caught by downstream `exc_pprot`!
+        assert "SYN-SUBJ-0022" in pprot_excl_ids
+        assert "SYN-SUBJ-0022" not in adj_consort["final_subject_ids"]
+        assert "SYN-SUBJ-0021" in adj_consort["final_subject_ids"]
+        assert "SYN-SUBJ-0023" not in adj_consort["final_subject_ids"]
+        assert adj_consort["n_final"] == 65  # 64 clean (0037..0100) + SYN-SUBJ-0021
+
+        # 2d. Confirm Cohort now succeeds -> creates DERIVED dataset + Script + DatasetLineage
+        confirm_resp = client.post(
+            f"/api/cohorts/drafts/{draft_id}/confirm?project_id={pid}",
+            json={
+                "output_dataset_name": "SYN_ADSL_FAS_CONFIRMED",
+                "script_name": "derive_syn_adsl_fas_confirmed",
+            },
+        )
+        assert confirm_resp.status_code == 201, confirm_resp.text
+        confirmed = confirm_resp.json()
+        derived_ds = confirmed["derived_dataset"]
+        script_obj = confirmed["script"]
+        py_code = confirmed["reproducible_python_code"]
+
+        assert derived_ds["type"] == "DERIVED"
+        assert derived_ds["row_count"] == 65
+        assert derived_ds["project_id"] == pid
+        assert script_obj["project_id"] == pid
+        assert "MANUAL_DATE_ADJUDICATIONS" in py_code
+
+        # Verify DatasetLineage edge exists in DB and lineage endpoint
+        lin_resp = client.get(f"/api/projects/{pid}/lineage?focus_dataset_id={derived_ds['id']}")
+        assert lin_resp.status_code == 200, lin_resp.text
+        lin_graph = lin_resp.json()
+        assert any(
+            e["source_id"] == ds_id
+            and e["target_id"] == derived_ds["id"]
+            and e["relationship"] == "derived_from"
+            for e in lin_graph["edges"]
+        )
+
+        # 2e. Independent re-execution of generated `.py` script (both via ScriptExecutor and standalone Python)
+        exec_rerun = ScriptExecutor().execute(py_code, raw_file_path)
+        assert exec_rerun.success is True, exec_rerun.error
+        assert exec_rerun.output_df is not None
+        assert exec_rerun.output_df["SUBJID"].tolist() == adj_consort["final_subject_ids"]
+
+        standalone_ns: Dict[str, Any] = {}
+        exec(compile(py_code, "<syn_standalone_check>", "exec"), standalone_ns)  # noqa: S102
+        raw_df_lex = pd.read_csv(raw_file_path, dtype=str, keep_default_na=False)
+        standalone_out = standalone_ns["transform"](raw_df_lex)
+        assert standalone_out["SUBJID"].tolist() == adj_consort["final_subject_ids"]
+
+        # Mutating SYN-SUBJ-0021's raw_date_value from "2025-06" to "2025-07" MUST raise at runtime (zero silent imputation)
+        mutated_df = raw_df_lex.copy()
+        mutated_df.loc[mutated_df["SUBJID"] == "SYN-SUBJ-0021", "RANDDT"] = "2025-07"
+        with pytest.raises(ValueError, match="UNRESOLVED_PARTIAL_DATE_ADJUDICATION"):
+            standalone_ns["transform"](mutated_df)
+
+        # 2f. Editing the date step threshold ("2025-01-01" -> "2025-02-01") automatically invalidates all 3 adjudications!
+        patch_draft = client.patch(
+            f"/api/cohorts/drafts/{draft_id}?project_id={pid}",
+            json={
+                "criteria": [
+                    {"step_id": "inc_rand", "criterion_type": "inclusion", "column_name": "RANDFL", "operator": "eq", "value": "Y"},
+                    {"step_id": "inc_age", "criterion_type": "inclusion", "column_name": "AGE", "operator": "between", "value": [18, 75]},
+                    {"step_id": "inc_randdt", "criterion_type": "inclusion", "column_name": "RANDDT", "operator": "gte", "value": "2025-02-01"},
+                    {"step_id": "exc_chemo", "criterion_type": "exclusion", "column_name": "PRIOR_CHEMO", "operator": "eq", "value": "Y"},
+                    {"step_id": "exc_pprot", "criterion_type": "exclusion", "column_name": "PPROTFL", "operator": "eq", "value": "Y"},
+                ]
+            },
+        )
+        assert patch_draft.status_code == 200, patch_draft.text
+        invalidated = patch_draft.json()
+        assert invalidated["status"] == "draft"
+        assert invalidated["adjudications"] == []
+        assert invalidated["consort"]["total_pending_adjudication_count"] == 3
+        assert invalidated["consort"]["confirm_ready"] is False
+
+        # Re-confirming after threshold edit is once again blocked with 422
+        reconfirm = client.post(f"/api/cohorts/drafts/{draft_id}/confirm?project_id={pid}")
+        assert reconfirm.status_code == 422
+        assert reconfirm.json()["code"] == "UNRESOLVED_PARTIAL_DATE_ADJUDICATION"
+
+        # RAW 0o444 & SHA-256 unchanged throughout
+        assert stat.S_IMODE(raw_file_path.stat().st_mode) == 0o444
+        assert WorkspaceGuard.compute_sha256(raw_file_path) == sha_before
+
+    def test_composite_or_condition_and_source_raw_date_change_auto_invalidation(self, f06_app_env):
+        """Verify structured composite OR criteria and automatic invalidation when a subject's raw_date_value changes."""
+        client: TestClient = f06_app_env["client"]
+        proj = client.post("/api/projects", json={"name": "SYN-F06-COMPOSITE-AND-STALE"}).json()
+        pid = proj["id"]
+
+        # Derived/mutable tabular dataset to simulate upstream source regeneration changing raw_date_value
+        ds = client.post(
+            "/api/datasets",
+            json={"name": "SYN_COHORT_COMPOSITE", "project_id": pid, "patient_id_column": "SUBJID"},
+        ).json()
+        ds_id = ds["id"]
+        csv_v1 = (
+            "SUBJID,ARM,ECOG,ENROLLDT\n"
+            "SYN-SUBJ-0101,EXP,1,2025-04-10\n"
+            "SYN-SUBJ-0102,CTRL,0,2025-06\n"
+            "SYN-SUBJ-0103,CTRL,2,2025-04-12\n"
+        )
+        ds_file = client.post(
+            f"/api/datasets/{ds_id}/files?project_id={pid}",
+            files=[("files", ("SYN_COHORT_COMPOSITE.csv", io.BytesIO(csv_v1.encode("utf-8")), "text/csv"))],
+        ).json()[0]
+        client.patch(
+            f"/api/datasets/{ds_id}/variables?project_id={pid}&file_id={ds_file['id']}",
+            json={
+                "variables": [
+                    {"column_name": "SUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+                    {"column_name": "ARM", "effective_data_type": "categorical"},
+                    {"column_name": "ECOG", "effective_data_type": "ordinal"},
+                    {"column_name": "ENROLLDT", "effective_data_type": "date"},
+                ]
+            },
+        )
+
+        # Composite OR inclusion step + date inclusion step
+        draft = client.post(
+            f"/api/datasets/{ds_id}/cohorts/drafts?project_id={pid}",
+            json={
+                "name": "SYN-Composite-OR-Draft",
+                "criteria": [
+                    {
+                        "step_id": "inc_comp",
+                        "criterion_type": "inclusion",
+                        "logic": "OR",
+                        "conditions": [
+                            {"column_name": "ARM", "operator": "eq", "value": "EXP"},
+                            {"column_name": "ECOG", "operator": "lte", "value": 1},
+                        ],
+                    },
+                    {
+                        "step_id": "inc_dt",
+                        "criterion_type": "inclusion",
+                        "column_name": "ENROLLDT",
+                        "operator": "gte",
+                        "value": "2025-01-01",
+                    },
+                ],
+            },
+        ).json()
+        draft_id = draft["id"]
+        assert draft["consort"]["steps"][0]["n_out"] == 2  # SYN-SUBJ-0101 & SYN-SUBJ-0102
+        assert draft["consort"]["total_pending_adjudication_count"] == 1  # SYN-SUBJ-0102 ("2025-06")
+
+        # Adjudicate SYN-SUBJ-0102 ("2025-06") -> pass_step
+        adj_ok = client.put(
+            f"/api/cohorts/drafts/{draft_id}/adjudications?project_id={pid}",
+            json={"step_id": "inc_dt", "subject_id": "SYN-SUBJ-0102", "raw_date_value": "2025-06", "decision": "pass_step"},
+        )
+        assert adj_ok.status_code == 200
+        assert adj_ok.json()["consort"]["n_final"] == 2
+        assert adj_ok.json()["consort"]["total_pending_adjudication_count"] == 0
+
+        # Confirm composite draft and verify standalone `.py` script matches 100%
+        conf = client.post(f"/api/cohorts/drafts/{draft_id}/confirm?project_id={pid}")
+        assert conf.status_code == 201, conf.text
+        file_on_disk = f06_app_env["upload_dir"] / ds_id / ds_file["file_name"]
+        rerun = ScriptExecutor().execute(conf.json()["reproducible_python_code"], file_on_disk)
+        assert rerun.success is True
+        assert rerun.output_df["SUBJID"].tolist() == ["SYN-SUBJ-0101", "SYN-SUBJ-0102"]
+
+        # Simulate a new file upload (file_2) where SYN-SUBJ-0102's partial date changed from "2025-06" -> "2025-08":
+        # even without editing step signature, evaluating against the mutated raw_date_value MUST invalidate the old adjudication!
+        from app.services.cohort_engine import CohortEngine
+
+        with f06_app_env["SessionLocal"]() as db:
+            ds_orm = db.query(Dataset).filter(Dataset.id == ds_id).first()
+            ctx = CohortEngine.load_context(db, ds_orm, file_id=ds_file["id"])
+            ctx.df.loc[ctx.df["SUBJID"] == "SYN-SUBJ-0102", "ENROLLDT"] = "2025-08"
+            stored_adjs = db.query(CohortDateAdjudication).filter(CohortDateAdjudication.draft_id == draft_id).all()
+            draft_orm = db.query(CohortDraft).filter(CohortDraft.id == draft_id).first()
+            re_eval, used_keys = CohortEngine.evaluate_consort(
+                ctx,
+                draft_orm.criteria_json,
+                adjudications=stored_adjs,
+            )
+            assert used_keys == set()
+            assert re_eval.total_pending_adjudication_count == 1
+            assert re_eval.steps[1].partial_date_pending_subjects[0].subject_id == "SYN-SUBJ-0102"
+            assert re_eval.steps[1].partial_date_pending_subjects[0].raw_value == "2025-08"
+
+
+class TestF06FreeTextAndOrdering:
+    """3 & 4. Free-text `HTTP 422 FREE_TEXT_COLUMN_REQUIRES_STRUCTURED_FLAG` gate and fixed `Inclusion -> Exclusion` ordering."""
+
+    def test_free_text_column_rejected_across_nl_parse_preview_and_drafts(self, f06_app_env):
+        client: TestClient = f06_app_env["client"]
+        project, dataset, _ = _setup_syn_100_dataset(client)
+        pid, ds_id = project["id"], dataset["id"]
+
+        # 1. nl-parse referencing free-text column name `MED_HIST_NOTE`
+        nl_col_resp = client.post(
+            f"/api/datasets/{ds_id}/cohorts/nl-parse?project_id={pid}",
+            json={"prompt": "纳入 RANDFL = Y；排除 MED_HIST_NOTE = 既往脑转移"},
+        )
+        assert nl_col_resp.status_code == 422
+        assert nl_col_resp.json()["code"] == "FREE_TEXT_COLUMN_REQUIRES_STRUCTURED_FLAG"
+
+        # 2. nl-parse referencing free-text Chinese label `既往病史自由文本`
+        nl_lbl_resp = client.post(
+            f"/api/datasets/{ds_id}/cohorts/nl-parse?project_id={pid}",
+            json={"prompt": "排除 既往病史自由文本 包含免疫性肺炎"},
+        )
+        assert nl_lbl_resp.status_code == 422
+        assert nl_lbl_resp.json()["code"] == "FREE_TEXT_COLUMN_REQUIRES_STRUCTURED_FLAG"
+
+        # 3. nl-parse with unmapped unstructured clinical free-text concept
+        nl_unmapped = client.post(
+            f"/api/datasets/{ds_id}/cohorts/nl-parse?project_id={pid}",
+            json={"prompt": "排除出院小结存在未控制感染描述的受试者"},
+        )
+        assert nl_unmapped.status_code == 422
+        assert nl_unmapped.json()["code"] == "UNMAPPED_UNSTRUCTURED_CRITERION"
+
+        # 4. preview referencing `#17` `text` column `MED_HIST_NOTE`
+        prev_resp = client.post(
+            f"/api/datasets/{ds_id}/cohorts/preview?project_id={pid}",
+            json={
+                "criteria": [
+                    {"criterion_type": "exclusion", "column_name": "MED_HIST_NOTE", "operator": "eq", "value": "NONE"}
+                ]
+            },
+        )
+        assert prev_resp.status_code == 422
+        assert prev_resp.json()["code"] == "FREE_TEXT_COLUMN_REQUIRES_STRUCTURED_FLAG"
+
+        # 5. drafts creation referencing `MED_HIST_NOTE` -> 422 with 0 rows committed
+        draft_resp = client.post(
+            f"/api/datasets/{ds_id}/cohorts/drafts?project_id={pid}",
+            json={
+                "name": "SYN-Illegal-FreeText",
+                "criteria": [
+                    {"criterion_type": "inclusion", "column_name": "MED_HIST_NOTE", "operator": "not_null"}
+                ],
+            },
+        )
+        assert draft_resp.status_code == 422
+        assert draft_resp.json()["code"] == "FREE_TEXT_COLUMN_REQUIRES_STRUCTURED_FLAG"
+
+    def test_fixed_inclusion_before_exclusion_order_in_nl_parse_and_compiler(self, f06_app_env):
+        client: TestClient = f06_app_env["client"]
+        project, dataset, _ = _setup_syn_100_dataset(client)
+        pid, ds_id = project["id"], dataset["id"]
+
+        # Deterministic offline nl-parse even when exclusion clause is written BEFORE inclusion clauses
+        nl_ok = client.post(
+            f"/api/datasets/{ds_id}/cohorts/nl-parse?project_id={pid}",
+            json={"prompt": "排除重大方案违背 = Y；纳入随机化标志 = Y，基线年龄 >= 18"},
+        )
+        assert nl_ok.status_code == 200, nl_ok.text
+        parsed_steps = nl_ok.json()["criteria"]
+        assert [s["criterion_type"] for s in parsed_steps] == ["inclusion", "inclusion", "exclusion"]
+        assert [s["column_name"] for s in parsed_steps] == ["RANDFL", "AGE", "PPROTFL"]
+        assert [s["step_order"] for s in parsed_steps] == [1, 2, 3]
+
+        # Interleaved `[Exclusion_1, Inclusion_1, Exclusion_2, Inclusion_2]` in preview normalizes to `[Inc_1, Inc_2, Exc_1, Exc_2]`
+        interleaved_resp = client.post(
+            f"/api/datasets/{ds_id}/cohorts/preview?project_id={pid}",
+            json={
+                "criteria": [
+                    {"step_id": "exc_1", "criterion_type": "exclusion", "column_name": "PRIOR_CHEMO", "operator": "eq", "value": "Y"},
+                    {"step_id": "inc_1", "criterion_type": "inclusion", "column_name": "RANDFL", "operator": "eq", "value": "Y"},
+                    {"step_id": "exc_2", "criterion_type": "exclusion", "column_name": "PPROTFL", "operator": "eq", "value": "Y"},
+                    {"step_id": "inc_2", "criterion_type": "inclusion", "column_name": "AGE", "operator": "between", "value": [18, 75]},
+                ]
+            },
+        )
+        assert interleaved_resp.status_code == 200, interleaved_resp.text
+        steps = interleaved_resp.json()["steps"]
+        assert [s["step_id"] for s in steps] == ["inc_1", "inc_2", "exc_1", "exc_2"]
+        assert [s["step_order"] for s in steps] == [1, 2, 3, 4]
+        assert interleaved_resp.json()["n_final"] == 72
+
+
+class TestF06NegativeValidationAndSecurity:
+    """5. `UNKNOWN_COLUMN`, `DUPLICATE_SUBJECT_KEY`, lexical `"001"` vs `"1"`, operator injection, `TYPE_MISMATCH`, `INVALID_DATE_LITERAL`, zero `eval/exec`."""
+
+    def test_unknown_column_operator_injection_type_mismatch_and_invalid_calendar_date(self, f06_app_env):
+        client: TestClient = f06_app_env["client"]
+        project, dataset, _ = _setup_syn_100_dataset(client)
+        pid, ds_id = project["id"], dataset["id"]
+
+        # Hallucinated column -> 422 UNKNOWN_COLUMN
+        r_unk = client.post(
+            f"/api/datasets/{ds_id}/cohorts/preview?project_id={pid}",
+            json={
+                "criteria": [
+                    {"criterion_type": "inclusion", "column_name": "SYN_NONEXISTENT_COL", "operator": "eq", "value": "Y"}
+                ]
+            },
+        )
+        assert r_unk.status_code == 422
+        assert r_unk.json()["code"] == "UNKNOWN_COLUMN"
+
+        # Code-injection operator -> 422 INVALID_OPERATOR
+        r_inj = client.post(
+            f"/api/datasets/{ds_id}/cohorts/preview?project_id={pid}",
+            json={
+                "criteria": [
+                    {
+                        "criterion_type": "inclusion",
+                        "column_name": "AGE",
+                        "operator": "__import__('os').system('echo pwned')",
+                        "value": 18,
+                    }
+                ]
+            },
+        )
+        assert r_inj.status_code == 422
+        assert r_inj.json()["code"] == "INVALID_OPERATOR"
+
+        # Range operator on categorical column -> 422 TYPE_MISMATCH
+        r_type1 = client.post(
+            f"/api/datasets/{ds_id}/cohorts/preview?project_id={pid}",
+            json={
+                "criteria": [
+                    {"criterion_type": "inclusion", "column_name": "RANDFL", "operator": "gt", "value": "N"}
+                ]
+            },
+        )
+        assert r_type1.status_code == 422
+        assert r_type1.json()["code"] == "TYPE_MISMATCH"
+
+        # Non-numeric value on numeric column -> 422 TYPE_MISMATCH
+        r_type2 = client.post(
+            f"/api/datasets/{ds_id}/cohorts/preview?project_id={pid}",
+            json={
+                "criteria": [
+                    {"criterion_type": "inclusion", "column_name": "AGE", "operator": "gte", "value": "eighteen"}
+                ]
+            },
+        )
+        assert r_type2.status_code == 422
+        assert r_type2.json()["code"] == "TYPE_MISMATCH"
+
+        # Impossible calendar date "2025-02-30" in threshold -> 422 INVALID_DATE_LITERAL
+        r_dt1 = client.post(
+            f"/api/datasets/{ds_id}/cohorts/preview?project_id={pid}",
+            json={
+                "criteria": [
+                    {"criterion_type": "inclusion", "column_name": "RANDDT", "operator": "gte", "value": "2025-02-30"}
+                ]
+            },
+        )
+        assert r_dt1.status_code == 422
+        assert r_dt1.json()["code"] == "INVALID_DATE_LITERAL"
+
+    def test_duplicate_subject_key_dirty_date_cells_and_lexical_leading_zero_keys(self, f06_app_env):
+        client: TestClient = f06_app_env["client"]
+        proj = client.post("/api/projects", json={"name": "SYN-F06-KEY-EDGE"}).json()
+        pid = proj["id"]
+
+        # A. Longitudinal table with duplicate SUBJID -> 422 DUPLICATE_SUBJECT_KEY
+        ds_adae = client.post(
+            "/api/datasets",
+            json={"name": "SYN_ADAE_LONG", "project_id": pid, "patient_id_column": "SUBJID"},
+        ).json()
+        adae_csv = "SUBJID,AETERM_CAT,AESEV_NUM\nSYN-SUBJ-0001,RASH,1\nSYN-SUBJ-0001,NAUSEA,2\nSYN-SUBJ-0002,FATIGUE,1\n"
+        client.post(
+            f"/api/datasets/{ds_adae['id']}/files?project_id={pid}",
+            files=[("files", ("SYN_ADAE_LONG.csv", io.BytesIO(adae_csv.encode("utf-8")), "text/csv"))],
+        )
+        dup_resp = client.post(
+            f"/api/datasets/{ds_adae['id']}/cohorts/preview?project_id={pid}",
+            json={"criteria": [{"criterion_type": "inclusion", "column_name": "AESEV_NUM", "operator": "gte", "value": 1}]},
+        )
+        assert dup_resp.status_code == 422
+        assert dup_resp.json()["code"] == "DUPLICATE_SUBJECT_KEY"
+
+        # B. Dirty date cell ("abc_not_date" and "2025-02-30") in table -> 422 INVALID_DATE_LITERAL
+        ds_dirty_dt = client.post(
+            "/api/datasets",
+            json={"name": "SYN_DIRTY_DATES", "project_id": pid, "patient_id_column": "SUBJID"},
+        ).json()
+        dirty_csv = "SUBJID,VISITDT\nSYN-SUBJ-0001,2025-03-01\nSYN-SUBJ-0002,abc_not_date\nSYN-SUBJ-0003,2025-02-30\n"
+        up_dirty = client.post(
+            f"/api/datasets/{ds_dirty_dt['id']}/files?project_id={pid}",
+            files=[("files", ("SYN_DIRTY_DATES.csv", io.BytesIO(dirty_csv.encode("utf-8")), "text/csv"))],
+        ).json()[0]
+        client.patch(
+            f"/api/datasets/{ds_dirty_dt['id']}/variables?project_id={pid}&file_id={up_dirty['id']}",
+            json={"variables": [{"column_name": "VISITDT", "effective_data_type": "date"}]},
+        )
+        dirty_resp = client.post(
+            f"/api/datasets/{ds_dirty_dt['id']}/cohorts/preview?project_id={pid}",
+            json={"criteria": [{"criterion_type": "inclusion", "column_name": "VISITDT", "operator": "gte", "value": "2025-01-01"}]},
+        )
+        assert dirty_resp.status_code == 422
+        assert dirty_resp.json()["code"] == "INVALID_DATE_LITERAL"
+
+        # C. Lexical leading-zero primary keys ("SYN-001"/"001" vs "1"): "001" and "1" MUST NOT collide as int 1!
+        ds_lex = client.post(
+            "/api/datasets",
+            json={"name": "SYN_LEXICAL_KEYS", "project_id": pid, "patient_id_column": "SUBJID"},
+        ).json()
+        lex_csv = "SUBJID,AGE\n001,45\n1,52\n002,16\n2,61\nSYN-SUBJ-0005,49\n"
+        up_lex = client.post(
+            f"/api/datasets/{ds_lex['id']}/files?project_id={pid}",
+            files=[("files", ("SYN_LEXICAL_KEYS.csv", io.BytesIO(lex_csv.encode("utf-8")), "text/csv"))],
+        ).json()[0]
+        client.patch(
+            f"/api/datasets/{ds_lex['id']}/variables?project_id={pid}&file_id={up_lex['id']}",
+            json={
+                "variables": [
+                    {"column_name": "SUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+                    {"column_name": "AGE", "effective_data_type": "numeric"},
+                ]
+            },
+        )
+        lex_draft = client.post(
+            f"/api/datasets/{ds_lex['id']}/cohorts/drafts?project_id={pid}",
+            json={
+                "name": "SYN-Lexical-LeadZero",
+                "criteria": [{"criterion_type": "inclusion", "column_name": "AGE", "operator": "gte", "value": 18}],
+            },
+        )
+        assert lex_draft.status_code == 201, lex_draft.text
+        lex_consort = lex_draft.json()["consort"]
+        assert lex_consort["n0"] == 5
+        assert lex_consort["final_subject_ids"] == ["001", "1", "2", "SYN-SUBJ-0005"]
+
+        # Confirming lexical leading-zero dataset preserves "001" vs "1" through ScriptExecutor!
+        lex_confirm = client.post(
+            f"/api/cohorts/drafts/{lex_draft.json()['id']}/confirm?project_id={pid}",
+            json={"output_dataset_name": "SYN_LEXICAL_DERIVED"},
+        )
+        assert lex_confirm.status_code == 201, lex_confirm.text
+        derived_id = lex_confirm.json()["derived_dataset"]["id"]
+        derived_csv = f06_app_env["upload_dir"] / derived_id / f"{derived_id}.csv"
+        derived_df = pd.read_csv(derived_csv, dtype=str, keep_default_na=False)
+        assert derived_df["SUBJID"].tolist() == ["001", "1", "2", "SYN-SUBJ-0005"]
+
+    def test_static_ast_verifies_zero_eval_exec_or_df_query_in_f06_modules(self):
+        app_root = Path(__file__).resolve().parent.parent / "app"
+        target_files = [
+            app_root / "services" / "cohort_compiler.py",
+            app_root / "services" / "cohort_engine.py",
+            app_root / "routers" / "cohorts.py",
+        ]
+        for py_file in target_files:
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    if isinstance(node.func, ast.Name):
+                        assert node.func.id not in {"eval", "exec"}, f"Forbidden {node.func.id} in {py_file}"
+                    elif isinstance(node.func, ast.Attribute) and node.func.attr == "query":
+                        # SQLAlchemy `db.query(...)` is fine; `df.query(...)` string expression is forbidden
+                        if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                            raise AssertionError(f"Forbidden DataFrame.query string call in {py_file}")
+
+
+class TestF06CompareIsolationAndLifecycle:
+    """6. Multi-draft `v1 <-> v2` compare, `#3` cross-project `404` isolation, `DeletionCoordinator` cascade, `ICDE_TRIAL_MODE=1` `401` gate."""
+
+    def test_multi_draft_compare_cross_project_isolation_and_deletion_cascade(self, f06_app_env):
+        client: TestClient = f06_app_env["client"]
+        proj_a, ds_a, _ = _setup_syn_100_dataset(client, project_name="SYN-PROJ-A")
+        proj_b, ds_b, _ = _setup_syn_100_dataset(client, project_name="SYN-PROJ-B")
+        pid_a, ds_a_id = proj_a["id"], ds_a["id"]
+        pid_b, ds_b_id = proj_b["id"], ds_b["id"]
+
+        # Missing project_id -> 422 PROJECT_SCOPE_REQUIRED
+        no_pid = client.get(f"/api/datasets/{ds_a_id}/cohorts/drafts")
+        assert no_pid.status_code == 422
+        assert no_pid.json()["code"] == "PROJECT_SCOPE_REQUIRED"
+
+        # Create v1 (AGE >= 18, exclude PPROTFL == 'Y', RANDDT >= 2025-01-01) and v2 (AGE >= 60, RANDFL == 'Y', RANDDT >= 2025-01-01)
+        v1 = client.post(
+            f"/api/datasets/{ds_a_id}/cohorts/drafts?project_id={pid_a}",
+            json={
+                "name": "SYN-Draft-v1-Broad",
+                "criteria": [
+                    {"step_id": "inc_rand", "criterion_type": "inclusion", "column_name": "RANDFL", "operator": "eq", "value": "Y"},
+                    {"step_id": "inc_age", "criterion_type": "inclusion", "column_name": "AGE", "operator": "between", "value": [18, 75]},
+                    {"step_id": "exc_pprot", "criterion_type": "exclusion", "column_name": "PPROTFL", "operator": "eq", "value": "Y"},
+                ],
+            },
+        ).json()
+        v2 = client.post(
+            f"/api/datasets/{ds_a_id}/cohorts/drafts?project_id={pid_a}",
+            json={
+                "name": "SYN-Draft-v2-SeniorNoExcl",
+                "criteria": [
+                    {"step_id": "inc_rand", "criterion_type": "inclusion", "column_name": "RANDFL", "operator": "eq", "value": "Y"},
+                    {"step_id": "inc_age", "criterion_type": "inclusion", "column_name": "AGE", "operator": "between", "value": [60, 75]},
+                ],
+            },
+        ).json()
+
+        cmp_resp = client.get(
+            f"/api/cohorts/drafts/{v1['id']}/compare/{v2['id']}?project_id={pid_a}"
+        )
+        assert cmp_resp.status_code == 200, cmp_resp.text
+        cmp_data = cmp_resp.json()
+
+        v1_set = set(v1["consort"]["final_subject_ids"])
+        v2_set = set(v2["consort"]["final_subject_ids"])
+        assert cmp_data["delta_final_count"] == len(v2_set) - len(v1_set)
+        assert set(cmp_data["added_subject_ids"]) == (v2_set - v1_set)
+        assert set(cmp_data["removed_subject_ids"]) == (v1_set - v2_set)
+        assert set(cmp_data["common_subject_ids"]) == (v1_set & v2_set)
+
+        # Cross-project isolation: Project B attempting to read/patch/delete/compare/confirm Project A's draft -> 404
+        assert client.get(f"/api/cohorts/drafts/{v1['id']}?project_id={pid_b}").status_code == 404
+        assert client.patch(f"/api/cohorts/drafts/{v1['id']}?project_id={pid_b}", json={"name": "Hijack"}).status_code == 404
+        assert client.delete(f"/api/cohorts/drafts/{v1['id']}?project_id={pid_b}").status_code == 404
+        assert client.post(f"/api/cohorts/drafts/{v1['id']}/confirm?project_id={pid_b}").status_code == 404
+        assert client.get(f"/api/datasets/{ds_a_id}/cohorts/drafts?project_id={pid_b}").status_code == 404
+
+        # Create draft + adjudication on Project B, then test DeletionCoordinator dataset & project cascade cleanup
+        draft_b = client.post(
+            f"/api/datasets/{ds_b_id}/cohorts/drafts?project_id={pid_b}",
+            json={
+                "name": "SYN-Draft-B",
+                "criteria": [
+                    {"step_id": "inc_dt", "criterion_type": "inclusion", "column_name": "RANDDT", "operator": "gte", "value": "2025-01-01"}
+                ],
+            },
+        ).json()
+        adj_b = client.put(
+            f"/api/cohorts/drafts/{draft_b['id']}/adjudications?project_id={pid_b}",
+            json={"step_id": "inc_dt", "subject_id": "SYN-SUBJ-0021", "decision": "pass_step"},
+        )
+        assert adj_b.status_code == 200
+
+        # Delete dataset B -> cascades CohortDraft & CohortDateAdjudication for ds_b_id
+        del_ds_resp = client.delete(f"/api/datasets/{ds_b_id}?project_id={pid_b}")
+        assert del_ds_resp.status_code == 204
+        with f06_app_env["SessionLocal"]() as db:
+            assert db.query(CohortDraft).filter(CohortDraft.dataset_id == ds_b_id).count() == 0
+            assert db.query(CohortDateAdjudication).filter(CohortDateAdjudication.project_id == pid_b).count() == 0
+
+        # Delete entire Project A -> cascades all Project A drafts, datasets, scripts, lineage
+        del_proj_resp = client.delete(f"/api/projects/{pid_a}")
+        assert del_proj_resp.status_code == 204
+        with f06_app_env["SessionLocal"]() as db:
+            assert db.query(CohortDraft).filter(CohortDraft.project_id == pid_a).count() == 0
+            assert db.query(CohortDateAdjudication).filter(CohortDateAdjudication.project_id == pid_a).count() == 0
+            assert db.query(DatasetLineage).count() == 0
+
+    def test_trial_mode_auth_blocks_unauthenticated_cohort_requests_with_zero_writes(
+        self,
+        f06_app_env,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        client: TestClient = f06_app_env["client"]
+        project, dataset, _ = _setup_syn_100_dataset(client, project_name="SYN-TRIAL-AUTH-F06")
+        pid, ds_id = project["id"], dataset["id"]
+
+        monkeypatch.setenv("ICDE_TRIAL_MODE", "1")
+        monkeypatch.setenv("ICDE_AUTH_USER", "syn-trial-pi")
+        monkeypatch.setenv("ICDE_AUTH_PASSWORD", "syn-secret-pass-2026")
+
+        # Unauthenticated calls to new Cohort endpoints MUST return 401 with zero DB writes
+        r1 = client.post(
+            f"/api/datasets/{ds_id}/cohorts/drafts?project_id={pid}",
+            json={
+                "name": "SYN-Unauth-Draft",
+                "criteria": [{"criterion_type": "inclusion", "column_name": "RANDFL", "operator": "eq", "value": "Y"}],
+            },
+        )
+        assert r1.status_code == 401
+
+        r2 = client.post(
+            f"/api/datasets/{ds_id}/cohorts/preview?project_id={pid}",
+            json={"criteria": []},
+        )
+        assert r2.status_code == 401
+
+        with f06_app_env["SessionLocal"]() as db:
+            assert db.query(CohortDraft).count() == 0
+
+        # Authenticated Basic credential succeeds
+        basic_tok = base64.b64encode(b"syn-trial-pi:syn-secret-pass-2026").decode("ascii")
+        r_ok = client.post(
+            f"/api/datasets/{ds_id}/cohorts/drafts?project_id={pid}",
+            headers={"Authorization": f"Basic {basic_tok}"},
+            json={
+                "name": "SYN-Auth-Draft",
+                "criteria": [{"criterion_type": "inclusion", "column_name": "RANDFL", "operator": "eq", "value": "Y"}],
+            },
+        )
+        assert r_ok.status_code == 201, r_ok.text

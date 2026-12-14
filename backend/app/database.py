@@ -236,11 +236,60 @@ def migrate_sqlite_schema(target_engine: Optional[Engine] = None) -> bool:
                 ("execution_mode", "VARCHAR(64)"),
                 ("degraded_reason", "TEXT"),
             ):
-                if col_name not in cm_cols:
-                    conn.execute(
-                        text(f"ALTER TABLE chat_messages ADD COLUMN {col_name} {col_ddl}")
-                    )
-                    migrated = True
+                    if col_name not in cm_cols:
+                        conn.execute(
+                            text(f"ALTER TABLE chat_messages ADD COLUMN {col_name} {col_ddl}")
+                        )
+                        migrated = True
+
+        cd_exists = conn.execute(
+            text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cohort_drafts'")
+        ).fetchone()
+        if cd_exists is not None:
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_cohort_drafts_project_id "
+                    "ON cohort_drafts (project_id)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_cohort_drafts_dataset_id "
+                    "ON cohort_drafts (dataset_id)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_cohort_drafts_file_id "
+                    "ON cohort_drafts (file_id)"
+                )
+            )
+
+        cda_exists = conn.execute(
+            text(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='cohort_date_adjudications'"
+            )
+        ).fetchone()
+        if cda_exists is not None:
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_cohort_date_adjudications_draft_id "
+                    "ON cohort_date_adjudications (draft_id)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_cohort_date_adjudications_project_id "
+                    "ON cohort_date_adjudications (project_id)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_cohort_draft_step_subject "
+                    "ON cohort_date_adjudications (draft_id, step_id, subject_id)"
+                )
+            )
 
     return migrated
 
@@ -249,7 +298,7 @@ def init_db(target_engine: Optional[Engine] = None) -> None:
     """Initialize database tables and apply idempotent SQLite schema migrations."""
     active_engine = target_engine or engine
     from .models.base import Base
-    from .models import project, dataset, dataset_variable, script, chat  # noqa: F401
+    from .models import cohort, project, dataset, dataset_variable, script, chat  # noqa: F401
 
     # Migrate legacy pre-S1 `scripts` table BEFORE `create_all` attempts partial index creation
     migrate_sqlite_schema(active_engine)

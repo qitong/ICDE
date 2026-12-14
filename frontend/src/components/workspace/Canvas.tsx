@@ -1,6 +1,8 @@
-import { BookOpen, MousePointer, FileText } from 'lucide-react';
+import { BookOpen, ListFilter, MousePointer, FileText } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext';
+import { CohortConsortView } from '../cohort';
 import { MetadataView } from '../lineage';
+import { isCohortTabAvailable } from '../../utils/cohortConsort';
 import { isVariablesTabAvailable } from '../../utils/variablesCodebook';
 import { ScriptView } from './ScriptView';
 import { ScriptMetadataView } from './ScriptMetadataView';
@@ -33,6 +35,34 @@ export function Canvas() {
           </h3>
           <p className="text-sm text-muted max-w-xs mx-auto">
             Select a dataset or tabular file from the sidebar to inspect and edit its clinical variable dictionary
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  // Cohort & CONSORT Waterfall tab
+  if (activeTab === 'cohort') {
+    if (isCohortTabAvailable(state)) {
+      const cohortInstanceKey = [
+        state.currentProjectId ?? '',
+        selectedFilePreview?.datasetId ?? selectedDatasetId ?? '',
+        selectedFilePreview?.fileId ?? '',
+      ].join('::');
+      return <CohortConsortView key={cohortInstanceKey} />;
+    }
+
+    return (
+      <div className="flex-1 bg-surface flex items-center justify-center">
+        <div className="text-center animate-fade-in">
+          <div className="w-16 h-16 mx-auto mb-4 rounded-2xl bg-border/50 flex items-center justify-center">
+            <ListFilter size={32} className="text-muted" strokeWidth={1} />
+          </div>
+          <h3 className="font-display font-semibold text-lg text-foreground mb-2">
+            Cohort & CONSORT Waterfall
+          </h3>
+          <p className="text-sm text-muted max-w-xs mx-auto">
+            Select a dataset or tabular file from the sidebar to configure inclusion/exclusion criteria and inspect the CONSORT waterfall
           </p>
         </div>
       </div>

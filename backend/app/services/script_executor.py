@@ -345,8 +345,37 @@ class ScriptExecutor:
                 error="Script must define a 'transform(df)' function",
             )
 
+        lexical_strings_mode = any(
+            isinstance(stmt, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "ICDE_READ_MODE" for t in stmt.targets)
+            and isinstance(stmt.value, ast.Constant)
+            and stmt.value.value == "lexical_strings"
+            for stmt in parsed_ast.body
+        )
+
         try:
-            input_df = FileParser.read_file(input_file)
+            if lexical_strings_mode:
+                suffix = input_file.suffix.lower()
+                if suffix == ".csv":
+                    input_df = pd.read_csv(input_file, dtype=str, keep_default_na=False)
+                elif suffix == ".xlsx":
+                    input_df = pd.read_excel(
+                        input_file,
+                        engine="openpyxl",
+                        dtype=str,
+                        keep_default_na=False,
+                    )
+                elif suffix == ".xls":
+                    input_df = pd.read_excel(
+                        input_file,
+                        engine="xlrd",
+                        dtype=str,
+                        keep_default_na=False,
+                    )
+                else:
+                    input_df = FileParser.read_file(input_file)
+            else:
+                input_df = FileParser.read_file(input_file)
         except Exception as exc:
             return ExecutionResult(
                 success=False,
