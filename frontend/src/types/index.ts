@@ -19,6 +19,11 @@ export interface ToolCallItem {
   arguments?: Record<string, unknown>;
   output?: unknown;
   duration_ms?: number;
+  sequence_no?: number;
+  artifact_id?: string | null;
+  artifact_type?: 'dataset' | 'script' | null;
+  truncated?: boolean;
+  original_bytes?: number;
 }
 
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected';
@@ -32,6 +37,11 @@ export interface ApprovalItem {
   status: ApprovalStatus;
   selected_option?: string;
   comment?: string;
+  sequence_no?: number;
+  truncated?: boolean;
+  original_bytes?: number;
+  created_at?: string;
+  resolved_at?: string | null;
 }
 
 export type WorkspaceEventName =
@@ -71,6 +81,7 @@ export interface Message {
   status?: 'pending' | 'complete' | 'error';
   toolCalls?: ToolCallItem[];
   approvals?: ApprovalItem[];
+  turnAudit?: ChatTurnAuditSummary;
   executionMode?: ExecutionMode;
   degradedReason?: string | null;
   errorCode?: string;
@@ -121,6 +132,7 @@ export interface AppState {
   conversationsLoading: boolean;
   historyDrawerOpen: boolean;
   capabilitiesDrawerOpen: boolean;
+  auditDrawerOpen: boolean;
 
   // Analysis
   analysisStatus: AnalysisStatus;
@@ -201,6 +213,7 @@ export type AppAction =
   | { type: 'SET_CONVERSATIONS_LOADING'; payload: boolean }
   | { type: 'SET_HISTORY_DRAWER_OPEN'; payload: boolean }
   | { type: 'SET_CAPABILITIES_DRAWER_OPEN'; payload: boolean }
+  | { type: 'SET_AUDIT_DRAWER_OPEN'; payload: boolean }
   | { type: 'RESTORE_CONVERSATION'; payload: { conversationId: string; messages: Message[] } }
   | { type: 'SET_ANALYSIS_STATUS'; payload: AnalysisStatus }
   | { type: 'SET_DATA_SOURCE'; payload: string }
@@ -771,6 +784,8 @@ export interface Conversation {
 // Conversation with messages
 export interface ConversationWithMessages extends Conversation {
   messages: ChatMessage[];
+  tool_events?: PersistedToolEventSummary[];
+  approvals?: PersistedApprovalSummary[];
 }
 
 // Individual chat message from API
@@ -789,6 +804,9 @@ export interface ChatMessage {
   execution_mode?: ExecutionMode | null;
   degraded_reason?: string | null;
   created_at: string;
+  tool_events?: PersistedToolEventSummary[];
+  approvals?: PersistedApprovalSummary[];
+  turn_audit?: ChatTurnAuditSummary | null;
 }
 
 // ============== LLM Settings Types ==============
@@ -841,4 +859,142 @@ export interface ApiKeyValidation {
   };
   error_type?: string;
   error_detail?: string;
+}
+
+// ============== Session Persistence & Local Audit Log Types (PIS-F14 / ICDE#14) ==============
+
+export interface AuditArtifactRefs {
+  dataset_ids: string[];
+  script_ids: string[];
+}
+
+export interface PersistedToolEventSummary {
+  sequence_no: number;
+  call_id: string;
+  tool_name: string;
+  status: 'running' | 'completed' | 'failed';
+  summary: string;
+  arguments?: Record<string, unknown> | null;
+  output_summary?: string | null;
+  duration_ms?: number | null;
+  artifact_id?: string | null;
+  artifact_type?: 'dataset' | 'script' | null;
+  truncated: boolean;
+  original_bytes: number;
+  created_at: string;
+  resolved_at?: string | null;
+}
+
+export interface PersistedApprovalSummary {
+  sequence_no: number;
+  approval_id: string;
+  action: string;
+  title: string;
+  summary: string;
+  options: string[];
+  status: ApprovalStatus;
+  selected_option?: string | null;
+  comment?: string | null;
+  truncated: boolean;
+  original_bytes: number;
+  created_at: string;
+  resolved_at?: string | null;
+}
+
+export interface ChatTurnAuditSummary {
+  turn_audit_id: string;
+  turn_index: number;
+  model_name: string;
+  execution_mode: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  token_source: 'provider' | 'estimated';
+  turn_latency_ms: number;
+  status: 'completed' | 'error' | 'awaiting_approval';
+  artifacts: AuditArtifactRefs;
+  payload_truncated: boolean;
+}
+
+export type ChatTurnEventType = 'tool_call' | 'approval' | 'error';
+
+export type ChatTurnEventStatus =
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'pending'
+  | 'approved'
+  | 'rejected';
+
+export interface ChatTurnEventRecord {
+  id: string;
+  turn_audit_id: string;
+  assistant_message_id?: string | null;
+  sequence_no: number;
+  event_type: ChatTurnEventType;
+  tool_call_id?: string | null;
+  approval_request_id?: string | null;
+  tool_name: string;
+  status: ChatTurnEventStatus;
+  input_summary_json?: string | null;
+  output_summary_text?: string | null;
+  duration_ms?: number | null;
+  artifact_id?: string | null;
+  artifact_type?: 'dataset' | 'script' | null;
+  truncated: boolean;
+  original_bytes: number;
+  created_at: string;
+  resolved_at?: string | null;
+}
+
+export interface ChatTurnAuditRecord {
+  id: string;
+  project_id: string;
+  conversation_id: string;
+  user_message_id?: string | null;
+  assistant_message_id?: string | null;
+  turn_index: number;
+  model_name: strOrString;
+  execution_mode: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  token_source: 'provider' | 'estimated';
+  turn_latency_ms: number;
+  status: 'completed' | 'error' | 'awaiting_approval';
+  artifacts: AuditArtifactRefs;
+  error_code?: string | null;
+  error_summary?: string | null;
+  payload_truncated: boolean;
+  created_at: string;
+  completed_at?: string | null;
+  events: ChatTurnEventRecord[];
+}
+
+type strOrString = string;
+
+export interface SessionAuditAggregate {
+  total_turns: number;
+  total_prompt_tokens: number;
+  total_completion_tokens: number;
+  total_tokens: number;
+  total_latency_ms: number;
+  average_latency_ms: number;
+  tool_call_count: number;
+  approval_count: number;
+  truncated_event_count: number;
+}
+
+export interface SessionAuditResponse {
+  conversation_id: string;
+  project_id: string;
+  conversation_title?: string | null;
+  summary: SessionAuditAggregate;
+  turns: ChatTurnAuditRecord[];
+}
+
+export interface SessionAuditExportDownload {
+  content: string;
+  filename: string;
+  contentType: string;
 }

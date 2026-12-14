@@ -57,7 +57,7 @@ from sqlalchemy.orm import Session
 import app.config as app_config
 from app.harness.approval_store import HarnessApprovalRecord
 from app.harness.workspace_guard import WorkspaceGuard
-from app.models.chat import ChatMessage, Conversation
+from app.models.chat import ChatMessage, ChatTurnAudit, ChatTurnEvent, Conversation
 from app.models.dataset import Dataset, DatasetFile, DatasetLineage, DatasetType
 from app.models.dataset_variable import DatasetVariable
 from app.models.project import Project
@@ -1088,6 +1088,22 @@ class DeletionCoordinator:
                 synchronize_session="fetch"
             )
 
+        bind = self.db.get_bind()
+        if sa_inspect(bind).has_table(ChatTurnEvent.__tablename__):
+            event_filters = [ChatTurnEvent.project_id == target_id]
+            if conv_ids:
+                event_filters.append(ChatTurnEvent.conversation_id.in_(conv_ids))
+            self.db.query(ChatTurnEvent).filter(or_(*event_filters)).delete(
+                synchronize_session="fetch"
+            )
+        if sa_inspect(bind).has_table(ChatTurnAudit.__tablename__):
+            audit_filters = [ChatTurnAudit.project_id == target_id]
+            if conv_ids:
+                audit_filters.append(ChatTurnAudit.conversation_id.in_(conv_ids))
+            self.db.query(ChatTurnAudit).filter(or_(*audit_filters)).delete(
+                synchronize_session="fetch"
+            )
+
         if conv_ids:
             self.db.query(ChatMessage).filter(ChatMessage.conversation_id.in_(conv_ids)).delete(
                 synchronize_session="fetch"
@@ -1096,7 +1112,6 @@ class DeletionCoordinator:
                 synchronize_session="fetch"
             )
 
-        bind = self.db.get_bind()
         if sa_inspect(bind).has_table(HarnessApprovalRecord.__tablename__):
             approval_filters = [HarnessApprovalRecord.project_id == target_id]
             if conv_ids:

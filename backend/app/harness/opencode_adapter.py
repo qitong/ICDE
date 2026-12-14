@@ -22,6 +22,7 @@ import os
 import shutil
 import socket
 import time
+import traceback
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,11 +35,14 @@ from app.auth import is_env_truthy
 from app.config import DATABASE_URL, UPLOAD_DIR
 from app.mcp.tools import TOOL_DEFINITIONS
 from app.models.chat import ChatMessage, Conversation, LLMSetting
+from app.services.chat_audit_service import ChatAuditService, extract_provider_token_usage
+from app.services.secret_scrubber import MAX_PAYLOAD_BYTES, SecretScrubber
 
 from .approval_store import (
     ApprovalProjectScopeRequiredError,
     ApprovalStore,
     CrossProjectApprovalAccessError,
+    HarnessApprovalRecord,
 )
 from .events import (
     ApprovalCheckpoint,
@@ -655,7 +659,10 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
         user_msg = ChatMessage(
             conversation_id=conversation.id,
             role="user",
-            content=request.message,
+            content=SecretScrubber.scrub_text_with_limit(
+                request.message,
+                max_bytes=MAX_PAYLOAD_BYTES,
+            ).text,
             mentions=(
                 json.dumps([m.model_dump() for m in request.mentions], ensure_ascii=False)
                 if request.mentions
@@ -664,6 +671,7 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
         )
         db.add(user_msg)
         db.commit()
+        db.refresh(user_msg)
 
         assistant_msg = ChatMessage(
             conversation_id=conversation.id,
@@ -676,6 +684,18 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
         db.add(assistant_msg)
         db.commit()
         db.refresh(assistant_msg)
+
+        turn_started_perf = time.perf_counter()
+        audit_service = ChatAuditService(db)
+        turn_audit = audit_service.start_turn(
+            project_id=normalized_project_id,
+            conversation_id=conversation.id,
+            user_message_id=user_msg.id,
+            assistant_message_id=assistant_msg.id,
+            model_name=request.provider or "unknown",
+            execution_mode="opencode_harness",
+            mentions=request.mentions,
+        )
 
         mode, _, _, transport = self._resolve_runtime_target()
         if transport is None:
@@ -693,6 +713,23 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
             assistant_msg.error_code = "OPENCODE_UNAVAILABLE"
             assistant_msg.error_message = sanitize_diagnostic_message(diag)
             db.commit()
+            elapsed_ms = max(0, int((time.perf_counter() - turn_started_perf) * 1000))
+            audit_service.record_error_event(
+                turn_audit,
+                error_code="OPENCODE_UNAVAILABLE",
+                raw_error_text=diag,
+                tool_name="harness_unavailable",
+            )
+            audit_service.finalize_turn(
+                turn_audit,
+                model_name=assistant_msg.model or request.provider or "unknown",
+                execution_mode="opencode_harness",
+                prompt_text_for_estimate=request.message,
+                completion_text_for_estimate="",
+                turn_latency_ms=elapsed_ms,
+                error_code="OPENCODE_UNAVAILABLE",
+                raw_error_summary=diag,
+            )
             yield HarnessEvent.error_event(
                 assistant_msg.error_message,
                 code="OPENCODE_UNAVAILABLE",
@@ -711,11 +748,15 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
         bundle: Optional[OpenCodeRuntimeBundle] = None
         session_id: Optional[str] = None
         pending_permission_ids: Set[str] = set()
+        seen_pending_approvals: Set[str] = set()
         retain_lease = False
         full_content_parts: List[str] = []
         seen_part_lengths: Dict[str, int] = {}
         emitted_tool_states: Set[Tuple[str, str]] = set()
         emitted_side_events: Set[str] = set()
+        observed_provider_usage: Optional[Dict[str, int]] = None
+        captured_raw_error_detail: Optional[str] = None
+        enriched_prompt: str = request.message
 
         try:
             bundle = config_builder.build(
@@ -726,9 +767,14 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
             )
             assistant_msg.provider = bundle.icde_provider
             assistant_msg.model = bundle.model_name
+            turn_audit.model_name = SecretScrubber.scrub_string(bundle.model_name)[:120]
+            db.commit()
 
+            safe_session_title = SecretScrubber.scrub_string(
+                conversation.title or request.message[:50]
+            )
             session_id = request.session_id or await transport.create_session(
-                title=conversation.title or request.message[:50],
+                title=safe_session_title,
                 directory=str(bundle.workspace_dir),
                 env=bundle.env,
             )
@@ -743,6 +789,33 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                 directory=str(bundle.workspace_dir),
                 env=bundle.env,
             ):
+                extracted_usage = self._extract_raw_event_token_usage(raw_event)
+                if extracted_usage is not None:
+                    p_tok, c_tok, t_tok = extracted_usage
+                    observed_provider_usage = {
+                        "prompt_tokens": p_tok,
+                        "completion_tokens": c_tok,
+                        "total_tokens": t_tok,
+                    }
+
+                raw_ev_type = str(raw_event.get("type") or "")
+                if raw_ev_type in ("session.error", "error"):
+                    raw_props = (
+                        raw_event.get("properties")
+                        if isinstance(raw_event.get("properties"), dict)
+                        else {}
+                    )
+                    raw_err_obj = (
+                        raw_props.get("error")
+                        or raw_event.get("error")
+                        or "Unknown OpenCode session error"
+                    )
+                    captured_raw_error_detail = (
+                        json.dumps(raw_err_obj, ensure_ascii=False, default=str)
+                        if isinstance(raw_err_obj, dict)
+                        else str(raw_err_obj)
+                    )
+
                 for translated in self._translate_raw_event(
                     raw_event,
                     project_id=normalized_project_id,
@@ -756,7 +829,55 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                     pending_permission_ids=pending_permission_ids,
                 ):
                     if translated.type in ("content", "text_delta") and translated.content:
-                        full_content_parts.append(translated.content)
+                        safe_chunk = SecretScrubber.scrub_string(translated.content)
+                        full_content_parts.append(safe_chunk)
+                        translated.content = safe_chunk
+                        if translated.delta is not None:
+                            translated.delta = safe_chunk
+                    elif translated.type == "tool_call":
+                        audit_service.record_tool_call_event(
+                            turn_audit,
+                            call_id=translated.call_id or "",
+                            tool_name=translated.tool_name or "tool",
+                            raw_status=translated.status or "started",
+                            summary=translated.summary,
+                            arguments=translated.arguments,
+                            output=translated.output,
+                            duration_ms=translated.duration_ms,
+                        )
+                        if translated.arguments is not None:
+                            translated.arguments = SecretScrubber.scrub_data(translated.arguments)
+                        if translated.output is not None:
+                            translated.output = SecretScrubber.scrub_data(translated.output)
+                        if translated.summary is not None:
+                            translated.summary = SecretScrubber.scrub_string(translated.summary)
+                    elif translated.type == "approval_required":
+                        if translated.approval_id:
+                            self._scrub_persisted_approval_record(db, translated.approval_id)
+                            if (translated.status or "pending") == "pending":
+                                seen_pending_approvals.add(translated.approval_id)
+                            audit_service.record_approval_event(
+                                turn_audit,
+                                approval_id=translated.approval_id,
+                                action=translated.action or "clinical_confirmation",
+                                title=translated.title or "Confirmation Required",
+                                summary=translated.summary or "",
+                                options=translated.options,
+                                status=translated.status or "pending",
+                            )
+                        if translated.title is not None:
+                            translated.title = SecretScrubber.scrub_string(translated.title)
+                        if translated.summary is not None:
+                            translated.summary = SecretScrubber.scrub_text_with_limit(
+                                translated.summary,
+                                max_bytes=MAX_PAYLOAD_BYTES,
+                            ).text
+                    elif translated.type == "workspace_event":
+                        audit_service.register_turn_artifacts(
+                            turn_audit,
+                            dataset_ids=[translated.dataset_id] if translated.dataset_id else None,
+                            script_ids=[translated.script_id] if translated.script_id else None,
+                        )
                     elif translated.type == "error":
                         assistant_msg.status = "error"
                         assistant_msg.error_code = normalize_error_code(
@@ -767,18 +888,48 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                             translated.error,
                             fallback="OpenCode session execution error.",
                         )
+                        audit_service.record_error_event(
+                            turn_audit,
+                            error_code=assistant_msg.error_code,
+                            raw_error_text=captured_raw_error_detail or translated.error or "",
+                            tool_name="session_error",
+                        )
                     yield translated
 
             # 3. Verify post-turn RAW dataset immutability
             guard.verify_raw_files_unchanged(raw_snapshot)
 
-            assistant_msg.content = "".join(full_content_parts)
+            assistant_msg.content = SecretScrubber.scrub_text_with_limit(
+                "".join(full_content_parts),
+                max_bytes=MAX_PAYLOAD_BYTES,
+            ).text
             if assistant_msg.status != "error":
                 assistant_msg.status = "success"
             if not conversation.title and existing_msg_count == 0:
-                conversation.title = request.message[:50] + (
-                    "..." if len(request.message) > 50 else ""
+                safe_title_src = SecretScrubber.scrub_string(request.message)
+                conversation.title = safe_title_src[:50] + (
+                    "..." if len(safe_title_src) > 50 else ""
                 )
+            db.commit()
+
+            elapsed_ms = max(0, int((time.perf_counter() - turn_started_perf) * 1000))
+            finalized_audit = audit_service.finalize_turn(
+                turn_audit,
+                model_name=assistant_msg.model or bundle.model_name,
+                execution_mode="opencode_harness",
+                provider_usage=observed_provider_usage,
+                prompt_text_for_estimate=enriched_prompt,
+                completion_text_for_estimate=assistant_msg.content,
+                turn_latency_ms=elapsed_ms,
+                has_pending_approval=bool(seen_pending_approvals),
+                error_code=assistant_msg.error_code if assistant_msg.status == "error" else None,
+                raw_error_summary=(
+                    (captured_raw_error_detail or assistant_msg.error_message)
+                    if assistant_msg.status == "error"
+                    else None
+                ),
+            )
+            assistant_msg.tokens_used = finalized_audit.total_tokens
             db.commit()
 
             # Retain live subprocess + workspace bundle ONLY if an OpenCode session permission
@@ -799,6 +950,7 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
             )
 
         except ReadOnlyDatasetViolationError as exc:
+            raw_tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
             logger.warning(
                 "RAW dataset violation blocked: %s",
                 sanitize_diagnostic_message(str(exc), fallback="Read-only RAW dataset violation."),
@@ -808,6 +960,24 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
             assistant_msg.error_code = "RAW_DATASET_VIOLATION"
             assistant_msg.error_message = safe_err
             db.commit()
+            elapsed_ms = max(0, int((time.perf_counter() - turn_started_perf) * 1000))
+            audit_service.record_error_event(
+                turn_audit,
+                error_code="RAW_DATASET_VIOLATION",
+                raw_error_text=raw_tb,
+                tool_name="workspace_guard",
+            )
+            audit_service.finalize_turn(
+                turn_audit,
+                model_name=assistant_msg.model or request.provider or "unknown",
+                execution_mode="opencode_harness",
+                provider_usage=observed_provider_usage,
+                prompt_text_for_estimate=enriched_prompt,
+                completion_text_for_estimate="".join(full_content_parts),
+                turn_latency_ms=elapsed_ms,
+                error_code="RAW_DATASET_VIOLATION",
+                raw_error_summary=raw_tb,
+            )
             yield HarnessEvent.error_event(
                 safe_err,
                 code="RAW_DATASET_VIOLATION",
@@ -815,6 +985,7 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                 message_id=assistant_msg.id,
             )
         except ValueError as exc:
+            raw_tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
             err_code, safe_err = classify_and_sanitize_chat_error(
                 exc,
                 default_code="CONFIGURATION_ERROR",
@@ -823,6 +994,24 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
             assistant_msg.error_code = err_code
             assistant_msg.error_message = safe_err
             db.commit()
+            elapsed_ms = max(0, int((time.perf_counter() - turn_started_perf) * 1000))
+            audit_service.record_error_event(
+                turn_audit,
+                error_code=err_code,
+                raw_error_text=raw_tb,
+                tool_name="configuration_error",
+            )
+            audit_service.finalize_turn(
+                turn_audit,
+                model_name=assistant_msg.model or request.provider or "unknown",
+                execution_mode="opencode_harness",
+                provider_usage=observed_provider_usage,
+                prompt_text_for_estimate=enriched_prompt,
+                completion_text_for_estimate="".join(full_content_parts),
+                turn_latency_ms=elapsed_ms,
+                error_code=err_code,
+                raw_error_summary=raw_tb,
+            )
             yield HarnessEvent.error_event(
                 safe_err,
                 code=err_code,
@@ -830,6 +1019,7 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                 message_id=assistant_msg.id,
             )
         except Exception as exc:
+            raw_tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
             scrubbed_log = sanitize_diagnostic_message(
                 str(exc),
                 fallback="OpenCode harness runtime error.",
@@ -840,6 +1030,24 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
             assistant_msg.error_code = "HARNESS_RUNTIME_ERROR"
             assistant_msg.error_message = safe_err
             db.commit()
+            elapsed_ms = max(0, int((time.perf_counter() - turn_started_perf) * 1000))
+            audit_service.record_error_event(
+                turn_audit,
+                error_code="HARNESS_RUNTIME_ERROR",
+                raw_error_text=raw_tb,
+                tool_name="harness_exception",
+            )
+            audit_service.finalize_turn(
+                turn_audit,
+                model_name=assistant_msg.model or request.provider or "unknown",
+                execution_mode="opencode_harness",
+                provider_usage=observed_provider_usage,
+                prompt_text_for_estimate=enriched_prompt,
+                completion_text_for_estimate="".join(full_content_parts),
+                turn_latency_ms=elapsed_ms,
+                error_code="HARNESS_RUNTIME_ERROR",
+                raw_error_summary=raw_tb,
+            )
             yield HarnessEvent.error_event(
                 safe_err,
                 code="HARNESS_RUNTIME_ERROR",
@@ -917,14 +1125,29 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                 "PROJECT_SCOPE_REQUIRED: Explicit project_id is required to resolve approval checkpoints"
             )
 
+        safe_selected_opt = (
+            SecretScrubber.scrub_string(decision.selected_option)[:255]
+            if decision.selected_option is not None
+            else None
+        )
+        safe_comment = (
+            SecretScrubber.scrub_text_with_limit(
+                decision.comment,
+                max_bytes=MAX_PAYLOAD_BYTES,
+            ).text
+            if decision.comment is not None
+            else None
+        )
+
         store = ApprovalStore(db)
         checkpoint = store.resolve(
             approval_id,
             decision=decision.decision,
-            selected_option=decision.selected_option,
-            comment=decision.comment,
+            selected_option=safe_selected_opt,
+            comment=safe_comment,
             project_id=effective_pid,
         )
+        ChatAuditService(db).resolve_approval_event(checkpoint)
 
         if checkpoint.session_id and checkpoint.permission_id:
             lease = self._active_leases.get(checkpoint.session_id)
@@ -956,6 +1179,62 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                             await self._release_lease(checkpoint.session_id)
 
         return checkpoint
+
+    @staticmethod
+    def _extract_raw_event_token_usage(raw_event: Dict[str, Any]) -> Optional[Tuple[int, int, int]]:
+        """Extract provider token usage from OpenCode SSE frames (`usage` / `tokens` / `step-finish`)."""
+        for direct_key in ("usage", "tokens"):
+            parsed = extract_provider_token_usage(raw_event.get(direct_key))
+            if parsed is not None:
+                return parsed
+
+        props = raw_event.get("properties")
+        if isinstance(props, dict):
+            for prop_key in ("usage", "tokens"):
+                parsed = extract_provider_token_usage(props.get(prop_key))
+                if parsed is not None:
+                    return parsed
+            for nested_key in ("info", "part"):
+                nested = props.get(nested_key)
+                if isinstance(nested, dict):
+                    for sub_key in ("usage", "tokens"):
+                        parsed = extract_provider_token_usage(nested.get(sub_key))
+                        if parsed is not None:
+                            return parsed
+        return None
+
+    @staticmethod
+    def _scrub_persisted_approval_record(db: Session, approval_id: str) -> None:
+        """Ensure any `HarnessApprovalRecord` row persisted via MCP tool has dual-layer scrubbed text."""
+        row = (
+            db.query(HarnessApprovalRecord)
+            .filter(HarnessApprovalRecord.approval_id == approval_id)
+            .first()
+        )
+        if row is None:
+            return
+        safe_title = SecretScrubber.scrub_string(row.title or "")[:255]
+        safe_summary = SecretScrubber.scrub_text_with_limit(
+            row.summary or "",
+            max_bytes=MAX_PAYLOAD_BYTES,
+        ).text
+        safe_comment = (
+            SecretScrubber.scrub_text_with_limit(
+                row.comment,
+                max_bytes=MAX_PAYLOAD_BYTES,
+            ).text
+            if row.comment
+            else row.comment
+        )
+        if (
+            safe_title != row.title
+            or safe_summary != row.summary
+            or safe_comment != row.comment
+        ):
+            row.title = safe_title
+            row.summary = safe_summary
+            row.comment = safe_comment
+            db.commit()
 
     @staticmethod
     def _build_turn_prompt(request: HarnessTurnRequest) -> str:

@@ -2,8 +2,10 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { MessageList } from '../chat/MessageList';
 import { ChatInput } from '../chat/ChatInput';
 import { CapabilitiesDrawer } from '../chat/CapabilitiesDrawer';
+import { SessionAuditDrawer } from '../chat/SessionAuditDrawer';
 import { LLMSettingsModal } from '../modals/LLMSettingsModal';
 import {
+  Activity,
   Bot,
   Sparkles,
   Settings,
@@ -44,8 +46,10 @@ export function ChatPanel() {
   const {
     clearChat,
     state,
+    projectEpochCoordinator,
     setHistoryDrawerOpen,
     setCapabilitiesDrawerOpen,
+    setAuditDrawerOpen,
     seedSyntheticDemoProject,
     restoreConversation,
     deleteConversationHistory,
@@ -207,6 +211,25 @@ export function ChatPanel() {
           </button>
           <button
             type="button"
+            data-testid="toggle-audit-drawer-btn"
+            aria-label="Toggle session audit drawer"
+            disabled={!state.currentProjectId || !state.currentConversationId}
+            onClick={() => setAuditDrawerOpen(!state.auditDrawerOpen)}
+            title={
+              state.currentProjectId && state.currentConversationId
+                ? '审计日志 (Audit Log) · Token / 延迟与脱敏导出'
+                : '请先进入或选择一个会话以查看审计日志'
+            }
+            className={`p-2 rounded-lg transition-colors disabled:opacity-40 ${
+              state.auditDrawerOpen
+                ? 'bg-primary/10 text-primary'
+                : 'text-muted hover:text-foreground hover:bg-surface'
+            }`}
+          >
+            <Activity size={16} />
+          </button>
+          <button
+            type="button"
             data-testid="toggle-capabilities-drawer-btn"
             aria-label="Toggle capabilities drawer"
             onClick={() => setCapabilitiesDrawerOpen(!state.capabilitiesDrawerOpen)}
@@ -237,6 +260,15 @@ export function ChatPanel() {
           </button>
         </div>
       </div>
+
+      {/* Right-panel Session Observability & Sanitized Audit Drawer (PIS-F14) */}
+      <SessionAuditDrawer
+        isOpen={state.auditDrawerOpen}
+        onClose={() => setAuditDrawerOpen(false)}
+        projectId={state.currentProjectId}
+        conversationId={state.currentConversationId}
+        coordinator={projectEpochCoordinator}
+      />
 
       {/* Right-panel Capabilities & Synthetic Demo Drawer */}
       <CapabilitiesDrawer

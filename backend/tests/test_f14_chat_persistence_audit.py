@@ -1,0 +1,1121 @@
+"""
+100% `SYN-*` whitebox & blackbox acceptance test suite for `PIS-F14` (`qitong/ICDE#14`):
+- Acceptance 1: Refresh / fresh `GET /api/chat/conversations/{id}` 100% restoration of ordered
+  tool call trajectory (`icde_inspect_dataset` -> `icde_request_approval` -> `icde_derive_dataset`)
+  and resolved PI approval checkpoints (`approved` & `rejected`) with timestamps and durations.
+- Acceptance 2: Per-turn Token (`provider` vs `estimated`) & end-to-end latency (`turn_latency_ms`)
+  observability, artifact references, and closed-set (`extra='forbid'`) `/audit` + `/audit/export`.
+- Acceptance 3: `>100KB` (`102,400` UTF-8 bytes) multibyte CJK/ASCII boundary truncation +
+  dual-layer `SecretScrubber` (`[REDACTED]` / `<REDACTED_PATH>`) zero-secret SQLite disk scan.
+- Security & Isolation Gates: `#3` cross-project `404`, `DeletionCoordinator` project & conversation
+  cascade cleanup (`0` orphan `ChatTurnAudit` / `ChatTurnEvent` rows), `ICDE_TRIAL_MODE=1` `401`
+  with SQLite file SHA-256 byte-for-byte invariance, and `backend/uploads/` `.gitkeep`-only hygiene.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any, AsyncIterator, Dict, List, Optional
+
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, sessionmaker
+
+import app.config as app_config
+from app.database import get_db, init_db
+from app.harness.opencode_adapter import OpenCodeHarnessAdapter
+from app.main import create_app
+from app.mcp.icde_mcp_server import ICDEMCPServer
+from app.models.chat import ChatMessage, ChatTurnAudit, ChatTurnEvent, Conversation
+from app.models.dataset import Dataset, DatasetFile, DatasetType
+from app.models.project import Project
+from app.models.script import Script
+from app.routers.harness import get_harness_adapter
+from app.schemas.chat import SessionAuditExportPayload, SessionAuditResponse
+from app.services.deletion_coordinator import DeletionCoordinator
+from app.services.file_parser import FileParser
+from app.services.llm_providers.base import BaseLLMProvider, LLMMessage, LLMResponse
+from app.services.llm_service import LLMService
+from app.services.secret_scrubber import MAX_PAYLOAD_BYTES, SecretScrubber
+
+
+SYN_CSV_CONTENT = """SUBJID,AGE,SEX,RANDFL,PPROTFL,SAFFL
+SYN-SUBJ-0001,58,M,Y,N,Y
+SYN-SUBJ-0002,45,F,Y,N,Y
+SYN-SUBJ-0003,62,M,Y,Y,Y
+SYN-SUBJ-0004,51,F,Y,N,Y
+SYN-SUBJ-0005,55,M,N,N,N
+"""
+
+SYN_FAS_SCRIPT_CODE = """
+import pandas as pd
+
+def transform(df: pd.DataFrame) -> pd.DataFrame:
+    return df[(df["RANDFL"] == "Y") & (df["PPROTFL"] != "Y")].copy()
+"""
+
+
+class _ScriptedOpenCodeTransport:
+    """Deterministic in-process OpenCode transport driving scripted synthetic turns."""
+
+    def __init__(self, turn_handlers) -> None:
+        self._turn_handlers = list(turn_handlers)
+        self._turn_cursor = 0
+        self.permission_responses: List[Dict[str, Any]] = []
+
+    async def check_health(self) -> bool:
+        return True
+
+    async def create_session(
+        self,
+        *,
+        title: str,
+        directory: str,
+        env: Dict[str, str],
+    ) -> str:
+        return f"ses_syn_f14_{self._turn_cursor + 1}"
+
+    async def stream_prompt(
+        self,
+        *,
+        session_id: str,
+        prompt: str,
+        provider_id: str,
+        model_id: str,
+        directory: str,
+        env: Dict[str, str],
+    ) -> AsyncIterator[Dict[str, Any]]:
+        idx = min(self._turn_cursor, len(self._turn_handlers) - 1)
+        self._turn_cursor += 1
+        handler = self._turn_handlers[idx]
+        async for ev in handler(session_id=session_id, prompt=prompt, model_id=model_id):
+            yield ev
+
+    async def respond_permission(
+        self,
+        *,
+        session_id: str,
+        permission_id: str,
+        response: str,
+        remember: bool = False,
+    ) -> Dict[str, Any]:
+        self.permission_responses.append(
+            {
+                "session_id": session_id,
+                "permission_id": permission_id,
+                "response": response,
+                "remember": remember,
+            }
+        )
+        return {"forwarded": True}
+
+    async def close(self) -> None:
+        return None
+
+
+class _UnavailableOpenCodeTransport:
+    async def check_health(self) -> bool:
+        return False
+
+    async def create_session(self, **kwargs) -> str:
+        raise RuntimeError("unavailable")
+
+    async def stream_prompt(self, **kwargs) -> AsyncIterator[Dict[str, Any]]:
+        if False:
+            yield {}
+
+    async def respond_permission(self, **kwargs) -> Dict[str, Any]:
+        return {"forwarded": False}
+
+    async def close(self) -> None:
+        return None
+
+
+class _SyntheticDirectProvider(BaseLLMProvider):
+    provider_name = "openai"
+    display_name = "OpenAI Synthetic"
+    available_models = ["syn-gpt-4o-fallback"]
+    default_model = "syn-gpt-4o-fallback"
+
+    async def chat(
+        self,
+        messages: List[LLMMessage],
+        temperature: float = 0.7,
+        max_tokens: Optional[int] = None,
+    ) -> LLMResponse:
+        return LLMResponse(
+            content="SYN fallback non-streaming summary.",
+            model=self.model,
+            provider="openai",
+            usage={"prompt_tokens": 90, "completion_tokens": 30, "total_tokens": 120},
+        )
+
+    async def stream_chat(
+        self,
+        messages: List[LLMMessage],
+        temperature: float = 0.7,
+        max_tokens: Optional[int] = None,
+    ) -> AsyncIterator[str]:
+        for part in ("SYN degraded ", "fallback ", "analysis complete."):
+            yield part
+
+    async def validate_api_key(self) -> bool:
+        return True
+
+
+def _parse_sse_frames(raw_text: str) -> List[Dict[str, Any]]:
+    frames: List[Dict[str, Any]] = []
+    for line in raw_text.splitlines():
+        if line.startswith("data: "):
+            frames.append(json.loads(line[6:]))
+    return frames
+
+
+def _create_file_sqlite_session(db_path: Path):
+    db_url = f"sqlite:///{db_path}"
+    engine = create_engine(
+        db_url,
+        connect_args={"check_same_thread": False},
+    )
+    init_db(engine)
+    SessionCls = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    return engine, SessionCls, db_url
+
+
+def _seed_syn_project_with_dataset_and_script(
+    db: Session,
+    upload_dir: Path,
+    *,
+    project_name: str = "SYN-F14-PROJ-A",
+):
+    llm_service = LLMService(db)
+    llm_service.update_setting(
+        "openai",
+        api_key="sk-syn-config-key-00000001",
+        model="syn-gpt-4o-2026",
+        enabled=True,
+        is_default=True,
+    )
+
+    project = Project(name=project_name, description="100% SYN-* F14 persistence project")
+    db.add(project)
+    db.commit()
+    db.refresh(project)
+
+    ds_dir = upload_dir / f"raw_{project.id[:8]}"
+    ds_dir.mkdir(parents=True, exist_ok=True)
+    csv_path = ds_dir / "syn_adsl.csv"
+    csv_path.write_text(SYN_CSV_CONTENT, encoding="utf-8")
+    row_count, col_count, _, col_info = FileParser.parse_file(csv_path)
+
+    dataset = Dataset(
+        name="SYN_ADSL_F14",
+        type=DatasetType.RAW,
+        project_id=project.id,
+        study_name="SYN-STUDY-F14",
+        version_name="v1.0",
+        patient_id_column="SUBJID",
+        folder_path=str(ds_dir),
+        row_count=row_count,
+        column_count=col_count,
+        file_count=1,
+        total_size=csv_path.stat().st_size,
+    )
+    db.add(dataset)
+    db.commit()
+    db.refresh(dataset)
+
+    ds_file = DatasetFile(
+        dataset_id=dataset.id,
+        file_name="syn_adsl.csv",
+        original_name="SYN_ADSL_F14.csv",
+        file_path=str(csv_path),
+        file_type="csv",
+        file_size=csv_path.stat().st_size,
+        row_count=row_count,
+        column_count=col_count,
+        column_info=col_info,
+        parse_status="parsed",
+    )
+    db.add(ds_file)
+
+    script = Script(
+        project_id=project.id,
+        name="syn_filter_fas",
+        display_name="SYN FAS Filter",
+        description="Filter RANDFL=='Y' and PPROTFL!='Y' on synthetic cohort",
+        language="python",
+        code=SYN_FAS_SCRIPT_CODE.strip(),
+        created_by="user",
+        version=1,
+    )
+    db.add(script)
+    db.commit()
+    db.refresh(script)
+
+    return project, dataset, script
+
+
+def _build_client(session_factory, adapter: OpenCodeHarnessAdapter) -> TestClient:
+    test_app = create_app()
+
+    def _override_db():
+        s = session_factory()
+        try:
+            yield s
+        finally:
+            s.close()
+
+    test_app.dependency_overrides[get_db] = _override_db
+    test_app.dependency_overrides[get_harness_adapter] = lambda: adapter
+    return TestClient(test_app)
+
+
+# ==============================================================================
+# Acceptance 1: Refresh / Re-fetch 100% Tool & PI Approval Trajectory Recovery
+# ==============================================================================
+
+
+def test_f14_1_refresh_reload_restores_tool_and_approval_trajectory(tmp_path: Path):
+    db_path = tmp_path / "syn_f14_1.sqlite"
+    upload_dir = tmp_path / "syn_uploads_1"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    engine, SessionCls, db_url = _create_file_sqlite_session(db_path)
+    seed_db = SessionCls()
+    project, dataset, script = _seed_syn_project_with_dataset_and_script(seed_db, upload_dir)
+    project_id = project.id
+    dataset_id = dataset.id
+    script_id = script.id
+    seed_db.close()
+
+    async def turn_1_inspect_and_request_approvals(**kwargs):
+        call_db = SessionCls()
+        try:
+            mcp = ICDEMCPServer.from_session(
+                call_db,
+                upload_dir=upload_dir,
+                project_id=project_id,
+            )
+            inspect_res = mcp.handle_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "syn-rpc-1",
+                    "method": "tools/call",
+                    "params": {
+                        "name": "icde_inspect_dataset",
+                        "arguments": {"dataset_id": dataset_id},
+                    },
+                }
+            )["result"]["structuredContent"]
+
+            appr_res = mcp.handle_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "syn-rpc-2",
+                    "method": "tools/call",
+                    "params": {
+                        "name": "icde_request_approval",
+                        "arguments": {
+                            "action": "confirm_syn_fas_cohort",
+                            "title": "Confirm SYN FAS Cohort Criteria",
+                            "summary": "Include RANDFL='Y' and exclude PPROTFL='Y' on SYN_ADSL_F14.",
+                            "options": ["Approve FAS", "Reject"],
+                        },
+                    },
+                }
+            )["result"]["structuredContent"]
+        finally:
+            call_db.close()
+
+        yield {
+            "type": "tool_call",
+            "call_id": "call_syn_inspect_01",
+            "tool_name": "icde_inspect_dataset",
+            "status": "completed",
+            "duration_ms": 18,
+            "arguments": {"dataset_id": dataset_id},
+            "output": inspect_res,
+        }
+        yield {
+            "type": "tool_call",
+            "call_id": "call_syn_appr_02",
+            "tool_name": "icde_request_approval",
+            "status": "completed",
+            "duration_ms": 9,
+            "arguments": {
+                "action": "confirm_syn_fas_cohort",
+                "title": "Confirm SYN FAS Cohort Criteria",
+            },
+            "output": appr_res,
+        }
+        # Also emit a secondary optional exploratory checkpoint to verify `rejected` persistence
+        yield {
+            "type": "approval_required",
+            "approval_id": "appr_syn_secondary_reject",
+            "action": "confirm_syn_exploratory_subgroup",
+            "title": "Optional Exploratory Subgroup Drop",
+            "summary": "Drop unblinded exploratory arm?",
+            "options": ["Approve", "Reject Subgroup Drop"],
+        }
+        yield {
+            "type": "content",
+            "content": "Inspected SYN_ADSL_F14; awaiting PI confirmation before deriving FAS.",
+        }
+
+    async def turn_2_derive_after_approval(**kwargs):
+        call_db = SessionCls()
+        try:
+            mcp = ICDEMCPServer.from_session(
+                call_db,
+                upload_dir=upload_dir,
+                project_id=project_id,
+            )
+            derive_res = mcp.handle_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "syn-rpc-3",
+                    "method": "tools/call",
+                    "params": {
+                        "name": "icde_derive_dataset",
+                        "arguments": {
+                            "source_dataset_id": dataset_id,
+                            "script_id": script_id,
+                            "output_name": "SYN_ADSL_FAS",
+                        },
+                    },
+                }
+            )["result"]["structuredContent"]
+        finally:
+            call_db.close()
+
+        yield {
+            "type": "tool_call",
+            "call_id": "call_syn_derive_03",
+            "tool_name": "icde_derive_dataset",
+            "status": "completed",
+            "duration_ms": 42,
+            "arguments": {
+                "source_dataset_id": dataset_id,
+                "script_id": script_id,
+                "output_name": "SYN_ADSL_FAS",
+            },
+            "output": derive_res,
+        }
+        yield {
+            "type": "content",
+            "content": "Derived SYN_ADSL_FAS (3 subjects) after PI approval.",
+        }
+
+    transport = _ScriptedOpenCodeTransport(
+        [turn_1_inspect_and_request_approvals, turn_2_derive_after_approval]
+    )
+    adapter = OpenCodeHarnessAdapter(
+        transport=transport,
+        database_url=db_url,
+        upload_dir=upload_dir,
+    )
+    client = _build_client(SessionCls, adapter)
+
+    # 1. Stream Turn 1
+    r1 = client.post(
+        "/api/chat/stream",
+        json={
+            "message": "Inspect @SYN_ADSL_F14 and request PI approval for FAS derivation",
+            "project_id": project_id,
+            "provider": "openai",
+            "mode": "harness",
+        },
+    )
+    assert r1.status_code == 200
+    frames_1 = _parse_sse_frames(r1.text)
+    conv_id = next(f["conversation_id"] for f in frames_1 if f.get("conversation_id"))
+    approval_frames = [f for f in frames_1 if f.get("type") == "approval_required"]
+    assert len(approval_frames) == 2
+    primary_approval_id = next(
+        f["approval_id"]
+        for f in approval_frames
+        if f.get("action") == "confirm_syn_fas_cohort"
+    )
+
+    # Verify pending state prior to resolution
+    pre_reload = client.get(
+        f"/api/chat/conversations/{conv_id}",
+        params={"project_id": project_id},
+    )
+    assert pre_reload.status_code == 200
+    pre_body = pre_reload.json()
+    assert [a["status"] for a in pre_body["approvals"]] == ["pending", "pending"]
+
+    # 2. Resolve primary checkpoint as `approved` and secondary checkpoint as `rejected`
+    res_approve = client.post(
+        f"/api/harness/approvals/{primary_approval_id}",
+        params={"project_id": project_id},
+        json={
+            "decision": "approved",
+            "selected_option": "Approve FAS",
+            "comment": "SYN PI approved FAS criteria",
+        },
+    )
+    assert res_approve.status_code == 200
+    assert res_approve.json()["status"] == "approved"
+
+    res_reject = client.post(
+        "/api/harness/approvals/appr_syn_secondary_reject",
+        params={"project_id": project_id},
+        json={
+            "decision": "rejected",
+            "selected_option": "Reject Subgroup Drop",
+            "comment": "Keep all randomized subjects",
+        },
+    )
+    assert res_reject.status_code == 200
+    assert res_reject.json()["status"] == "rejected"
+
+    # 3. Stream Turn 2 (`icde_derive_dataset`)
+    r2 = client.post(
+        "/api/chat/stream",
+        json={
+            "message": "Proceed with SYN_ADSL_FAS derivation now that FAS is approved",
+            "conversation_id": conv_id,
+            "project_id": project_id,
+            "provider": "openai",
+            "mode": "harness",
+        },
+    )
+    assert r2.status_code == 200
+
+    # 4. Simulate full browser page refresh: create a brand-new TestClient / fresh HTTP GET
+    fresh_client = _build_client(SessionCls, adapter)
+    reloaded = fresh_client.get(
+        f"/api/chat/conversations/{conv_id}",
+        params={"project_id": project_id},
+    )
+    assert reloaded.status_code == 200
+    body = reloaded.json()
+
+    # Conversation-level ordered tool trajectory (all 3 tool calls in strict sequence_no order)
+    tool_events = body["tool_events"]
+    assert [t["tool_name"] for t in tool_events] == [
+        "icde_inspect_dataset",
+        "icde_request_approval",
+        "icde_derive_dataset",
+    ]
+    seq_numbers = [t["sequence_no"] for t in tool_events]
+    assert seq_numbers == sorted(seq_numbers) and len(set(seq_numbers)) == 3
+    assert [t["duration_ms"] for t in tool_events] == [18, 9, 42]
+    assert all(t["status"] == "completed" for t in tool_events)
+    assert all(t["created_at"] and t["resolved_at"] for t in tool_events)
+
+    # Conversation-level & message-level resolved approvals (`approved` + `rejected`)
+    approvals = body["approvals"]
+    assert len(approvals) == 2
+    by_appr_id = {a["approval_id"]: a for a in approvals}
+    assert by_appr_id[primary_approval_id]["status"] == "approved"
+    assert by_appr_id[primary_approval_id]["selected_option"] == "Approve FAS"
+    assert by_appr_id[primary_approval_id]["resolved_at"] is not None
+
+    assert by_appr_id["appr_syn_secondary_reject"]["status"] == "rejected"
+    assert by_appr_id["appr_syn_secondary_reject"]["selected_option"] == "Reject Subgroup Drop"
+    assert by_appr_id["appr_syn_secondary_reject"]["resolved_at"] is not None
+
+    # Assistant messages carry per-message `tool_events`, `approvals`, and `turn_audit`
+    assistant_msgs = [m for m in body["messages"] if m["role"] == "assistant"]
+    assert len(assistant_msgs) == 2
+    assert [t["tool_name"] for t in assistant_msgs[0]["tool_events"]] == [
+        "icde_inspect_dataset",
+        "icde_request_approval",
+    ]
+    assert len(assistant_msgs[0]["approvals"]) == 2
+    assert [t["tool_name"] for t in assistant_msgs[1]["tool_events"]] == ["icde_derive_dataset"]
+    assert assistant_msgs[0]["turn_audit"]["turn_index"] == 1
+    assert assistant_msgs[1]["turn_audit"]["turn_index"] == 2
+
+    engine.dispose()
+
+
+# ==============================================================================
+# Acceptance 2: Per-Turn Token & Latency Observability + Closed-Set Export
+# ==============================================================================
+
+
+def test_f14_2_per_turn_token_latency_observability_and_closed_schema_export(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    db_path = tmp_path / "syn_f14_2.sqlite"
+    upload_dir = tmp_path / "syn_uploads_2"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    engine, SessionCls, db_url = _create_file_sqlite_session(db_path)
+    seed_db = SessionCls()
+    project, dataset, script = _seed_syn_project_with_dataset_and_script(seed_db, upload_dir)
+    project_id = project.id
+    dataset_id = dataset.id
+    script_id = script.id
+    seed_db.close()
+
+    # Turn 1: OpenCode harness turn returning real provider token usage + artifact IDs
+    async def turn_1_with_provider_usage(**kwargs):
+        yield {
+            "type": "tool_call",
+            "call_id": "call_syn_obs_1",
+            "tool_name": "icde_inspect_dataset",
+            "status": "completed",
+            "duration_ms": 21,
+            "arguments": {"dataset_id": dataset_id, "script_id": script_id},
+            "output": {"dataset": {"id": dataset_id, "name": "SYN_ADSL_F14"}},
+        }
+        yield {
+            "type": "content",
+            "content": "Provider-metered synthetic cohort summary.",
+        }
+        yield {
+            "type": "done",
+            "usage": {
+                "prompt_tokens": 240,
+                "completion_tokens": 85,
+                "total_tokens": 325,
+            },
+        }
+
+    harness_adapter = OpenCodeHarnessAdapter(
+        transport=_ScriptedOpenCodeTransport([turn_1_with_provider_usage]),
+        database_url=db_url,
+        upload_dir=upload_dir,
+    )
+    client = _build_client(SessionCls, harness_adapter)
+
+    r1 = client.post(
+        "/api/chat/stream",
+        json={
+            "message": "Run provider-metered SYN turn 1",
+            "project_id": project_id,
+            "provider": "openai",
+            "mode": "harness",
+        },
+    )
+    assert r1.status_code == 200
+    frames_1 = _parse_sse_frames(r1.text)
+    conv_id = next(f["conversation_id"] for f in frames_1 if f.get("conversation_id"))
+
+    # Turn 2: Degraded fallback streaming turn without provider usage -> deterministic `estimated` tokens
+    monkeypatch.setattr(
+        LLMService,
+        "get_provider",
+        lambda self, provider_name=None: _SyntheticDirectProvider(
+            api_key="sk-syn-mock",
+            model="syn-gpt-4o-fallback",
+        ),
+    )
+    unavailable_adapter = OpenCodeHarnessAdapter(
+        transport=_UnavailableOpenCodeTransport(),
+        database_url=db_url,
+        upload_dir=upload_dir,
+    )
+    fallback_client = _build_client(SessionCls, unavailable_adapter)
+
+    r2 = fallback_client.post(
+        "/api/chat/stream",
+        json={
+            "message": "Run degraded fallback SYN turn 2 without provider usage",
+            "conversation_id": conv_id,
+            "project_id": project_id,
+            "provider": "openai",
+            "mode": "harness",
+        },
+    )
+    assert r2.status_code == 200
+
+    # Query `/audit`
+    audit_res = fallback_client.get(
+        f"/api/chat/conversations/{conv_id}/audit",
+        params={"project_id": project_id},
+    )
+    assert audit_res.status_code == 200
+    audit_json = audit_res.json()
+    validated_audit = SessionAuditResponse.model_validate(audit_json)
+    assert validated_audit.summary.total_turns == 2
+    assert len(validated_audit.turns) == 2
+
+    t1, t2 = validated_audit.turns[0], validated_audit.turns[1]
+    assert t1.turn_index == 1
+    assert t1.model_name == "syn-gpt-4o-2026"
+    assert t1.execution_mode == "opencode_harness"
+    assert (t1.prompt_tokens, t1.completion_tokens, t1.total_tokens) == (240, 85, 325)
+    assert t1.token_source == "provider"
+    assert t1.turn_latency_ms >= 0
+    assert dataset_id in t1.artifacts.dataset_ids
+    assert script_id in t1.artifacts.script_ids
+
+    assert t2.turn_index == 2
+    assert t2.model_name == "syn-gpt-4o-fallback"
+    assert t2.execution_mode == "direct_llm_fallback"
+    assert t2.token_source == "estimated"
+    assert t2.prompt_tokens > 0 and t2.completion_tokens > 0
+    assert t2.total_tokens == t2.prompt_tokens + t2.completion_tokens
+    assert t2.turn_latency_ms >= 0
+
+    assert validated_audit.summary.total_prompt_tokens == t1.prompt_tokens + t2.prompt_tokens
+    assert (
+        validated_audit.summary.total_completion_tokens
+        == t1.completion_tokens + t2.completion_tokens
+    )
+    assert validated_audit.summary.total_tokens == t1.total_tokens + t2.total_tokens
+    assert validated_audit.summary.tool_call_count == 1
+
+    # Query `/audit/export`
+    export_res = fallback_client.get(
+        f"/api/chat/conversations/{conv_id}/audit/export",
+        params={"project_id": project_id},
+    )
+    assert export_res.status_code == 200
+    disp = export_res.headers.get("content-disposition", "")
+    assert "attachment;" in disp
+    assert f'filename="session-audit-{conv_id}.json"' in disp
+
+    export_json = export_res.json()
+    validated_export = SessionAuditExportPayload.model_validate(export_json)
+    assert validated_export.schema_version == "icde.session_audit.v1"
+    assert validated_export.max_payload_bytes == MAX_PAYLOAD_BYTES
+    assert len(validated_export.turns) == 2
+
+    # Verify closed-set `ConfigDict(extra="forbid")` strictly rejects arbitrary extra fields
+    with pytest.raises(ValidationError):
+        SessionAuditExportPayload.model_validate(
+            {**export_json, "raw_unvalidated_messages": ["forbidden"]}
+        )
+
+    engine.dispose()
+
+
+# ==============================================================================
+# Acceptance 3: >100KB UTF-8 Multibyte Boundary Truncation & Zero-Secret Disk Scan
+# ==============================================================================
+
+
+def test_f14_3_over_100kb_utf8_boundary_truncation_and_zero_secret_persistence(
+    tmp_path: Path,
+):
+    db_path = tmp_path / "syn_f14_3_canary.sqlite"
+    upload_dir = tmp_path / "syn_uploads_3"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    engine, SessionCls, db_url = _create_file_sqlite_session(db_path)
+    seed_db = SessionCls()
+    project, dataset, _ = _seed_syn_project_with_dataset_and_script(seed_db, upload_dir)
+    project_id = project.id
+    dataset_id = dataset.id
+    seed_db.close()
+
+    # Construct 100% synthetic canary secrets & personal path (constructed without host literals)
+    canary_sk = "sk-syn-proj-1234567890abcdef"
+    canary_boundary_sk = "sk-syn-boundary-9876543210fedcba"
+    canary_bearer_val = "syn_secret_jwt_token_999"
+    canary_bearer = f"Bearer {canary_bearer_val}"
+    canary_raw_api_key = "syn-raw-key-abc"
+    canary_trial_tok = "syn-trial-tok"
+    canary_url_user = "synuser"
+    canary_url_pass = "synpass123"
+    canary_url = f"https://{canary_url_user}:{canary_url_pass}@example.invalid/api"
+    canary_personal_path = "/" + "/".join(["Users", "syntestuser", "secret", "file.py"])
+
+    forbidden_literals = [
+        canary_sk,
+        canary_boundary_sk,
+        canary_bearer_val,
+        canary_raw_api_key,
+        canary_trial_tok,
+        canary_url_user,
+        canary_url_pass,
+        canary_personal_path,
+        "syntestuser",
+    ]
+
+    # Build a ~155KB multibyte CJK + ASCII string where BOTH a 3-byte Chinese character AND
+    # `canary_boundary_sk` deliberately straddle the `102,400`-byte (`100KB`) UTF-8 boundary!
+    cjk_block = "临床合成审计日志多字节边界验证SYN-"  # 43 UTF-8 bytes per repeat
+    prefix_chunks: List[str] = []
+    cur_bytes = 0
+    target_pre_boundary = MAX_PAYLOAD_BYTES - 15
+    while cur_bytes + len(cjk_block.encode("utf-8")) < target_pre_boundary:
+        prefix_chunks.append(cjk_block)
+        cur_bytes += len(cjk_block.encode("utf-8"))
+    # Pad exact ASCII + 3-byte CJK char right up to byte 102,391 so secret crosses 102,400!
+    pad_needed = (MAX_PAYLOAD_BYTES - 9) - cur_bytes
+    if pad_needed > 3:
+        prefix_chunks.append("X" * (pad_needed - 3) + "中")
+    else:
+        prefix_chunks.append("X" * max(0, pad_needed))
+    pre_boundary_str = "".join(prefix_chunks)
+    assert MAX_PAYLOAD_BYTES - 12 <= len(pre_boundary_str.encode("utf-8")) <= MAX_PAYLOAD_BYTES - 2
+
+    tail_padding = ("后端堆栈尾部填充汉字SYN_PAD_" * 1800)  # +~55KB -> total >155KB
+    oversized_150kb_blob = (
+        f"Header trace at {canary_personal_path} calling {canary_url} with {canary_bearer} "
+        f'and inline {{"api_key": "{canary_raw_api_key}", "x-icde-trial-token": "{canary_trial_tok}", '
+        f'"prompt_tokens": 512, "completion_tokens": 128, "total_tokens": 640}} '
+        f"key={canary_sk} :: "
+        f"{pre_boundary_str}"
+        f"中文紧邻{canary_boundary_sk}中文后缀"
+        f"{tail_padding}"
+    )
+    assert len(oversized_150kb_blob.encode("utf-8")) > 150 * 1024
+
+    # Direct unit verification on SecretScrubber boundary behavior
+    direct_scrub = SecretScrubber.scrub_text_with_limit(oversized_150kb_blob)
+    assert direct_scrub.truncated is True
+    assert direct_scrub.original_bytes > 150 * 1024
+    assert direct_scrub.byte_length <= MAX_PAYLOAD_BYTES
+    assert len(direct_scrub.text.encode("utf-8")) <= MAX_PAYLOAD_BYTES
+    assert "[REDACTED]" in direct_scrub.text
+    assert "<REDACTED_PATH>" in direct_scrub.text
+    assert '"prompt_tokens": 512' in direct_scrub.text
+    for secret_lit in forbidden_literals:
+        assert secret_lit not in direct_scrub.text
+
+    # Full end-to-end Harness turn persisting oversized tool args, oversized tool output, and
+    # raising an oversized 150KB exception traceback containing all canary secrets!
+    async def turn_with_secrets_and_150kb_crash(**kwargs):
+        yield {
+            "type": "tool_call",
+            "call_id": "call_syn_secret_args",
+            "tool_name": "icde_inspect_dataset",
+            "status": "completed",
+            "duration_ms": 15,
+            "arguments": {
+                "dataset_id": dataset_id,
+                "api_key": canary_raw_api_key,
+                "x-icde-trial-token": canary_trial_tok,
+                "Authorization": canary_bearer,
+                "nested": {
+                    "openai_api_key": canary_sk,
+                    "endpoint": canary_url,
+                    "trace_path": canary_personal_path,
+                    "prompt_tokens": 512,
+                    "completion_tokens": 128,
+                    "total_tokens": 640,
+                },
+                "oversized_note": oversized_150kb_blob,
+            },
+            "output": {
+                "status": "inspected",
+                "leaked_header": canary_bearer,
+                "oversized_dump": oversized_150kb_blob,
+                "usage_snapshot": {
+                    "prompt_tokens": 512,
+                    "completion_tokens": 128,
+                    "total_tokens": 640,
+                },
+            },
+        }
+        yield {
+            "type": "done",
+            "usage": {
+                "prompt_tokens": 512,
+                "completion_tokens": 128,
+                "total_tokens": 640,
+            },
+        }
+        raise RuntimeError(f"Upstream crash in {canary_personal_path}: {oversized_150kb_blob}")
+
+    adapter = OpenCodeHarnessAdapter(
+        transport=_ScriptedOpenCodeTransport([turn_with_secrets_and_150kb_crash]),
+        database_url=db_url,
+        upload_dir=upload_dir,
+    )
+    client = _build_client(SessionCls, adapter)
+
+    resp = client.post(
+        "/api/chat/stream",
+        json={
+            "message": "Execute synthetic oversized secret scrubbing verification",
+            "project_id": project_id,
+            "provider": "openai",
+            "mode": "harness",
+        },
+    )
+    assert resp.status_code == 200
+    sse_text = resp.text
+    for secret_lit in forbidden_literals:
+        assert secret_lit not in sse_text, f"Secret '{secret_lit}' leaked in SSE stream!"
+
+    frames = _parse_sse_frames(sse_text)
+    conv_id = next(f["conversation_id"] for f in frames if f.get("conversation_id"))
+
+    # 1. Scan ALL HTTP endpoints (`/conversations/{id}`, `/audit`, `/audit/export`)
+    conv_resp = client.get(
+        f"/api/chat/conversations/{conv_id}",
+        params={"project_id": project_id},
+    )
+    audit_resp = client.get(
+        f"/api/chat/conversations/{conv_id}/audit",
+        params={"project_id": project_id},
+    )
+    export_resp = client.get(
+        f"/api/chat/conversations/{conv_id}/audit/export",
+        params={"project_id": project_id},
+    )
+    assert conv_resp.status_code == 200
+    assert audit_resp.status_code == 200
+    assert export_resp.status_code == 200
+
+    for label, raw_payload in (
+        ("GET /conversations/{id}", conv_resp.text),
+        ("GET /audit", audit_resp.text),
+        ("GET /audit/export", export_resp.text),
+    ):
+        for secret_lit in forbidden_literals:
+            assert (
+                secret_lit not in raw_payload
+            ), f"Secret '{secret_lit}' leaked in {label}!"
+
+    audit_data = audit_resp.json()
+    assert audit_data["summary"]["truncated_event_count"] >= 2
+    turn_0 = audit_data["turns"][0]
+    # Integer token metrics MUST NOT be redacted or zeroed by SecretScrubber
+    assert turn_0["prompt_tokens"] == 512
+    assert turn_0["completion_tokens"] == 128
+    assert turn_0["total_tokens"] == 640
+    assert turn_0["payload_truncated"] is True
+    assert "[REDACTED]" in (turn_0["error_summary"] or "")
+    assert "<REDACTED_PATH>" in (turn_0["error_summary"] or "")
+    assert len((turn_0["error_summary"] or "").encode("utf-8")) <= MAX_PAYLOAD_BYTES
+    assert all(ev["truncated"] is True for ev in turn_0["events"])
+
+    # 2. Native sqlite3 raw SQL scan across EVERY table and EVERY column on disk!
+    engine.dispose()
+    raw_conn = sqlite3.connect(str(db_path))
+    try:
+        cur = raw_conn.cursor()
+        tables = [
+            r[0]
+            for r in cur.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+        ]
+        assert "chat_turn_audits" in tables
+        assert "chat_turn_events" in tables
+
+        for tbl in tables:
+            rows = cur.execute(f'SELECT * FROM "{tbl}"').fetchall()
+            for row in rows:
+                for cell in row:
+                    if cell is None:
+                        continue
+                    cell_str = (
+                        cell.decode("utf-8", errors="strict")
+                        if isinstance(cell, (bytes, bytearray))
+                        else str(cell)
+                    )
+                    for secret_lit in forbidden_literals:
+                        assert (
+                            secret_lit not in cell_str
+                        ), f"Canary secret '{secret_lit}' persisted on disk in table '{tbl}'!"
+
+        # Verify byte ceiling <= 102,400 and valid UTF-8 on every audit & event payload column
+        event_payload_rows = cur.execute(
+            "SELECT input_summary_json, output_summary_text, truncated, original_bytes "
+            "FROM chat_turn_events"
+        ).fetchall()
+        assert len(event_payload_rows) == 2
+        for in_json, out_txt, trunc_flag, orig_bytes in event_payload_rows:
+            assert bool(trunc_flag) is True
+            assert int(orig_bytes) > 150 * 1024
+            if in_json is not None:
+                assert len(in_json.encode("utf-8")) <= MAX_PAYLOAD_BYTES
+                # Must remain valid JSON even after 100KB truncation
+                json.loads(in_json)
+            if out_txt is not None:
+                assert len(out_txt.encode("utf-8")) <= MAX_PAYLOAD_BYTES
+                assert "[REDACTED]" in out_txt
+
+        audit_err_rows = cur.execute(
+            "SELECT error_summary, payload_truncated, prompt_tokens, completion_tokens, total_tokens "
+            "FROM chat_turn_audits"
+        ).fetchall()
+        assert len(audit_err_rows) == 1
+        err_sum, p_trunc, p_tok, c_tok, t_tok = audit_err_rows[0]
+        assert bool(p_trunc) is True
+        assert (p_tok, c_tok, t_tok) == (512, 128, 640)
+        assert err_sum is not None
+        assert len(err_sum.encode("utf-8")) <= MAX_PAYLOAD_BYTES
+        assert err_sum.endswith("...[TRUNCATED]")
+        assert "[REDACTED]" in err_sum
+    finally:
+        raw_conn.close()
+
+
+# ==============================================================================
+# Acceptance 4: Cross-Project 404, Cascade Deletion, Trial Auth 401 & Uploads Clean
+# ==============================================================================
+
+
+def test_f14_4_security_isolation_cascade_delete_and_trial_auth_zero_mutation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    db_path = tmp_path / "syn_f14_4_sec.sqlite"
+    upload_dir = tmp_path / "syn_uploads_4"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(app_config, "UPLOAD_DIR", upload_dir)
+
+    engine, SessionCls, db_url = _create_file_sqlite_session(db_path)
+    seed_db = SessionCls()
+    proj_a, ds_a, _ = _seed_syn_project_with_dataset_and_script(
+        seed_db,
+        upload_dir,
+        project_name="SYN-F14-PROJ-A",
+    )
+    proj_b, _, _ = _seed_syn_project_with_dataset_and_script(
+        seed_db,
+        upload_dir,
+        project_name="SYN-F14-PROJ-B",
+    )
+    pid_a, pid_b, ds_a_id = proj_a.id, proj_b.id, ds_a.id
+    seed_db.close()
+
+    async def simple_turn(**kwargs):
+        yield {
+            "type": "tool_call",
+            "call_id": "call_syn_sec_1",
+            "tool_name": "icde_inspect_dataset",
+            "status": "completed",
+            "duration_ms": 11,
+            "arguments": {"dataset_id": ds_a_id},
+            "output": {"ok": True},
+        }
+        yield {
+            "type": "approval_required",
+            "approval_id": f"appr_syn_{kwargs['session_id']}",
+            "action": "confirm_syn_gate",
+            "title": "SYN Gate",
+            "summary": "Confirm SYN gate",
+        }
+        yield {"type": "content", "content": "SYN turn completed."}
+
+    adapter = OpenCodeHarnessAdapter(
+        transport=_ScriptedOpenCodeTransport([simple_turn, simple_turn]),
+        database_url=db_url,
+        upload_dir=upload_dir,
+    )
+    client = _build_client(SessionCls, adapter)
+
+    # Create 2 conversations in Project A
+    conv_ids: List[str] = []
+    for idx in range(2):
+        res = client.post(
+            "/api/chat/stream",
+            json={
+                "message": f"SYN security turn {idx + 1}",
+                "project_id": pid_a,
+                "provider": "openai",
+                "mode": "harness",
+            },
+        )
+        assert res.status_code == 200
+        frames = _parse_sse_frames(res.text)
+        conv_ids.append(next(f["conversation_id"] for f in frames if f.get("conversation_id")))
+
+    conv_1, conv_2 = conv_ids[0], conv_ids[1]
+
+    # 1. `#3` Cross-project access to `/conversations/{id}`, `/audit`, `/audit/export` -> HTTP 404
+    for endpoint in (
+        f"/api/chat/conversations/{conv_1}",
+        f"/api/chat/conversations/{conv_1}/audit",
+        f"/api/chat/conversations/{conv_1}/audit/export",
+    ):
+        missing_scope = client.get(endpoint)
+        assert missing_scope.status_code == 422
+        assert "PROJECT_SCOPE_REQUIRED" in missing_scope.text
+
+        cross_proj = client.get(endpoint, params={"project_id": pid_b})
+        assert cross_proj.status_code == 404
+
+    # 2. `ICDE_TRIAL_MODE=1` unauthenticated requests return 401 with ZERO SQLite SHA-256 mutation
+    monkeypatch.setenv("ICDE_TRIAL_MODE", "1")
+    monkeypatch.setenv("ICDE_AUTH_TOKEN", "syn-trial-bearer-gate-2026")
+    engine.dispose()
+
+    sha_before = hashlib.sha256(db_path.read_bytes()).hexdigest()
+
+    for method, url, kwargs in (
+        ("GET", f"/api/chat/conversations/{conv_1}?project_id={pid_a}", {}),
+        ("GET", f"/api/chat/conversations/{conv_1}/audit?project_id={pid_a}", {}),
+        ("GET", f"/api/chat/conversations/{conv_1}/audit/export?project_id={pid_a}", {}),
+        (
+            "POST",
+            "/api/chat/stream",
+            {"json": {"message": "unauth", "project_id": pid_a, "mode": "harness"}},
+        ),
+        ("DELETE", f"/api/chat/conversations/{conv_1}?project_id={pid_a}", {}),
+    ):
+        unauth_resp = client.request(method, url, **kwargs)
+        assert unauth_resp.status_code == 401
+
+    engine.dispose()
+    sha_after = hashlib.sha256(db_path.read_bytes()).hexdigest()
+    assert sha_after == sha_before, "Unauthenticated trial request mutated SQLite database!"
+
+    # Authenticated request succeeds under `ICDE_TRIAL_MODE=1`
+    auth_headers = {"Authorization": "Bearer syn-trial-bearer-gate-2026"}
+    ok_audit = client.get(
+        f"/api/chat/conversations/{conv_1}/audit",
+        params={"project_id": pid_a},
+        headers=auth_headers,
+    )
+    assert ok_audit.status_code == 200
+
+    # 3. Conversation deletion cascades `ChatTurnAudit` & `ChatTurnEvent` cleanly
+    del_conv = client.delete(
+        f"/api/chat/conversations/{conv_1}",
+        params={"project_id": pid_a},
+        headers=auth_headers,
+    )
+    assert del_conv.status_code == 200
+
+    check_db = SessionCls()
+    try:
+        assert (
+            check_db.query(ChatTurnAudit).filter(ChatTurnAudit.conversation_id == conv_1).count()
+            == 0
+        )
+        assert (
+            check_db.query(ChatTurnEvent).filter(ChatTurnEvent.conversation_id == conv_1).count()
+            == 0
+        )
+        # conv_2 still present prior to project deletion
+        assert (
+            check_db.query(ChatTurnAudit).filter(ChatTurnAudit.conversation_id == conv_2).count()
+            == 1
+        )
+        assert (
+            check_db.query(ChatTurnEvent).filter(ChatTurnEvent.conversation_id == conv_2).count()
+            == 2
+        )
+
+        # 4. `DeletionCoordinator` project deletion cascades all remaining audit & event rows
+        proj_a_row = check_db.query(Project).filter(Project.id == pid_a).first()
+        assert proj_a_row is not None
+        DeletionCoordinator(check_db, upload_dir=upload_dir).delete_project(proj_a_row)
+
+        assert check_db.query(ChatTurnAudit).filter(ChatTurnAudit.project_id == pid_a).count() == 0
+        assert check_db.query(ChatTurnEvent).filter(ChatTurnEvent.project_id == pid_a).count() == 0
+        assert check_db.query(Conversation).filter(Conversation.project_id == pid_a).count() == 0
+        assert (
+            check_db.query(ChatMessage).filter(ChatMessage.conversation_id == conv_2).count() == 0
+        )
+    finally:
+        check_db.close()
+        engine.dispose()
+
+    # 5. Repository `backend/uploads/` hygiene gate: ONLY `.gitkeep` allowed
+    repo_uploads = Path(__file__).resolve().parents[1] / "uploads"
+    if repo_uploads.exists():
+        entries = sorted(p.name for p in repo_uploads.iterdir())
+        assert entries == [".gitkeep"], f"Unexpected files in backend/uploads: {entries}"

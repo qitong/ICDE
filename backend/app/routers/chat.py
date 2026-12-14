@@ -1,23 +1,31 @@
-"""Chat API endpoints with SSE streaming support and `project_id` workspace isolation."""
+"""Chat API endpoints with SSE streaming, session recovery, and closed-set local audit export."""
 
 import inspect
 import json
 import logging
+import re
+import time
+import traceback
 from typing import List, Optional, Tuple
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.database import get_db
+from app.harness.approval_store import (
+    ApprovalProjectScopeRequiredError,
+    CrossProjectApprovalAccessError,
+)
 from app.harness.events import (
+    ApprovalCheckpoint,
     HarnessEvent,
     classify_and_sanitize_chat_error,
     normalize_error_code,
     sanitize_diagnostic_message,
 )
-from app.harness.protocol import HarnessTurnRequest, ICDEHarnessAdapter
-from app.models.chat import Conversation
+from app.harness.protocol import ApprovalDecisionRequest, HarnessTurnRequest, ICDEHarnessAdapter
+from app.models.chat import ChatMessage, Conversation
 from app.models.dataset import Dataset, DatasetFile
 from app.models.script import Script
 from app.routers.harness import get_harness_adapter
@@ -28,8 +36,11 @@ from app.schemas.chat import (
     ConversationResponse,
     ConversationWithMessages,
     MentionRef,
+    SessionAuditResponse,
 )
+from app.services.chat_audit_service import ChatAuditService
 from app.services.llm_service import LLMService
+from app.services.secret_scrubber import SecretScrubber
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +60,42 @@ def _require_project_scope(project_id: Optional[str]) -> str:
             detail="PROJECT_SCOPE_REQUIRED: Explicit project_id is required for project-scoped chat operations",
         )
     return normalized
+
+
+def _get_scoped_conversation_or_404(
+    db: Session,
+    conversation_id: str,
+    required_project_id: str,
+) -> Conversation:
+    conv = db.query(Conversation).filter(Conversation.id == conversation_id).first()
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    if conv.project_id != required_project_id:
+        raise HTTPException(
+            status_code=404,
+            detail="CONVERSATION_PROJECT_MISMATCH: Conversation does not belong to requested project_id",
+        )
+    return conv
+
+
+def _find_preceding_user_message_id(
+    db: Session,
+    conversation_id: str,
+    assistant_message_id: Optional[str],
+) -> Optional[str]:
+    rows = (
+        db.query(ChatMessage)
+        .filter(ChatMessage.conversation_id == conversation_id)
+        .order_by(ChatMessage.created_at.asc())
+        .all()
+    )
+    last_user_id: Optional[str] = None
+    for row in rows:
+        if row.role == "user":
+            last_user_id = row.id
+        elif assistant_message_id and row.id == assistant_message_id:
+            return last_user_id
+    return last_user_id
 
 
 def validate_chat_project_scope(
@@ -154,6 +201,7 @@ async def send_message(
         mentions=request.mentions,
     )
 
+    turn_started_perf = time.perf_counter()
     try:
         response, conversation_id, message_id = await llm_service.chat(
             message=request.message,
@@ -162,15 +210,55 @@ async def send_message(
             mentions=request.mentions,
             provider_name=request.provider,
         )
+        elapsed_ms = max(0, int((time.perf_counter() - turn_started_perf) * 1000))
+        audit_service = ChatAuditService(db)
+        user_msg_id = _find_preceding_user_message_id(db, conversation_id, message_id)
+        turn_audit = audit_service.start_turn(
+            project_id=required_project_id,
+            conversation_id=conversation_id,
+            user_message_id=user_msg_id,
+            assistant_message_id=message_id,
+            model_name=response.model or request.provider,
+            execution_mode="direct_llm",
+            mentions=request.mentions,
+        )
 
         if response.error:
+            err_code, _ = classify_and_sanitize_chat_error(response.error)
+            audit_service.record_error_event(
+                turn_audit,
+                error_code=err_code,
+                raw_error_text=response.error,
+                tool_name="llm_provider_error",
+            )
+            audit_service.finalize_turn(
+                turn_audit,
+                model_name=response.model or request.provider,
+                execution_mode="direct_llm",
+                provider_usage=response.usage,
+                prompt_text_for_estimate=request.message,
+                completion_text_for_estimate=response.content,
+                turn_latency_ms=elapsed_ms,
+                error_code=err_code,
+                raw_error_summary=response.error,
+            )
             raise HTTPException(
                 status_code=500,
                 detail=sanitize_diagnostic_message(response.error),
             )
 
+        audit_service.finalize_turn(
+            turn_audit,
+            model_name=response.model or request.provider,
+            execution_mode="direct_llm",
+            provider_usage=response.usage,
+            prompt_text_for_estimate=request.message,
+            completion_text_for_estimate=response.content,
+            turn_latency_ms=elapsed_ms,
+        )
+
         return ChatResponse(
-            message=response.content,
+            message=SecretScrubber.scrub_string(response.content),
             conversation_id=conversation_id,
             message_id=message_id,
             provider=response.provider,
@@ -196,9 +284,13 @@ async def send_message(
         raise HTTPException(status_code=500, detail=safe_err)
 
 
-def classify_chat_stream_error(exc: Exception) -> Tuple[str, str]:
+def classify_chat_stream_error(
+    exc: Exception,
+    *,
+    default_code: str = "LLM_STREAM_ERROR",
+) -> Tuple[str, str]:
     """Map an exception into a structured error code and credential-redacted message."""
-    return classify_and_sanitize_chat_error(exc, default_code="LLM_STREAM_ERROR")
+    return classify_and_sanitize_chat_error(exc, default_code=default_code)
 
 
 @router.post("/stream")
@@ -309,6 +401,86 @@ async def stream_message(
         )
         if leading_mode_event is not None:
             yield leading_mode_event.to_sse()
+
+        turn_started_perf = time.perf_counter()
+        captured_conv_id: Optional[str] = request.conversation_id
+        captured_msg_id: Optional[str] = None
+        streamed_parts: List[str] = []
+
+        def _record_direct_stream_audit(
+            *,
+            err_code: Optional[str] = None,
+            raw_err_text: Optional[str] = None,
+        ) -> None:
+            nonlocal captured_conv_id, captured_msg_id
+            elapsed_ms = max(0, int((time.perf_counter() - turn_started_perf) * 1000))
+            target_conv_id = captured_conv_id
+            if not target_conv_id:
+                latest_conv = (
+                    db.query(Conversation)
+                    .filter(Conversation.project_id == required_project_id)
+                    .order_by(Conversation.created_at.desc())
+                    .first()
+                )
+                if latest_conv is not None:
+                    target_conv_id = latest_conv.id
+            if not target_conv_id:
+                return
+
+            assistant_row: Optional[ChatMessage] = None
+            if captured_msg_id:
+                assistant_row = (
+                    db.query(ChatMessage)
+                    .filter(ChatMessage.id == captured_msg_id)
+                    .first()
+                )
+            if assistant_row is None:
+                assistant_row = (
+                    db.query(ChatMessage)
+                    .filter(
+                        ChatMessage.conversation_id == target_conv_id,
+                        ChatMessage.role == "assistant",
+                    )
+                    .order_by(ChatMessage.created_at.desc())
+                    .first()
+                )
+
+            resolved_msg_id = assistant_row.id if assistant_row is not None else captured_msg_id
+            resolved_model = (
+                (assistant_row.model if assistant_row and assistant_row.model else None)
+                or request.provider
+                or "unknown"
+            )
+            user_msg_id = _find_preceding_user_message_id(db, target_conv_id, resolved_msg_id)
+            audit_service = ChatAuditService(db)
+            turn_audit = audit_service.start_turn(
+                project_id=required_project_id,
+                conversation_id=target_conv_id,
+                user_message_id=user_msg_id,
+                assistant_message_id=resolved_msg_id,
+                model_name=resolved_model,
+                execution_mode=active_exec_mode or "direct_llm",
+                mentions=request.mentions,
+            )
+            if err_code and raw_err_text:
+                audit_service.record_error_event(
+                    turn_audit,
+                    error_code=err_code,
+                    raw_error_text=raw_err_text,
+                    tool_name="llm_stream_error",
+                )
+            audit_service.finalize_turn(
+                turn_audit,
+                model_name=resolved_model,
+                execution_mode=active_exec_mode or "direct_llm",
+                provider_usage=None,
+                prompt_text_for_estimate=request.message,
+                completion_text_for_estimate="".join(streamed_parts),
+                turn_latency_ms=elapsed_ms,
+                error_code=err_code,
+                raw_error_summary=raw_err_text,
+            )
+
         try:
             async for chunk, conversation_id, message_id in llm_service.stream_chat(
                 message=request.message,
@@ -319,25 +491,34 @@ async def stream_message(
                 execution_mode=active_exec_mode,
                 degraded_reason=active_degraded_reason,
             ):
+                captured_conv_id = conversation_id
+                captured_msg_id = message_id
+                safe_chunk = SecretScrubber.scrub_string(chunk)
+                streamed_parts.append(safe_chunk)
                 data = {
                     "type": "content",
-                    "content": chunk,
+                    "content": safe_chunk,
                     "conversation_id": conversation_id,
                     "message_id": message_id,
                 }
                 yield f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
 
+            _record_direct_stream_audit()
             yield f"data: {json.dumps({'type': 'done'}, ensure_ascii=False)}\n\n"
 
         except ValueError as e:
+            raw_tb = "".join(traceback.format_exception(type(e), e, e.__traceback__))
             code, safe_msg = classify_chat_stream_error(e)
             safe_code = normalize_error_code(code, default="CONFIGURATION_ERROR")
+            _record_direct_stream_audit(err_code=safe_code, raw_err_text=raw_tb)
             error_data = {"type": "error", "code": safe_code, "error": safe_msg}
             yield f"data: {json.dumps(error_data, ensure_ascii=False)}\n\n"
         except Exception as e:
+            raw_tb = "".join(traceback.format_exception(type(e), e, e.__traceback__))
             code, safe_msg = classify_chat_stream_error(e)
             safe_code = normalize_error_code(code, default="LLM_STREAM_ERROR")
             logger.error("Streaming error (%s): %s", safe_code, safe_msg)
+            _record_direct_stream_audit(err_code=safe_code, raw_err_text=raw_tb)
             error_data = {"type": "error", "code": safe_code, "error": safe_msg}
             yield f"data: {json.dumps(error_data, ensure_ascii=False)}\n\n"
 
@@ -352,7 +533,7 @@ async def stream_message(
     )
 
 
-# ============== Conversation Endpoints ==============
+# ============== Conversation & F14 Audit Endpoints ==============
 
 @router.get("/conversations", response_model=List[ConversationResponse])
 async def list_conversations(
@@ -367,7 +548,7 @@ async def list_conversations(
     return [
         ConversationResponse(
             id=conv.id,
-            title=conv.title,
+            title=SecretScrubber.scrub_string(conv.title) if conv.title else None,
             project_id=conv.project_id,
             created_at=conv.created_at,
             updated_at=conv.updated_at,
@@ -381,51 +562,152 @@ async def list_conversations(
 async def get_conversation(
     conversation_id: str,
     project_id: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
     llm_service: LLMService = Depends(get_llm_service),
 ):
-    """Get a conversation with all its messages, requiring explicit `project_id` and failing closed on mismatch."""
+    """
+    Get a conversation with all its messages and persisted ordered `tool_events`,
+    `approvals`, and per-turn `turn_audit` summaries, requiring explicit `project_id`
+    and failing closed (`404`) on mismatch.
+    """
     required_project_id = _require_project_scope(project_id)
-    conversation = llm_service.get_conversation(conversation_id)
-    if not conversation:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-
-    if conversation.project_id != required_project_id:
-        raise HTTPException(
-            status_code=404,
-            detail="CONVERSATION_PROJECT_MISMATCH: Conversation does not belong to requested project_id",
-        )
-
+    conversation = _get_scoped_conversation_or_404(db, conversation_id, required_project_id)
     messages = llm_service.get_conversation_messages(conversation_id)
+
+    audit_service = ChatAuditService(db)
+    (
+        tools_by_msg,
+        approvals_by_msg,
+        audit_by_msg,
+        all_tools,
+        all_approvals,
+    ) = audit_service.build_conversation_recovery_maps(
+        conversation.id,
+        project_id=required_project_id,
+    )
 
     return ConversationWithMessages(
         id=conversation.id,
-        title=conversation.title,
+        title=SecretScrubber.scrub_string(conversation.title) if conversation.title else None,
         project_id=conversation.project_id,
         created_at=conversation.created_at,
         updated_at=conversation.updated_at,
         message_count=len(messages),
-        messages=[ChatMessageResponse.from_orm(msg) for msg in messages],
+        messages=[
+            ChatMessageResponse.from_orm(
+                msg,
+                tool_events=tools_by_msg.get(msg.id, []),
+                approvals=approvals_by_msg.get(msg.id, []),
+                turn_audit=audit_by_msg.get(msg.id),
+            )
+            for msg in messages
+        ],
+        tool_events=all_tools,
+        approvals=all_approvals,
     )
+
+
+@router.get("/conversations/{conversation_id}/audit", response_model=SessionAuditResponse)
+async def get_conversation_audit(
+    conversation_id: str,
+    project_id: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+) -> SessionAuditResponse:
+    """
+    Return closed-set (`extra='forbid'`) local session observability summary and
+    per-turn token/latency/event trajectory scoped strictly to `project_id`.
+    """
+    required_project_id = _require_project_scope(project_id)
+    conversation = _get_scoped_conversation_or_404(db, conversation_id, required_project_id)
+    audit_resp = ChatAuditService(db).build_session_audit(
+        conversation,
+        project_id=required_project_id,
+    )
+    # Second-line SecretScrubber + strict closed-set schema validation prior to emission
+    scrubbed_dict = SecretScrubber.scrub_data(audit_resp.model_dump(mode="json"))
+    return SessionAuditResponse.model_validate(scrubbed_dict)
+
+
+@router.get("/conversations/{conversation_id}/audit/export")
+async def export_conversation_audit(
+    conversation_id: str,
+    project_id: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+) -> Response:
+    """
+    Download closed-set (`extra='forbid'`), dual-layer scrubbed JSON session audit file
+    with `Content-Disposition: attachment; filename="session-audit-<conversation_id>.json"`.
+    """
+    required_project_id = _require_project_scope(project_id)
+    conversation = _get_scoped_conversation_or_404(db, conversation_id, required_project_id)
+    export_payload = ChatAuditService(db).build_session_audit_export(
+        conversation,
+        project_id=required_project_id,
+    )
+    safe_file_id = re.sub(r"[^A-Za-z0-9._-]", "_", conversation.id) or "session"
+    serialized = json.dumps(
+        export_payload.model_dump(mode="json"),
+        indent=2,
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+    return Response(
+        content=serialized,
+        media_type="application/json; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="session-audit-{safe_file_id}.json"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.post("/approvals/{approval_id}", response_model=ApprovalCheckpoint)
+async def resolve_chat_approval(
+    approval_id: str,
+    decision: ApprovalDecisionRequest,
+    project_id: Optional[str] = Query(None),
+    x_icde_project_id: Optional[str] = Header(None, alias="X-ICDE-Project-ID"),
+    db: Session = Depends(get_db),
+    adapter: ICDEHarnessAdapter = Depends(get_harness_adapter),
+) -> ApprovalCheckpoint:
+    """Chat-prefixed alias delegating PI approval resolution to `ICDEHarnessAdapter.resolve_approval`."""
+    from app.routers.harness import _resolve_approval_route_project_scope
+
+    required_pid = _resolve_approval_route_project_scope(
+        query_project_id=project_id,
+        header_project_id=x_icde_project_id,
+        body_project_id=decision.project_id,
+    )
+    try:
+        return await adapter.resolve_approval(
+            approval_id,
+            decision,
+            db,
+            project_id=required_pid,
+        )
+    except ApprovalProjectScopeRequiredError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except CrossProjectApprovalAccessError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.delete("/conversations/{conversation_id}")
 async def delete_conversation(
     conversation_id: str,
     project_id: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
     llm_service: LLMService = Depends(get_llm_service),
 ):
-    """Delete a conversation, requiring explicit `project_id` and failing closed on mismatch with zero deletion."""
+    """Delete a conversation and all cascaded audit/event records, failing closed on project mismatch."""
     required_project_id = _require_project_scope(project_id)
-    conversation = llm_service.get_conversation(conversation_id)
-    if not conversation:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+    _get_scoped_conversation_or_404(db, conversation_id, required_project_id)
 
-    if conversation.project_id != required_project_id:
-        raise HTTPException(
-            status_code=404,
-            detail="CONVERSATION_PROJECT_MISMATCH: Conversation does not belong to requested project_id",
-        )
-
+    ChatAuditService(db).delete_conversation_audit(
+        conversation_id,
+        project_id=required_project_id,
+    )
     if not llm_service.delete_conversation(conversation_id):
         raise HTTPException(status_code=404, detail="Conversation not found")
     return {"message": "Conversation deleted"}
