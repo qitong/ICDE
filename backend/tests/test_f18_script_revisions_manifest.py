@@ -907,3 +907,290 @@ class TestF18IsolationCascadeAndAuthGates:
         if repo_uploads.exists():
             entries = sorted(p.name for p in repo_uploads.iterdir())
             assert entries == [".gitkeep"], f"Unexpected residue in backend/uploads: {entries}"
+
+
+class TestF18CodexRound1Regressions:
+    """Codex Round 1 independent review regressions (`P1-1`, `P1-2`, `P2-1`)."""
+
+    def test_p1_1_non_uuid_syn_canary_primary_keys_map_to_opaque_uuidv5_in_body_and_headers(
+        self,
+        f18_env,
+    ):
+        import re
+        from app.models.dataset import DatasetType
+        from app.models.project import Project
+
+        client: TestClient = f18_env["client"]
+        SessionFactory = f18_env["SessionFactory"]
+        upload_dir: Path = f18_env["upload_dir"]
+
+        uuid_re = re.compile(
+            r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        )
+        adv_proj_id = "SYN-CANARY_SUBJ_999"
+        adv_raw_ds_id = "SYN-DS-CANARY_SUBJ_999"
+        adv_der_ds_id = "SYN-DS-DERIVED_CANARY_999"
+        adv_file_id = "SYN-FILE-CANARY_SUBJ_999"
+        adv_script_id = "SYN-SECRET_CANARY_123"
+        adv_lineage_id = "SYN-LIN-SECRET_CANARY_123"
+
+        ds_folder = upload_dir / "syn_opaque_folder"
+        ds_folder.mkdir(parents=True, exist_ok=True)
+        csv_file = ds_folder / "syn_raw.csv"
+        csv_file.write_text(SYN_RAW_CSV, encoding="utf-8")
+
+        with SessionFactory() as db:
+            db.add(
+                Project(
+                    id=adv_proj_id,
+                    name="SYN-CANARY_SUBJ_999",
+                    description="Adversarial SYN-* primary key canary test",
+                )
+            )
+            db.flush()
+            db.add(
+                Script(
+                    id=adv_script_id,
+                    project_id=adv_proj_id,
+                    name="syn_adv_script",
+                    display_name="SYN Adv Script",
+                    description="Desc",
+                    code=SYN_SCRIPT_V1,
+                )
+            )
+            db.add(
+                Dataset(
+                    id=adv_raw_ds_id,
+                    name="SYN_RAW_CANARY",
+                    type=DatasetType.RAW,
+                    project_id=adv_proj_id,
+                    folder_path=str(ds_folder),
+                    file_count=1,
+                    total_size=csv_file.stat().st_size,
+                    row_count=5,
+                    column_count=7,
+                )
+            )
+            db.add(
+                DatasetFile(
+                    id=adv_file_id,
+                    dataset_id=adv_raw_ds_id,
+                    file_name="syn_raw.csv",
+                    original_name="syn_raw.csv",
+                    file_path=str(csv_file),
+                    file_type="csv",
+                    file_size=csv_file.stat().st_size,
+                    row_count=5,
+                    column_count=7,
+                    parse_status="parsed",
+                )
+            )
+            db.add(
+                Dataset(
+                    id=adv_der_ds_id,
+                    name="SYN_DER_CANARY",
+                    type=DatasetType.DERIVED,
+                    project_id=adv_proj_id,
+                    source_dataset_id=adv_raw_ds_id,
+                    script_id=adv_script_id,
+                    folder_path=str(ds_folder),
+                    file_count=0,
+                    total_size=0,
+                    row_count=3,
+                    column_count=8,
+                )
+            )
+            db.flush()
+            db.add(
+                DatasetLineage(
+                    id=adv_lineage_id,
+                    parent_id=adv_raw_ds_id,
+                    child_id=adv_der_ds_id,
+                    relationship="DERIVED_FROM",
+                    script_id=adv_script_id,
+                )
+            )
+            db.commit()
+
+        resp = client.get(f"/api/projects/{adv_proj_id}/lineage-manifest?download=1")
+        assert resp.status_code == 200, resp.text
+        raw_text = resp.content.decode("utf-8")
+        headers_blob = "\n".join(f"{k}: {v}" for k, v in resp.headers.items())
+
+        for canary in ("CANARY_SUBJ_999", "SECRET_CANARY_123", "CANARY_999", "SYN-"):
+            assert canary.lower() not in raw_text.lower(), f"Canary ID leaked in body: {canary}"
+            assert (
+                canary.lower() not in headers_blob.lower()
+            ), f"Canary ID leaked in headers: {canary}"
+
+        manifest = LineageManifestDocument.model_validate(resp.json())
+        assert uuid_re.fullmatch(manifest.project_id)
+        assert (
+            f'filename="icde-lineage-manifest-{manifest.project_id}.json"'
+            in resp.headers.get("content-disposition", "")
+        )
+
+        ds_uuid_set = {d.dataset_id for d in manifest.datasets}
+        assert len(ds_uuid_set) == 2
+        assert all(uuid_re.fullmatch(uid) for uid in ds_uuid_set)
+        assert all(
+            uuid_re.fullmatch(f.file_id) for d in manifest.datasets for f in d.files
+        )
+
+        sc_uuid_set = {s.script_id for s in manifest.scripts}
+        assert len(sc_uuid_set) == 1
+        assert all(uuid_re.fullmatch(uid) for uid in sc_uuid_set)
+        assert all(
+            uuid_re.fullmatch(r.revision_id)
+            for s in manifest.scripts
+            for r in s.revisions
+        )
+
+        assert len(manifest.lineage_edges) == 1
+        edge = manifest.lineage_edges[0]
+        assert uuid_re.fullmatch(edge.lineage_id)
+        assert edge.source_dataset_id in ds_uuid_set
+        assert edge.target_dataset_id in ds_uuid_set
+        assert edge.source_dataset_id != edge.target_dataset_id
+        assert edge.script_id in sc_uuid_set
+
+        # Verify SYN-ONCO-2026 (`seed-synthetic-demo`) also exports HTTP 200 with intact UUIDv5 edges
+        onco_seed = client.post("/api/projects/seed-synthetic-demo")
+        assert onco_seed.status_code == 200, onco_seed.text
+        onco_pid = onco_seed.json()["project"]["id"]
+
+        onco_exp = client.get(f"/api/projects/{onco_pid}/lineage-manifest?download=1")
+        assert onco_exp.status_code == 200, onco_exp.text
+        onco_manifest = LineageManifestDocument.model_validate(onco_exp.json())
+        onco_ds_ids = {d.dataset_id for d in onco_manifest.datasets}
+        onco_sc_ids = {s.script_id for s in onco_manifest.scripts}
+        assert len(onco_manifest.lineage_edges) >= 2
+        for e in onco_manifest.lineage_edges:
+            assert e.source_dataset_id in onco_ds_ids
+            assert e.target_dataset_id in onco_ds_ids
+            if e.script_id is not None:
+                assert e.script_id in onco_sc_ids
+
+    def test_p1_2_demo_seeder_code_repair_and_direct_orm_drift_append_immutable_revisions(
+        self,
+        f18_env,
+    ):
+        client: TestClient = f18_env["client"]
+        SessionFactory = f18_env["SessionFactory"]
+
+        # 1. Seed SYN-ONCO-2026 (v1)
+        seed1 = client.post("/api/projects/seed-synthetic-demo")
+        assert seed1.status_code == 200, seed1.text
+        pid = seed1.json()["project"]["id"]
+
+        scripts_resp = client.get(f"/api/scripts?project_id={pid}")
+        assert scripts_resp.status_code == 200
+        fas_script = next(
+            s for s in scripts_resp.json() if s["name"] == "syn_fas_population_filter"
+        )
+        script_id = fas_script["id"]
+        canonical_v1_code = fas_script["code"]
+        canonical_v1_sha = compute_code_sha256(canonical_v1_code)
+        assert fas_script["current_revision_number"] == 1
+        assert fas_script["code_sha256"] == canonical_v1_sha
+
+        # 2. Edit via PUT /api/scripts/{id} -> creates v2 with # SYN_EDIT_CANARY
+        edited_v2_code = canonical_v1_code + "\n# SYN_EDIT_CANARY\n"
+        edited_v2_sha = compute_code_sha256(edited_v2_code)
+        put_resp = client.put(
+            f"/api/scripts/{script_id}?project_id={pid}",
+            json={"code": edited_v2_code},
+        )
+        assert put_resp.status_code == 200, put_resp.text
+        assert put_resp.json()["current_revision_number"] == 2
+        assert put_resp.json()["code_sha256"] == edited_v2_sha
+
+        # 3. Re-run SYN-ONCO-2026 demo seeder -> repairs canonical code by APPENDING v3 (keeping v1 & v2!)
+        seed2 = client.post("/api/projects/seed-synthetic-demo")
+        assert seed2.status_code == 200, seed2.text
+        assert seed2.json()["status"] == "seeded"
+
+        repaired_sc = client.get(f"/api/scripts/{script_id}?project_id={pid}").json()
+        assert repaired_sc["current_revision_number"] == 3
+        assert repaired_sc["code"] == canonical_v1_code
+        assert repaired_sc["code_sha256"] == canonical_v1_sha
+
+        revs = client.get(f"/api/scripts/{script_id}/revisions?project_id={pid}").json()
+        assert [r["revision_number"] for r in revs] == [3, 2, 1]
+        assert revs[0]["code_sha256"] == canonical_v1_sha
+        assert revs[0]["change_kind"] == "edit"
+        assert revs[0]["is_current"] is True
+        assert revs[1]["code_sha256"] == edited_v2_sha
+        assert revs[2]["code_sha256"] == canonical_v1_sha
+
+        # 4. Defense-in-depth: direct out-of-band ORM mutation of `Script.code` also appends v4!
+        direct_v4_code = canonical_v1_code + "\n# SYN_DIRECT_ORM_DRIFT\n"
+        direct_v4_sha = compute_code_sha256(direct_v4_code)
+        with SessionFactory() as db:
+            orm_sc = db.query(Script).filter(Script.id == script_id).one()
+            orm_sc.code = direct_v4_code
+            db.commit()
+
+        after_orm_sc = client.get(f"/api/scripts/{script_id}?project_id={pid}").json()
+        assert after_orm_sc["current_revision_number"] == 4
+        assert after_orm_sc["code_sha256"] == direct_v4_sha
+        revs_after_orm = client.get(
+            f"/api/scripts/{script_id}/revisions?project_id={pid}"
+        ).json()
+        assert [r["revision_number"] for r in revs_after_orm] == [4, 3, 2, 1]
+        assert revs_after_orm[0]["code_sha256"] == direct_v4_sha
+
+    def test_p2_1_eof_trailing_newline_and_crlf_line_ending_diffs_report_nonzero_changes(
+        self,
+        f18_env,
+    ):
+        client: TestClient = f18_env["client"]
+        proj = _create_project(client, "SYN-EOF-DIFF")
+        pid = proj["id"]
+
+        # v1 has trailing LF ("x = 1\n"); v2 omits trailing EOF newline ("x = 1")
+        sc = client.post(
+            "/api/scripts",
+            json={
+                "project_id": pid,
+                "name": "syn_eof_script",
+                "display_name": "SYN EOF Script",
+                "description": "EOF newline diff test",
+                "code": "x = 1\n",
+            },
+        ).json()
+        sid = sc["id"]
+
+        put_v2 = client.put(
+            f"/api/scripts/{sid}?project_id={pid}",
+            json={"code": "x = 1"},
+        )
+        assert put_v2.status_code == 200
+        assert put_v2.json()["current_revision_number"] == 2
+
+        diff_eof = client.get(
+            f"/api/scripts/{sid}/revisions/diff?project_id={pid}&from_revision=1&to_revision=2"
+        )
+        assert diff_eof.status_code == 200, diff_eof.text
+        d_body = diff_eof.json()
+        assert d_body["from_sha256"] != d_body["to_sha256"]
+        assert d_body["eof_newline_changed"] is True
+        assert d_body["removed_lines"] == 1
+        assert d_body["added_lines"] == 1
+        assert d_body["added_lines"] + d_body["removed_lines"] > 0
+        assert [ln["line_ending"] for ln in d_body["lines"]] == ["lf", "none"]
+
+        # v3 switches line ending to CRLF ("x = 1\r\n") -> diff v1 ("x = 1\n") vs v3 ("x = 1\r\n")
+        put_v3 = client.put(
+            f"/api/scripts/{sid}?project_id={pid}",
+            json={"code": "x = 1\r\n"},
+        )
+        assert put_v3.status_code == 200
+        assert put_v3.json()["current_revision_number"] == 3
+
+        diff_crlf = client.get(
+            f"/api/scripts/{sid}/revisions/diff?project_id={pid}&from_revision=1&to_revision=3"
+        ).json()
+        assert diff_crlf["from_sha256"] != diff_crlf["to_sha256"]
+        assert diff_crlf["added_lines"] + diff_crlf["removed_lines"] > 0
+        assert [ln["line_ending"] for ln in diff_crlf["lines"]] == ["lf", "crlf"]

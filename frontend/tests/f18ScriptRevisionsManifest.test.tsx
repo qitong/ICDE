@@ -505,14 +505,14 @@ describe('PIS-F18 (ICDE#18) ScriptHistoryDrawer Diff/Rollback, Locked Badge & Ex
           JSON.stringify({
             schema_version: '1.0',
             manifest_kind: 'icde_zero_free_text_lineage_manifest',
-            project_id: 'syn-proj-f18',
+            project_id: '11111111-2222-5333-8444-555555555555',
           }),
           {
             status: 200,
             headers: {
               'Content-Type': 'application/json; charset=utf-8',
               'Content-Disposition':
-                'attachment; filename="icde-lineage-manifest-syn-proj-f18.json"',
+                'attachment; filename="icde-lineage-manifest-11111111-2222-5333-8444-555555555555.json"',
             },
           }
         );
@@ -578,7 +578,427 @@ describe('PIS-F18 (ICDE#18) ScriptHistoryDrawer Diff/Rollback, Locked Badge & Ex
     expect(revokeObjectUrlSpy).toHaveBeenCalledTimes(1);
     expect(
       container.querySelector('[data-testid="export-bar-success"]')?.textContent
-    ).toContain('Downloaded icde-lineage-manifest-syn-proj-f18.json');
+    ).toContain(
+      'Downloaded icde-lineage-manifest-11111111-2222-5333-8444-555555555555.json'
+    );
     expect(activeBtn.disabled).toBe(false);
+  });
+
+  it('P2-2 regression: delayed Save completion from Script A never clears Script B active Save spinner', async () => {
+    const scriptA = buildSynScript({
+      id: 'syn-script-a',
+      name: 'syn_script_a',
+      code: CODE_V1,
+    });
+    const scriptB = buildSynScript({
+      id: 'syn-script-b',
+      name: 'syn_script_b',
+      code: CODE_V2,
+    });
+
+    let resolveSaveA!: () => void;
+    let resolveSaveB!: () => void;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+
+      if (url.includes('/api/scripts/syn-script-a') && method === 'PUT') {
+        await new Promise<void>((resolve) => {
+          resolveSaveA = resolve;
+        });
+        return new Response(
+          JSON.stringify({ ...scriptA, code: CODE_V1 + '# edited A\n', current_revision_number: 2 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/scripts/syn-script-b') && method === 'PUT') {
+        await new Promise<void>((resolve) => {
+          resolveSaveB = resolve;
+        });
+        return new Response(
+          JSON.stringify({ ...scriptB, code: CODE_V2 + '# edited B\n', current_revision_number: 3 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/api/projects')) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 'syn-proj-f18',
+              name: 'SYN-REPRO-F18',
+              description: null,
+              created_at: '2026-12-14T09:00:00Z',
+              updated_at: '2026-12-14T09:00:00Z',
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/projects/unassigned')) {
+        return new Response(
+          JSON.stringify({ dataset_count: 0, script_count: 0, datasets: [], scripts: [] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/projects/syn-proj-f18/tree')) {
+        return new Response(
+          JSON.stringify({ project_id: 'syn-proj-f18', project_name: 'SYN-REPRO-F18', studies: [] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/scripts?')) {
+        return new Response(JSON.stringify([scriptA, scriptB]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    function ScriptSwitcherHarness({ activeScriptId }: { activeScriptId: string }) {
+      const { dispatch } = useApp();
+      React.useEffect(() => {
+        dispatch({ type: 'SET_SELECTED_SCRIPT', payload: activeScriptId });
+      }, [activeScriptId, dispatch]);
+      return <ScriptView />;
+    }
+
+    await act(async () => {
+      root?.render(
+        <AppProvider>
+          <WorkspaceInitializer
+            projectId="syn-proj-f18"
+            scripts={[scriptA, scriptB]}
+            selectedScriptId="syn-script-a"
+            datasets={[]}
+          >
+            <ScriptSwitcherHarness activeScriptId="syn-script-a" />
+          </WorkspaceInitializer>
+        </AppProvider>
+      );
+    });
+    await flushAsyncUi();
+
+    const setTextareaValue = (textarea: HTMLTextAreaElement, nextVal: string) => {
+      const nativeSetter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        'value'
+      )?.set;
+      nativeSetter?.call(textarea, nextVal);
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      textarea.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+
+    // 1. Edit Script A and trigger delayed Save A
+    const textareaA = container.querySelector('textarea') as HTMLTextAreaElement;
+    await act(async () => {
+      setTextareaValue(textareaA, CODE_V1 + '# edited A\n');
+    });
+    const saveBtn = () => container.querySelector('[data-testid="script-save-btn"]') as HTMLButtonElement;
+    expect(saveBtn().disabled).toBe(false);
+
+    await act(async () => {
+      saveBtn().click();
+    });
+    expect(saveBtn().textContent).toContain('Saving...');
+    expect(saveBtn().disabled).toBe(true);
+
+    // 2. Switch to Script B while Save A is still pending
+    await act(async () => {
+      root?.render(
+        <AppProvider>
+          <WorkspaceInitializer
+            projectId="syn-proj-f18"
+            scripts={[scriptA, scriptB]}
+            selectedScriptId="syn-script-b"
+            datasets={[]}
+          >
+            <ScriptSwitcherHarness activeScriptId="syn-script-b" />
+          </WorkspaceInitializer>
+        </AppProvider>
+      );
+    });
+    // Wait: keep the SAME AppProvider instance so Save A's closure stays mounted in the same ScriptView!
+    // Let's verify using an in-tree toggle button inside a single AppProvider mount:
+    await act(async () => {
+      resolveSaveA?.();
+    });
+    await flushAsyncUi();
+
+    // Now exercise the exact single-mount ScriptView switch A -> B -> Save B -> resolve Save A!
+    function SingleMountScriptToggle() {
+      const { state, dispatch } = useApp();
+      return (
+        <div>
+          <span data-testid="active-script-id">{state.selectedScriptId ?? ''}</span>
+          <button
+            type="button"
+            data-testid="switch-to-script-b"
+            onClick={() => dispatch({ type: 'SET_SELECTED_SCRIPT', payload: 'syn-script-b' })}
+          >
+            Switch B
+          </button>
+          <ScriptView />
+        </div>
+      );
+    }
+
+    await act(async () => {
+      root?.render(
+        <AppProvider>
+          <WorkspaceInitializer
+            projectId="syn-proj-f18"
+            scripts={[scriptA, scriptB]}
+            selectedScriptId={null}
+            datasets={[]}
+          >
+            <SingleMountScriptToggle />
+          </WorkspaceInitializer>
+        </AppProvider>
+      );
+    });
+    await flushAsyncUi();
+
+    // Explicitly select Script A after initial loadProjects settles
+    function SelectScriptAButton() {
+      const { dispatch } = useApp();
+      return (
+        <button
+          type="button"
+          data-testid="select-script-a"
+          onClick={() => dispatch({ type: 'SET_SELECTED_SCRIPT', payload: 'syn-script-a' })}
+        >
+          Select A
+        </button>
+      );
+    }
+
+    await act(async () => {
+      root?.render(
+        <AppProvider>
+          <WorkspaceInitializer
+            projectId="syn-proj-f18"
+            scripts={[scriptA, scriptB]}
+            selectedScriptId={null}
+            datasets={[]}
+          >
+            <SelectScriptAButton />
+            <SingleMountScriptToggle />
+          </WorkspaceInitializer>
+        </AppProvider>
+      );
+    });
+    await flushAsyncUi();
+    await act(async () => {
+      (container.querySelector('[data-testid="select-script-a"]') as HTMLButtonElement).click();
+    });
+    expect(container.querySelector('[data-testid="active-script-id"]')?.textContent).toBe(
+      'syn-script-a'
+    );
+
+    // Start delayed Save on Script A
+    const ta1 = container.querySelector('textarea') as HTMLTextAreaElement;
+    await act(async () => {
+      setTextareaValue(ta1, CODE_V1 + '# edited A2\n');
+    });
+    await act(async () => {
+      saveBtn().click();
+    });
+    expect(saveBtn().textContent).toContain('Saving...');
+
+    // Switch to Script B in the same mounted ScriptView
+    await act(async () => {
+      (container.querySelector('[data-testid="switch-to-script-b"]') as HTMLButtonElement).click();
+    });
+    expect(saveBtn().textContent).toBe('Save');
+
+    // Edit Script B and start delayed Save on Script B
+    const ta2 = container.querySelector('textarea') as HTMLTextAreaElement;
+    await act(async () => {
+      setTextareaValue(ta2, CODE_V2 + '# edited B\n');
+    });
+    await act(async () => {
+      saveBtn().click();
+    });
+    expect(saveBtn().textContent).toContain('Saving...');
+    expect(saveBtn().disabled).toBe(true);
+
+    // Resolve Script A's delayed Save -> Script B MUST remain in Saving... state!
+    await act(async () => {
+      resolveSaveA();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(saveBtn().textContent).toContain('Saving...');
+    expect(saveBtn().disabled).toBe(true);
+
+    // Now resolve Script B's Save -> cleanly resets to Save
+    await act(async () => {
+      resolveSaveB();
+    });
+    await flushAsyncUi();
+    expect(saveBtn().textContent).toBe('Save');
+  });
+
+  it('P2-3 regression: delayed ExportBar completion from Project A never clears Project B active Export spinner', async () => {
+    const createObjectUrlSpy = vi.fn(() => 'blob:syn-manifest-url');
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      writable: true,
+      value: createObjectUrlSpy,
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      configurable: true,
+      writable: true,
+      value: vi.fn(),
+    });
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    let resolveExportA!: () => void;
+    let resolveExportB!: () => void;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/projects/syn-proj-a/lineage-manifest')) {
+        await new Promise<void>((resolve) => {
+          resolveExportA = resolve;
+        });
+        return new Response('{"schema_version":"1.0"}', {
+          status: 200,
+          headers: {
+            'Content-Disposition':
+              'attachment; filename="icde-lineage-manifest-aaaaaaaa-aaaa-5aaa-8aaa-aaaaaaaaaaaa.json"',
+          },
+        });
+      }
+      if (url.includes('/api/projects/syn-proj-b/lineage-manifest')) {
+        await new Promise<void>((resolve) => {
+          resolveExportB = resolve;
+        });
+        return new Response('{"schema_version":"1.0"}', {
+          status: 200,
+          headers: {
+            'Content-Disposition':
+              'attachment; filename="icde-lineage-manifest-bbbbbbbb-bbbb-5bbb-8bbb-bbbbbbbbbbbb.json"',
+          },
+        });
+      }
+      if (url.endsWith('/api/projects')) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 'syn-proj-a',
+              name: 'SYN-PROJ-A',
+              description: null,
+              created_at: '2026-12-14T09:00:00Z',
+              updated_at: '2026-12-14T09:00:00Z',
+            },
+            {
+              id: 'syn-proj-b',
+              name: 'SYN-PROJ-B',
+              description: null,
+              created_at: '2026-12-14T09:01:00Z',
+              updated_at: '2026-12-14T09:01:00Z',
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/projects/unassigned')) {
+        return new Response(
+          JSON.stringify({ dataset_count: 0, script_count: 0, datasets: [], scripts: [] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/tree')) {
+        return new Response(
+          JSON.stringify({ project_id: 'syn-proj-a', project_name: 'SYN-PROJ-A', studies: [] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    function ProjectExportToggle() {
+      const { dispatch, projectEpochCoordinator } = useApp();
+      return (
+        <div>
+          <button
+            type="button"
+            data-testid="switch-to-proj-b"
+            onClick={() => {
+              projectEpochCoordinator.advanceEpoch('syn-proj-b');
+              dispatch({ type: 'SET_CURRENT_PROJECT', payload: 'syn-proj-b' });
+            }}
+          >
+            Switch Project B
+          </button>
+          <ExportBar />
+        </div>
+      );
+    }
+
+    await act(async () => {
+      root?.render(
+        <AppProvider>
+          <WorkspaceInitializer
+            projectId="syn-proj-a"
+            scripts={[]}
+            selectedScriptId={null}
+            datasets={[]}
+          >
+            <ProjectExportToggle />
+          </WorkspaceInitializer>
+        </AppProvider>
+      );
+    });
+    await flushAsyncUi();
+
+    const exportBtn = () =>
+      container.querySelector('[data-testid="export-lineage-manifest-btn"]') as HTMLButtonElement;
+
+    // 1. Start delayed export on Project A
+    await act(async () => {
+      exportBtn().click();
+    });
+    expect(exportBtn().textContent).toContain('Exporting...');
+    expect(exportBtn().disabled).toBe(true);
+
+    // 2. Switch to Project B and start delayed export on Project B
+    await act(async () => {
+      (container.querySelector('[data-testid="switch-to-proj-b"]') as HTMLButtonElement).click();
+    });
+    expect(exportBtn().disabled).toBe(false);
+
+    await act(async () => {
+      exportBtn().click();
+    });
+    expect(exportBtn().textContent).toContain('Exporting...');
+    expect(exportBtn().disabled).toBe(true);
+
+    // 3. Resolve Project A's stale export -> Project B button MUST stay Exporting.../disabled!
+    await act(async () => {
+      resolveExportA();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(exportBtn().textContent).toContain('Exporting...');
+    expect(exportBtn().disabled).toBe(true);
+    expect(createObjectUrlSpy).toHaveBeenCalledTimes(0);
+
+    // 4. Resolve Project B's active export -> triggers download and resets button cleanly
+    await act(async () => {
+      resolveExportB();
+    });
+    await flushAsyncUi();
+    expect(exportBtn().disabled).toBe(false);
+    expect(exportBtn().textContent).toContain('Export Lineage Manifest');
+    expect(createObjectUrlSpy).toHaveBeenCalledTimes(1);
+    expect(
+      container.querySelector('[data-testid="export-bar-success"]')?.textContent
+    ).toContain(
+      'Downloaded icde-lineage-manifest-bbbbbbbb-bbbb-5bbb-8bbb-bbbbbbbbbbbb.json'
+    );
   });
 });

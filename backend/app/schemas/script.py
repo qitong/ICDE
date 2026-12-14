@@ -196,6 +196,7 @@ class AssignScriptProjectRequest(BaseModel):
 
 ScriptRevisionChangeKind = Literal["initial", "edit", "rollback"]
 ScriptDiffLineTag = Literal["equal", "insert", "delete"]
+ScriptDiffLineEnding = Literal["lf", "crlf", "cr", "none"]
 
 
 class LockedDerivedDatasetRef(BaseModel):
@@ -233,6 +234,7 @@ class ScriptDiffLineItem(BaseModel):
     old_line_no: Optional[int] = Field(default=None, ge=1)
     new_line_no: Optional[int] = Field(default=None, ge=1)
     content: str
+    line_ending: ScriptDiffLineEnding = "lf"
 
 
 class ScriptRevisionDiffResponse(BaseModel):
@@ -246,6 +248,7 @@ class ScriptRevisionDiffResponse(BaseModel):
     added_lines: int = Field(..., ge=0)
     removed_lines: int = Field(..., ge=0)
     unchanged_lines: int = Field(..., ge=0)
+    eof_newline_changed: bool = False
     lines: List[ScriptDiffLineItem]
 
 

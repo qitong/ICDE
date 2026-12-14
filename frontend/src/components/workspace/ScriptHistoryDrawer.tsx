@@ -221,7 +221,7 @@ export function ScriptHistoryDrawer({
         err instanceof Error ? err.message : `Failed to roll back to v${targetRevNumber}`
       );
     } finally {
-      if (ticket.isCurrent() || guard.currentScriptId === script.id) {
+      if (ticket.isCurrent()) {
         setRollingBackRevision(null);
       }
       ticket.release();
@@ -495,7 +495,22 @@ export function ScriptHistoryDrawer({
                     <span className="w-5 text-center font-semibold select-none flex-shrink-0">
                       {prefix}
                     </span>
-                    <pre className="flex-1 pr-3 whitespace-pre overflow-x-auto">{line.content}</pre>
+                    <pre className="flex-1 pr-3 whitespace-pre overflow-x-auto">
+                      {line.content}
+                      {line.line_ending === 'none' && (
+                        <span
+                          data-testid="diff-no-eof-newline-badge"
+                          className="ml-2 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-sans"
+                        >
+                          \ No newline at end of file
+                        </span>
+                      )}
+                      {line.line_ending === 'crlf' && (
+                        <span className="ml-2 px-1 py-0.5 rounded bg-gray-200 text-gray-700 text-[10px] font-sans">
+                          CRLF
+                        </span>
+                      )}
+                    </pre>
                   </div>
                 );
               })}

@@ -188,6 +188,8 @@ export function ScriptView() {
   const [lastDerivedDataset, setLastDerivedDataset] = useState<Dataset | null>(null);
   const [historyDrawerOpen, setHistoryDrawerOpen] = useState(false);
   const [revisionRefreshToken, setRevisionRefreshToken] = useState(0);
+  const saveOpGenRef = useRef(0);
+  const runOpGenRef = useRef(0);
   const activeScriptScopeRef = useRef<{ projectId: string | null; scriptId: string | null }>({
     projectId: state.currentProjectId,
     scriptId: selectedScript?.id ?? null,
@@ -216,10 +218,13 @@ export function ScriptView() {
 
   // Update code and default output name when selected script or source dataset changes
   useEffect(() => {
+    saveOpGenRef.current += 1;
+    runOpGenRef.current += 1;
+    setIsSaving(false);
+    setIsRunning(false);
     if (selectedScript) {
       setCode(selectedScript.code);
       setHasChanges(false);
-      setIsSaving(false);
       setOutputNameDirty(false);
       if (effectiveSourceDataset) {
         setOutputName(buildDefaultDerivedName(effectiveSourceDataset.name, selectedScript.name));
@@ -251,11 +256,13 @@ export function ScriptView() {
     if (!selectedScript || !hasChanges) return;
     const targetScriptId = selectedScript.id;
     const targetProjectId = state.currentProjectId;
+    const capturedSaveGen = ++saveOpGenRef.current;
 
     setIsSaving(true);
     try {
       await updateScript(targetScriptId, { code });
       if (
+        saveOpGenRef.current === capturedSaveGen &&
         activeScriptScopeRef.current.scriptId === targetScriptId &&
         activeScriptScopeRef.current.projectId === targetProjectId
       ) {
@@ -263,9 +270,13 @@ export function ScriptView() {
         setRevisionRefreshToken((prev) => prev + 1);
       }
     } catch (error) {
-      console.error('Failed to save script:', error);
+      if (saveOpGenRef.current === capturedSaveGen) {
+        console.error('Failed to save script:', error);
+      }
     } finally {
-      setIsSaving(false);
+      if (saveOpGenRef.current === capturedSaveGen) {
+        setIsSaving(false);
+      }
     }
   };
 
@@ -325,6 +336,7 @@ export function ScriptView() {
     const targetOutputName =
       outputName.trim() || buildDefaultDerivedName(effectiveSourceDataset.name, selectedScript.name);
 
+    const capturedRunGen = ++runOpGenRef.current;
     setIsRunning(true);
     setOutputIsError(false);
     dispatch({ type: 'SET_ANALYSIS_STATUS', payload: 'running' });
@@ -388,7 +400,9 @@ export function ScriptView() {
       setOutput(`Execution failed:\n${errMsg}`);
       dispatch({ type: 'SET_ANALYSIS_STATUS', payload: 'error' });
     } finally {
-      setIsRunning(false);
+      if (runOpGenRef.current === capturedRunGen) {
+        setIsRunning(false);
+      }
     }
   };
 
@@ -522,6 +536,7 @@ export function ScriptView() {
               Reset
             </button>
             <button
+              data-testid="script-save-btn"
               onClick={handleSave}
               disabled={!hasChanges || isSaving || isRunning}
               className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs bg-primary text-white rounded hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"

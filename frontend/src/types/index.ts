@@ -851,6 +851,7 @@ export interface ApiKeyValidation {
 
 export type ScriptRevisionChangeKind = 'initial' | 'edit' | 'rollback';
 export type ScriptDiffLineTag = 'equal' | 'insert' | 'delete';
+export type ScriptDiffLineEnding = 'lf' | 'crlf' | 'cr' | 'none';
 
 export interface LockedDerivedDatasetRef {
   dataset_id: string;
@@ -883,6 +884,7 @@ export interface ScriptDiffLineItem {
   old_line_no: number | null;
   new_line_no: number | null;
   content: string;
+  line_ending?: ScriptDiffLineEnding;
 }
 
 export interface ScriptRevisionDiffResponse {
@@ -895,6 +897,7 @@ export interface ScriptRevisionDiffResponse {
   added_lines: number;
   removed_lines: number;
   unchanged_lines: number;
+  eof_newline_changed?: boolean;
   lines: ScriptDiffLineItem[];
 }
 

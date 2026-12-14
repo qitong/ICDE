@@ -20,9 +20,11 @@ export function ExportBar() {
   const [isExporting, setIsExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
   const [exportedFilename, setExportedFilename] = useState<string | null>(null);
+  const exportOpGenRef = useRef(0);
 
   // Reset download state and cancel any stale export whenever active project switches
   useEffect(() => {
+    exportOpGenRef.current += 1;
     runnerRef.current?.resetForProjectChange(currentProjectId);
     setIsExporting(false);
     setExportError(null);
@@ -45,23 +47,30 @@ export function ExportBar() {
       return;
     }
 
+    const capturedExportGen = ++exportOpGenRef.current;
+    const targetProjectId = currentProjectId;
     setIsExporting(true);
     setExportError(null);
     setExportedFilename(null);
 
     try {
       const outcome = await runner.runExport(
-        currentProjectId,
+        targetProjectId,
         (pid, signal) => api.exportProjectLineageManifest(pid, signal),
         triggerBrowserTextDownload
       );
+      if (exportOpGenRef.current !== capturedExportGen) {
+        return;
+      }
       if (outcome.status === 'exported') {
         setExportedFilename(outcome.filename);
       } else if (outcome.status === 'error') {
         setExportError(outcome.errorMessage || 'Failed to export lineage manifest');
       }
     } finally {
-      setIsExporting(false);
+      if (exportOpGenRef.current === capturedExportGen) {
+        setIsExporting(false);
+      }
     }
   };
 

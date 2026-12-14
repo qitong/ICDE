@@ -306,23 +306,55 @@ def migrate_sqlite_schema(target_engine: Optional[Engine] = None) -> bool:
                         {"sha": computed_sha, "id": sc_id},
                     )
                     migrated = True
-                elif not sc_sha or not sc_cur_rev or int(sc_cur_rev) < 1:
-                    max_rev_row = conn.execute(
+                else:
+                    latest_rev_row = conn.execute(
                         text(
-                            "SELECT MAX(revision_number) FROM script_revisions "
-                            "WHERE script_id = :id"
+                            "SELECT revision_number, code_sha256 FROM script_revisions "
+                            "WHERE script_id = :id ORDER BY revision_number DESC LIMIT 1"
                         ),
                         {"id": sc_id},
                     ).fetchone()
-                    effective_rev = int(max_rev_row[0]) if (max_rev_row and max_rev_row[0]) else 1
-                    conn.execute(
-                        text(
-                            "UPDATE scripts SET current_revision_number = :rev, "
-                            "code_sha256 = :sha WHERE id = :id"
-                        ),
-                        {"rev": effective_rev, "sha": computed_sha, "id": sc_id},
-                    )
-                    migrated = True
+                    latest_rev_num = int(latest_rev_row[0]) if latest_rev_row else 1
+                    latest_rev_sha = (latest_rev_row[1] or "") if latest_rev_row else ""
+                    if latest_rev_sha != computed_sha:
+                        next_rev_num = latest_rev_num + 1
+                        conn.execute(
+                            text(
+                                "INSERT INTO script_revisions "
+                                "(id, script_id, project_id, revision_number, code, code_sha256, "
+                                "line_count, byte_length, change_kind, source_revision_number, created_at) "
+                                "VALUES (:id, :script_id, :project_id, :rev, :code, :code_sha256, "
+                                ":line_count, :byte_length, 'edit', NULL, :created_at)"
+                            ),
+                            {
+                                "id": str(uuid.uuid4()),
+                                "script_id": sc_id,
+                                "project_id": sc_pid,
+                                "rev": next_rev_num,
+                                "code": code_str,
+                                "code_sha256": computed_sha,
+                                "line_count": len(code_str.splitlines()),
+                                "byte_length": len(code_str.encode("utf-8")),
+                                "created_at": datetime.utcnow().isoformat(sep=" "),
+                            },
+                        )
+                        conn.execute(
+                            text(
+                                "UPDATE scripts SET current_revision_number = :rev, "
+                                "code_sha256 = :sha WHERE id = :id"
+                            ),
+                            {"rev": next_rev_num, "sha": computed_sha, "id": sc_id},
+                        )
+                        migrated = True
+                    elif sc_sha != computed_sha or int(sc_cur_rev or 0) != latest_rev_num:
+                        conn.execute(
+                            text(
+                                "UPDATE scripts SET current_revision_number = :rev, "
+                                "code_sha256 = :sha WHERE id = :id"
+                            ),
+                            {"rev": latest_rev_num, "sha": computed_sha, "id": sc_id},
+                        )
+                        migrated = True
 
         proj_exists = conn.execute(
             text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects'")

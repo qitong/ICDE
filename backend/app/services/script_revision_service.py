@@ -27,6 +27,7 @@ from ..models.script import (
 )
 from ..schemas.script import (
     LockedDerivedDatasetRef,
+    ScriptDiffLineEnding,
     ScriptDiffLineItem,
     ScriptRevisionChangeKind,
     ScriptRevisionDetailResponse,
@@ -74,18 +75,52 @@ def _normalize_change_kind(raw_kind: Optional[str]) -> ScriptRevisionChangeKind:
     return "initial"
 
 
+def _split_line_content_and_ending(raw_line: str) -> Tuple[str, ScriptDiffLineEnding]:
+    """Strip trailing CR/LF from a `splitlines(keepends=True)` token and classify its terminator."""
+    if raw_line.endswith("\r\n"):
+        return raw_line[:-2], "crlf"
+    if raw_line.endswith("\n"):
+        return raw_line[:-1], "lf"
+    if raw_line.endswith("\r"):
+        return raw_line[:-1], "cr"
+    return raw_line, "none"
+
+
+def _make_diff_line_item(
+    *,
+    tag: str,
+    old_line_no: Optional[int],
+    new_line_no: Optional[int],
+    raw_line: str,
+) -> ScriptDiffLineItem:
+    content, ending = _split_line_content_and_ending(raw_line)
+    return ScriptDiffLineItem(
+        tag=tag,  # type: ignore[arg-type]
+        old_line_no=old_line_no,
+        new_line_no=new_line_no,
+        content=content,
+        line_ending=ending,
+    )
+
+
 def compute_myers_line_diff(
     old_code: str,
     new_code: str,
 ) -> Tuple[int, int, int, List[ScriptDiffLineItem]]:
     """
-    Compute deterministic line-by-line diff using Eugene Myers' O(ND) shortest-edit-script
-    algorithm (with `difflib.SequenceMatcher(..., autojunk=False)` fallback only for huge files).
+    Compute deterministic line-by-line diff over `splitlines(keepends=True)` tokens using
+    Eugene Myers' O(ND) shortest-edit-script algorithm (with `difflib.SequenceMatcher(..., autojunk=False)`
+    fallback for huge files).
+
+    Because `"".join(s.splitlines(keepends=True)) == s` is exact for every string `s`, diffing
+    `keepends=True` lines guarantees `added_lines + removed_lines > 0` whenever `old_code != new_code`
+    (including trailing EOF newline additions/removals `"a\\n"` vs `"a"`, `""` vs `"\\n"`, and
+    CRLF vs LF line-ending changes).
 
     Returns `(added_lines, removed_lines, unchanged_lines, lines)`.
     """
-    a = (old_code or "").splitlines()
-    b = (new_code or "").splitlines()
+    a = (old_code or "").splitlines(keepends=True)
+    b = (new_code or "").splitlines(keepends=True)
     n = len(a)
     m = len(b)
 
@@ -93,13 +128,23 @@ def compute_myers_line_diff(
         return 0, 0, 0, []
     if n == 0:
         items = [
-            ScriptDiffLineItem(tag="insert", old_line_no=None, new_line_no=j + 1, content=b[j])
+            _make_diff_line_item(
+                tag="insert",
+                old_line_no=None,
+                new_line_no=j + 1,
+                raw_line=b[j],
+            )
             for j in range(m)
         ]
         return m, 0, 0, items
     if m == 0:
         items = [
-            ScriptDiffLineItem(tag="delete", old_line_no=i + 1, new_line_no=None, content=a[i])
+            _make_diff_line_item(
+                tag="delete",
+                old_line_no=i + 1,
+                new_line_no=None,
+                raw_line=a[i],
+            )
             for i in range(n)
         ]
         return 0, n, 0, items
@@ -148,32 +193,32 @@ def compute_myers_line_diff(
             x -= 1
             y -= 1
             rev_items.append(
-                ScriptDiffLineItem(
+                _make_diff_line_item(
                     tag="equal",
                     old_line_no=x + 1,
                     new_line_no=y + 1,
-                    content=a[x],
+                    raw_line=a[x],
                 )
             )
 
         if x == prev_x:
             y -= 1
             rev_items.append(
-                ScriptDiffLineItem(
+                _make_diff_line_item(
                     tag="insert",
                     old_line_no=None,
                     new_line_no=y + 1,
-                    content=b[y],
+                    raw_line=b[y],
                 )
             )
         else:
             x -= 1
             rev_items.append(
-                ScriptDiffLineItem(
+                _make_diff_line_item(
                     tag="delete",
                     old_line_no=x + 1,
                     new_line_no=None,
-                    content=a[x],
+                    raw_line=a[x],
                 )
             )
 
@@ -181,11 +226,11 @@ def compute_myers_line_diff(
         x -= 1
         y -= 1
         rev_items.append(
-            ScriptDiffLineItem(
+            _make_diff_line_item(
                 tag="equal",
                 old_line_no=x + 1,
                 new_line_no=y + 1,
-                content=a[x],
+                raw_line=a[x],
             )
         )
 
@@ -209,44 +254,44 @@ def _compute_difflib_line_diff(
         if tag == "equal":
             for offset in range(i2 - i1):
                 items.append(
-                    ScriptDiffLineItem(
+                    _make_diff_line_item(
                         tag="equal",
                         old_line_no=i1 + offset + 1,
                         new_line_no=j1 + offset + 1,
-                        content=a[i1 + offset],
+                        raw_line=a[i1 + offset],
                     )
                 )
                 unchanged += 1
         elif tag in ("delete", "replace"):
             for idx in range(i1, i2):
                 items.append(
-                    ScriptDiffLineItem(
+                    _make_diff_line_item(
                         tag="delete",
                         old_line_no=idx + 1,
                         new_line_no=None,
-                        content=a[idx],
+                        raw_line=a[idx],
                     )
                 )
                 removed += 1
             if tag == "replace":
                 for jdx in range(j1, j2):
                     items.append(
-                        ScriptDiffLineItem(
+                        _make_diff_line_item(
                             tag="insert",
                             old_line_no=None,
                             new_line_no=jdx + 1,
-                            content=b[jdx],
+                            raw_line=b[jdx],
                         )
                     )
                     added += 1
         elif tag == "insert":
             for jdx in range(j1, j2):
                 items.append(
-                    ScriptDiffLineItem(
+                    _make_diff_line_item(
                         tag="insert",
                         old_line_no=None,
                         new_line_no=jdx + 1,
-                        content=b[jdx],
+                        raw_line=b[jdx],
                     )
                 )
                 added += 1
@@ -298,10 +343,24 @@ class ScriptRevisionService:
             .first()
         )
         if latest is not None:
-            if not script.current_revision_number or script.current_revision_number < latest.revision_number:
-                script.current_revision_number = latest.revision_number
-            if not script.code_sha256:
-                script.code_sha256 = compute_code_sha256(script.code)
+            actual_sha = compute_code_sha256(script.code)
+            if actual_sha != latest.code_sha256:
+                next_rev_num = latest.revision_number + 1
+                reconciled_rev = cls.build_revision_entity(
+                    script_id=script.id,
+                    project_id=script.project_id,
+                    revision_number=next_rev_num,
+                    code=script.code or "",
+                    change_kind="edit",
+                    source_revision_number=None,
+                )
+                script.current_revision_number = next_rev_num
+                script.code_sha256 = reconciled_rev.code_sha256
+                db.add(reconciled_rev)
+                db.flush()
+                return reconciled_rev
+            script.current_revision_number = latest.revision_number
+            script.code_sha256 = latest.code_sha256
             return latest
 
         for pending in db.new:
@@ -497,6 +556,8 @@ class ScriptRevisionService:
             from_rev.code,
             to_rev.code,
         )
+        from_has_eof_nl = bool(from_rev.code) and from_rev.code.endswith(("\n", "\r"))
+        to_has_eof_nl = bool(to_rev.code) and to_rev.code.endswith(("\n", "\r"))
         return ScriptRevisionDiffResponse(
             script_id=script.id,
             project_id=script.project_id or "",
@@ -507,6 +568,7 @@ class ScriptRevisionService:
             added_lines=added,
             removed_lines=removed,
             unchanged_lines=unchanged,
+            eof_newline_changed=(from_has_eof_nl != to_has_eof_nl),
             lines=lines,
         )
 
@@ -691,17 +753,64 @@ def _on_session_before_flush(session: Session, flush_context, instances) -> None
                 session.add(rev_v1)
                 queued_revs.add((sc.id, 1))
 
-    # 2. Dirty Script rows -> keep code_sha256 consistent & propagate project_id assignment
+    # 2. Dirty Script rows -> reconcile out-of-band code drift via append-only revision & sync project_id
+    queued_script_ids: Set[str] = {
+        obj.script_id
+        for obj in session.new
+        if isinstance(obj, ScriptRevision) and obj.script_id
+    }
     dirty_scripts = [
         obj
         for obj in list(session.dirty)
         if isinstance(obj, Script) and obj not in session.deleted
     ]
     for sc in dirty_scripts:
-        sc.code_sha256 = compute_code_sha256(sc.code)
+        actual_sha = compute_code_sha256(sc.code)
+        sc.code_sha256 = actual_sha
         if not sc.current_revision_number or sc.current_revision_number < 1:
             sc.current_revision_number = 1
         insp = sa_inspect(sc)
+        if sc.id and sc.id not in queued_script_ids:
+            try:
+                with session.no_autoflush:
+                    latest_rev = (
+                        session.query(ScriptRevision)
+                        .filter(ScriptRevision.script_id == sc.id)
+                        .order_by(ScriptRevision.revision_number.desc())
+                        .first()
+                    )
+                if latest_rev is None:
+                    rev_v1 = ScriptRevisionService.build_revision_entity(
+                        script_id=sc.id,
+                        project_id=sc.project_id,
+                        revision_number=1,
+                        code=sc.code or "",
+                        change_kind="initial",
+                        source_revision_number=None,
+                        created_at=sc.created_at or datetime.utcnow(),
+                    )
+                    sc.current_revision_number = 1
+                    sc.code_sha256 = rev_v1.code_sha256
+                    session.add(rev_v1)
+                    queued_script_ids.add(sc.id)
+                elif latest_rev.code_sha256 != actual_sha:
+                    next_rev_num = latest_rev.revision_number + 1
+                    drift_rev = ScriptRevisionService.build_revision_entity(
+                        script_id=sc.id,
+                        project_id=sc.project_id,
+                        revision_number=next_rev_num,
+                        code=sc.code or "",
+                        change_kind="edit",
+                        source_revision_number=None,
+                    )
+                    sc.current_revision_number = next_rev_num
+                    sc.code_sha256 = drift_rev.code_sha256
+                    session.add(drift_rev)
+                    queued_script_ids.add(sc.id)
+                else:
+                    sc.current_revision_number = latest_rev.revision_number
+            except OperationalError:
+                pass
         if insp.attrs.project_id.history.has_changes() and sc.project_id is not None:
             try:
                 with session.no_autoflush:

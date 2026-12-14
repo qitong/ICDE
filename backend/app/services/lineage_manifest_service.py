@@ -11,7 +11,8 @@ Security proof by construction:
    compute a 64-hex SHA-256 digest; paths are discarded immediately and never serialized.
 3. Closed-set Pydantic validation (`ConfigDict(extra="forbid", frozen=True)`): every field in
    `LineageManifestDocument` is restricted to one of 5 closed-set scalar types:
-   - Controlled identifiers (`SafeIdentifier` regex: UUID or `SYN-*`)
+   - Controlled identifiers (`SafeIdentifier` regex: canonical 36-char lowercase hex UUID only;
+     all non-UUID keys mapped deterministically via UUIDv5)
    - Strict non-negative / positive integers
    - Strict booleans
    - Closed-set `Literal[...]` enum constants
@@ -42,14 +43,12 @@ from ..models.lineage import DatasetLineage
 from ..models.project import Project
 from ..models.script import Script, ScriptRevision
 
+_ICDE_MANIFEST_NS = uuid.UUID("7f3b8d10-9c42-4e71-b865-2a91c0d4e812")
+
 SafeIdentifier = Annotated[
     str,
     StringConstraints(
-        pattern=(
-            r"^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
-            r"|SYN-[A-Z0-9_-]{1,48}"
-            r"|syn-[a-z0-9_-]{1,48})$"
-        )
+        pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
     ),
 ]
 Sha256Hex = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
@@ -166,21 +165,24 @@ class LineageManifestDocument(_StrictClosedBaseModel):
     manifest_content_sha256: Sha256Hex
 
 
-def _normalize_safe_identifier(raw_id: str, namespace_tag: str) -> str:
+def _to_opaque_manifest_uuid(entity_kind: str, raw_id: str) -> str:
     """
-    Normalize standard UUIDs to lowercase; if a legacy/test row used a non-conforming primary key,
-    deterministically map it to a UUIDv5 so arbitrary free-text IDs can never pass through verbatim.
+    Map every entity identifier to a strict canonical 36-char lowercase hex UUID:
+    - Canonical UUIDs (`uuid.UUID(cleaned)` whose canonical representation matches `cleaned.lower()`)
+      are returned as lowercase UUID strings.
+    - ALL non-UUID primary keys (including `SYN-*` demo keys or adversarial `SYN-CANARY_*` IDs)
+      are deterministically mapped via `uuid.uuid5(_ICDE_MANIFEST_NS, f"{entity_kind}:{cleaned}")`
+      so zero non-hex characters can ever enter `manifest.json` or `Content-Disposition`.
     """
     cleaned = (raw_id or "").strip()
-    try:
-        return str(uuid.UUID(cleaned)).lower()
-    except (ValueError, AttributeError):
-        pass
-    if cleaned.startswith(("SYN-", "syn-")):
-        allowed = all(ch.isalnum() or ch in ("-", "_") for ch in cleaned)
-        if allowed and 4 <= len(cleaned) <= 52:
-            return cleaned
-    return str(uuid.uuid5(uuid.NAMESPACE_OID, f"icde:{namespace_tag}:{cleaned}"))
+    if len(cleaned) == 36:
+        try:
+            parsed = uuid.UUID(cleaned)
+            if str(parsed) == cleaned.lower():
+                return str(parsed)
+        except (ValueError, AttributeError):
+            pass
+    return str(uuid.uuid5(_ICDE_MANIFEST_NS, f"{entity_kind}:{cleaned}"))
 
 
 def _format_utc_iso(dt: Optional[datetime]) -> str:
@@ -345,7 +347,7 @@ class LineageManifestService:
         if project_row is None:
             return None
 
-        safe_project_id = _normalize_safe_identifier(project_row.id, "project")
+        safe_project_id = _to_opaque_manifest_uuid("project", project_row.id)
         upload_real = _resolve_safe_upload_root(upload_dir)
 
         # 1. Project-scoped datasets (strict scalar column projection — zero names/descriptions/paths!)
@@ -372,7 +374,7 @@ class LineageManifestService:
         raw_dataset_ids: List[str] = [row.id for row in dataset_rows]
         raw_dataset_id_set: Set[str] = set(raw_dataset_ids)
         safe_ds_id_map: Dict[str, str] = {
-            ds_id: _normalize_safe_identifier(ds_id, "dataset") for ds_id in raw_dataset_ids
+            ds_id: _to_opaque_manifest_uuid("dataset", ds_id) for ds_id in raw_dataset_ids
         }
 
         files_by_dataset: Dict[str, List[ManifestDatasetFileItem]] = defaultdict(list)
@@ -400,7 +402,7 @@ class LineageManifestService:
                 )
                 files_by_dataset[frow.dataset_id].append(
                     ManifestDatasetFileItem(
-                        file_id=_normalize_safe_identifier(frow.id, "file"),
+                        file_id=_to_opaque_manifest_uuid("file", frow.id),
                         file_format=_normalize_file_format(frow.file_type),
                         parse_status=_normalize_parse_status(frow.parse_status),
                         byte_length=max(0, int(frow.file_size or 0)),
@@ -480,7 +482,7 @@ class LineageManifestService:
         raw_script_ids: List[str] = [srow.id for srow in script_rows]
         raw_script_id_set: Set[str] = set(raw_script_ids)
         safe_script_id_map: Dict[str, str] = {
-            sc_id: _normalize_safe_identifier(sc_id, "script") for sc_id in raw_script_ids
+            sc_id: _to_opaque_manifest_uuid("script", sc_id) for sc_id in raw_script_ids
         }
 
         revisions_by_script: Dict[str, List[Any]] = defaultdict(list)
@@ -534,7 +536,7 @@ class LineageManifestService:
                     )
                     rev_items.append(
                         ManifestScriptRevisionItem(
-                            revision_id=_normalize_safe_identifier(rrow.id, "revision"),
+                            revision_id=_to_opaque_manifest_uuid("revision", rrow.id),
                             revision_number=r_num,
                             change_kind=_normalize_change_kind(rrow.change_kind),
                             source_revision_number=src_rev,
@@ -554,8 +556,8 @@ class LineageManifestService:
                 cur_rev = 1
                 rev_items.append(
                     ManifestScriptRevisionItem(
-                        revision_id=str(
-                            uuid.uuid5(uuid.NAMESPACE_OID, f"icde:fallback_rev1:{srow.id}")
+                        revision_id=_to_opaque_manifest_uuid(
+                            "revision", f"fallback_rev1:{srow.id}"
                         ),
                         revision_number=1,
                         change_kind="initial",
@@ -638,7 +640,7 @@ class LineageManifestService:
                 recorded_edge_keys.add(edge_key)
                 manifest_edges.append(
                     ManifestLineageEdgeItem(
-                        lineage_id=_normalize_safe_identifier(lrow.id, "lineage"),
+                        lineage_id=_to_opaque_manifest_uuid("lineage", lrow.id),
                         source_dataset_id=safe_ds_id_map[lrow.parent_id],
                         target_dataset_id=safe_ds_id_map[lrow.child_id],
                         relationship_type=rel_type,
@@ -660,11 +662,9 @@ class LineageManifestService:
                 recorded_edge_keys.add((drow.parent_dataset_id, drow.id, "VERSION_OF"))
                 manifest_edges.append(
                     ManifestLineageEdgeItem(
-                        lineage_id=str(
-                            uuid.uuid5(
-                                uuid.NAMESPACE_OID,
-                                f"icde:edge:{project_id}:{drow.parent_dataset_id}:{drow.id}:VERSION_OF",
-                            )
+                        lineage_id=_to_opaque_manifest_uuid(
+                            "lineage",
+                            f"edge:{project_id}:{drow.parent_dataset_id}:{drow.id}:VERSION_OF",
                         ),
                         source_dataset_id=safe_ds_id_map[drow.parent_dataset_id],
                         target_dataset_id=safe_ds_id_map[drow.id],
@@ -689,11 +689,9 @@ class LineageManifestService:
                 )
                 manifest_edges.append(
                     ManifestLineageEdgeItem(
-                        lineage_id=str(
-                            uuid.uuid5(
-                                uuid.NAMESPACE_OID,
-                                f"icde:edge:{project_id}:{drow.source_dataset_id}:{drow.id}:DERIVED_FROM",
-                            )
+                        lineage_id=_to_opaque_manifest_uuid(
+                            "lineage",
+                            f"edge:{project_id}:{drow.source_dataset_id}:{drow.id}:DERIVED_FROM",
                         ),
                         source_dataset_id=safe_ds_id_map[drow.source_dataset_id],
                         target_dataset_id=safe_ds_id_map[drow.id],
