@@ -167,22 +167,24 @@ class LineageManifestDocument(_StrictClosedBaseModel):
 
 def _to_opaque_manifest_uuid(entity_kind: str, raw_id: str) -> str:
     """
-    Map every entity identifier to a strict canonical 36-char lowercase hex UUID:
-    - Canonical UUIDs (`uuid.UUID(cleaned)` whose canonical representation matches `cleaned.lower()`)
-      are returned as lowercase UUID strings.
-    - ALL non-UUID primary keys (including `SYN-*` demo keys or adversarial `SYN-CANARY_*` IDs)
-      are deterministically mapped via `uuid.uuid5(_ICDE_MANIFEST_NS, f"{entity_kind}:{cleaned}")`
-      so zero non-hex characters can ever enter `manifest.json` or `Content-Disposition`.
+    Map every DB primary key to a strict canonical 36-char lowercase hex UUID without
+    stripping whitespace or folding case:
+    - Exact 36-char canonical lowercase UUIDs (`len(raw_id) == 36 and raw_id == raw_id.lower()`
+      and `str(uuid.UUID(raw_id)) == raw_id`) pass through unchanged.
+    - Every other `raw_id` (including leading/trailing whitespace variants such as
+      `"SYN-DS-COLLISION "` vs `"SYN-DS-COLLISION"` or uppercase UUIDs) is hashed verbatim
+      with length-prefixed domain separation:
+      `uuid.uuid5(_ICDE_MANIFEST_NS, f"{len(entity_kind)}:{entity_kind}:{raw_id}")`.
     """
-    cleaned = (raw_id or "").strip()
-    if len(cleaned) == 36:
+    if len(raw_id) == 36 and raw_id == raw_id.lower():
         try:
-            parsed = uuid.UUID(cleaned)
-            if str(parsed) == cleaned.lower():
-                return str(parsed)
+            if str(uuid.UUID(raw_id)) == raw_id:
+                return raw_id
         except (ValueError, AttributeError):
             pass
-    return str(uuid.uuid5(_ICDE_MANIFEST_NS, f"{entity_kind}:{cleaned}"))
+    return str(
+        uuid.uuid5(_ICDE_MANIFEST_NS, f"{len(entity_kind)}:{entity_kind}:{raw_id}")
+    )
 
 
 def _format_utc_iso(dt: Optional[datetime]) -> str:
@@ -557,7 +559,7 @@ class LineageManifestService:
                 rev_items.append(
                     ManifestScriptRevisionItem(
                         revision_id=_to_opaque_manifest_uuid(
-                            "revision", f"fallback_rev1:{srow.id}"
+                            "revision_fallback", srow.id
                         ),
                         revision_number=1,
                         change_kind="initial",
@@ -663,8 +665,12 @@ class LineageManifestService:
                 manifest_edges.append(
                     ManifestLineageEdgeItem(
                         lineage_id=_to_opaque_manifest_uuid(
-                            "lineage",
-                            f"edge:{project_id}:{drow.parent_dataset_id}:{drow.id}:VERSION_OF",
+                            "lineage_fallback",
+                            (
+                                f"{len(project_id)}:{project_id}:"
+                                f"{len(drow.parent_dataset_id)}:{drow.parent_dataset_id}:"
+                                f"{len(drow.id)}:{drow.id}:VERSION_OF"
+                            ),
                         ),
                         source_dataset_id=safe_ds_id_map[drow.parent_dataset_id],
                         target_dataset_id=safe_ds_id_map[drow.id],
@@ -690,8 +696,12 @@ class LineageManifestService:
                 manifest_edges.append(
                     ManifestLineageEdgeItem(
                         lineage_id=_to_opaque_manifest_uuid(
-                            "lineage",
-                            f"edge:{project_id}:{drow.source_dataset_id}:{drow.id}:DERIVED_FROM",
+                            "lineage_fallback",
+                            (
+                                f"{len(project_id)}:{project_id}:"
+                                f"{len(drow.source_dataset_id)}:{drow.source_dataset_id}:"
+                                f"{len(drow.id)}:{drow.id}:DERIVED_FROM"
+                            ),
                         ),
                         source_dataset_id=safe_ds_id_map[drow.source_dataset_id],
                         target_dataset_id=safe_ds_id_map[drow.id],

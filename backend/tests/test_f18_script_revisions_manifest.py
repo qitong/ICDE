@@ -1194,3 +1194,81 @@ class TestF18CodexRound1Regressions:
         assert diff_crlf["from_sha256"] != diff_crlf["to_sha256"]
         assert diff_crlf["added_lines"] + diff_crlf["removed_lines"] > 0
         assert [ln["line_ending"] for ln in diff_crlf["lines"]] == ["lf", "crlf"]
+
+    def test_r2_p2_1_whitespace_and_case_variant_primary_keys_remain_distinct_with_zero_self_loops(
+        self,
+        f18_env,
+    ):
+        import re
+        from app.models.dataset import DatasetType
+
+        client: TestClient = f18_env["client"]
+        SessionFactory = f18_env["SessionFactory"]
+
+        uuid_re = re.compile(
+            r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        )
+        proj = _create_project(client, "SYN-COLLISION-PROOF")
+        pid = proj["id"]
+
+        parent_syn_id = "SYN-DS-COLLISION"
+        child_syn_trailing_space_id = "SYN-DS-COLLISION "
+        upper_uuid_id = "550E8400-E29B-41D4-A716-446655440000"
+        lower_uuid_id = "550e8400-e29b-41d4-a716-446655440000"
+
+        with SessionFactory() as db:
+            for ds_id, ds_name, ds_type in (
+                (parent_syn_id, "SYN_COLLISION_PARENT", DatasetType.RAW),
+                (child_syn_trailing_space_id, "SYN_COLLISION_CHILD", DatasetType.DERIVED),
+                (upper_uuid_id, "SYN_UPPER_UUID", DatasetType.RAW),
+                (lower_uuid_id, "SYN_LOWER_UUID", DatasetType.DERIVED),
+            ):
+                db.add(
+                    Dataset(
+                        id=ds_id,
+                        name=ds_name,
+                        type=ds_type,
+                        project_id=pid,
+                        row_count=5,
+                        column_count=3,
+                    )
+                )
+            db.flush()
+            db.add(
+                DatasetLineage(
+                    id="SYN-EDGE-COLLISION",
+                    parent_id=parent_syn_id,
+                    child_id=child_syn_trailing_space_id,
+                    relationship="DERIVED_FROM",
+                )
+            )
+            db.add(
+                DatasetLineage(
+                    id="SYN-EDGE-COLLISION ",
+                    parent_id=upper_uuid_id,
+                    child_id=lower_uuid_id,
+                    relationship="VERSION_OF",
+                )
+            )
+            db.commit()
+
+        resp = client.get(f"/api/projects/{pid}/lineage-manifest?download=1")
+        assert resp.status_code == 200, resp.text
+        raw_text = resp.content.decode("utf-8")
+        assert "SYN-" not in raw_text
+        assert "COLLISION" not in raw_text.upper()
+
+        manifest = LineageManifestDocument.model_validate(resp.json())
+        assert manifest.dataset_count == 4
+        exported_ds_ids = [d.dataset_id for d in manifest.datasets]
+        assert len(set(exported_ds_ids)) == 4
+        assert all(uuid_re.fullmatch(uid) for uid in exported_ds_ids)
+        assert lower_uuid_id in exported_ds_ids
+
+        assert manifest.lineage_edge_count == 2
+        exported_edge_ids = [e.lineage_id for e in manifest.lineage_edges]
+        assert len(set(exported_edge_ids)) == 2
+        for edge in manifest.lineage_edges:
+            assert edge.source_dataset_id in exported_ds_ids
+            assert edge.target_dataset_id in exported_ds_ids
+            assert edge.source_dataset_id != edge.target_dataset_id

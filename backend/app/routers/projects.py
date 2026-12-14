@@ -395,7 +395,7 @@ async def export_project_lineage_manifest(
 
     for qp_key in ("project_id", "scope_project_id"):
         qp_val = request.query_params.get(qp_key)
-        if qp_val is not None and qp_val.strip() != project_id:
+        if qp_val is not None and qp_val != project_id:
             raise HTTPException(
                 status_code=404,
                 detail="CROSS_PROJECT_MANIFEST_ACCESS_DENIED: Project not found in requested scope",
