@@ -180,6 +180,7 @@ def _evaluate_draft_detail(
             decision=adj.decision,  # type: ignore[arg-type]
             note=adj.note,
             is_active=((adj.step_id, adj.subject_id) in used_adj_keys),
+            adjudicated_at=adj.adjudicated_at or adj.updated_at,
             updated_at=adj.updated_at,
         )
         for adj in stored_adjs
@@ -756,6 +757,7 @@ async def upsert_cohort_date_adjudications(
                 existing_row.raw_date_value = live_raw_dt
                 existing_row.decision = dec
                 existing_row.note = clean_note
+                existing_row.adjudicated_at = now_utc
                 existing_row.updated_at = now_utc
             else:
                 new_row = CohortDateAdjudication(
@@ -769,6 +771,7 @@ async def upsert_cohort_date_adjudications(
                     raw_date_value=live_raw_dt,
                     decision=dec,
                     note=clean_note,
+                    adjudicated_at=now_utc,
                     updated_at=now_utc,
                 )
                 db.add(new_row)
@@ -934,7 +937,6 @@ async def confirm_cohort_draft(
     """
     req = payload or CohortConfirmRequest()
     upload_dir = _resolve_active_upload_dir()
-    upload_dir.mkdir(parents=True, exist_ok=True)
     derived_dataset_id: Optional[str] = None
 
     try:
@@ -1007,6 +1009,8 @@ async def confirm_cohort_draft(
                 message="INVALID_OUTPUT_DATASET_NAME: 派生数据集名称禁止包含路径分隔符或 '..'",
             )
 
+        # P2-1: Create upload root strictly AFTER all preflight & pending-adjudication 422 checks pass
+        upload_dir.mkdir(parents=True, exist_ok=True)
         guard = WorkspaceGuard(db, workspace_root=upload_dir)
         raw_snapshot = guard.snapshot_raw_files()
         guard.lock_raw_dataset_files()

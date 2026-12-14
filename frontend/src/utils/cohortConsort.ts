@@ -84,12 +84,19 @@ export type CohortDrawerBranch =
 
 export type CohortGuardChannel =
   | 'bootstrap'
+  | 'listDrafts'
+  | 'selectDraft'
   | 'preview'
   | 'nlParse'
   | 'draftMutation'
   | 'adjudicate'
   | 'compare'
   | 'confirm';
+
+export interface CohortBeginOptions {
+  draftId?: string | null;
+  compareKey?: string;
+}
 
 export function isCohortTabAvailable(
   state: Pick<AppState, 'selectedScriptId' | 'selectedDatasetId' | 'selectedFilePreview'>
@@ -356,8 +363,20 @@ export function getAdjudicationActionLabels(criterionType: CohortCriterionType):
  * leaking across rapid switches or out-of-order network completions.
  */
 export class CohortRequestGuard {
+  private static readonly DRAFT_SCOPED_CHANNELS: ReadonlyArray<CohortGuardChannel> = [
+    'selectDraft',
+    'preview',
+    'nlParse',
+    'draftMutation',
+    'adjudicate',
+    'confirm',
+  ];
+
   private activeScopeKey = '';
   private targetEpoch = 0;
+  private activeDraftId: string | null = null;
+  private draftEpoch = 0;
+  private activeCompareKey = '';
   private channelSeq = new Map<CohortGuardChannel, number>();
   private channelControllers = new Map<CohortGuardChannel, AbortController>();
 
@@ -365,13 +384,33 @@ export class CohortRequestGuard {
     return `${scope.projectId ?? ''}::${scope.datasetId ?? ''}::${scope.fileId ?? ''}`;
   }
 
+  private static normalizeDraftId(draftId: string | null | undefined): string | null {
+    return draftId && draftId.trim() ? draftId.trim() : null;
+  }
+
   syncTarget(scope: CohortTargetScope): void {
     const nextKey = CohortRequestGuard.buildKey(scope);
     if (nextKey !== this.activeScopeKey) {
       this.activeScopeKey = nextKey;
       this.targetEpoch += 1;
+      this.activeDraftId = null;
+      this.draftEpoch += 1;
+      this.activeCompareKey = '';
       this.abortAllChannels();
     }
+  }
+
+  syncDraft(draftId: string | null | undefined): void {
+    const normalized = CohortRequestGuard.normalizeDraftId(draftId);
+    if (normalized !== this.activeDraftId) {
+      this.activeDraftId = normalized;
+      this.draftEpoch += 1;
+      this.abortChannels(CohortRequestGuard.DRAFT_SCOPED_CHANNELS);
+    }
+  }
+
+  getActiveDraftId(): string | null {
+    return this.activeDraftId;
   }
 
   canonicalizeResolvedFileId(
@@ -393,8 +432,21 @@ export class CohortRequestGuard {
 
   invalidateAll(): void {
     this.targetEpoch += 1;
+    this.draftEpoch += 1;
     this.activeScopeKey = '';
+    this.activeDraftId = null;
+    this.activeCompareKey = '';
     this.abortAllChannels();
+  }
+
+  private abortChannels(channels: ReadonlyArray<CohortGuardChannel>): void {
+    for (const ch of channels) {
+      const ctrl = this.channelControllers.get(ch);
+      if (ctrl) {
+        this.channelControllers.delete(ch);
+        ctrl.abort();
+      }
+    }
   }
 
   private abortAllChannels(): void {
@@ -408,7 +460,8 @@ export class CohortRequestGuard {
   begin(
     channel: CohortGuardChannel,
     scope: CohortTargetScope,
-    coordinator: ProjectEpochCoordinator
+    coordinator: ProjectEpochCoordinator,
+    options?: CohortBeginOptions
   ): {
     signal: AbortSignal;
     isCurrent: () => boolean;
@@ -418,7 +471,23 @@ export class CohortRequestGuard {
     if (!this.activeScopeKey) {
       this.activeScopeKey = expectedKey;
     }
+
+    const hasDraftScope = options !== undefined && 'draftId' in options;
+    const expectedDraftId = hasDraftScope
+      ? CohortRequestGuard.normalizeDraftId(options?.draftId)
+      : null;
+    if (hasDraftScope && this.activeDraftId === null && expectedDraftId !== null) {
+      this.activeDraftId = expectedDraftId;
+    }
+
+    const hasCompareScope = Boolean(options?.compareKey);
+    const expectedCompareKey = options?.compareKey ?? '';
+    if (hasCompareScope) {
+      this.activeCompareKey = expectedCompareKey;
+    }
+
     const capturedTargetEpoch = this.targetEpoch;
+    const capturedDraftEpoch = this.draftEpoch;
     const nextSeq = (this.channelSeq.get(channel) ?? 0) + 1;
     this.channelSeq.set(channel, nextSeq);
 
@@ -442,6 +511,20 @@ export class CohortRequestGuard {
       return false;
     };
 
+    const isDraftMatch = () => {
+      if (!hasDraftScope) {
+        return true;
+      }
+      return this.draftEpoch === capturedDraftEpoch && this.activeDraftId === expectedDraftId;
+    };
+
+    const isCompareMatch = () => {
+      if (!hasCompareScope) {
+        return true;
+      }
+      return this.activeCompareKey === expectedCompareKey;
+    };
+
     return {
       signal: localController.signal,
       isCurrent: () =>
@@ -449,7 +532,9 @@ export class CohortRequestGuard {
         op.isCurrent() &&
         this.targetEpoch === capturedTargetEpoch &&
         this.channelSeq.get(channel) === nextSeq &&
-        isScopeMatch(),
+        isScopeMatch() &&
+        isDraftMatch() &&
+        isCompareMatch(),
       release: () => {
         if (this.channelControllers.get(channel) === localController) {
           this.channelControllers.delete(channel);
@@ -679,6 +764,98 @@ export async function runCohortPreviewFlow(params: {
   }
 }
 
+export async function runCohortListDraftsFlow(params: {
+  scope: CohortTargetScope;
+  coordinator: ProjectEpochCoordinator;
+  guard: CohortRequestGuard;
+  api: Pick<CohortApiClient, 'listCohortDrafts'>;
+  onResolved: (drafts: CohortDraftSummary[]) => void;
+}): Promise<CohortDraftSummary[] | null> {
+  const { scope, coordinator, guard, api, onResolved } = params;
+  if (!scope.projectId || !scope.datasetId) {
+    return null;
+  }
+
+  const handle = guard.begin('listDrafts', scope, coordinator);
+  if (!handle.isCurrent()) {
+    handle.release();
+    return null;
+  }
+
+  try {
+    const list = await api.listCohortDrafts(
+      scope.datasetId,
+      scope.projectId,
+      scope.fileId ? { fileId: scope.fileId } : undefined,
+      handle.signal
+    );
+    if (!handle.isCurrent()) {
+      return null;
+    }
+    const scopedList = list.filter(
+      (d) => d.project_id === scope.projectId && d.dataset_id === scope.datasetId
+    );
+    onResolved(scopedList);
+    return scopedList;
+  } catch {
+    // Background draft list refresh suppresses transient/abort errors
+    return null;
+  } finally {
+    handle.release();
+  }
+}
+
+export async function runCohortSelectDraftFlow(params: {
+  scope: CohortTargetScope;
+  draftId: string;
+  coordinator: ProjectEpochCoordinator;
+  guard: CohortRequestGuard;
+  api: Pick<CohortApiClient, 'getCohortDraft'>;
+  onLoading: (loading: boolean) => void;
+  onError: (msg: string | null) => void;
+  onResolved: (detail: CohortDraftDetail) => void;
+}): Promise<CohortDraftDetail | null> {
+  const { scope, draftId, coordinator, guard, api, onLoading, onError, onResolved } = params;
+  if (!scope.projectId || !scope.datasetId || !draftId) {
+    return null;
+  }
+
+  guard.syncDraft(draftId);
+  const handle = guard.begin('selectDraft', scope, coordinator, { draftId });
+  if (!handle.isCurrent()) {
+    handle.release();
+    return null;
+  }
+
+  onLoading(true);
+  onError(null);
+
+  try {
+    const detail = await api.getCohortDraft(draftId, scope.projectId, handle.signal);
+    if (
+      !handle.isCurrent() ||
+      detail.id !== draftId ||
+      detail.project_id !== scope.projectId ||
+      detail.dataset_id !== scope.datasetId
+    ) {
+      return null;
+    }
+    onResolved(detail);
+    return detail;
+  } catch (err) {
+    if (!handle.isCurrent() || isAbortError(err)) {
+      return null;
+    }
+    onError(err instanceof Error ? err.message : '读取已保存草案失败');
+    return null;
+  } finally {
+    if (handle.isCurrent()) {
+      onLoading(false);
+    }
+    handle.release();
+  }
+}
+
 export async function runCohortAdjudicateFlow(params: {
   scope: CohortTargetScope;
   draftId: string;
@@ -691,11 +868,11 @@ export async function runCohortAdjudicateFlow(params: {
   onResolved: (detail: CohortDraftDetail) => void;
 }): Promise<CohortDraftDetail | null> {
   const { scope, draftId, items, coordinator, guard, api, onLoading, onError, onResolved } = params;
-  if (!scope.projectId || !scope.datasetId) {
+  if (!scope.projectId || !scope.datasetId || !draftId) {
     return null;
   }
 
-  const handle = guard.begin('adjudicate', scope, coordinator);
+  const handle = guard.begin('adjudicate', scope, coordinator, { draftId });
   if (!handle.isCurrent()) {
     handle.release();
     return null;
@@ -711,7 +888,12 @@ export async function runCohortAdjudicateFlow(params: {
       scope.projectId,
       handle.signal
     );
-    if (!handle.isCurrent()) {
+    if (
+      !handle.isCurrent() ||
+      detail.id !== draftId ||
+      detail.project_id !== scope.projectId ||
+      detail.dataset_id !== scope.datasetId
+    ) {
       return null;
     }
     onResolved(detail);
@@ -743,11 +925,12 @@ export async function runCohortCompareFlow(params: {
 }): Promise<CohortDraftCompareResponse | null> {
   const { scope, v1DraftId, v2DraftId, coordinator, guard, api, onLoading, onError, onResolved } =
     params;
-  if (!scope.projectId || !scope.datasetId) {
+  if (!scope.projectId || !scope.datasetId || !v1DraftId || !v2DraftId) {
     return null;
   }
 
-  const handle = guard.begin('compare', scope, coordinator);
+  const compareKey = `${v1DraftId}::${v2DraftId}`;
+  const handle = guard.begin('compare', scope, coordinator, { compareKey });
   if (!handle.isCurrent()) {
     handle.release();
     return null;
@@ -763,7 +946,13 @@ export async function runCohortCompareFlow(params: {
       scope.projectId,
       handle.signal
     );
-    if (!handle.isCurrent()) {
+    if (
+      !handle.isCurrent() ||
+      diff.project_id !== scope.projectId ||
+      diff.dataset_id !== scope.datasetId ||
+      diff.v1_draft.id !== v1DraftId ||
+      diff.v2_draft.id !== v2DraftId
+    ) {
       return null;
     }
     onResolved(diff);
@@ -795,11 +984,11 @@ export async function runCohortConfirmFlow(params: {
 }): Promise<CohortConfirmResponse | null> {
   const { scope, draftId, payload, coordinator, guard, api, onLoading, onError, onResolved } =
     params;
-  if (!scope.projectId || !scope.datasetId) {
+  if (!scope.projectId || !scope.datasetId || !draftId) {
     return null;
   }
 
-  const handle = guard.begin('confirm', scope, coordinator);
+  const handle = guard.begin('confirm', scope, coordinator, { draftId });
   if (!handle.isCurrent()) {
     handle.release();
     return null;
@@ -815,7 +1004,12 @@ export async function runCohortConfirmFlow(params: {
       scope.projectId,
       handle.signal
     );
-    if (!handle.isCurrent()) {
+    if (
+      !handle.isCurrent() ||
+      confirmed.draft.id !== draftId ||
+      confirmed.draft.project_id !== scope.projectId ||
+      confirmed.draft.dataset_id !== scope.datasetId
+    ) {
       return null;
     }
     onResolved(confirmed);

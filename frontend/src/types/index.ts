@@ -602,6 +602,7 @@ export interface CohortDateAdjudicationRecord {
   decision: CohortAdjudicationDecision;
   note?: string | null;
   is_active: boolean;
+  adjudicated_at: string;
   updated_at: string;
 }
 

@@ -392,9 +392,9 @@ class CohortEngine:
                                 },
                             )
 
-                needs_numeric_scan = (
-                    eff == "numeric" and cond.operator not in ("is_null", "not_null")
-                ) or (eff == "ordinal" and cond.operator in RANGE_OPERATORS)
+                needs_numeric_scan = (eff == "numeric") or (
+                    eff == "ordinal" and cond.operator in RANGE_OPERATORS
+                )
                 if needs_numeric_scan and col_name not in checked_numeric_cols:
                     checked_numeric_cols.add(col_name)
                     col_vals = ctx.df[col_name].tolist()
@@ -468,115 +468,134 @@ class CohortEngine:
         raise ValueError(f"Unsupported closed-set operator: {op}")
 
     @classmethod
-    def _evaluate_atomic_cell(
+    def _evaluate_complete_atomic_boolean(
         cls,
         raw_val: Any,
         cond: CohortAtomicConditionSchema,
         spec: ResolvedColumnSpec,
-    ) -> Tuple[str, str, Optional[str]]:
+    ) -> bool:
         """
-        Evaluate one subject's cell against one atomic condition.
-        Returns `(outcome, column_name, raw_display_or_partial_date)` where
-        `outcome ∈ {"TRUE", "FALSE", "MISSING", "PARTIAL_DATE"}`.
+        Tier 3 boolean rule evaluation for an atomic condition whose cell is ALREADY verified
+        to be non-missing and (if `date`) a complete valid calendar date.
         """
-        is_missing = is_column_missing_cell(raw_val, spec)
-        raw_disp = format_raw_cell_display(raw_val)
-
         if cond.operator == "is_null":
-            return ("TRUE" if is_missing else "FALSE"), cond.column_name, raw_disp
+            return False
         if cond.operator == "not_null":
-            return ("FALSE" if is_missing else "TRUE"), cond.column_name, raw_disp
-
-        if is_missing:
-            return "MISSING", cond.column_name, raw_disp
+            return True
 
         eff = spec.effective_data_type
         if eff == "date":
-            cat, norm_raw, iso_d = classify_clinical_date_cell(raw_val, spec)
-            if cat == "PARTIAL_DATE":
-                return "PARTIAL_DATE", cond.column_name, norm_raw
-            assert iso_d is not None
-            matched = cls._compare_scalar_operator(iso_d, cond.operator, cond.value)
-            return ("TRUE" if matched else "FALSE"), cond.column_name, norm_raw
+            cat, _, iso_d = classify_clinical_date_cell(raw_val, spec)
+            assert cat == "VALID_DATE" and iso_d is not None
+            return cls._compare_scalar_operator(iso_d, cond.operator, cond.value)
 
+        raw_disp = format_raw_cell_display(raw_val)
         if eff == "numeric" or (eff == "ordinal" and cond.operator in RANGE_OPERATORS):
             fv = float((raw_disp or "").strip())
             if cond.operator == "between":
-                matched = float(cond.value[0]) <= fv <= float(cond.value[1])
-            elif cond.operator == "in":
-                matched = any(fv == float(item) for item in cond.value)
-            elif cond.operator == "not_in":
-                matched = all(fv != float(item) for item in cond.value)
-            else:
-                matched = cls._compare_scalar_operator(fv, cond.operator, float(cond.value))
-            return ("TRUE" if matched else "FALSE"), cond.column_name, raw_disp
+                return bool(float(cond.value[0]) <= fv <= float(cond.value[1]))
+            if cond.operator == "in":
+                return any(fv == float(item) for item in cond.value)
+            if cond.operator == "not_in":
+                return all(fv != float(item) for item in cond.value)
+            return cls._compare_scalar_operator(fv, cond.operator, float(cond.value))
 
         # Categorical / ordinal (equality/set) / boolean / identifier
         norm_cell = CodebookService.normalize_cell_key(raw_val).strip()
         if cond.operator in ("in", "not_in"):
             target_set = {str(x).strip() for x in cond.value}
             in_set = norm_cell in target_set
-            matched = in_set if cond.operator == "in" else (not in_set)
-        else:
-            target_str = str(cond.value).strip()
-            matched = (norm_cell == target_str) if cond.operator == "eq" else (norm_cell != target_str)
-        return ("TRUE" if matched else "FALSE"), cond.column_name, raw_disp
+            return in_set if cond.operator == "in" else (not in_set)
+        target_str = str(cond.value).strip()
+        return (norm_cell == target_str) if cond.operator == "eq" else (norm_cell != target_str)
 
     @classmethod
-    def _evaluate_step_row(
+    def _inspect_step_row_tiers(
         cls,
         row_idx: int,
         ctx: LoadedCohortDatasetContext,
         step: CompiledCohortStepSchema,
-    ) -> Tuple[str, Optional[str], Optional[str], Dict[str, Optional[str]]]:
+    ) -> Tuple[
+        List[Tuple[str, str]],
+        Optional[Tuple[str, Optional[str]]],
+        Dict[str, Optional[str]],
+    ]:
         """
-        Evaluate a single row against a `CompiledCohortStepSchema` using 4-valued Kleene logic.
-        Returns `(step_predicate_outcome, trigger_column_name, trigger_raw_value, step_column_values)`.
+        Inspect all columns referenced by `step` on `row_idx` to enforce strict 3-tier precedence:
+        - Tier 1 (`partials`): ordered distinct `(column_name, normalized_raw_date)` pairs for any
+          referenced `date` column holding a non-missing `PARTIAL_DATE` (regardless of operator!).
+        - Tier 2 (`first_missing`): `(column_name, raw_display)` of the first referenced column
+          whose value is empty (`NaN/null/""`) or matches `#17` `missing_codes` (regardless of operator!).
+        - `col_values`: display map of all referenced columns on `row_idx`.
         """
         col_values: Dict[str, Optional[str]] = {}
-        atomic_results: List[Tuple[str, str, Optional[str]]] = []
+        partials: List[Tuple[str, str]] = []
+        seen_partial_cols: Set[str] = set()
+        first_missing: Optional[Tuple[str, Optional[str]]] = None
 
         for cond in step.conditions:
-            raw_val = ctx.df[cond.column_name].iat[row_idx]
-            col_values[cond.column_name] = format_raw_cell_display(raw_val)
-            spec = ctx.column_specs[cond.column_name]
-            atomic_results.append(cls._evaluate_atomic_cell(raw_val, cond, spec))
+            c_name = cond.column_name
+            raw_val = ctx.df[c_name].iat[row_idx]
+            raw_disp = format_raw_cell_display(raw_val)
+            if c_name not in col_values:
+                col_values[c_name] = raw_disp
 
-        if len(atomic_results) == 1:
-            out, c_name, r_val = atomic_results[0]
-            return out, c_name, r_val, col_values
+            spec = ctx.column_specs[c_name]
+            if is_column_missing_cell(raw_val, spec):
+                if first_missing is None:
+                    first_missing = (c_name, raw_disp)
+                continue
+
+            if spec.effective_data_type == "date" and c_name not in seen_partial_cols:
+                cat, norm_raw, _ = classify_clinical_date_cell(raw_val, spec)
+                if cat == "PARTIAL_DATE":
+                    seen_partial_cols.add(c_name)
+                    partials.append((c_name, norm_raw))
+
+        return partials, first_missing, col_values
+
+    @staticmethod
+    def _format_partial_date_target(partials: Sequence[Tuple[str, str]]) -> Tuple[str, str]:
+        if len(partials) == 1:
+            return partials[0][0], partials[0][1]
+        joined_cols = ";".join(p[0] for p in partials)
+        joined_vals = "; ".join(f"{p[0]}={p[1]}" for p in partials)
+        return joined_cols, joined_vals
+
+    @classmethod
+    def _evaluate_tier3_boolean_predicate(
+        cls,
+        row_idx: int,
+        ctx: LoadedCohortDatasetContext,
+        step: CompiledCohortStepSchema,
+        *,
+        adjudicated_pass_date_cols: Set[str],
+    ) -> Tuple[bool, str, Optional[str]]:
+        """
+        Tier 3 boolean predicate evaluation across `step.conditions` once Tier 1 (`PARTIAL_DATE`)
+        and Tier 2 (`MISSING`) have been cleared.
+        Any date column in `adjudicated_pass_date_cols` was manually adjudicated `pass_step` and
+        therefore takes the step's pass-direction boolean (`True` for inclusion, `False` for exclusion).
+        """
+        pass_direction_bool = step.criterion_type == "inclusion"
+        bools: List[bool] = []
+        first_col = step.conditions[0].column_name
+        first_raw = format_raw_cell_display(ctx.df[first_col].iat[row_idx])
+
+        for cond in step.conditions:
+            c_name = cond.column_name
+            raw_val = ctx.df[c_name].iat[row_idx]
+            if c_name in adjudicated_pass_date_cols:
+                bools.append(pass_direction_bool)
+            else:
+                spec = ctx.column_specs[c_name]
+                bools.append(cls._evaluate_complete_atomic_boolean(raw_val, cond, spec))
 
         if step.logic == "AND":
-            for out, c_name, r_val in atomic_results:
-                if out == "FALSE":
-                    return "FALSE", c_name, r_val, col_values
-            for out, c_name, r_val in atomic_results:
-                if out == "MISSING":
-                    return "MISSING", c_name, r_val, col_values
-            partials = [(c_name, r_val or "") for out, c_name, r_val in atomic_results if out == "PARTIAL_DATE"]
-            if partials:
-                if len(partials) == 1:
-                    return "PARTIAL_DATE", partials[0][0], partials[0][1], col_values
-                joined_cols = ";".join(p[0] for p in partials)
-                joined_vals = "; ".join(f"{p[0]}={p[1]}" for p in partials)
-                return "PARTIAL_DATE", joined_cols, joined_vals, col_values
-            return "TRUE", atomic_results[0][1], atomic_results[0][2], col_values
-
-        # step.logic == "OR"
-        for out, c_name, r_val in atomic_results:
-            if out == "TRUE":
-                return "TRUE", c_name, r_val, col_values
-        for out, c_name, r_val in atomic_results:
-            if out == "MISSING":
-                return "MISSING", c_name, r_val, col_values
-        partials = [(c_name, r_val or "") for out, c_name, r_val in atomic_results if out == "PARTIAL_DATE"]
-        if partials:
-            if len(partials) == 1:
-                return "PARTIAL_DATE", partials[0][0], partials[0][1], col_values
-            joined_cols = ";".join(p[0] for p in partials)
-            joined_vals = "; ".join(f"{p[0]}={p[1]}" for p in partials)
-            return "PARTIAL_DATE", joined_cols, joined_vals, col_values
-        return "FALSE", atomic_results[0][1], atomic_results[0][2], col_values
+            pred_true = all(bools)
+        else:
+            pred_true = any(bools)
+        return pred_true, first_col, first_raw
 
     @staticmethod
     def build_active_adjudication_map(
@@ -697,43 +716,44 @@ class CohortEngine:
             is_inclusion = step.criterion_type == "inclusion"
 
             for row_idx in range(n0):
-                outcome, trig_col, trig_raw, col_vals = cls._evaluate_step_row(row_idx, ctx, step)
+                partials, first_missing, col_vals = cls._inspect_step_row_tiers(row_idx, ctx, step)
 
                 # --- Track 1: Independent Marginal Evaluation over Full Source N0 ---
-                if outcome == "MISSING":
-                    marginal_missing += 1
-                elif outcome == "PARTIAL_DATE":
+                # Strict 3-tier precedence: PARTIAL_DATE > MISSING > BOOLEAN_RULE
+                if partials:
                     marginal_partial += 1
-                elif outcome == "TRUE":
-                    marginal_hit += 1
-                    if is_inclusion:
-                        marginal_pass += 1
+                elif first_missing is not None:
+                    marginal_missing += 1
+                else:
+                    pred_true_n0, _, _ = cls._evaluate_tier3_boolean_predicate(
+                        row_idx,
+                        ctx,
+                        step,
+                        adjudicated_pass_date_cols=set(),
+                    )
+                    if pred_true_n0:
+                        marginal_hit += 1
+                        if is_inclusion:
+                            marginal_pass += 1
+                        else:
+                            marginal_rule_excl += 1
                     else:
-                        marginal_rule_excl += 1
-                else:  # outcome == "FALSE"
-                    if is_inclusion:
-                        marginal_rule_excl += 1
-                    else:
-                        marginal_pass += 1
+                        if is_inclusion:
+                            marginal_rule_excl += 1
+                        else:
+                            marginal_pass += 1
 
                 # --- Track 2: Sequential Mutually-Exclusive CONSORT Trunk ---
                 if row_idx not in surviving_set:
                     continue
 
                 subj_id = ctx.subject_ids[row_idx]
+                adjudicated_pass_cols: Set[str] = set()
+                passed_via_adjudication: Optional[Tuple[str, str, Optional[str]]] = None
 
-                if outcome == "MISSING":
-                    missing_items.append(
-                        CohortSubjectDetailItem(
-                            subject_id=subj_id,
-                            column_name=trig_col,
-                            raw_value=trig_raw,
-                            column_values=col_vals,
-                        )
-                    )
-                elif outcome == "PARTIAL_DATE":
-                    live_raw_date = trig_raw or ""
-                    live_col_name = trig_col or (step.column_name or "")
+                # Tier 1: PARTIAL_DATE precedence (never bypassed by is_null, not_null, OR, or AND)
+                if partials:
+                    live_col_name, live_raw_date = cls._format_partial_date_target(partials)
                     adj = active_adj_map.get((step.step_id, subj_id))
                     if (
                         adj is not None
@@ -741,19 +761,7 @@ class CohortEngine:
                         and (not adj.column_name or adj.column_name == live_col_name)
                     ):
                         used_adj_keys.add((step.step_id, subj_id))
-                        if adj.decision == "pass_step":
-                            next_surviving.append(row_idx)
-                            partial_pass_items.append(
-                                CohortSubjectDetailItem(
-                                    subject_id=subj_id,
-                                    column_name=live_col_name,
-                                    raw_value=live_raw_date,
-                                    column_values=col_vals,
-                                    adjudication_decision="pass_step",
-                                    adjudication_note=adj.note,
-                                )
-                            )
-                        else:
+                        if adj.decision == "exclude_at_step":
                             partial_excl_items.append(
                                 CohortSubjectDetailItem(
                                     subject_id=subj_id,
@@ -764,6 +772,10 @@ class CohortEngine:
                                     adjudication_note=adj.note,
                                 )
                             )
+                            continue
+                        # adj.decision == "pass_step" -> proceed through Tier 2 (MISSING) & Tier 3 (BOOLEAN_RULE)
+                        adjudicated_pass_cols = {p[0] for p in partials}
+                        passed_via_adjudication = (live_col_name, live_raw_date, adj.note)
                     else:
                         pending_items.append(
                             CohortSubjectDetailItem(
@@ -773,30 +785,52 @@ class CohortEngine:
                                 column_values=col_vals,
                             )
                         )
-                elif outcome == "TRUE":
-                    if is_inclusion:
-                        next_surviving.append(row_idx)
-                    else:
-                        rule_excl_items.append(
+                        continue
+
+                # Tier 2: MISSING precedence (`NaN/null/""` or `#17` `missing_codes` default out of cohort)
+                if first_missing is not None:
+                    miss_col, miss_raw = first_missing
+                    missing_items.append(
+                        CohortSubjectDetailItem(
+                            subject_id=subj_id,
+                            column_name=miss_col,
+                            raw_value=miss_raw,
+                            column_values=col_vals,
+                        )
+                    )
+                    continue
+
+                # Tier 3: Deterministic BOOLEAN_RULE (`AND` / `OR` over complete non-missing values)
+                pred_true, trig_col, trig_raw = cls._evaluate_tier3_boolean_predicate(
+                    row_idx,
+                    ctx,
+                    step,
+                    adjudicated_pass_date_cols=adjudicated_pass_cols,
+                )
+                step_passed = pred_true if is_inclusion else (not pred_true)
+                if step_passed:
+                    next_surviving.append(row_idx)
+                    if passed_via_adjudication is not None:
+                        p_col, p_raw, p_note = passed_via_adjudication
+                        partial_pass_items.append(
                             CohortSubjectDetailItem(
                                 subject_id=subj_id,
-                                column_name=trig_col,
-                                raw_value=trig_raw,
+                                column_name=p_col,
+                                raw_value=p_raw,
                                 column_values=col_vals,
+                                adjudication_decision="pass_step",
+                                adjudication_note=p_note,
                             )
                         )
-                else:  # outcome == "FALSE"
-                    if is_inclusion:
-                        rule_excl_items.append(
-                            CohortSubjectDetailItem(
-                                subject_id=subj_id,
-                                column_name=trig_col,
-                                raw_value=trig_raw,
-                                column_values=col_vals,
-                            )
+                else:
+                    rule_excl_items.append(
+                        CohortSubjectDetailItem(
+                            subject_id=subj_id,
+                            column_name=trig_col,
+                            raw_value=trig_raw,
+                            column_values=col_vals,
                         )
-                    else:
-                        next_surviving.append(row_idx)
+                    )
 
             assert (
                 marginal_pass + marginal_rule_excl + marginal_missing + marginal_partial == n0
@@ -960,13 +994,24 @@ class CohortEngine:
             )
 
         embedded_adjudications: Dict[Tuple[str, str, str], str] = {}
+        embedded_adjudication_records: List[Dict[str, str]] = []
         for (step_id, subject_id), adj in sorted(active_adjudications.items()):
             embedded_adjudications[(step_id, subject_id, adj.raw_date_value)] = adj.decision
+            embedded_adjudication_records.append(
+                {
+                    "step_id": step_id,
+                    "subject_id": subject_id,
+                    "column_name": adj.column_name,
+                    "raw_date_value": adj.raw_date_value,
+                    "decision": adj.decision,
+                }
+            )
 
         safe_title = draft_name.replace('"""', "'''").replace("\n", " ").strip()
         col_specs_repr = pprint.pformat(embedded_col_specs, width=96, sort_dicts=True)
         steps_repr = pprint.pformat(embedded_steps, width=96, sort_dicts=False)
         adj_repr = pprint.pformat(embedded_adjudications, width=96, sort_dicts=True)
+        adj_records_repr = pprint.pformat(embedded_adjudication_records, width=96, sort_dicts=True)
 
         script_code = f'''"""
 Deterministic Reproducible Cohort Derivation Script: {safe_title}
@@ -1006,6 +1051,8 @@ COHORT_STEPS = {steps_repr}
 
 # Immutable (step_id, subject_id, raw_date_value) -> "pass_step" | "exclude_at_step"
 MANUAL_DATE_ADJUDICATIONS = {adj_repr}
+
+MANUAL_DATE_ADJUDICATION_RECORDS = {adj_records_repr}
 
 
 def is_standard_null(val) -> bool:
@@ -1179,7 +1226,50 @@ def compare_closed_operator(cell_val, op: str, threshold) -> bool:
     raise ValueError(f"INVALID_OPERATOR: {{op}}")
 
 
-def evaluate_atomic_condition(val, cond: dict):
+def inspect_step_tiers(row_cells: dict, step: dict):
+    partials = []
+    seen_partial_cols = set()
+    has_missing = False
+
+    for cond in step["conditions"]:
+        c_name = cond["column_name"]
+        val = row_cells[c_name]
+        spec = COLUMN_SPECS[c_name]
+        mcodes = spec["missing_codes"]
+        eff = spec["effective_data_type"]
+
+        if is_cell_missing(val, mcodes):
+            has_missing = True
+            continue
+
+        if eff == "date":
+            cat, norm_raw, _ = classify_clinical_date(val, mcodes)
+            if cat == "INVALID_DATE":
+                raise ValueError(f"INVALID_DATE_LITERAL on {{c_name}}: {{norm_raw!r}}")
+            if cat == "PARTIAL_DATE" and c_name not in seen_partial_cols:
+                seen_partial_cols.add(c_name)
+                partials.append((c_name, norm_raw))
+        elif eff == "numeric" or (eff == "ordinal" and cond["operator"] in RANGE_OPS):
+            txt = format_cell_text(val).strip()
+            if not txt or txt.lower() in NON_NUMERIC_TOKENS or isinstance(val, bool):
+                raise ValueError(f"TYPE_MISMATCH on numeric column {{c_name}}: {{val!r}}")
+            fv = float(txt)
+            if not math.isfinite(fv):
+                raise ValueError(f"TYPE_MISMATCH non-finite value on {{c_name}}")
+
+    return partials, has_missing
+
+
+def format_partial_target(partials):
+    if len(partials) == 1:
+        return partials[0][0], partials[0][1]
+    return (
+        ";".join(p[0] for p in partials),
+        "; ".join(f"{{p[0]}}={{p[1]}}" for p in partials),
+    )
+
+
+def evaluate_complete_atomic_boolean(val, cond: dict) -> bool:
     col_name = cond["column_name"]
     spec = COLUMN_SPECS[col_name]
     mcodes = spec["missing_codes"]
@@ -1187,94 +1277,92 @@ def evaluate_atomic_condition(val, cond: dict):
     op = cond["operator"]
     threshold = cond["value"]
 
-    missing = is_cell_missing(val, mcodes)
     if op == "is_null":
-        return ("TRUE" if missing else "FALSE"), col_name, format_cell_text(val)
+        return False
     if op == "not_null":
-        return ("FALSE" if missing else "TRUE"), col_name, format_cell_text(val)
-    if missing:
-        return "MISSING", col_name, format_cell_text(val)
+        return True
 
     if eff == "date":
         cat, norm_raw, iso_d = classify_clinical_date(val, mcodes)
-        if cat == "INVALID_DATE":
+        if cat != "VALID_DATE" or iso_d is None:
             raise ValueError(f"INVALID_DATE_LITERAL on {{col_name}}: {{norm_raw!r}}")
-        if cat == "PARTIAL_DATE":
-            return "PARTIAL_DATE", col_name, norm_raw
-        hit = compare_closed_operator(iso_d, op, threshold)
-        return ("TRUE" if hit else "FALSE"), col_name, norm_raw
+        return compare_closed_operator(iso_d, op, threshold)
 
     if eff == "numeric" or (eff == "ordinal" and op in RANGE_OPS):
         txt = format_cell_text(val).strip()
-        if not txt or txt.lower() in NON_NUMERIC_TOKENS or isinstance(val, bool):
-            raise ValueError(f"TYPE_MISMATCH on numeric column {{col_name}}: {{val!r}}")
         fv = float(txt)
-        if not math.isfinite(fv):
-            raise ValueError(f"TYPE_MISMATCH non-finite value on {{col_name}}")
         if op == "between":
-            hit = float(threshold[0]) <= fv <= float(threshold[1])
-        elif op == "in":
-            hit = any(fv == float(item) for item in threshold)
-        elif op == "not_in":
-            hit = all(fv != float(item) for item in threshold)
-        else:
-            hit = compare_closed_operator(fv, op, float(threshold))
-        return ("TRUE" if hit else "FALSE"), col_name, txt
+            return bool(float(threshold[0]) <= fv <= float(threshold[1]))
+        if op == "in":
+            return any(fv == float(item) for item in threshold)
+        if op == "not_in":
+            return all(fv != float(item) for item in threshold)
+        return compare_closed_operator(fv, op, float(threshold))
 
     norm_txt = format_cell_text(val).strip()
     if op in ("in", "not_in"):
         targets = {{str(x).strip() for x in threshold}}
         in_targets = norm_txt in targets
-        hit = in_targets if op == "in" else (not in_targets)
-    else:
-        t_str = str(threshold).strip()
-        hit = (norm_txt == t_str) if op == "eq" else (norm_txt != t_str)
-    return ("TRUE" if hit else "FALSE"), col_name, norm_txt
+        return in_targets if op == "in" else (not in_targets)
+    t_str = str(threshold).strip()
+    return (norm_txt == t_str) if op == "eq" else (norm_txt != t_str)
 
 
-def evaluate_step_for_row(row_cells: dict, step: dict):
-    results = []
+def evaluate_tier3_step_boolean(row_cells: dict, step: dict, adjudicated_pass_cols: set) -> bool:
+    pass_bool = step["criterion_type"] == "inclusion"
+    outcomes = []
     for cond in step["conditions"]:
         c_name = cond["column_name"]
-        results.append(evaluate_atomic_condition(row_cells[c_name], cond))
-
-    if len(results) == 1:
-        return results[0]
-
+        if c_name in adjudicated_pass_cols:
+            outcomes.append(pass_bool)
+        else:
+            outcomes.append(evaluate_complete_atomic_boolean(row_cells[c_name], cond))
     if step["logic"] == "AND":
-        for out, c_name, r_val in results:
-            if out == "FALSE":
-                return "FALSE", c_name, r_val
-        for out, c_name, r_val in results:
-            if out == "MISSING":
-                return "MISSING", c_name, r_val
-        partials = [(c_name, r_val or "") for out, c_name, r_val in results if out == "PARTIAL_DATE"]
-        if partials:
-            if len(partials) == 1:
-                return "PARTIAL_DATE", partials[0][0], partials[0][1]
-            return (
-                "PARTIAL_DATE",
-                ";".join(p[0] for p in partials),
-                "; ".join(f"{{p[0]}}={{p[1]}}" for p in partials),
-            )
-        return "TRUE", results[0][1], results[0][2]
+        return all(outcomes)
+    return any(outcomes)
 
-    for out, c_name, r_val in results:
-        if out == "TRUE":
-            return "TRUE", c_name, r_val
-    for out, c_name, r_val in results:
-        if out == "MISSING":
-            return "MISSING", c_name, r_val
-    partials = [(c_name, r_val or "") for out, c_name, r_val in results if out == "PARTIAL_DATE"]
-    if partials:
-        if len(partials) == 1:
-            return "PARTIAL_DATE", partials[0][0], partials[0][1]
-        return (
-            "PARTIAL_DATE",
-            ";".join(p[0] for p in partials),
-            "; ".join(f"{{p[0]}}={{p[1]}}" for p in partials),
-        )
-    return "FALSE", results[0][1], results[0][2]
+
+def verify_embedded_adjudications_up_front(subject_ids, col_lists) -> None:
+    subj_to_idx = {{sid: idx for idx, sid in enumerate(subject_ids)}}
+    step_by_id = {{s["step_id"]: s for s in COHORT_STEPS}}
+
+    for rec in MANUAL_DATE_ADJUDICATION_RECORDS:
+        step_id = rec["step_id"]
+        subj_id = rec["subject_id"]
+        exp_col = rec["column_name"]
+        exp_raw = rec["raw_date_value"]
+        dec = rec["decision"]
+
+        if dec not in ("pass_step", "exclude_at_step"):
+            raise ValueError(f"INVALID_ADJUDICATION_DECISION: {{dec}}")
+        if step_id not in step_by_id:
+            raise ValueError(f"STALE_DATE_ADJUDICATION: unknown step_id={{step_id}}")
+        if subj_id not in subj_to_idx:
+            raise ValueError(
+                f"STALE_DATE_ADJUDICATION: adjudicated subject '{{subj_id}}' missing from dataset"
+            )
+
+        row_idx = subj_to_idx[subj_id]
+        row_cells = {{col: col_lists[col][row_idx] for col in COLUMN_SPECS}}
+        partials, _ = inspect_step_tiers(row_cells, step_by_id[step_id])
+        if not partials:
+            actual_preview = (
+                format_cell_text(col_lists[exp_col][row_idx]).strip()
+                if exp_col in col_lists
+                else "<unknown>"
+            )
+            raise ValueError(
+                f"UNRESOLVED_PARTIAL_DATE_ADJUDICATION: source value changed for "
+                f"step={{step_id}}, subject={{subj_id}}, column={{exp_col}} "
+                f"(expected partial date {{exp_raw!r}}, got {{actual_preview!r}})"
+            )
+        live_col, live_raw = format_partial_target(partials)
+        if (exp_col and live_col != exp_col) or live_raw != exp_raw:
+            raise ValueError(
+                f"UNRESOLVED_PARTIAL_DATE_ADJUDICATION: source value changed for "
+                f"step={{step_id}}, subject={{subj_id}}, column={{live_col}} "
+                f"(expected {{exp_raw!r}}, got {{live_raw!r}})"
+            )
 
 
 def transform(df: pd.DataFrame) -> pd.DataFrame:
@@ -1301,6 +1389,9 @@ def transform(df: pd.DataFrame) -> pd.DataFrame:
         if req_col not in col_lists:
             raise KeyError(f"UNKNOWN_COLUMN: {{req_col}}")
 
+    # P1-3: Validate every embedded manual date adjudication record against live source cells up-front!
+    verify_embedded_adjudications_up_front(subject_ids, col_lists)
+
     n_rows = len(subject_ids)
     surviving = list(range(n_rows))
 
@@ -1311,31 +1402,34 @@ def transform(df: pd.DataFrame) -> pd.DataFrame:
 
         for idx in surviving:
             row_cells = {{col: col_lists[col][idx] for col in COLUMN_SPECS}}
-            outcome, trig_col, trig_raw = evaluate_step_for_row(row_cells, step)
-            if outcome == "MISSING":
-                continue
-            if outcome == "PARTIAL_DATE":
+            partials, has_missing = inspect_step_tiers(row_cells, step)
+            adjudicated_pass_cols = set()
+
+            # Tier 1: PARTIAL_DATE precedence
+            if partials:
                 subj_id = subject_ids[idx]
-                raw_dt = trig_raw or ""
+                live_col, raw_dt = format_partial_target(partials)
                 key = (step_id, subj_id, raw_dt)
                 if key not in MANUAL_DATE_ADJUDICATIONS:
                     raise ValueError(
                         f"UNRESOLVED_PARTIAL_DATE_ADJUDICATION: step={{step_id}}, "
-                        f"subject={{subj_id}}, column={{trig_col}}, raw_date={{raw_dt!r}}"
+                        f"subject={{subj_id}}, column={{live_col}}, raw_date={{raw_dt!r}}"
                     )
                 decision = MANUAL_DATE_ADJUDICATIONS[key]
-                if decision == "pass_step":
-                    next_surviving.append(idx)
-                elif decision == "exclude_at_step":
+                if decision == "exclude_at_step":
                     continue
-                else:
+                if decision != "pass_step":
                     raise ValueError(f"INVALID_ADJUDICATION_DECISION: {{decision}}")
-            elif outcome == "TRUE":
-                if is_inc:
-                    next_surviving.append(idx)
-            else:
-                if not is_inc:
-                    next_surviving.append(idx)
+                adjudicated_pass_cols = {{p[0] for p in partials}}
+
+            # Tier 2: MISSING precedence
+            if has_missing:
+                continue
+
+            # Tier 3: Deterministic BOOLEAN_RULE
+            pred_true = evaluate_tier3_step_boolean(row_cells, step, adjudicated_pass_cols)
+            if (is_inc and pred_true) or ((not is_inc) and (not pred_true)):
+                next_surviving.append(idx)
 
         surviving = next_surviving
 

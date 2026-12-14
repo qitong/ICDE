@@ -49,7 +49,9 @@ import {
   runCohortBootstrapFlow,
   runCohortCompareFlow,
   runCohortConfirmFlow,
+  runCohortListDraftsFlow,
   runCohortPreviewFlow,
+  runCohortSelectDraftFlow,
 } from '../../utils/cohortConsort';
 import { isAbortError } from '../../utils/workspaceState';
 import { CohortComparePanel } from './CohortComparePanel';
@@ -81,9 +83,18 @@ export function CohortConsortView() {
     ]
   );
 
-  const [selectedFileId, setSelectedFileId] = useState<string | undefined>(
-    target.preferredFileId
-  );
+  const currentDatasetKey = `${target.projectId ?? ''}::${target.datasetId ?? ''}`;
+  const [selectedFileOverride, setSelectedFileOverride] = useState<{
+    datasetKey: string;
+    fileId: string | undefined;
+  }>({
+    datasetKey: currentDatasetKey,
+    fileId: target.preferredFileId,
+  });
+  const selectedFileId =
+    selectedFileOverride.datasetKey === currentDatasetKey
+      ? (selectedFileOverride.fileId ?? target.preferredFileId)
+      : target.preferredFileId;
   const [availableFiles, setAvailableFiles] = useState<TabularFileOption[]>([]);
   const [datasetName, setDatasetName] = useState<string>('');
   const [subjectKey, setSubjectKey] = useState<string>('SUBJID');
@@ -156,6 +167,7 @@ export function CohortConsortView() {
   }, [variables]);
 
   const applyDraftDetailToState = useCallback((detail: CohortDraftDetail, notice?: string) => {
+    guardRef.current.syncDraft(detail.id);
     setActiveDraftId(detail.id);
     setActiveDraftDetail(detail);
     setDraftNameInput(detail.name);
@@ -173,6 +185,12 @@ export function CohortConsortView() {
 
   const bootstrapWorkspace = useCallback(async () => {
     guardRef.current.syncTarget(effectiveScope);
+    setPreviewing(false);
+    setParsingNl(false);
+    setSavingDraft(false);
+    setAdjudicating(false);
+    setComparing(false);
+    setConfirming(false);
     await runCohortBootstrapFlow({
       scope: effectiveScope,
       coordinator: projectEpochCoordinator,
@@ -182,7 +200,11 @@ export function CohortConsortView() {
       onError: setErrorBanner,
       onResolved: ({ variablesResp, drafts: loadedDrafts, initialConsort }) => {
         lastBootstrappedKeyRef.current = `${variablesResp.project_id}::${variablesResp.dataset_id}::${variablesResp.file_id}`;
-        setSelectedFileId(variablesResp.file_id);
+        setSelectedFileOverride({
+          datasetKey: `${variablesResp.project_id}::${variablesResp.dataset_id}`,
+          fileId: variablesResp.file_id,
+        });
+        guardRef.current.syncDraft(null);
         setAvailableFiles(variablesResp.available_files);
         setDatasetName(variablesResp.dataset_name);
         setVariables(variablesResp.variables);
@@ -202,12 +224,16 @@ export function CohortConsortView() {
         } else if (loadedDrafts.length === 1) {
           setCompareV1Id(loadedDrafts[0].id);
           setCompareV2Id(loadedDrafts[0].id);
+        } else {
+          setCompareV1Id('');
+          setCompareV2Id('');
         }
       },
     });
   }, [effectiveScope, projectEpochCoordinator]);
 
   useEffect(() => {
+    guardRef.current.syncTarget(effectiveScope);
     if (!effectiveScope.projectId || !effectiveScope.datasetId) {
       return;
     }
@@ -223,7 +249,15 @@ export function CohortConsortView() {
   const handleSelectSavedDraft = async (nextDraftId: string) => {
     setErrorBanner(null);
     setSuccessBanner(null);
+    setAdjudicating(false);
+    setConfirming(false);
+    setPreviewing(false);
+    setParsingNl(false);
+    setDrawerState(null);
+
     if (!nextDraftId) {
+      guardRef.current.syncDraft(null);
+      setSavingDraft(false);
       setActiveDraftId('');
       setActiveDraftDetail(null);
       await handlePreviewCurrentRows(builderRows);
@@ -231,29 +265,18 @@ export function CohortConsortView() {
     }
     if (!effectiveScope.projectId || !effectiveScope.datasetId) return;
 
-    const handle = guardRef.current.begin(
-      'draftMutation',
-      effectiveScope,
-      projectEpochCoordinator
-    );
-    setSavingDraft(true);
-    try {
-      const detail = await api.getCohortDraft(
-        nextDraftId,
-        effectiveScope.projectId,
-        handle.signal
-      );
-      if (!handle.isCurrent()) return;
-      applyDraftDetailToState(detail);
-    } catch (err) {
-      if (!handle.isCurrent() || isAbortError(err)) return;
-      setErrorBanner(err instanceof Error ? err.message : '读取已保存草案失败');
-    } finally {
-      if (handle.isCurrent()) {
-        setSavingDraft(false);
-      }
-      handle.release();
-    }
+    await runCohortSelectDraftFlow({
+      scope: effectiveScope,
+      draftId: nextDraftId,
+      coordinator: projectEpochCoordinator,
+      guard: guardRef.current,
+      api,
+      onLoading: setSavingDraft,
+      onError: setErrorBanner,
+      onResolved: (detail) => {
+        applyDraftDetailToState(detail);
+      },
+    });
   };
 
   const handlePreviewCurrentRows = async (rowsOverride?: BuilderCriterionRow[]) => {
@@ -282,7 +305,12 @@ export function CohortConsortView() {
       return;
     }
 
-    const handle = guardRef.current.begin('nlParse', effectiveScope, projectEpochCoordinator);
+    const handle = guardRef.current.begin(
+      'nlParse',
+      effectiveScope,
+      projectEpochCoordinator,
+      activeDraftId ? { draftId: activeDraftId } : undefined
+    );
     setParsingNl(true);
     setErrorBanner(null);
     setSuccessBanner(null);
@@ -322,14 +350,15 @@ export function CohortConsortView() {
     datasetId: string,
     fileId?: string
   ) => {
-    try {
-      const list = await api.listCohortDrafts(datasetId, projectId, { fileId });
-      if (projectEpochCoordinator.currentProjectId === projectId) {
-        setDrafts(list);
-      }
-    } catch {
-      // Ignore background list refresh errors
-    }
+    await runCohortListDraftsFlow({
+      scope: { projectId, datasetId, fileId },
+      coordinator: projectEpochCoordinator,
+      guard: guardRef.current,
+      api,
+      onResolved: (scopedList) => {
+        setDrafts(scopedList);
+      },
+    });
   };
 
   const handleCreateNewDraft = async (): Promise<CohortDraftDetail | null> => {
@@ -386,12 +415,14 @@ export function CohortConsortView() {
       await handleCreateNewDraft();
       return;
     }
+    const targetDraftId = activeDraftId;
     const payloadCriteria = builderRowsToCriteriaPayload(builderRows, variablesByCol);
 
     const handle = guardRef.current.begin(
       'draftMutation',
       effectiveScope,
-      projectEpochCoordinator
+      projectEpochCoordinator,
+      { draftId: targetDraftId }
     );
     setSavingDraft(true);
     setErrorBanner(null);
@@ -399,7 +430,7 @@ export function CohortConsortView() {
 
     try {
       const updated = await api.updateCohortDraft(
-        activeDraftId,
+        targetDraftId,
         {
           name: draftNameInput.trim() || undefined,
           description: draftDescInput.trim() || undefined,
@@ -411,7 +442,14 @@ export function CohortConsortView() {
         effectiveScope.projectId,
         handle.signal
       );
-      if (!handle.isCurrent()) return;
+      if (
+        !handle.isCurrent() ||
+        updated.id !== targetDraftId ||
+        updated.project_id !== effectiveScope.projectId ||
+        updated.dataset_id !== effectiveScope.datasetId
+      ) {
+        return;
+      }
 
       applyDraftDetailToState(
         updated,
@@ -435,20 +473,23 @@ export function CohortConsortView() {
 
   const handleDeleteActiveDraft = async () => {
     if (!activeDraftId || !effectiveScope.projectId || !effectiveScope.datasetId) return;
-    const deletingName = activeDraftDetail?.name ?? activeDraftId;
+    const targetDraftId = activeDraftId;
+    const deletingName = activeDraftDetail?.name ?? targetDraftId;
 
     const handle = guardRef.current.begin(
       'draftMutation',
       effectiveScope,
-      projectEpochCoordinator
+      projectEpochCoordinator,
+      { draftId: targetDraftId }
     );
     setSavingDraft(true);
     setErrorBanner(null);
 
     try {
-      await api.deleteCohortDraft(activeDraftId, effectiveScope.projectId, handle.signal);
+      await api.deleteCohortDraft(targetDraftId, effectiveScope.projectId, handle.signal);
       if (!handle.isCurrent()) return;
 
+      guardRef.current.syncDraft(null);
       setActiveDraftId('');
       setActiveDraftDetail(null);
       setSuccessBanner(`已删除入排草案「${deletingName}」`);
@@ -823,7 +864,12 @@ export function CohortConsortView() {
                 <FileSpreadsheet size={14} className="text-muted" />
                 <select
                   value={selectedFileId ?? ''}
-                  onChange={(e) => setSelectedFileId(e.target.value || undefined)}
+                  onChange={(e) =>
+                    setSelectedFileOverride({
+                      datasetKey: currentDatasetKey,
+                      fileId: e.target.value || undefined,
+                    })
+                  }
                   className="h-8 px-2 rounded border border-border text-xs bg-white"
                 >
                   {availableFiles.map((f) => (

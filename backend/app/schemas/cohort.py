@@ -260,6 +260,7 @@ class CohortDateAdjudicationResponse(BaseModel):
     decision: AdjudicationDecision
     note: Optional[str] = None
     is_active: bool = True
+    adjudicated_at: datetime
     updated_at: datetime
 
 

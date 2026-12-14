@@ -574,4 +574,408 @@ describe('PIS-F06 (ICDE#6) 100% SYN-* CONSORT Waterfall, Partial-Date Drawer & C
     expect(freeTextOpt?.disabled).toBe(true);
     expect(freeTextOpt?.textContent).toContain('自由文本不可直接筛选');
   });
+
+  it('P1-4 component race regression: prevents Draft A pending adjudication from overwriting Draft B and prevents Dataset A pending listCohortDrafts from overwriting Dataset B', async () => {
+    const consortA = buildSyntheticConsortFixture();
+    const consortB: CohortConsortSummary = {
+      ...consortA,
+      n_final: 55,
+      total_pending_adjudication_count: 0,
+      confirm_ready: true,
+    };
+    const consortDs2: CohortConsortSummary = {
+      ...consortA,
+      dataset_id: 'syn-ds-200',
+      dataset_name: 'SYN_ADSL_SECOND',
+      file_id: 'syn-file-200',
+      n_final: 42,
+      total_pending_adjudication_count: 0,
+      confirm_ready: true,
+    };
+
+    const makeVars = (dsId: string, dsName: string, fileId: string): DatasetVariablesResponse => ({
+      dataset_id: dsId,
+      dataset_name: dsName,
+      project_id: 'syn-proj-01',
+      file_id: fileId,
+      filename: `${dsName}.csv`,
+      row_count: 100,
+      column_count: 2,
+      patient_id_column: 'SUBJID',
+      available_files: [],
+      governance_notice: 'SYN',
+      variables: [
+        {
+          id: `pk_${dsId}`,
+          dataset_id: dsId,
+          file_id: fileId,
+          column_name: 'SUBJID',
+          column_order: 0,
+          inferred_data_type: 'identifier',
+          effective_data_type: 'identifier',
+          is_type_overridden: false,
+          label: '受试者主键',
+          unit: null,
+          clinical_role: 'primary_key',
+          value_labels: null,
+          missing_codes: [],
+          description: null,
+          total_count: 100,
+          non_null_count: 100,
+          missing_count: 0,
+          null_missing_count: 0,
+          sentinel_missing_count: 0,
+          missing_rate: 0,
+          unique_count: 100,
+          unparseable_count: 0,
+          quantiles: null,
+          frequencies: null,
+          other_count: 0,
+        },
+        {
+          id: `dt_${dsId}`,
+          dataset_id: dsId,
+          file_id: fileId,
+          column_name: 'RANDDT',
+          column_order: 1,
+          inferred_data_type: 'date',
+          effective_data_type: 'date',
+          is_type_overridden: false,
+          label: '随机化日期',
+          unit: null,
+          clinical_role: 'general',
+          value_labels: null,
+          missing_codes: ['UNK'],
+          description: null,
+          total_count: 100,
+          non_null_count: 92,
+          missing_count: 8,
+          null_missing_count: 4,
+          sentinel_missing_count: 4,
+          missing_rate: 0.08,
+          unique_count: 80,
+          unparseable_count: 0,
+          quantiles: null,
+          frequencies: null,
+          other_count: 0,
+        },
+      ],
+    });
+
+    const draftsDs1: CohortDraftSummary[] = [
+      {
+        id: 'syn-draft-a',
+        project_id: 'syn-proj-01',
+        dataset_id: 'syn-ds-100',
+        file_id: 'syn-file-100',
+        name: 'SYN-Draft-A',
+        subject_key: 'SUBJID',
+        step_count: 2,
+        status: 'draft',
+        created_at: '2026-12-14T00:00:00Z',
+        updated_at: '2026-12-14T00:00:00Z',
+      },
+      {
+        id: 'syn-draft-b',
+        project_id: 'syn-proj-01',
+        dataset_id: 'syn-ds-100',
+        file_id: 'syn-file-100',
+        name: 'SYN-Draft-B',
+        subject_key: 'SUBJID',
+        step_count: 2,
+        status: 'draft',
+        created_at: '2026-12-14T00:05:00Z',
+        updated_at: '2026-12-14T00:05:00Z',
+      },
+    ];
+    const draftsDs2: CohortDraftSummary[] = [
+      {
+        id: 'syn-draft-ds2-only',
+        project_id: 'syn-proj-01',
+        dataset_id: 'syn-ds-200',
+        file_id: 'syn-file-200',
+        name: 'SYN-DS2-Clean-Draft',
+        subject_key: 'SUBJID',
+        step_count: 1,
+        status: 'draft',
+        created_at: '2026-12-14T00:10:00Z',
+        updated_at: '2026-12-14T00:10:00Z',
+      },
+    ];
+
+    let resolvePendingDraftAAdjudication: ((resp: Response) => void) | null = null;
+    let draftAAdjudicateSignal: AbortSignal | null | undefined;
+    let holdNextDs1DraftList = false;
+    let resolveHeldDs1DraftList: ((resp: Response) => void) | null = null;
+    let heldDs1ListSignal: AbortSignal | null | undefined;
+
+    const jsonResp = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+      });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const method = (init?.method || 'GET').toUpperCase();
+
+        if (url.endsWith('/api/projects')) {
+          return Promise.resolve(
+            jsonResp([
+              {
+                id: 'syn-proj-01',
+                name: 'SYN-ONCO-F06',
+                description: null,
+                created_at: '2026-12-14T00:00:00Z',
+                updated_at: '2026-12-14T00:00:00Z',
+              },
+            ])
+          );
+        }
+        if (url.includes('/api/projects/unassigned')) {
+          return Promise.resolve(
+            jsonResp({ dataset_count: 0, script_count: 0, datasets: [], scripts: [] })
+          );
+        }
+        if (url.includes('/tree')) {
+          return Promise.resolve(
+            jsonResp({ project_id: 'syn-proj-01', project_name: 'SYN-ONCO-F06', studies: [] })
+          );
+        }
+        if (url.includes('/datasets/syn-ds-100/variables')) {
+          return Promise.resolve(
+            jsonResp(makeVars('syn-ds-100', 'SYN_ADSL_CONSORT_100', 'syn-file-100'))
+          );
+        }
+        if (url.includes('/datasets/syn-ds-200/variables')) {
+          return Promise.resolve(
+            jsonResp(makeVars('syn-ds-200', 'SYN_ADSL_SECOND', 'syn-file-200'))
+          );
+        }
+        if (url.includes('/datasets/syn-ds-100/cohorts/drafts') && method === 'GET') {
+          if (holdNextDs1DraftList) {
+            heldDs1ListSignal = init?.signal;
+            return new Promise<Response>((resolve) => {
+              resolveHeldDs1DraftList = resolve;
+            });
+          }
+          return Promise.resolve(jsonResp(draftsDs1));
+        }
+        if (url.includes('/datasets/syn-ds-100/cohorts/drafts') && method === 'POST') {
+          holdNextDs1DraftList = true;
+          return Promise.resolve(
+            jsonResp(
+              {
+                id: 'syn-draft-a-new',
+                project_id: 'syn-proj-01',
+                dataset_id: 'syn-ds-100',
+                file_id: 'syn-file-100',
+                name: 'SYN-Saved-On-DS1',
+                subject_key: 'SUBJID',
+                criteria: consortA.normalized_criteria,
+                status: 'draft',
+                created_at: '2026-12-14T00:00:00Z',
+                updated_at: '2026-12-14T00:00:00Z',
+                adjudications: [],
+                consort: consortA,
+              },
+              201
+            )
+          );
+        }
+        if (url.includes('/datasets/syn-ds-200/cohorts/drafts') && method === 'GET') {
+          return Promise.resolve(jsonResp(draftsDs2));
+        }
+        if (url.includes('/cohorts/drafts/syn-draft-a/adjudications') && method === 'PUT') {
+          draftAAdjudicateSignal = init?.signal;
+          return new Promise<Response>((resolve) => {
+            resolvePendingDraftAAdjudication = resolve;
+          });
+        }
+        if (url.includes('/cohorts/drafts/syn-draft-a') && method === 'GET') {
+          return Promise.resolve(
+            jsonResp({
+              id: 'syn-draft-a',
+              project_id: 'syn-proj-01',
+              dataset_id: 'syn-ds-100',
+              file_id: 'syn-file-100',
+              name: 'SYN-Draft-A',
+              subject_key: 'SUBJID',
+              criteria: consortA.normalized_criteria,
+              status: 'draft',
+              created_at: '2026-12-14T00:00:00Z',
+              updated_at: '2026-12-14T00:00:00Z',
+              adjudications: [],
+              consort: consortA,
+            })
+          );
+        }
+        if (url.includes('/cohorts/drafts/syn-draft-b') && method === 'GET') {
+          return Promise.resolve(
+            jsonResp({
+              id: 'syn-draft-b',
+              project_id: 'syn-proj-01',
+              dataset_id: 'syn-ds-100',
+              file_id: 'syn-file-100',
+              name: 'SYN-Draft-B',
+              subject_key: 'SUBJID',
+              criteria: consortB.normalized_criteria,
+              status: 'draft',
+              created_at: '2026-12-14T00:05:00Z',
+              updated_at: '2026-12-14T00:05:00Z',
+              adjudications: [],
+              consort: consortB,
+            })
+          );
+        }
+        if (url.includes('/datasets/syn-ds-100/cohorts/preview')) {
+          return Promise.resolve(jsonResp(consortA));
+        }
+        if (url.includes('/datasets/syn-ds-200/cohorts/preview')) {
+          return Promise.resolve(jsonResp(consortDs2));
+        }
+        if (url.includes('/api/datasets') || url.includes('/api/scripts') || url.includes('/api/chat/conversations')) {
+          return Promise.resolve(jsonResp([]));
+        }
+        return Promise.resolve(jsonResp({}));
+      }
+    );
+
+    localStorage.setItem('icde_current_project_id', 'syn-proj-01');
+
+    function RaceHarness() {
+      const { state, dispatch } = useApp();
+      React.useEffect(() => {
+        if (state.projects.length > 0 && state.currentProjectId === 'syn-proj-01' && !state.selectedDatasetId) {
+          dispatch({ type: 'SET_SELECTED_DATASET', payload: 'syn-ds-100' });
+          dispatch({ type: 'SET_ACTIVE_TAB', payload: 'cohort' });
+        }
+      }, [dispatch, state.currentProjectId, state.projects.length, state.selectedDatasetId]);
+      return (
+        <div>
+          <button
+            type="button"
+            data-testid="test-switch-ds2-btn"
+            onClick={() => dispatch({ type: 'SET_SELECTED_DATASET', payload: 'syn-ds-200' })}
+          >
+            Switch DS2
+          </button>
+          {state.selectedDatasetId ? <CohortConsortView /> : null}
+        </div>
+      );
+    }
+
+    await act(async () => {
+      root?.render(
+        <AppProvider>
+          <RaceHarness />
+        </AppProvider>
+      );
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 40));
+    });
+
+    // 1. Select Draft A
+    const draftSelect = container.querySelector(
+      '[data-testid="cohort-draft-select"]'
+    ) as HTMLSelectElement;
+    expect(draftSelect).not.toBeNull();
+
+    await act(async () => {
+      draftSelect.value = 'syn-draft-a';
+      draftSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    const draftNameInput = container.querySelector(
+      '[data-testid="cohort-draft-name-input"]'
+    ) as HTMLInputElement;
+    expect(draftNameInput.value).toBe('SYN-Draft-A');
+
+    // Open pending adjudication drawer on Draft A and click pass_step (held in flight!)
+    const pendingBtn = container.querySelector(
+      '[data-testid="consort-branch-pending-inc_randdt"]'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      pendingBtn.click();
+    });
+    const passBtn = container.querySelector(
+      '[data-testid="adjudicate-pass-SYN-SUBJ-0021"]'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      passBtn.click();
+    });
+    expect(resolvePendingDraftAAdjudication).not.toBeNull();
+
+    // Immediately switch to Draft B while Draft A adjudication is still pending!
+    await act(async () => {
+      draftSelect.value = 'syn-draft-b';
+      draftSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    expect(draftAAdjudicateSignal?.aborted).toBe(true);
+    expect(draftNameInput.value).toBe('SYN-Draft-B');
+
+    // Resolve Draft A's stale adjudication response -> Draft B MUST remain intact!
+    await act(async () => {
+      resolvePendingDraftAAdjudication?.(
+        jsonResp({
+          id: 'syn-draft-a',
+          project_id: 'syn-proj-01',
+          dataset_id: 'syn-ds-100',
+          file_id: 'syn-file-100',
+          name: 'SYN-Draft-A-StaleOverwrite',
+          subject_key: 'SUBJID',
+          criteria: consortA.normalized_criteria,
+          status: 'draft',
+          created_at: '2026-12-14T00:00:00Z',
+          updated_at: '2026-12-14T00:00:00Z',
+          adjudications: [],
+          consort: { ...consortA, n_final: 99 },
+        })
+      );
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(draftNameInput.value).toBe('SYN-Draft-B');
+
+    // 2. Trigger background `listCohortDrafts` on Dataset A (via save-new-draft), then immediately switch to Dataset B
+    const saveNewBtn = container.querySelector(
+      '[data-testid="save-new-draft-btn"]'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      saveNewBtn.click();
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    expect(resolveHeldDs1DraftList).not.toBeNull();
+
+    // Switch dataset from syn-ds-100 to syn-ds-200 within the same project
+    const switchDs2Btn = container.querySelector(
+      '[data-testid="test-switch-ds2-btn"]'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      switchDs2Btn.click();
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 40));
+    });
+
+    expect(heldDs1ListSignal?.aborted).toBe(true);
+    expect(draftSelect.textContent).toContain('SYN-DS2-Clean-Draft');
+    expect(draftSelect.textContent).not.toContain('SYN-Draft-A');
+
+    // Resolve stale Dataset A `listCohortDrafts` -> Dataset B's draft options MUST NOT be overwritten!
+    await act(async () => {
+      resolveHeldDs1DraftList?.(jsonResp(draftsDs1));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(draftSelect.textContent).toContain('SYN-DS2-Clean-Draft');
+    expect(draftSelect.textContent).not.toContain('SYN-Draft-A');
+  });
 });

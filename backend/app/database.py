@@ -272,6 +272,27 @@ def migrate_sqlite_schema(target_engine: Optional[Engine] = None) -> bool:
             )
         ).fetchone()
         if cda_exists is not None:
+            cda_cols = {
+                row[1]
+                for row in conn.execute(
+                    text("PRAGMA table_info('cohort_date_adjudications')")
+                ).fetchall()
+            }
+            if "adjudicated_at" not in cda_cols:
+                conn.execute(
+                    text(
+                        "ALTER TABLE cohort_date_adjudications "
+                        "ADD COLUMN adjudicated_at DATETIME"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "UPDATE cohort_date_adjudications "
+                        "SET adjudicated_at = COALESCE(updated_at, CURRENT_TIMESTAMP) "
+                        "WHERE adjudicated_at IS NULL"
+                    )
+                )
+                migrated = True
             conn.execute(
                 text(
                     "CREATE INDEX IF NOT EXISTS ix_cohort_date_adjudications_draft_id "

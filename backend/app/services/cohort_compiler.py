@@ -925,13 +925,6 @@ class CohortCompiler:
                     extra={"matched_keyword": kw},
                 )
 
-        # Split into clauses while tracking current criterion_type context ("inclusion" -> "exclusion")
-        raw_clauses = [
-            seg.strip()
-            for seg in re.split(r"[；;\n。]+|(?<!\d),(?!\d)|，", cleaned_prompt)
-            if seg and seg.strip()
-        ]
-
         candidate_specs = [
             spec
             for spec in column_specs.values()
@@ -944,6 +937,8 @@ class CohortCompiler:
             reverse=True,
         )
 
+        raw_clauses = cls._split_nl_into_clauses(cleaned_prompt, candidate_specs)
+
         current_type = "inclusion"
         extracted_raw_steps: List[Dict[str, Any]] = []
         unmapped_clauses: List[str] = []
@@ -952,16 +947,22 @@ class CohortCompiler:
             c_text = clause.strip()
             c_lower = c_text.lower()
 
-            if re.match(r"^(排除标准|排除条件|排除|剔除|exclude|exclusion)\s*[:：]?\s*$", c_lower):
+            if re.match(
+                r"^(?:排除标准|排除条件|排除|剔除|exclude|excluding|exclusion|except)\s*[:：]?\s*$",
+                c_lower,
+            ):
                 current_type = "exclusion"
                 continue
-            if re.match(r"^(纳入标准|纳入条件|纳入|入选|入组|include|inclusion)\s*[:：]?\s*$", c_lower):
+            if re.match(
+                r"^(?:纳入标准|纳入条件|纳入|入选|入组|include|including|inclusion)\s*[:：]?\s*$",
+                c_lower,
+            ):
                 current_type = "inclusion"
                 continue
 
             if (
                 re.search(
-                    r"^(?:且|同时|并)?\s*(?:排除标准|排除条件|排除|剔除|(?:exclude|excluding)\b)",
+                    r"^(?:且|同时|并|但|但是)?\s*(?:排除标准|排除条件|排除|剔除|(?:exclude|excluding|exclusion|except)\b)",
                     c_lower,
                 )
                 or (
@@ -972,7 +973,7 @@ class CohortCompiler:
                 current_type = "exclusion"
             elif (
                 re.search(
-                    r"^(?:且|同时|并)?\s*(?:纳入标准|纳入条件|纳入|入选|入组|(?:include|including)\b)",
+                    r"^(?:且|同时|并)?\s*(?:纳入标准|纳入条件|纳入|入选|入组|(?:include|including|inclusion)\b)",
                     c_lower,
                 )
                 or (
@@ -987,7 +988,15 @@ class CohortCompiler:
                 unmapped_clauses.append(c_text)
                 continue
 
-            op, val = cls._extract_operator_and_value_from_clause(c_text, matched_spec)
+            op, val, consumed_ok = cls._extract_operator_and_value_with_full_consumption(
+                c_text,
+                matched_spec,
+                candidate_specs,
+            )
+            if not consumed_ok:
+                unmapped_clauses.append(c_text)
+                continue
+
             extracted_raw_steps.append(
                 {
                     "criterion_type": current_type,
@@ -1013,6 +1022,117 @@ class CohortCompiler:
             column_specs,
             require_non_empty=True,
         )
+
+    @classmethod
+    def _split_nl_into_clauses(
+        cls,
+        prompt: str,
+        candidate_specs: Sequence[ResolvedColumnSpec],
+    ) -> List[str]:
+        """
+        Segment a natural-language prompt into atomic clinical clauses across Chinese & English
+        delimiters and conjunctions (`；`, `;`, `\n`, `。`, `，`, `,`, `且`, `并且`, `同时`, `以及`,
+        `另外`, `并排除`, `且排除`, `但排除`, `但是排除`, `and`, `with`, `excluding`, `except`) while
+        preserving:
+        1. Bracketed / parenthesized / quoted expressions (`in (0, 1)`, `in ['Y', 'N']`);
+        2. `between X and Y` / `介于 X 和/与/至/到 Y (之间)` / `在 X 到/至/与/和 Y 之间`;
+        3. Unbracketed `in a, b` / `not in a, b` scalar value lists (`ECOG in 0, 1`).
+        """
+        protected_spans: List[str] = []
+
+        def _stash_span(match_obj: re.Match[str]) -> str:
+            idx = len(protected_spans)
+            protected_spans.append(match_obj.group(0))
+            return f"\ue002{idx}\ue003"
+
+        # 1. Stash quoted strings and bracketed/parenthesized lists so inner commas/conjunctions stay intact
+        working = re.sub(
+            r"'[^']*'|\"[^\"]*\"|“[^”]*”|‘[^’]*’|\[[^\]]*\]|\([^\)]*\)|（[^）]*）",
+            _stash_span,
+            prompt,
+        )
+
+        # 2. Protect `between X and Y` and Chinese `介于/在 X 和/与 Y` range connectors
+        working = re.sub(
+            r"(?i)\bbetween\s+[^\s,;；，]+\s+and\s+[^\s,;；，]+",
+            _stash_span,
+            working,
+        )
+        working = re.sub(
+            r"(?:介于|在)\s*[^\s,;；，]+?\s*(?:和|与)\s*[^\s,;；，]+",
+            _stash_span,
+            working,
+        )
+
+        # 3. Split on primary delimiters and conjunctions (keeping exclusion keywords attached to the right clause)
+        conjunction_split_re = re.compile(
+            r"[；;\n。]+"
+            r"|(?:\s*(?:并且|同时|以及|另外|而且|但是|但|且|并)\s*(?=排除|剔除))"
+            r"|(?i:\s*(?:\band\b\s*)?(?=\b(?:excluding|except)\b))"
+            r"|(?:\s*(?:并且|同时|以及|另外|而且|且)\s*)"
+            r"|(?i:\s+\b(?:and|with)\b\s+)"
+        )
+        coarse_chunks = [seg.strip() for seg in conjunction_split_re.split(working) if seg and seg.strip()]
+
+        col_names_lower = {s.column_name.lower() for s in candidate_specs}
+        col_labels_lower = [
+            (s.label or "").strip().lower()
+            for s in candidate_specs
+            if s.label and len(s.label.strip()) >= 2
+        ]
+
+        def _restore_sentinels(text_piece: str) -> str:
+            return re.sub(
+                r"\ue002(\d+)\ue003",
+                lambda m: protected_spans[int(m.group(1))],
+                text_piece,
+            ).strip()
+
+        def _is_unbracketed_in_prefix(piece: str) -> bool:
+            return bool(
+                re.search(
+                    r"(?i)(?:\bnot\s+in\b|\bin\b|不属于|属于)\s+[^;；=<>!]+$",
+                    piece.strip(),
+                )
+            )
+
+        def _is_bare_scalar_list_item(piece: str) -> bool:
+            s = piece.strip()
+            if not s:
+                return False
+            s_low = s.lower()
+            if re.match(
+                r"^(?:纳入|入选|入组|排除|剔除|include|including|inclusion|exclude|excluding|exclusion|except)\b",
+                s_low,
+            ) or any(s.startswith(p) for p in ("纳入", "入选", "入组", "排除", "剔除")):
+                return False
+            if any(op_sym in s for op_sym in ("=", "!=", ">", "<", "≥", "≤", "≠", "等于", "大于", "小于", "介于", "属于")):
+                return False
+            if s_low in col_names_lower:
+                return False
+            if any(lbl in s_low for lbl in col_labels_lower):
+                return False
+            if re.match(r"^(?:'[^']*'|\"[^\"]*\"|“[^”]*”|‘[^’]*’|[+-]?\d+(?:\.\d+)?|[A-Za-z0-9_+-]{1,16})$", s):
+                return True
+            return False
+
+        final_clauses: List[str] = []
+        for chunk in coarse_chunks:
+            comma_parts = [p.strip() for p in re.split(r"[,，]+", chunk) if p and p.strip()]
+            merged_parts: List[str] = []
+            for part in comma_parts:
+                restored_part = _restore_sentinels(part)
+                if (
+                    merged_parts
+                    and _is_unbracketed_in_prefix(merged_parts[-1])
+                    and _is_bare_scalar_list_item(restored_part)
+                ):
+                    merged_parts[-1] = f"{merged_parts[-1]}, {restored_part}"
+                else:
+                    merged_parts.append(restored_part)
+            final_clauses.extend(merged_parts)
+
+        return [c for c in final_clauses if c]
 
     @staticmethod
     def _match_structured_column_in_clause(
@@ -1050,131 +1170,322 @@ class CohortCompiler:
 
         return None
 
-    @staticmethod
-    def _extract_operator_and_value_from_clause(
+    @classmethod
+    def _extract_operator_and_value_with_full_consumption(
+        cls,
         clause: str,
         spec: ResolvedColumnSpec,
-    ) -> Tuple[str, Any]:
-        c_lower = clause.lower()
+        candidate_specs: Sequence[ResolvedColumnSpec],
+    ) -> Tuple[str, Any, bool]:
+        """
+        Extract `(operator, value)` for `spec` from `clause` AND verify 100% of `clause` is
+        accounted for by `(polarity prefix + column name/label + operator + value + unit)`.
+        Returns `(operator, value, fully_consumed)`.
+        """
+        # Reject if two DIFFERENT structured columns are jammed into one unseparated clause
+        distinct_col_hits: Set[str] = set()
+        c_lower_full = clause.lower()
+        for cand in candidate_specs:
+            pat = re.compile(
+                rf"(?<![A-Za-z0-9_]){re.escape(cand.column_name.lower())}(?![A-Za-z0-9_])"
+            )
+            if pat.search(c_lower_full):
+                distinct_col_hits.add(cand.column_name)
+            elif cand.label and len(cand.label.strip()) >= 2 and cand.label.strip().lower() in c_lower_full:
+                distinct_col_hits.add(cand.column_name)
+        if len(distinct_col_hits) > 1:
+            return "eq", None, False
 
-        # Nullity operators
-        if any(tok in c_lower for tok in ("不为空", "非空", "not null", "is not null", "not_null")):
-            return "not_null", None
-        if any(tok in c_lower for tok in ("为空", "缺失", "is null", "is_null")):
-            return "is_null", None
+        # Strip optional leading inclusion/exclusion polarity & framing prefix
+        residual = clause.strip()
+        residual = re.sub(
+            r"(?i)^(?:且|同时|并|但|但是)?\s*"
+            r"(?:纳入标准|纳入条件|纳入|入选|入组|排除标准|排除条件|排除|剔除|"
+            r"(?:include|including|inclusion|exclude|excluding|exclusion|except)\b)"
+            r"\s*[:：]?\s*(?:受试者|患者|人群|(?:subjects|patients)\b)?\s*",
+            "",
+            residual,
+        ).strip()
+
+        # Strip matched column name and/or `#17` Chinese label (including optional parentheses `(COL)`)
+        col_pat = re.compile(
+            rf"[\(（]?\s*(?<![A-Za-z0-9_]){re.escape(spec.column_name)}(?![A-Za-z0-9_])\s*[\)）]?",
+            re.I,
+        )
+        residual = col_pat.sub(" ", residual, count=1).strip()
+        if spec.label and len(spec.label.strip()) >= 2:
+            lbl_pat = re.compile(re.escape(spec.label.strip()), re.I)
+            residual = lbl_pat.sub(" ", residual, count=1).strip()
+
+        op, val, op_val_residual = cls._consume_operator_and_value_span(residual, clause, spec)
+
+        # Strip optional unit (e.g., 岁, 月, 天) and harmless grammatical particles
+        cleaned_tail = op_val_residual.strip()
+        if spec.unit and spec.unit.strip():
+            cleaned_tail = re.sub(re.escape(spec.unit.strip()), " ", cleaned_tail, flags=re.I)
+        cleaned_tail = re.sub(
+            r"(?i)^(?:\s*(?:岁|月|天|年|者|的受试者|的患者|受试者|患者|的|之间|\b(?:years?\s*old|years?|months?|days?|subjects?|patients?)\b)\s*)+$",
+            "",
+            cleaned_tail.strip(),
+        ).strip()
+
+        return op, val, (cleaned_tail == "")
+
+    @staticmethod
+    def _consume_operator_and_value_span(
+        residual: str,
+        full_clause: str,
+        spec: ResolvedColumnSpec,
+    ) -> Tuple[str, Any, str]:
+        """Match and remove the exact `(operator + value)` span from `residual`, returning `(op, val, leftover)`."""
+        # 1. Nullity operators
+        m_not_null = re.search(
+            r"(?i)(?:不为空|非空|\bis\s+not\s+null\b|\bnot\s+null\b|\bnot_null\b)",
+            residual,
+        )
+        if m_not_null:
+            left = (residual[: m_not_null.start()] + " " + residual[m_not_null.end() :]).strip()
+            return "not_null", None, left
+
+        m_is_null = re.search(
+            r"(?i)(?:为空|缺失|\bis\s+null\b|\bis_null\b)",
+            residual,
+        )
+        if m_is_null:
+            left = (residual[: m_is_null.start()] + " " + residual[m_is_null.end() :]).strip()
+            return "is_null", None, left
 
         eff = spec.effective_data_type
 
+        # 2. Numeric columns
         if eff == "numeric":
+            # Bracketed or unbracketed `in` / `not in` on numeric column (e.g., `AGE in (18, 20)` or `in 0, 1`)
+            m_num_in = re.search(
+                r"(?i)(\bnot\s+in\b|\bin\b|不属于|属于)\s*(?:[\[\(（]([^\]\)）]+)[\]\)）]|([+-]?\d+(?:\.\d+)?(?:\s*[,，、]\s*[+-]?\d+(?:\.\d+)?)*))",
+                residual,
+            )
+            if m_num_in:
+                op_kw = m_num_in.group(1).lower()
+                raw_list_str = m_num_in.group(2) if m_num_in.group(2) is not None else m_num_in.group(3)
+                tokens = [t.strip() for t in re.split(r"[,，、]+", raw_list_str) if t.strip()]
+                nums_parsed: List[Any] = []
+                for tok in tokens:
+                    try:
+                        nums_parsed.append(int(tok) if "." not in tok else float(tok))
+                    except ValueError as exc:
+                        raise CohortValidationError(
+                            code="TYPE_MISMATCH",
+                            message=f"TYPE_MISMATCH: 数值列 '{spec.column_name}' 的集合元素 '{tok}' 不是合法数值",
+                            extra={"column_name": spec.column_name, "invalid_value": tok},
+                        ) from exc
+                op_name = "not_in" if ("not" in op_kw or "不属于" in op_kw) else "in"
+                left = (residual[: m_num_in.start()] + " " + residual[m_num_in.end() :]).strip()
+                return op_name, nums_parsed, left
+
             m_between = re.search(
-                r"(?:介于|between|\bfrom\b)?\s*(-?\d+(?:\.\d+)?)\s*(?:岁|月|天|kg|mg)?\s*(?:至|到|~|～|和|and|-)\s*(-?\d+(?:\.\d+)?)",
-                c_lower,
+                r"(?i)(?:在|介于|\bbetween\b|\bfrom\b)?\s*(-?\d+(?:\.\d+)?)\s*(?:岁|月|天|kg|mg)?\s*(?:至|到|~|～|和|与|\band\b|\bto\b|-)\s*(-?\d+(?:\.\d+)?)\s*(?:岁|月|天|kg|mg)?(?:\s*之间)?",
+                residual,
             )
             if m_between and (
-                any(k in c_lower for k in ("介于", "between", "至", "到", "~", "～"))
-                or re.search(r"\d+\s*-\s*\d+\s*(?:岁|月|天)", c_lower)
+                any(
+                    k in residual.lower()
+                    for k in ("介于", "between", "至", "到", "~", "～", "之间", " and ", " to ")
+                )
+                or re.search(r"\d+\s*-\s*\d+\s*(?:岁|月|天)", residual.lower())
             ):
-                return "between", [float(m_between.group(1)), float(m_between.group(2))]
+                low = float(m_between.group(1))
+                high = float(m_between.group(2))
+                left = (residual[: m_between.start()] + " " + residual[m_between.end() :]).strip()
+                return "between", [low, high], left
 
-            nums = re.findall(r"-?\d+(?:\.\d+)?", clause)
-            if not nums:
+            m_cmp = re.search(
+                r"(?i)(>=|<=|!=|==|=|>|<|≥|≤|≠|<>|大于等于|不少于|不低于|至少|满|小于等于|不超过|不高于|至多|不等于|大于|高于|超过|小于|低于|未满|等于|为|是)?\s*(-?\d+(?:\.\d+)?)",
+                residual,
+            )
+            if not m_cmp:
                 raise CohortValidationError(
                     code="TYPE_MISMATCH",
-                    message=f"TYPE_MISMATCH: 未能在子句 '{clause}' 中提取数值列 '{spec.column_name}' 的数值阈值",
-                    extra={"column_name": spec.column_name, "clause": clause},
+                    message=f"TYPE_MISMATCH: 未能在子句 '{full_clause}' 中提取数值列 '{spec.column_name}' 的数值阈值",
+                    extra={"column_name": spec.column_name, "clause": full_clause},
                 )
-            num_val: Any = int(nums[-1]) if "." not in nums[-1] else float(nums[-1])
+            op_tok = (m_cmp.group(1) or "=").strip().lower()
+            num_txt = m_cmp.group(2)
+            num_val: Any = int(num_txt) if "." not in num_txt else float(num_txt)
 
-            if any(k in c_lower for k in (">=", "≥", "大于等于", "不少于", "不低于", "至少", "满")):
-                return "gte", num_val
-            if any(k in c_lower for k in ("<=", "≤", "小于等于", "不超过", "不高于", "至多")):
-                return "lte", num_val
-            if any(k in c_lower for k in ("!=", "≠", "<>", "不等于")):
-                return "neq", num_val
-            if any(k in c_lower for k in (">", "大于", "高于", "超过")):
-                return "gt", num_val
-            if any(k in c_lower for k in ("<", "小于", "低于", "未满")):
-                return "lt", num_val
-            return "eq", num_val
+            if op_tok in (">=", "≥", "大于等于", "不少于", "不低于", "至少", "满"):
+                op_res = "gte"
+            elif op_tok in ("<=", "≤", "小于等于", "不超过", "不高于", "至多"):
+                op_res = "lte"
+            elif op_tok in ("!=", "≠", "<>", "不等于"):
+                op_res = "neq"
+            elif op_tok in (">", "大于", "高于", "超过"):
+                op_res = "gt"
+            elif op_tok in ("<", "小于", "低于", "未满"):
+                op_res = "lt"
+            else:
+                op_res = "eq"
 
+            left = (residual[: m_cmp.start()] + " " + residual[m_cmp.end() :]).strip()
+            return op_res, num_val, left
+
+        # 3. Date columns
         if eff == "date":
-            date_tokens = re.findall(r"\d{4}[-/]\d{1,2}[-/]\d{1,2}", clause)
-            if len(date_tokens) >= 2 and any(
-                k in c_lower for k in ("介于", "between", "至", "到", "~", "～", "and")
-            ):
-                return "between", [date_tokens[0], date_tokens[1]]
-            if len(date_tokens) >= 1:
-                dt_tok = date_tokens[-1]
-                if any(k in c_lower for k in (">=", "≥", "不早于", "自", "起", "之后（含）")):
-                    return "gte", dt_tok
-                if any(k in c_lower for k in ("<=", "≤", "不晚于", "截止", "之前（含）")):
-                    return "lte", dt_tok
-                if any(k in c_lower for k in (">", "晚于", "之后")):
-                    return "gt", dt_tok
-                if any(k in c_lower for k in ("<", "早于", "之前")):
-                    return "lt", dt_tok
-                if any(k in c_lower for k in ("!=", "≠", "不等于")):
-                    return "neq", dt_tok
-                return "eq", dt_tok
+            m_dt_between = re.search(
+                r"(?i)(?:在|介于|\bbetween\b|\bfrom\b)?\s*(\d{4}[-/]\d{1,2}[-/]\d{1,2})\s*(?:至|到|~|～|和|与|\band\b|\bto\b)\s*(\d{4}[-/]\d{1,2}[-/]\d{1,2})(?:\s*之间)?",
+                residual,
+            )
+            if m_dt_between:
+                left = (residual[: m_dt_between.start()] + " " + residual[m_dt_between.end() :]).strip()
+                return "between", [m_dt_between.group(1), m_dt_between.group(2)], left
 
-            # Partial or invalid date literal typed in NL clause -> trigger INVALID_DATE_LITERAL
-            partial_or_bad = re.findall(r"\d{4}(?:[-/][A-Za-z0-9?]+){0,2}", clause)
-            bad_tok = partial_or_bad[-1] if partial_or_bad else clause
+            m_dt_cmp = re.search(
+                r"(?i)(>=|<=|!=|==|=|>|<|≥|≤|≠|不早于|自|之后（含）|不晚于|截止|之前（含）|晚于|之后|早于|之前|不等于|等于|为|是)?\s*(\d{4}[-/]\d{1,2}[-/]\d{1,2})\s*(?:起)?",
+                residual,
+            )
+            if m_dt_cmp:
+                op_tok = (m_dt_cmp.group(1) or "=").strip().lower()
+                dt_tok = m_dt_cmp.group(2)
+                if op_tok in (">=", "≥", "不早于", "自", "之后（含）") or "起" in m_dt_cmp.group(0):
+                    op_res = "gte"
+                elif op_tok in ("<=", "≤", "不晚于", "截止", "之前（含）"):
+                    op_res = "lte"
+                elif op_tok in (">", "晚于", "之后"):
+                    op_res = "gt"
+                elif op_tok in ("<", "早于", "之前"):
+                    op_res = "lt"
+                elif op_tok in ("!=", "≠", "不等于"):
+                    op_res = "neq"
+                else:
+                    op_res = "eq"
+                left = (residual[: m_dt_cmp.start()] + " " + residual[m_dt_cmp.end() :]).strip()
+                return op_res, dt_tok, left
+
+            partial_or_bad = re.findall(r"\d{4}(?:[-/][A-Za-z0-9?]+){0,2}", residual)
+            if partial_or_bad:
+                bad_tok = partial_or_bad[-1]
+                raise CohortValidationError(
+                    code="INVALID_DATE_LITERAL",
+                    message=(
+                        f"INVALID_DATE_LITERAL: 日期列 '{spec.column_name}' 在子句 '{full_clause}' "
+                        f"中的日期阈值 '{bad_tok}' 不是完整合法的 YYYY-MM-DD 日期"
+                    ),
+                    extra={"column_name": spec.column_name, "invalid_literal": bad_tok},
+                )
             raise CohortValidationError(
-                code="INVALID_DATE_LITERAL",
-                message=(
-                    f"INVALID_DATE_LITERAL: 日期列 '{spec.column_name}' 在子句 '{clause}' "
-                    f"中的日期阈值 '{bad_tok}' 不是完整合法的 YYYY-MM-DD 日期"
-                ),
-                extra={"column_name": spec.column_name, "invalid_literal": bad_tok},
+                code="UNMAPPED_UNSTRUCTURED_CRITERION",
+                message=f"UNMAPPED_UNSTRUCTURED_CRITERION: 未能在子句 '{full_clause}' 中提取日期列 '{spec.column_name}' 的合法日期阈值",
+                extra={"column_name": spec.column_name, "clause": full_clause},
             )
 
-        # Categorical / ordinal / boolean / identifier
-        is_negated = any(k in c_lower for k in ("!=", "≠", "<>", "不等于", "不属于", "not in", "非"))
+        # 4. Ordinal range comparisons (when numeric thresholds are given with >, >=, <, <=, between)
+        if eff == "ordinal":
+            m_ord_cmp = re.search(
+                r"(?i)(>=|<=|>|<|≥|≤|大于等于|不少于|不低于|小于等于|不超过|不高于|大于|高于|小于|低于)\s*(-?\d+(?:\.\d+)?)",
+                residual,
+            )
+            if m_ord_cmp:
+                op_tok = m_ord_cmp.group(1).strip().lower()
+                num_txt = m_ord_cmp.group(2)
+                num_val = int(num_txt) if "." not in num_txt else float(num_txt)
+                if op_tok in (">=", "≥", "大于等于", "不少于", "不低于"):
+                    op_res = "gte"
+                elif op_tok in ("<=", "≤", "小于等于", "不超过", "不高于"):
+                    op_res = "lte"
+                elif op_tok in (">", "大于", "高于"):
+                    op_res = "gt"
+                else:
+                    op_res = "lt"
+                left = (residual[: m_ord_cmp.start()] + " " + residual[m_ord_cmp.end() :]).strip()
+                return op_res, num_val, left
 
-        # Bracketed/parenthesized list for `in` / `not_in`
-        m_list = re.search(r"(?:\bin\b|\bnot\s+in\b|属于|不属于)\s*[\[\(（]([^\]\)）]+)[\]\)）]", clause, re.I)
+        # 5. Categorical / ordinal / boolean / identifier
+        # 5a. Bracketed OR unbracketed `in` / `not_in` (e.g., `ECOG in (0, 1)`, `ECOG in [0, 1]`, `ECOG in 0, 1`)
+        m_list = re.search(
+            r"(?i)(\bnot\s+in\b|\bin\b|不属于|属于)\s*(?:[\[\(（]([^\]\)）]+)[\]\)）]|([A-Za-z0-9_+'\"“”‘’+-]+(?:\s*[,，、/]\s*[A-Za-z0-9_+'\"“”‘’+-]+)*))",
+            residual,
+        )
         if m_list:
+            op_kw = m_list.group(1).lower()
+            body = m_list.group(2) if m_list.group(2) is not None else m_list.group(3)
             items = [
                 tok.strip().strip("'\"“”‘’")
-                for tok in re.split(r"[,，、/或]+", m_list.group(1))
+                for tok in re.split(r"[,，、/或]+", body)
                 if tok.strip().strip("'\"“”‘’")
             ]
             if items:
-                return ("not_in" if ("not" in c_lower or "不属于" in c_lower) else "in"), items
+                op_res = "not_in" if ("not" in op_kw or "不属于" in op_kw) else "in"
+                left = (residual[: m_list.start()] + " " + residual[m_list.end() :]).strip()
+                return op_res, items, left
 
-        # Explicit quoted literal e.g. 'Y' or "M"
-        quoted = re.findall(r"['\"“”‘’]([^'\"“”‘’]+)['\"“”‘’]", clause)
-        if quoted:
-            if len(quoted) > 1:
-                return ("not_in" if is_negated else "in"), quoted
-            return ("neq" if is_negated else "eq"), quoted[0].strip()
+        # 5b. Explicit quoted scalar or multi-quoted list
+        m_quoted_op = re.search(
+            r"(?i)(!=|==|=|≠|<>|不等于|等于|为|是|非)?\s*(['\"“”‘’][^'\"“”‘’]+['\"“”‘’](?:\s*(?:,|，|、|/|或|\bor\b)\s*['\"“”‘’][^'\"“”‘’]+['\"“”‘’])*)",
+            residual,
+        )
+        if m_quoted_op:
+            op_tok = (m_quoted_op.group(1) or "=").strip().lower()
+            is_neg = op_tok in ("!=", "≠", "<>", "不等于", "非")
+            q_vals = [
+                v.strip()
+                for v in re.findall(r"['\"“”‘’]([^'\"“”‘’]+)['\"“”‘’]", m_quoted_op.group(2))
+                if v.strip()
+            ]
+            if q_vals:
+                left = (residual[: m_quoted_op.start()] + " " + residual[m_quoted_op.end() :]).strip()
+                if len(q_vals) > 1:
+                    return ("not_in" if is_neg else "in"), q_vals, left
+                return ("neq" if is_neg else "eq"), q_vals[0], left
 
-        # Explicit `= VALUE` or `== VALUE` or `!= VALUE`
+        # 5c. Explicit `= VALUE` / `!= VALUE` / `为 VALUE`
         m_assign = re.search(
-            r"(?:!=|==|=|≠|<>|等于|不等于|为|是)\s*([A-Za-z0-9_+-]+)",
-            clause,
+            r"(?i)(!=|==|=|≠|<>|不等于|等于|为|是)\s*([A-Za-z0-9_+-]+)",
+            residual,
         )
         if m_assign:
-            val_tok = m_assign.group(1).strip()
+            op_tok = m_assign.group(1).strip().lower()
+            is_neg = op_tok in ("!=", "≠", "<>", "不等于")
+            val_tok = m_assign.group(2).strip()
             if val_tok.lower() != spec.column_name.lower():
-                return ("neq" if is_negated else "eq"), val_tok
+                left = (residual[: m_assign.start()] + " " + residual[m_assign.end() :]).strip()
+                return ("neq" if is_neg else "eq"), val_tok, left
 
-        # Reverse lookup against `#17` `value_labels` (`code -> meaning`)
+        # 5d. Reverse lookup against `#17` `value_labels` (`code -> meaning`)
         if spec.value_labels:
-            for code_key, meaning in spec.value_labels.items():
+            for code_key, meaning in sorted(
+                spec.value_labels.items(),
+                key=lambda kv: len((kv[1] or "").strip()),
+                reverse=True,
+            ):
                 m_clean = (meaning or "").strip()
-                if m_clean and m_clean.lower() in c_lower:
-                    return ("neq" if is_negated else "eq"), code_key
-            for code_key in spec.value_labels.keys():
-                pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(code_key)}(?![A-Za-z0-9_])", re.I)
-                if pat.search(clause) and code_key.lower() != spec.column_name.lower():
-                    return ("neq" if is_negated else "eq"), code_key
+                if not m_clean:
+                    continue
+                m_lbl = re.search(
+                    rf"(?i)(!=|≠|<>|不等于|非|==|=|等于|为|是)?\s*{re.escape(m_clean)}",
+                    residual,
+                )
+                if m_lbl:
+                    op_tok = (m_lbl.group(1) or "=").strip().lower()
+                    is_neg = op_tok in ("!=", "≠", "<>", "不等于", "非")
+                    left = (residual[: m_lbl.start()] + " " + residual[m_lbl.end() :]).strip()
+                    return ("neq" if is_neg else "eq"), code_key, left
+
+            for code_key in sorted(spec.value_labels.keys(), key=len, reverse=True):
+                if code_key.lower() == spec.column_name.lower():
+                    continue
+                m_code = re.search(
+                    rf"(?i)(!=|≠|<>|不等于|非|==|=|等于|为|是)?\s*(?<![A-Za-z0-9_]){re.escape(code_key)}(?![A-Za-z0-9_])",
+                    residual,
+                )
+                if m_code:
+                    op_tok = (m_code.group(1) or "=").strip().lower()
+                    is_neg = op_tok in ("!=", "≠", "<>", "不等于", "非")
+                    left = (residual[: m_code.start()] + " " + residual[m_code.end() :]).strip()
+                    return ("neq" if is_neg else "eq"), code_key, left
 
         raise CohortValidationError(
             code="UNMAPPED_UNSTRUCTURED_CRITERION",
             message=(
-                f"UNMAPPED_UNSTRUCTURED_CRITERION: 未能在子句 '{clause}' 中提取列 '{spec.column_name}' 的明确取值"
+                f"UNMAPPED_UNSTRUCTURED_CRITERION: 未能在子句 '{full_clause}' 中提取列 '{spec.column_name}' 的明确取值"
             ),
-            extra={"column_name": spec.column_name, "clause": clause},
+            extra={"column_name": spec.column_name, "clause": full_clause},
         )

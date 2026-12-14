@@ -381,11 +381,26 @@ class TestF06PartialDateAdjudicationLifecycle:
         assert consort["confirm_ready"] is False
 
         # 2a. Confirm MUST fail closed with HTTP 422 UNRESOLVED_PARTIAL_DATE_ADJUDICATION and zero DB/disk writes
-        blocked_confirm = client.post(
-            f"/api/cohorts/drafts/{draft_id}/confirm?project_id={pid}",
-            json={"output_dataset_name": "SYN_SHOULD_NOT_CREATE"},
-        )
+        upload_children_before = set(f06_app_env["upload_dir"].iterdir())
+        nonexistent_upload_root = f06_app_env["upload_dir"].parent / "syn_uncreated_confirm_upload_dir"
+        assert not nonexistent_upload_root.exists()
+        prev_env_upload = os.environ.get("ICDE_UPLOAD_DIR")
+        os.environ["ICDE_UPLOAD_DIR"] = str(nonexistent_upload_root)
+        try:
+            blocked_confirm = client.post(
+                f"/api/cohorts/drafts/{draft_id}/confirm?project_id={pid}",
+                json={"output_dataset_name": "SYN_SHOULD_NOT_CREATE"},
+            )
+        finally:
+            if prev_env_upload is None:
+                os.environ.pop("ICDE_UPLOAD_DIR", None)
+            else:
+                os.environ["ICDE_UPLOAD_DIR"] = prev_env_upload
+
         assert blocked_confirm.status_code == 422, blocked_confirm.text
+        # P2-1: Rejected 422 confirm MUST NOT mkdir the target upload root or any child directory!
+        assert not nonexistent_upload_root.exists()
+        assert set(f06_app_env["upload_dir"].iterdir()) == upload_children_before
         blocked_body = blocked_confirm.json()
         assert blocked_body["code"] == "UNRESOLVED_PARTIAL_DATE_ADJUDICATION"
         assert blocked_body["pending_count"] == 3
@@ -463,6 +478,10 @@ class TestF06PartialDateAdjudicationLifecycle:
         )
         assert adj_resp.status_code == 200, adj_resp.text
         adj_detail = adj_resp.json()
+        # P2-2: Verify `adjudicated_at` timestamp is persisted and exposed on every adjudication response item
+        assert len(adj_detail["adjudications"]) == 3
+        for adj_item in adj_detail["adjudications"]:
+            assert isinstance(adj_item.get("adjudicated_at"), str) and len(adj_item["adjudicated_at"]) >= 19
         adj_consort = adj_detail["consort"]
 
         assert adj_consort["total_pending_adjudication_count"] == 0
@@ -527,6 +546,20 @@ class TestF06PartialDateAdjudicationLifecycle:
         mutated_df.loc[mutated_df["SUBJID"] == "SYN-SUBJ-0021", "RANDDT"] = "2025-07"
         with pytest.raises(ValueError, match="UNRESOLVED_PARTIAL_DATE_ADJUDICATION"):
             standalone_ns["transform"](mutated_df)
+
+        # P1-3: Mutating adjudicated "2025-06" to a COMPLETE date "2025-06-15" (or empty "") MUST ALSO fail closed up-front!
+        mutated_complete_df = raw_df_lex.copy()
+        mutated_complete_df.loc[
+            mutated_complete_df["SUBJID"] == "SYN-SUBJ-0021", "RANDDT"
+        ] = "2025-06-15"
+        with pytest.raises(ValueError, match="UNRESOLVED_PARTIAL_DATE_ADJUDICATION"):
+            standalone_ns["transform"](mutated_complete_df)
+
+        tampered_csv_copy = f06_app_env["upload_dir"].parent / "syn_tampered_complete_date.csv"
+        mutated_complete_df.to_csv(tampered_csv_copy, index=False)
+        tampered_exec = ScriptExecutor().execute(py_code, tampered_csv_copy)
+        assert tampered_exec.success is False
+        assert "UNRESOLVED_PARTIAL_DATE_ADJUDICATION" in (tampered_exec.error or "")
 
         # 2f. Editing the date step threshold ("2025-01-01" -> "2025-02-01") automatically invalidates all 3 adjudications!
         patch_draft = client.patch(
@@ -657,6 +690,196 @@ class TestF06PartialDateAdjudicationLifecycle:
             assert re_eval.steps[1].partial_date_pending_subjects[0].subject_id == "SYN-SUBJ-0102"
             assert re_eval.steps[1].partial_date_pending_subjects[0].raw_value == "2025-08"
 
+    def test_strict_three_tier_precedence_across_null_operators_and_compound_and_or_plus_script_parity(
+        self,
+        f06_app_env,
+    ):
+        """
+        P1-1 regression test: enforce strict `PARTIAL_DATE > MISSING > BOOLEAN_RULE` precedence
+        across `is_null`, `not_null`, compound `OR`, and compound `AND` in both `CohortEngine`
+        (trunk + N0 marginal counts) and the generated `.py` script.
+        """
+        client: TestClient = f06_app_env["client"]
+        proj = client.post("/api/projects", json={"name": "SYN-F06-THREE-TIER-PRECEDENCE"}).json()
+        pid = proj["id"]
+
+        ds = client.post(
+            "/api/datasets",
+            json={"name": "SYN_THREE_TIER", "project_id": pid, "patient_id_column": "SUBJID"},
+        ).json()
+        ds_id = ds["id"]
+        csv_text = (
+            "SUBJID,DT,FLAG\n"
+            "SYN-SUBJ-0301,2025-05-01,Y\n"
+            "SYN-SUBJ-0302,,Y\n"
+            "SYN-SUBJ-0303,UNK,N\n"
+            "SYN-SUBJ-0304,2025-06,Y\n"
+            "SYN-SUBJ-0305,2025-07,N\n"
+            "SYN-SUBJ-0306,2024-06-15,N\n"
+            "SYN-SUBJ-0307,2025-08,\n"
+        )
+        ds_file = client.post(
+            f"/api/datasets/{ds_id}/files?project_id={pid}",
+            files=[("files", ("SYN_THREE_TIER.csv", io.BytesIO(csv_text.encode("utf-8")), "text/csv"))],
+        ).json()[0]
+        client.patch(
+            f"/api/datasets/{ds_id}/variables?project_id={pid}&file_id={ds_file['id']}",
+            json={
+                "variables": [
+                    {"column_name": "SUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+                    {"column_name": "DT", "effective_data_type": "date", "missing_codes": ["UNK"]},
+                    {"column_name": "FLAG", "effective_data_type": "categorical", "missing_codes": ["UNK"]},
+                ]
+            },
+        )
+        raw_csv_path = f06_app_env["upload_dir"] / ds_id / ds_file["file_name"]
+
+        # 1. Repro 1: `inclusion: DT is_null` -> empty/UNK DT MUST go to Missing (NEVER pass into cohort!), partial DT -> Pending
+        r_is_null = client.post(
+            f"/api/datasets/{ds_id}/cohorts/preview?project_id={pid}",
+            json={"criteria": [{"step_id": "s_null", "criterion_type": "inclusion", "column_name": "DT", "operator": "is_null"}]},
+        )
+        assert r_is_null.status_code == 200, r_is_null.text
+        st_null = r_is_null.json()["steps"][0]
+        assert st_null["n_out"] == 0
+        assert st_null["marginal_hit_count"] == 0
+        assert {x["subject_id"] for x in st_null["missing_subjects"]} == {"SYN-SUBJ-0302", "SYN-SUBJ-0303"}
+        assert {x["subject_id"] for x in st_null["partial_date_pending_subjects"]} == {
+            "SYN-SUBJ-0304",
+            "SYN-SUBJ-0305",
+            "SYN-SUBJ-0307",
+        }
+        assert {x["subject_id"] for x in st_null["rule_excluded_subjects"]} == {
+            "SYN-SUBJ-0301",
+            "SYN-SUBJ-0306",
+        }
+
+        # 2. Repro 2: `inclusion: DT not_null` -> partial dates ("2025-06", "2025-07", "2025-08") MUST enter Pending!
+        r_not_null = client.post(
+            f"/api/datasets/{ds_id}/cohorts/preview?project_id={pid}",
+            json={"criteria": [{"step_id": "s_notnull", "criterion_type": "inclusion", "column_name": "DT", "operator": "not_null"}]},
+        )
+        assert r_not_null.status_code == 200, r_not_null.text
+        st_notnull = r_not_null.json()["steps"][0]
+        assert st_notnull["n_out"] == 2
+        assert st_notnull["marginal_hit_count"] == 2
+        assert {x["subject_id"] for x in st_notnull["partial_date_pending_subjects"]} == {
+            "SYN-SUBJ-0304",
+            "SYN-SUBJ-0305",
+            "SYN-SUBJ-0307",
+        }
+        assert {x["subject_id"] for x in st_notnull["missing_subjects"]} == {"SYN-SUBJ-0302", "SYN-SUBJ-0303"}
+        assert r_not_null.json()["final_subject_ids"] == ["SYN-SUBJ-0301", "SYN-SUBJ-0306"]
+
+        # 3. Repro 3: `inclusion: OR(DT >= '2025-01-01', FLAG == 'Y')` -> MUST NOT short-circuit past empty/partial DT when FLAG='Y'
+        or_criteria = [
+            {
+                "step_id": "s_or",
+                "criterion_type": "inclusion",
+                "logic": "OR",
+                "conditions": [
+                    {"column_name": "DT", "operator": "gte", "value": "2025-01-01"},
+                    {"column_name": "FLAG", "operator": "eq", "value": "Y"},
+                ],
+            }
+        ]
+        or_draft = client.post(
+            f"/api/datasets/{ds_id}/cohorts/drafts?project_id={pid}",
+            json={"name": "SYN-ThreeTier-OR", "criteria": or_criteria},
+        )
+        assert or_draft.status_code == 201, or_draft.text
+        or_draft_id = or_draft.json()["id"]
+        st_or = or_draft.json()["consort"]["steps"][0]
+        assert st_or["n_out"] == 1  # ONLY SYN-SUBJ-0301
+        assert st_or["marginal_hit_count"] == 1
+        assert st_or["marginal_partial_date_count"] == 3
+        assert st_or["marginal_missing_count"] == 2
+        assert {x["subject_id"] for x in st_or["missing_subjects"]} == {"SYN-SUBJ-0302", "SYN-SUBJ-0303"}
+        assert {x["subject_id"] for x in st_or["partial_date_pending_subjects"]} == {
+            "SYN-SUBJ-0304",
+            "SYN-SUBJ-0305",
+            "SYN-SUBJ-0307",
+        }
+        assert {x["subject_id"] for x in st_or["rule_excluded_subjects"]} == {"SYN-SUBJ-0306"}
+
+        # Adjudicate OR draft: 0304 -> pass_step, 0305 -> exclude_at_step, 0307 -> pass_step (still blocked by Tier 2 missing FLAG!)
+        adj_or = client.put(
+            f"/api/cohorts/drafts/{or_draft_id}/adjudications?project_id={pid}",
+            json={
+                "items": [
+                    {"step_id": "s_or", "subject_id": "SYN-SUBJ-0304", "raw_date_value": "2025-06", "decision": "pass_step"},
+                    {"step_id": "s_or", "subject_id": "SYN-SUBJ-0305", "raw_date_value": "2025-07", "decision": "exclude_at_step"},
+                    {"step_id": "s_or", "subject_id": "SYN-SUBJ-0307", "raw_date_value": "2025-08", "decision": "pass_step"},
+                ]
+            },
+        )
+        assert adj_or.status_code == 200, adj_or.text
+        adj_or_consort = adj_or.json()["consort"]
+        assert adj_or_consort["final_subject_ids"] == ["SYN-SUBJ-0301", "SYN-SUBJ-0304"]
+        assert "SYN-SUBJ-0307" in {
+            x["subject_id"] for x in adj_or_consort["steps"][0]["missing_subjects"]
+        }
+        conf_or = client.post(f"/api/cohorts/drafts/{or_draft_id}/confirm?project_id={pid}")
+        assert conf_or.status_code == 201, conf_or.text
+        exec_or = ScriptExecutor().execute(conf_or.json()["reproducible_python_code"], raw_csv_path)
+        assert exec_or.success is True
+        assert exec_or.output_df["SUBJID"].tolist() == ["SYN-SUBJ-0301", "SYN-SUBJ-0304"]
+
+        # 4. Repro 4: `inclusion: AND(DT >= '2025-01-01', FLAG == 'Y')` -> MUST NOT short-circuit on FLAG='N' to misclassify missing/partial DT
+        and_criteria = [
+            {
+                "step_id": "s_and",
+                "criterion_type": "inclusion",
+                "logic": "AND",
+                "conditions": [
+                    {"column_name": "DT", "operator": "gte", "value": "2025-01-01"},
+                    {"column_name": "FLAG", "operator": "eq", "value": "Y"},
+                ],
+            }
+        ]
+        and_draft = client.post(
+            f"/api/datasets/{ds_id}/cohorts/drafts?project_id={pid}",
+            json={"name": "SYN-ThreeTier-AND", "criteria": and_criteria},
+        )
+        assert and_draft.status_code == 201, and_draft.text
+        and_draft_id = and_draft.json()["id"]
+        st_and = and_draft.json()["consort"]["steps"][0]
+        assert st_and["n_out"] == 1  # SYN-SUBJ-0301
+        assert st_and["marginal_hit_count"] == 1
+        # SYN-SUBJ-0303 (DT=UNK, FLAG=N) MUST be in Missing (NOT rule_excluded!)
+        assert {x["subject_id"] for x in st_and["missing_subjects"]} == {"SYN-SUBJ-0302", "SYN-SUBJ-0303"}
+        # SYN-SUBJ-0305 (DT=2025-07, FLAG=N) MUST be in Pending (NOT rule_excluded!)
+        assert {x["subject_id"] for x in st_and["partial_date_pending_subjects"]} == {
+            "SYN-SUBJ-0304",
+            "SYN-SUBJ-0305",
+            "SYN-SUBJ-0307",
+        }
+        assert {x["subject_id"] for x in st_and["rule_excluded_subjects"]} == {"SYN-SUBJ-0306"}
+
+        # Adjudicate AND draft: 0304 -> pass_step (FLAG=Y -> passes AND), 0305 -> pass_step (FLAG=N -> fails Tier 3 AND!), 0307 -> exclude_at_step
+        adj_and = client.put(
+            f"/api/cohorts/drafts/{and_draft_id}/adjudications?project_id={pid}",
+            json={
+                "items": [
+                    {"step_id": "s_and", "subject_id": "SYN-SUBJ-0304", "raw_date_value": "2025-06", "decision": "pass_step"},
+                    {"step_id": "s_and", "subject_id": "SYN-SUBJ-0305", "raw_date_value": "2025-07", "decision": "pass_step"},
+                    {"step_id": "s_and", "subject_id": "SYN-SUBJ-0307", "raw_date_value": "2025-08", "decision": "exclude_at_step"},
+                ]
+            },
+        )
+        assert adj_and.status_code == 200, adj_and.text
+        adj_and_consort = adj_and.json()["consort"]
+        assert adj_and_consort["final_subject_ids"] == ["SYN-SUBJ-0301", "SYN-SUBJ-0304"]
+        assert {x["subject_id"] for x in adj_and_consort["steps"][0]["rule_excluded_subjects"]} == {
+            "SYN-SUBJ-0305",
+            "SYN-SUBJ-0306",
+        }
+        conf_and = client.post(f"/api/cohorts/drafts/{and_draft_id}/confirm?project_id={pid}")
+        assert conf_and.status_code == 201, conf_and.text
+        exec_and = ScriptExecutor().execute(conf_and.json()["reproducible_python_code"], raw_csv_path)
+        assert exec_and.success is True
+        assert exec_and.output_df["SUBJID"].tolist() == ["SYN-SUBJ-0301", "SYN-SUBJ-0304"]
+
 
 class TestF06FreeTextAndOrdering:
     """3 & 4. Free-text `HTTP 422 FREE_TEXT_COLUMN_REQUIRES_STRUCTURED_FLAG` gate and fixed `Inclusion -> Exclusion` ordering."""
@@ -748,6 +971,80 @@ class TestF06FreeTextAndOrdering:
         assert [s["step_id"] for s in steps] == ["inc_1", "inc_2", "exc_1", "exc_2"]
         assert [s["step_order"] for s in steps] == [1, 2, 3, 4]
         assert interleaved_resp.json()["n_final"] == 72
+
+    def test_nl_parse_requires_100_percent_clause_consumption_and_parses_multi_clause_structured_prompts(
+        self,
+        f06_app_env,
+    ):
+        """
+        P1-2 regression test: `nl-parse` MUST reject mixed structured + unstructured prompts
+        (`'纳入 AGE >= 18 且病理提示肺癌'`, `'AGE >= 18 and pathology report confirms cancer'`,
+        or any trailing/unmapped clause) with `HTTP 422 UNMAPPED_UNSTRUCTURED_CRITERION`,
+        while cleanly parsing multi-clause structured prompts (`in 0, 1`, `between 18 and 75`).
+        """
+        client: TestClient = f06_app_env["client"]
+        project, dataset, _ = _setup_syn_100_dataset(client, project_name="SYN-F06-NL-CLAUSES")
+        pid, ds_id = project["id"], dataset["id"]
+
+        for mixed_bad_prompt in [
+            "纳入 AGE >= 18 且病理提示肺癌",
+            "AGE >= 18 and pathology report confirms cancer",
+            "纳入 AGE >= 18 且心功能状态良好",
+            "AGE >= 18 unknown clinical qualifier",
+        ]:
+            resp_bad = client.post(
+                f"/api/datasets/{ds_id}/cohorts/nl-parse?project_id={pid}",
+                json={"prompt": mixed_bad_prompt},
+            )
+            assert resp_bad.status_code == 422, f"Expected 422 for {mixed_bad_prompt!r}, got {resp_bad.text}"
+            assert resp_bad.json()["code"] == "UNMAPPED_UNSTRUCTURED_CRITERION"
+
+        # Valid multi-clause structured prompt 1: `'纳入 AGE >= 18 且 ECOG in 0, 1，排除 PPROTFL = Y'`
+        ds_ecog = client.post(
+            "/api/datasets",
+            json={"name": "SYN_NL_ECOG", "project_id": pid, "patient_id_column": "SUBJID"},
+        ).json()
+        ecog_csv = "SUBJID,AGE,ECOG,RANDFL,PPROTFL\nSYN-SUBJ-0401,55,0,Y,N\nSYN-SUBJ-0402,62,1,Y,Y\nSYN-SUBJ-0403,70,2,Y,N\n"
+        ecog_file = client.post(
+            f"/api/datasets/{ds_ecog['id']}/files?project_id={pid}",
+            files=[("files", ("SYN_NL_ECOG.csv", io.BytesIO(ecog_csv.encode("utf-8")), "text/csv"))],
+        ).json()[0]
+        client.patch(
+            f"/api/datasets/{ds_ecog['id']}/variables?project_id={pid}&file_id={ecog_file['id']}",
+            json={
+                "variables": [
+                    {"column_name": "SUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+                    {"column_name": "AGE", "effective_data_type": "numeric"},
+                    {"column_name": "ECOG", "effective_data_type": "ordinal"},
+                    {"column_name": "RANDFL", "effective_data_type": "categorical"},
+                    {"column_name": "PPROTFL", "effective_data_type": "categorical"},
+                ]
+            },
+        )
+
+        r_multi_cn = client.post(
+            f"/api/datasets/{ds_ecog['id']}/cohorts/nl-parse?project_id={pid}",
+            json={"prompt": "纳入 AGE >= 18 且 ECOG in 0, 1，排除 PPROTFL = Y"},
+        )
+        assert r_multi_cn.status_code == 200, r_multi_cn.text
+        steps_cn = r_multi_cn.json()["criteria"]
+        assert [(s["criterion_type"], s["column_name"], s["operator"], s["value"]) for s in steps_cn] == [
+            ("inclusion", "AGE", "gte", 18.0),
+            ("inclusion", "ECOG", "in", ["0", "1"]),
+            ("exclusion", "PPROTFL", "eq", "Y"),
+        ]
+
+        # Valid multi-clause structured prompt 2: `'AGE between 18 and 75 and RANDFL = Y'`
+        r_multi_en = client.post(
+            f"/api/datasets/{ds_ecog['id']}/cohorts/nl-parse?project_id={pid}",
+            json={"prompt": "AGE between 18 and 75 and RANDFL = Y"},
+        )
+        assert r_multi_en.status_code == 200, r_multi_en.text
+        steps_en = r_multi_en.json()["criteria"]
+        assert [(s["criterion_type"], s["column_name"], s["operator"], s["value"]) for s in steps_en] == [
+            ("inclusion", "AGE", "between", [18.0, 75.0]),
+            ("inclusion", "RANDFL", "eq", "Y"),
+        ]
 
 
 class TestF06NegativeValidationAndSecurity:

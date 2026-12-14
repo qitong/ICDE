@@ -32,16 +32,16 @@ To minimize shared-file overlap with concurrent workspace slices (such as `PIS-F
 ### 2.1 Backend Modules
 - `backend/app/models/cohort.py`:
   - `CohortDraft` (`cohort_drafts`): `id`, `project_id`, `dataset_id`, `file_id`, `name`, `description`, `subject_key`, `criteria_json`, `nl_prompt`, `status` (`"draft" | "confirmed"`), `confirmed_dataset_id`, `confirmed_script_id`, `confirmed_at`, `created_at`, `updated_at`.
-  - `CohortDateAdjudication` (`cohort_date_adjudications`, unique `(draft_id, step_id, subject_id)`): `id`, `draft_id`, `project_id`, `step_id`, `step_signature_sha256`, `subject_id`, `column_name`, `raw_date_value`, `decision` (`"pass_step" | "exclude_at_step"`), `note`, `updated_at`.
+  - `CohortDateAdjudication` (`cohort_date_adjudications`, unique `(draft_id, step_id, subject_id)`): `id`, `draft_id`, `project_id`, `step_id`, `step_signature_sha256`, `subject_id`, `column_name`, `raw_date_value`, `decision` (`"pass_step" | "exclude_at_step"`), `note`, `adjudicated_at`, `updated_at`.
 - `backend/app/schemas/cohort.py`:
-  - Closed-set Pydantic schemas for atomic & composite criteria, `nl-parse`, `preview`, `CohortDraft` CRUD, `CohortDateAdjudication` upsert, `v1 ↔ v2` comparison, and `confirm` materialization.
+  - Closed-set Pydantic schemas for atomic & composite criteria, `nl-parse`, `preview`, `CohortDraft` CRUD, `CohortDateAdjudication` upsert (exposing `adjudicated_at` and `updated_at`), `v1 ↔ v2` comparison, and `confirm` materialization.
 - `backend/app/services/cohort_compiler.py`:
   - `CohortValidationError` (structured `HTTP 422` JSON payload with `code`, `message`, `detail`, and contextual fields).
-  - Closed-set operator validation, `#17` `CodebookService` variable type/label/sentinel resolution, `FREE_TEXT_COLUMN_REQUIRES_STRUCTURED_FLAG` gate, `Inclusion → Exclusion` canonicalizer, deterministic `step_signature_sha256` generator, clinical date literal classifier (`MISSING`, `VALID_DATE`, `PARTIAL_DATE`, `INVALID_DATE`), and codebook-grounded deterministic `nl-parse` compiler.
+  - Closed-set operator validation, `#17` `CodebookService` variable type/label/sentinel resolution, `FREE_TEXT_COLUMN_REQUIRES_STRUCTURED_FLAG` gate, `Inclusion → Exclusion` canonicalizer, deterministic `step_signature_sha256` generator, clinical date literal classifier (`MISSING`, `VALID_DATE`, `PARTIAL_DATE`, `INVALID_DATE`), and codebook-grounded deterministic `nl-parse` compiler enforcing **100% complete clause segmentation & full-clause consumption** (failing closed with `UNMAPPED_UNSTRUCTURED_CRITERION` if any conjunction-separated clause or residual token is unmapped).
 - `backend/app/services/cohort_engine.py`:
   - Exact lexical-string tabular loader (preserving leading-zero subject keys like `"001"` vs `"1"` and rejecting missing/duplicate primary keys with `MISSING_SUBJECT_KEY` / `MISSING_SUBJECT_KEY_VALUES` / `DUPLICATE_SUBJECT_KEY`).
-  - Dual-track CONSORT evaluator (sequential mutually-exclusive trunk + full-`N0` independent marginal evaluation + conservation identity assertion).
-  - Standalone deterministic Python script generator (`generate_cohort_python_script`) producing `ScriptExecutor`-safe code (`ICDE_READ_MODE = "lexical_strings"`, `MANUAL_DATE_ADJUDICATIONS`, zero `eval`/`exec`, zero leading-underscore private identifiers).
+  - Dual-track CONSORT evaluator enforcing **strict 3-tier step precedence (`PARTIAL_DATE` > `MISSING` > `BOOLEAN_RULE`)** across all single/compound `AND`/`OR` steps and all operators (including `is_null` and `not_null`) on both the sequential mutually-exclusive trunk and full-`N0` independent marginal evaluation (only complete non-missing rows count toward `marginal_hit_count`), plus conservation identity assertion.
+  - Standalone deterministic Python script generator (`generate_cohort_python_script`) producing `ScriptExecutor`-safe code (`ICDE_READ_MODE = "lexical_strings"`, `MANUAL_DATE_ADJUDICATIONS` + `MANUAL_DATE_ADJUDICATION_RECORDS` verified **up-front** against live source cells before step 1 so any source cell tamper fails closed immediately, identical 3-tier `PARTIAL_DATE > MISSING > BOOLEAN_RULE` step evaluation, zero `eval`/`exec`, zero leading-underscore private identifiers).
 - `backend/app/routers/cohorts.py`:
   - `POST /api/datasets/{dataset_id}/cohorts/nl-parse`
   - `POST /api/datasets/{dataset_id}/cohorts/preview`
@@ -61,7 +61,7 @@ To minimize shared-file overlap with concurrent workspace slices (such as `PIS-F
 
 ### 2.2 Frontend Modules
 - `frontend/src/utils/cohortConsort.ts`:
-  - Pure state helpers, `isCohortTabAvailable`, `Inclusion → Exclusion` builder helpers, conservation identity verifier, operator options per `#17` `VariableDataType`, `CohortRequestGuard` (monotonic sequence + `(projectId, datasetId, fileId)` epoch + `AbortController` race protection), and async flow runners.
+  - Pure state helpers, `isCohortTabAvailable`, `Inclusion → Exclusion` builder helpers, conservation identity verifier, operator options per `#17` `VariableDataType`, `CohortRequestGuard` (monotonic generation tokens + full `(projectId, datasetId, fileId, draftId)` and `(v1DraftId, v2DraftId)` scope + `AbortController` race protection), and async flow runners (`runCohortBootstrapFlow`, `runCohortListDraftsFlow`, `runCohortSelectDraftFlow`, `runCohortPreviewFlow`, `runCohortAdjudicateFlow`, `runCohortCompareFlow`, `runCohortConfirmFlow`).
 - `frontend/src/components/cohort/`:
   - `CohortConsortView.tsx`: Top-level `Cohort` workspace view integrating dataset/file selector, draft selector, optional NL-to-draft bar, structured inclusion/exclusion builder, live CONSORT waterfall, step drill-down & manual date adjudication drawer, `Draft v1 ↔ Draft v2` comparison panel, and `Confirm Cohort` modal.
   - `ConsortWaterfallCard.tsx`: Swiss-grid clinical CONSORT waterfall diagram rendering $N_0$, sequential trunk retention, rule deductions, `因缺失未评估 (Missing)` branch, highlighted `日期不完整·待评估组` badge, `日期不完整·人工判定筛除` branch, `独立边缘命中: k / N0` badge, and bottom conservation verification bar.
@@ -79,20 +79,23 @@ To minimize shared-file overlap with concurrent workspace slices (such as `PIS-F
 | HTTP Status | Error Code | Trigger Condition |
 |---|---|---|
 | `401` | *(TrialAuthMiddleware)* | Unauthenticated request when `ICDE_TRIAL_MODE=1` or auth credentials are active (zero disk/DB side effects). |
-| `404` | `CROSS_PROJECT_ACCESS_DENIED` / Not Found | Missing dataset/draft/file, legacy unassigned (`project_id IS NULL`) dataset, or cross-project `project_id` access. |
+| `404` | `CROSS_PROJECT_DATASET_ACCESS_DENIED` / `CROSS_PROJECT_DRAFT_ACCESS_DENIED` / Not Found | Missing dataset/draft/file, legacy unassigned (`project_id IS NULL`) dataset, or cross-project `project_id` access on dataset (`CROSS_PROJECT_DATASET_ACCESS_DENIED`) or draft (`CROSS_PROJECT_DRAFT_ACCESS_DENIED`). |
 | `422` | `PROJECT_SCOPE_REQUIRED` | Missing/blank `project_id` or conflicting query vs. body `project_id`. |
 | `422` | `FREE_TEXT_COLUMN_REQUIRES_STRUCTURED_FLAG` | `nl-parse`, `preview`, or `drafts` references a column whose `#17` `effective_data_type` is `text` / `free_text`. |
-| `422` | `UNMAPPED_UNSTRUCTURED_CRITERION` | `nl-parse` prompt contains free-text clinical concepts or clauses that cannot map deterministically to any structured column. |
+| `422` | `UNMAPPED_UNSTRUCTURED_CRITERION` | `nl-parse` prompt contains any free-text clinical concept, unmapped conjunction clause, or residual trailing tokens that cannot map 100% deterministically to a structured column + closed-set operator. |
 | `422` | `UNKNOWN_COLUMN` | Criterion or `subject_key` references a column absent from the live tabular file. |
+| `422` | `UNSUPPORTED_TABULAR_FILE` / `INVALID_CSV_ENCODING` / `MALFORMED_TABULAR_FILE` | Dataset lacks a supported `.csv`/`.xlsx`/`.xls` file, CSV fails UTF-8/GB18030 decoding, or tabular file cannot be parsed. |
 | `422` | `MISSING_SUBJECT_KEY` / `MISSING_SUBJECT_KEY_VALUES` | No primary key column can be resolved, or the subject key column contains empty/missing values. |
 | `422` | `DUPLICATE_SUBJECT_KEY` | Subject key column contains duplicate lexical values (e.g., longitudinal `ADAE` table with repeated `SUBJID`). |
-| `422` | `INVALID_CRITERION_TYPE` / `DUPLICATE_STEP_ID` / `EMPTY_CRITERIA` | Criterion type outside `{"inclusion", "exclusion"}`, duplicate `step_id`, empty composite group, or confirming 0 criteria. |
-| `422` | `INVALID_OPERATOR` | Operator outside closed set `{"eq", "neq", "gt", "gte", "lt", "lte", "between", "in", "not_in", "is_null", "not_null"}` (blocks code/SQL injection strings). |
+| `422` | `INVALID_CRITERION_FORMAT` / `INVALID_CRITERION_TYPE` / `DUPLICATE_STEP_ID` / `EMPTY_CRITERIA` | Malformed criterion JSON object/step ID, `criterion_type` outside `{"inclusion", "exclusion"}`, duplicate `step_id`, empty composite group, blank `nl-parse` prompt, or confirming 0 criteria. |
+| `422` | `INVALID_DRAFT_NAME` / `INVALID_OUTPUT_DATASET_NAME` | Blank cohort draft name, or `confirm` output dataset name containing path separators (`/`, `\`) or `..`. |
+| `422` | `INVALID_OPERATOR` | Operator outside closed set `{"eq", "neq", "gt", "gte", "lt", "lte", "between", "in", "not_in", "is_null", "not_null"}` or composite logic outside `{"AND", "OR"}` (blocks code/SQL injection strings). |
 | `422` | `TYPE_MISMATCH` | Incompatible operator or literal type for column's `effective_data_type` (e.g., range operator on `categorical`/`identifier`, non-numeric value on `numeric`, or unparseable non-missing numeric cell). |
 | `422` | `INVALID_DATE_LITERAL` | Impossible calendar date (e.g., `"2025-02-30"`, `"2025-13-01"`), partial date used as a criterion threshold, or dirty non-date cell (e.g., `"abc_not_date"`, undeclared `"UNK"`). |
-| `422` | `INVALID_ADJUDICATION_TARGET` / `INVALID_ADJUDICATION_DECISION` | Submitting an adjudication for a `(step_id, subject_id, raw_date_value)` that is not an active partial-date candidate at that step, or `decision ∉ {"pass_step", "exclude_at_step"}`. |
-| `422` | `INCOMPATIBLE_DRAFT_COMPARISON` | Comparing two drafts bound to different source datasets or tabular files. |
-| `422` | `UNRESOLVED_PARTIAL_DATE_ADJUDICATION` | Calling `POST /api/cohorts/drafts/{draft_id}/confirm` while `total_pending_adjudication_count > 0` (zero DB/disk writes). |
+| `422` | `EMPTY_ADJUDICATIONS` / `INVALID_ADJUDICATION_TARGET` / `INVALID_ADJUDICATION_DECISION` | Empty adjudication payload, submitting an adjudication for a `(step_id, subject_id, column_name, raw_date_value)` not currently pending at that step, or `decision ∉ {"pass_step", "exclude_at_step"}`. |
+| `422` | `INCOMPATIBLE_DRAFT_COMPARISON` | Comparing two drafts bound to different source datasets, tabular files, or subject keys. |
+| `422` | `UNRESOLVED_PARTIAL_DATE_ADJUDICATION` | Calling `POST /api/cohorts/drafts/{draft_id}/confirm` while `total_pending_adjudication_count > 0` (strictly zero DB writes and zero disk directory creation). |
+| `422` | `COHORT_SCRIPT_EXECUTION_FAILED` / `COHORT_REPRODUCIBILITY_MISMATCH` | Controlled `ScriptExecutor` run fails or derived `SUBJID` set deviates from previewed `final_subject_ids` (aborts transaction and cleans up staged directory). |
 
 ---
 

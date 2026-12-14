@@ -4,6 +4,7 @@ import { describe, it } from 'node:test';
 import type {
   CohortConsortSummary,
   CohortDraftDetail,
+  CohortDraftSummary,
   DatasetVariableProfile,
   DatasetVariablesResponse,
 } from '../../types';
@@ -18,7 +19,9 @@ import {
   normalizeBuilderRowsOrder,
   runCohortAdjudicateFlow,
   runCohortBootstrapFlow,
+  runCohortListDraftsFlow,
   runCohortPreviewFlow,
+  runCohortSelectDraftFlow,
   verifyConsortConservation,
   type BuilderCriterionRow,
 } from '../cohortConsort';
@@ -372,5 +375,172 @@ describe('PIS-F06 (ICDE#6) Pure State, Conservation Identity, Ordering & Epoch R
       },
     });
     assert.equal(committedAdj, true);
+  });
+
+  it('P1-4: aborts and drops Draft A pending adjudication on Draft A -> Draft B switch and Dataset A pending listCohortDrafts on Dataset A -> Dataset B switch', async () => {
+    const coordinator = new ProjectEpochCoordinator('syn-proj-a');
+    const guard = new CohortRequestGuard();
+    const scopeDsA = { projectId: 'syn-proj-a', datasetId: 'syn-ds-a', fileId: 'syn-file-a' };
+    guard.syncTarget(scopeDsA);
+    guard.syncDraft('syn-draft-a');
+
+    // 1. Draft A -> Draft B switch while Draft A adjudication is pending
+    let resolveDraftAAdj: ((val: CohortDraftDetail) => void) | null = null;
+    let draftAAdjSignal: AbortSignal | undefined;
+    const committedDraftIds: string[] = [];
+
+    const draftAAdjPromise = runCohortAdjudicateFlow({
+      scope: scopeDsA,
+      draftId: 'syn-draft-a',
+      items: [{ step_id: 'step_1', subject_id: 'SYN-SUBJ-0021', decision: 'pass_step' }],
+      coordinator,
+      guard,
+      api: {
+        upsertCohortDateAdjudications: (_draftId, _items, _pid, signal) => {
+          draftAAdjSignal = signal;
+          return new Promise<CohortDraftDetail>((resolve) => {
+            resolveDraftAAdj = resolve;
+          });
+        },
+      },
+      onLoading: () => {},
+      onError: () => {},
+      onResolved: (detail) => {
+        committedDraftIds.push(detail.id);
+      },
+    });
+
+    // Switch active draft from Draft A to Draft B BEFORE Draft A's adjudication resolves
+    await runCohortSelectDraftFlow({
+      scope: scopeDsA,
+      draftId: 'syn-draft-b',
+      coordinator,
+      guard,
+      api: {
+        getCohortDraft: async (): Promise<CohortDraftDetail> => ({
+          id: 'syn-draft-b',
+          project_id: 'syn-proj-a',
+          dataset_id: 'syn-ds-a',
+          file_id: 'syn-file-a',
+          name: 'SYN-Draft-B',
+          subject_key: 'SUBJID',
+          criteria: [],
+          status: 'draft',
+          created_at: '2026-12-14T00:00:00Z',
+          updated_at: '2026-12-14T00:00:00Z',
+          adjudications: [],
+          consort: makeSynConsortSummary({
+            project_id: 'syn-proj-a',
+            dataset_id: 'syn-ds-a',
+            file_id: 'syn-file-a',
+            n_final: 61,
+          }),
+        }),
+      },
+      onLoading: () => {},
+      onError: () => {},
+      onResolved: (detail) => {
+        committedDraftIds.push(detail.id);
+      },
+    });
+
+    assert.equal(draftAAdjSignal?.aborted, true);
+    assert.equal(guard.getActiveDraftId(), 'syn-draft-b');
+
+    // Late resolution of Draft A's adjudication MUST be dropped and never overwrite Draft B
+    resolveDraftAAdj!({
+      id: 'syn-draft-a',
+      project_id: 'syn-proj-a',
+      dataset_id: 'syn-ds-a',
+      file_id: 'syn-file-a',
+      name: 'SYN-Draft-A-Stale',
+      subject_key: 'SUBJID',
+      criteria: [],
+      status: 'draft',
+      created_at: '2026-12-14T00:00:00Z',
+      updated_at: '2026-12-14T00:00:00Z',
+      adjudications: [],
+      consort: makeSynConsortSummary({
+        project_id: 'syn-proj-a',
+        dataset_id: 'syn-ds-a',
+        file_id: 'syn-file-a',
+        n_final: 75,
+      }),
+    });
+    const staleAdjResult = await draftAAdjPromise;
+    assert.equal(staleAdjResult, null);
+    assert.deepEqual(committedDraftIds, ['syn-draft-b']);
+
+    // 2. Dataset A -> Dataset B switch within same project while Dataset A `listCohortDrafts` is pending
+    let resolveDsAList: ((val: CohortDraftSummary[]) => void) | null = null;
+    let dsAListSignal: AbortSignal | undefined;
+    let activeDraftListNames: string[] = [];
+
+    const dsAListPromise = runCohortListDraftsFlow({
+      scope: scopeDsA,
+      coordinator,
+      guard,
+      api: {
+        listCohortDrafts: (_dsId, _pid, _opts, signal) => {
+          dsAListSignal = signal;
+          return new Promise<CohortDraftSummary[]>((resolve) => {
+            resolveDsAList = resolve;
+          });
+        },
+      },
+      onResolved: (list) => {
+        activeDraftListNames = list.map((d) => d.name);
+      },
+    });
+
+    // Switch to Dataset B inside the SAME project `syn-proj-a`
+    const scopeDsB = { projectId: 'syn-proj-a', datasetId: 'syn-ds-b', fileId: 'syn-file-b' };
+    guard.syncTarget(scopeDsB);
+    assert.equal(dsAListSignal?.aborted, true);
+
+    await runCohortListDraftsFlow({
+      scope: scopeDsB,
+      coordinator,
+      guard,
+      api: {
+        listCohortDrafts: async (): Promise<CohortDraftSummary[]> => [
+          {
+            id: 'syn-draft-ds-b-1',
+            project_id: 'syn-proj-a',
+            dataset_id: 'syn-ds-b',
+            file_id: 'syn-file-b',
+            name: 'SYN-DatasetB-Draft-Only',
+            subject_key: 'SUBJID',
+            step_count: 1,
+            status: 'draft',
+            created_at: '2026-12-14T00:00:00Z',
+            updated_at: '2026-12-14T00:00:00Z',
+          },
+        ],
+      },
+      onResolved: (list) => {
+        activeDraftListNames = list.map((d) => d.name);
+      },
+    });
+    assert.deepEqual(activeDraftListNames, ['SYN-DatasetB-Draft-Only']);
+
+    // Late resolution from Dataset A MUST be dropped and leave Dataset B's list untouched
+    resolveDsAList!([
+      {
+        id: 'syn-draft-ds-a-1',
+        project_id: 'syn-proj-a',
+        dataset_id: 'syn-ds-a',
+        file_id: 'syn-file-a',
+        name: 'SYN-DatasetA-Stale-List',
+        subject_key: 'SUBJID',
+        step_count: 2,
+        status: 'draft',
+        created_at: '2026-12-14T00:00:00Z',
+        updated_at: '2026-12-14T00:00:00Z',
+      },
+    ]);
+    const staleListRes = await dsAListPromise;
+    assert.equal(staleListRes, null);
+    assert.deepEqual(activeDraftListNames, ['SYN-DatasetB-Draft-Only']);
   });
 });
