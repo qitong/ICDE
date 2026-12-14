@@ -167,18 +167,19 @@ class LineageManifestDocument(_StrictClosedBaseModel):
 
 def _to_opaque_manifest_uuid(entity_kind: str, raw_id: str) -> str:
     """
-    Map every DB primary key to a strict canonical 36-char lowercase hex UUID without
-    stripping whitespace or folding case:
-    - Exact 36-char canonical lowercase UUIDs (`len(raw_id) == 36 and raw_id == raw_id.lower()`
-      and `str(uuid.UUID(raw_id)) == raw_id`) pass through unchanged.
-    - Every other `raw_id` (including leading/trailing whitespace variants such as
-      `"SYN-DS-COLLISION "` vs `"SYN-DS-COLLISION"` or uppercase UUIDs) is hashed verbatim
-      with length-prefixed domain separation:
+    Injectively map every DB primary key to a strict canonical 36-char lowercase hex UUID
+    via disjoint `{UUIDv4}` vs `{UUIDv5}` codomain partitioning:
+    - Exact 36-char canonical lowercase version-4 UUIDs (`parsed.version == 4` and
+      `str(parsed) == raw_id`) pass through unchanged into `{UUIDv4}`.
+    - Every non-UUIDv4 `raw_id` (including `SYN-*`, whitespace/uppercase variants, and any raw
+      UUIDv5 string) is hashed verbatim into `{UUIDv5}` with length-prefixed domain separation:
       `uuid.uuid5(_ICDE_MANIFEST_NS, f"{len(entity_kind)}:{entity_kind}:{raw_id}")`.
+    Because `{version == 4} ∩ {version == 5} == ∅`, passthrough IDs and hashed IDs never collide.
     """
     if len(raw_id) == 36 and raw_id == raw_id.lower():
         try:
-            if str(uuid.UUID(raw_id)) == raw_id:
+            parsed = uuid.UUID(raw_id)
+            if parsed.version == 4 and str(parsed) == raw_id:
                 return raw_id
         except (ValueError, AttributeError):
             pass

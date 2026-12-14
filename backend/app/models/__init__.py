@@ -6,11 +6,6 @@ from .project import Project
 from .script import Script, ScriptRevision
 from .chat import Conversation, ChatMessage, LLMSetting
 
-# Ensure ORM lifecycle hooks for immutable script revisions & lineage version locking are registered
-from ..services.script_revision_service import register_script_revision_orm_listeners
-
-register_script_revision_orm_listeners()
-
 __all__ = [
     "Base",
     "Dataset",

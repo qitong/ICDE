@@ -96,7 +96,7 @@
 - **路由**：`GET /api/projects/{project_id}/lineage-manifest`（支持 `?download=1` 返回 `Content-Disposition: attachment; filename="icde-lineage-manifest-<project_id>.json"`；项目不存在或跨项目参数不匹配返 `HTTP 404`）。
 - **零自由文本类型闭集（Zero-Free-Text Closed-Set Schema）**：
   所有嵌套 Pydantic 模型均启用 `ConfigDict(extra="forbid", frozen=True)`，且所有字段严格属于以下 5 类安全标量：
-  1. **严格规范化十六进制 UUID 标识符（`SafeIdentifier`）**：类型正则严格限定为 `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`（`0` 个非十六进制字符）；所有非 UUID 主键（含 `SYN-*` 演示主键或任意自定义主键）统一经确定性 `_to_opaque_manifest_uuid(entity_kind, raw_id)` 映射为不透明 UUIDv5（同步覆盖 `manifest.json` 全体跨实体引用及 `Content-Disposition` 导出文件名），绝不读取或原样输出任何 `name`/`display_name`/`file_name` 或非 UUID 字符串；
+  1. **严格规范化十六进制 UUID 标识符（`SafeIdentifier`）**：类型正则严格限定为 `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`（`0` 个非十六进制字符）；仅原样透传精确 36 字符规范化小写 **UUIDv4**，其余全部非 UUIDv4 主键（含 `SYN-*` 演示主键、空白/大小写变体及任意原始 UUIDv5 字符串）统一经确定性 `_to_opaque_manifest_uuid(entity_kind, raw_id)` 按长度前缀域隔离映射为不透明 **UUIDv5**（利用 `{UUIDv4} ∩ {UUIDv5} = ∅` 保证数学单射无碰撞，同步覆盖 `manifest.json` 全体跨实体引用及 `Content-Disposition` 导出文件名），绝不读取或原样输出任何 `name`/`display_name`/`file_name` 或非 UUID 字符串；
   2. **非负整数**：`revision_number`, `current_revision_number`, `source_revision_number`, `total_revisions`, `line_count`, `byte_length`, `row_count`, `column_count`, `variable_count`, `file_count`, `total_size_bytes`, `usage_count`, `locked_script_revision_number`；
   3. **严格布尔值**：`is_immutable_raw`, `is_stale`, `is_manual`, `file_present_on_disk`, `is_current`, `is_locked_to_script_revision`；
   4. **`Literal[...]` 闭集枚举常量**：

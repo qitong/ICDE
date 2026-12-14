@@ -1272,3 +1272,148 @@ class TestF18CodexRound1Regressions:
             assert edge.source_dataset_id in exported_ds_ids
             assert edge.target_dataset_id in exported_ds_ids
             assert edge.source_dataset_id != edge.target_dataset_id
+
+    def test_r3_p1_1_cold_start_fresh_subprocesses_import_all_tiers_cleanly_and_sync_orm(
+        self,
+    ):
+        import subprocess
+        import sys
+
+        backend_root = Path(__file__).resolve().parent.parent
+        env = {
+            **os.environ,
+            "DATABASE_URL": "sqlite:///:memory:",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+
+        for entrypoint_stmt in (
+            "from app.main import app; assert app is not None",
+            "import app.services",
+            "import app.schemas",
+            "import app.models",
+        ):
+            proc = subprocess.run(
+                [sys.executable, "-c", entrypoint_stmt],
+                cwd=str(backend_root),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert proc.returncode == 0, (
+                f"Cold-start failed for `{entrypoint_stmt}`:\n"
+                f"STDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+            )
+            assert "Traceback" not in proc.stderr
+            assert "ImportError" not in proc.stderr
+
+        # Also verify in a fresh subprocess starting from `from app.main import app` that
+        # direct ORM Script creation & mutation keep ScriptRevision rows 100% synced
+        orm_sync_probe = """
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from app.main import app
+from app.database import init_db
+from app.models.project import Project
+from app.models.script import Script, ScriptRevision
+
+engine = create_engine("sqlite:///:memory:")
+init_db(engine)
+Session = sessionmaker(bind=engine)
+with Session() as db:
+    p = Project(id="syn-subproc-proj", name="SYN-SUBPROC")
+    db.add(p)
+    db.flush()
+    sc = Script(
+        project_id=p.id,
+        name="syn_subproc_sc",
+        display_name="SYN Subproc",
+        description="Cold-start ORM sync check",
+        code="def transform(df):\\n    return df\\n",
+    )
+    db.add(sc)
+    db.commit()
+    assert sc.current_revision_number == 1
+    assert db.query(ScriptRevision).filter(ScriptRevision.script_id == sc.id).count() == 1
+
+    sc.code = "def transform(df):\\n    return df.copy()\\n"
+    db.commit()
+    assert sc.current_revision_number == 2
+    assert db.query(ScriptRevision).filter(ScriptRevision.script_id == sc.id).count() == 2
+"""
+        orm_proc = subprocess.run(
+            [sys.executable, "-c", orm_sync_probe],
+            cwd=str(backend_root),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert orm_proc.returncode == 0, (
+            f"Fresh subprocess ORM sync probe failed:\n"
+            f"STDOUT: {orm_proc.stdout}\nSTDERR: {orm_proc.stderr}"
+        )
+
+    def test_r3_p2_1_disjoint_uuidv4_passthrough_vs_uuidv5_hash_image_prevents_alias_collision(
+        self,
+        f18_env,
+    ):
+        from app.models.dataset import DatasetType
+        from app.services.lineage_manifest_service import _to_opaque_manifest_uuid
+
+        client: TestClient = f18_env["client"]
+        SessionFactory = f18_env["SessionFactory"]
+
+        proj = _create_project(client, "SYN-R3-DISJOINT")
+        pid = proj["id"]
+
+        raw_parent = "SYN-DS-COLLISION"
+        # Dataset B intentionally uses the exact UUIDv5 image of Dataset A (`version == 5`)!
+        raw_child_u5_alias = _to_opaque_manifest_uuid("dataset", raw_parent)
+        assert uuid.UUID(raw_child_u5_alias).version == 5
+
+        with SessionFactory() as db:
+            db.add(
+                Dataset(
+                    id=raw_parent,
+                    name="SYN_PARENT_A",
+                    type=DatasetType.RAW,
+                    project_id=pid,
+                    row_count=5,
+                    column_count=3,
+                )
+            )
+            db.add(
+                Dataset(
+                    id=raw_child_u5_alias,
+                    name="SYN_CHILD_B_U5_ALIAS",
+                    type=DatasetType.DERIVED,
+                    project_id=pid,
+                    source_dataset_id=raw_parent,
+                    row_count=4,
+                    column_count=3,
+                )
+            )
+            db.flush()
+            db.add(
+                DatasetLineage(
+                    id=str(uuid.uuid4()),
+                    parent_id=raw_parent,
+                    child_id=raw_child_u5_alias,
+                    relationship="DERIVED_FROM",
+                )
+            )
+            db.commit()
+
+        resp = client.get(f"/api/projects/{pid}/lineage-manifest?download=1")
+        assert resp.status_code == 200, resp.text
+        manifest = LineageManifestDocument.model_validate(resp.json())
+        assert manifest.dataset_count == 2
+        exported_ds_ids = [d.dataset_id for d in manifest.datasets]
+        assert len(set(exported_ds_ids)) == 2
+
+        assert manifest.lineage_edge_count == 1
+        edge = manifest.lineage_edges[0]
+        assert edge.source_dataset_id in exported_ds_ids
+        assert edge.target_dataset_id in exported_ds_ids
+        assert edge.source_dataset_id != edge.target_dataset_id
