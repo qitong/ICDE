@@ -74,6 +74,7 @@ class StaleRederiveError(Exception):
         }
         return {
             "code": self.code,
+            "message": prefixed,
             **self.extra,
             "detail": detail_obj,
         }
@@ -515,6 +516,26 @@ def _resolve_latest_version_leaves(
     return leaves or [start_dataset_id]
 
 
+def _collect_connected_version_family_ids(
+    start_dataset_id: str,
+    version_parents: Dict[str, List[str]],
+    version_children: Dict[str, List[str]],
+) -> Set[str]:
+    """
+    Collect all dataset IDs connected to `start_dataset_id` via `VERSION_OF` edges in either
+    direction within the same project (including `start_dataset_id` itself).
+    """
+    family: Set[str] = {start_dataset_id}
+    q: deque[str] = deque([start_dataset_id])
+    while q:
+        curr = q.popleft()
+        for neighbor_id in (*version_parents.get(curr, ()), *version_children.get(curr, ())):
+            if neighbor_id not in family:
+                family.add(neighbor_id)
+                q.append(neighbor_id)
+    return family
+
+
 def re_derive_dataset(
     db: Session,
     *,
@@ -527,10 +548,11 @@ def re_derive_dataset(
 ) -> Dataset:
     """
     Re-execute `target_dataset`'s recorded transformation script against the latest upstream
-    version (or `explicit_source_dataset_id`) via the untouched `ScriptExecutor` subprocess,
-    atomically replacing derived tabular files, updating lineage, clearing `is_stale = False`,
-    propagating `is_stale = True` to unrefreshed downstream `DERIVED` children, and verifying
-    `RAW 0o444` & SHA-256 invariance.
+    version (or `explicit_source_dataset_id` within the current upstream's `VERSION_OF` chain)
+    via the untouched `ScriptExecutor` subprocess, atomically swapping file pointers across
+    storage and `db.commit()`, updating lineage, clearing `is_stale = False`, propagating
+    `is_stale = True` to unrefreshed downstream `DERIVED` children, and verifying `RAW 0o444`
+    & SHA-256 invariance.
     """
     active_chain: Set[str] = set(_visiting_chain or set())
     if target_dataset.id in active_chain:
@@ -595,12 +617,60 @@ def re_derive_dataset(
         )
 
     current_parent_ids = list(derived_parents.get(target_dataset.id, ()))
+    if not current_parent_ids:
+        raise StaleRederiveError(
+            code="REDERIVE_SOURCE_MISSING",
+            message=(
+                f"Derived dataset '{target_dataset.name}' has no upstream source dataset in "
+                f"project '{bound_project_id}'."
+            ),
+            extra={"dataset_id": target_dataset.id},
+        )
+
+    distinct_families = {
+        tuple(sorted(_find_version_family_roots(pid, version_parents)))
+        for pid in current_parent_ids
+    }
+    if len(distinct_families) > 1:
+        upstream_names = [
+            datasets_by_id[pid].name for pid in current_parent_ids if pid in datasets_by_id
+        ]
+        raise StaleRederiveError(
+            code="MULTI_INPUT_REDERIVE_UNSUPPORTED",
+            message=(
+                f"Derived dataset '{target_dataset.name}' depends on multiple independent "
+                f"upstream tables ({', '.join(upstream_names)}); single-input ScriptExecutor "
+                f"v1 re-derive supports single-parent derived datasets only."
+            ),
+            extra={
+                "dataset_id": target_dataset.id,
+                "upstream_source_ids": current_parent_ids,
+                "upstream_source_names": upstream_names,
+            },
+        )
+
+    primary_current_source_id = (
+        target_dataset.source_dataset_id
+        if (target_dataset.source_dataset_id and target_dataset.source_dataset_id in datasets_by_id)
+        else current_parent_ids[0]
+    )
+    allowed_version_family_ids = _collect_connected_version_family_ids(
+        primary_current_source_id,
+        version_parents,
+        version_children,
+    )
+
     norm_explicit_src = (explicit_source_dataset_id or "").strip() or None
 
     if norm_explicit_src is not None:
         explicit_src = db.query(Dataset).filter(Dataset.id == norm_explicit_src).first()
         if not explicit_src:
-            raise HTTPException(status_code=404, detail="Specified source dataset not found")
+            raise StaleRederiveError(
+                code="DATASET_NOT_FOUND",
+                message="Specified source dataset not found.",
+                status_code=404,
+                extra={"source_dataset_id": norm_explicit_src},
+            )
         if explicit_src.project_id != bound_project_id:
             raise StaleRederiveError(
                 code="CROSS_PROJECT_REDERIVE_FORBIDDEN",
@@ -616,63 +686,28 @@ def re_derive_dataset(
             bound_project_id=bound_project_id,
             relationship="DERIVED_FROM",
         )
-        # Reject single-source override if target_dataset is a multi-parent join
-        distinct_families = {
-            tuple(sorted(_find_version_family_roots(pid, version_parents)))
-            for pid in current_parent_ids
-        }
-        if len(distinct_families) > 1:
+        if explicit_src.id not in allowed_version_family_ids:
+            current_src_name = (
+                datasets_by_id[primary_current_source_id].name
+                if primary_current_source_id in datasets_by_id
+                else primary_current_source_id
+            )
             raise StaleRederiveError(
-                code="MULTI_INPUT_REDERIVE_UNSUPPORTED",
+                code="UNRELATED_REDERIVE_SOURCE_DATASET",
                 message=(
-                    f"Derived dataset '{target_dataset.name}' has multiple independent upstream "
-                    f"source tables; single-input ScriptExecutor v1 re-derive supports "
-                    f"single-parent derived datasets only."
+                    f"Explicit source dataset '{explicit_src.name}' does not belong to the "
+                    f"version chain of current upstream source '{current_src_name}'. Re-derive "
+                    f"can only rebind within the upstream dataset's VERSION_OF family."
                 ),
                 extra={
                     "dataset_id": target_dataset.id,
-                    "upstream_source_ids": current_parent_ids,
+                    "requested_source_dataset_id": explicit_src.id,
+                    "current_source_dataset_id": primary_current_source_id,
+                    "allowed_version_family_ids": sorted(allowed_version_family_ids),
                 },
             )
         target_source = explicit_src
     else:
-        if not current_parent_ids:
-            raise StaleRederiveError(
-                code="REDERIVE_SOURCE_MISSING",
-                message=(
-                    f"Derived dataset '{target_dataset.name}' has no upstream source dataset in "
-                    f"project '{bound_project_id}'."
-                ),
-                extra={"dataset_id": target_dataset.id},
-            )
-
-        distinct_families = {
-            tuple(sorted(_find_version_family_roots(pid, version_parents)))
-            for pid in current_parent_ids
-        }
-        if len(distinct_families) > 1:
-            upstream_names = [
-                datasets_by_id[pid].name for pid in current_parent_ids if pid in datasets_by_id
-            ]
-            raise StaleRederiveError(
-                code="MULTI_INPUT_REDERIVE_UNSUPPORTED",
-                message=(
-                    f"Derived dataset '{target_dataset.name}' depends on multiple independent "
-                    f"upstream tables ({', '.join(upstream_names)}); single-input ScriptExecutor "
-                    f"v1 re-derive supports single-parent derived datasets only."
-                ),
-                extra={
-                    "dataset_id": target_dataset.id,
-                    "upstream_source_ids": current_parent_ids,
-                    "upstream_source_names": upstream_names,
-                },
-            )
-
-        primary_current_source_id = (
-            target_dataset.source_dataset_id
-            if (target_dataset.source_dataset_id and target_dataset.source_dataset_id in datasets_by_id)
-            else current_parent_ids[0]
-        )
         leaf_ids = _resolve_latest_version_leaves(primary_current_source_id, version_children)
         if len(leaf_ids) > 1:
             candidate_names = [
@@ -721,10 +756,22 @@ def re_derive_dataset(
             _visiting_chain=active_chain,
         )
 
-    source_file, _ = CodebookService.resolve_target_file(db, target_source)
+    try:
+        source_file, _ = CodebookService.resolve_target_file(db, target_source)
+    except HTTPException as exc:
+        raise StaleRederiveError(
+            code="TABULAR_FILE_NOT_FOUND",
+            message=str(exc.detail),
+            status_code=exc.status_code,
+        ) from exc
+
     source_file_path = Path(source_file.file_path)
     if not source_file_path.is_file():
-        raise HTTPException(status_code=404, detail="Upstream source dataset file not found on disk")
+        raise StaleRederiveError(
+            code="TABULAR_FILE_NOT_FOUND",
+            message="Upstream source dataset file not found on disk.",
+            status_code=404,
+        )
 
     guard = WorkspaceGuard(db, workspace_root=upload_dir)
     project_raw_ids = [
@@ -751,139 +798,186 @@ def re_derive_dataset(
             },
         )
 
-    target_dir = Path(target_dataset.folder_path) if target_dataset.folder_path else (Path(upload_dir) / target_dataset.id)
+    target_dir = (
+        Path(target_dataset.folder_path)
+        if target_dataset.folder_path
+        else (Path(upload_dir) / target_dataset.id)
+    )
     # Guard against touching any RAW dataset path
     guard.assert_writable(target_dir)
     if target_dir.exists():
         WorkspaceGuard.unlock_for_deletion(target_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    # Preserve existing filename if present (e.g. `<id>.csv` or `<name>.csv`), else `<id>.csv`
-    existing_primary_file: Optional[DatasetFile] = (
-        target_dataset.files[0] if target_dataset.files else None
-    )
-    final_csv_filename = (
-        existing_primary_file.file_name
-        if (existing_primary_file and existing_primary_file.file_name.lower().endswith(".csv"))
-        else f"{target_dataset.id}.csv"
-    )
-    final_csv_path = target_dir / final_csv_filename
-    final_parquet_path = target_dir / f"{target_dataset.id}.parquet"
+    # Snapshot superseded live files BEFORE writing new unique revision files (never overwrite live files pre-commit)
+    superseded_files: Set[Path] = set()
+    for ds_f in target_dataset.files:
+        if ds_f.file_path:
+            p = Path(ds_f.file_path)
+            if p.is_file():
+                superseded_files.add(p.resolve())
+    for child_p in target_dir.iterdir():
+        if child_p.is_file() and child_p.suffix.lower() in {".csv", ".parquet"}:
+            superseded_files.add(child_p.resolve())
 
-    guard.assert_writable(final_csv_path)
-    guard.assert_writable(final_parquet_path)
+    rev_token = uuid.uuid4().hex[:12]
+    new_csv_filename = f"{target_dataset.id}_r{rev_token}.csv"
+    new_parquet_filename = f"{target_dataset.id}_r{rev_token}.parquet"
+    new_csv_path = target_dir / new_csv_filename
+    new_parquet_path = target_dir / new_parquet_filename
 
-    with tempfile.TemporaryDirectory(prefix="icde_rederive_stage_") as stage_dir_str:
-        stage_dir = Path(stage_dir_str)
-        staged_csv = stage_dir / final_csv_filename
-        staged_parquet = stage_dir / f"{target_dataset.id}.parquet"
+    guard.assert_writable(new_csv_path)
+    guard.assert_writable(new_parquet_path)
 
-        exec_result.output_df.to_parquet(staged_parquet, index=False)
-        exec_result.output_df.to_csv(staged_csv, index=False)
+    created_new_paths: List[Path] = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="icde_rederive_stage_") as stage_dir_str:
+            stage_dir = Path(stage_dir_str)
+            staged_csv = stage_dir / new_csv_filename
+            staged_parquet = stage_dir / new_parquet_filename
 
-        row_count, column_count, _, column_info_json = FileParser.parse_file(staged_csv)
-        csv_size = staged_csv.stat().st_size
+            exec_result.output_df.to_parquet(staged_parquet, index=False)
+            exec_result.output_df.to_csv(staged_csv, index=False)
 
-        # Move staged files atomically onto destination
-        shutil.copy2(staged_parquet, target_dir / f".{target_dataset.id}.parquet.tmp")
-        shutil.copy2(staged_csv, target_dir / f".{final_csv_filename}.tmp")
-        os.replace(target_dir / f".{target_dataset.id}.parquet.tmp", final_parquet_path)
-        os.replace(target_dir / f".{final_csv_filename}.tmp", final_csv_path)
+            row_count, column_count, _, column_info_json = FileParser.parse_file(staged_csv)
+            csv_size = staged_csv.stat().st_size
 
-    now = datetime.utcnow()
-    target_dataset.source_dataset_id = target_source.id
-    target_dataset.script_id = script.id
-    target_dataset.patient_id_column = (
-        target_dataset.patient_id_column or target_source.patient_id_column or "SUBJID"
-    )
-    target_dataset.study_name = target_source.study_name or target_dataset.study_name
-    target_dataset.version_name = target_source.version_name or target_source.crf_version or target_dataset.version_name
-    target_dataset.description = (
-        f"Derived from {target_source.name} via script {script.display_name or script.name}"
-    )
-    target_dataset.row_count = row_count
-    target_dataset.column_count = column_count
-    target_dataset.folder_path = str(target_dir)
-    target_dataset.file_count = 1
-    target_dataset.total_size = csv_size
-    target_dataset.is_stale = False
-    target_dataset.stale_reason = None
-    target_dataset.is_manual = False
-    target_dataset.updated_at = now
+            tmp_parquet = target_dir / f".{new_parquet_filename}.tmp"
+            tmp_csv = target_dir / f".{new_csv_filename}.tmp"
+            created_new_paths.extend([tmp_parquet, tmp_csv, new_parquet_path, new_csv_path])
 
-    if existing_primary_file is not None:
-        existing_primary_file.file_name = final_csv_filename
-        existing_primary_file.original_name = existing_primary_file.original_name or f"{target_dataset.name}.csv"
-        existing_primary_file.file_path = str(final_csv_path)
-        existing_primary_file.file_type = "csv"
-        existing_primary_file.file_size = csv_size
-        existing_primary_file.row_count = row_count
-        existing_primary_file.column_count = column_count
-        existing_primary_file.column_info = column_info_json
-        existing_primary_file.parse_status = "parsed"
-        existing_primary_file.parse_error = None
-        for extra_file in list(target_dataset.files[1:]):
-            db.delete(extra_file)
-    else:
-        db.add(
-            DatasetFile(
-                id=str(uuid.uuid4()),
-                dataset_id=target_dataset.id,
-                file_name=final_csv_filename,
-                original_name=f"{target_dataset.name}.csv",
-                file_path=str(final_csv_path),
-                file_type="csv",
-                file_size=csv_size,
-                row_count=row_count,
-                column_count=column_count,
-                column_info=column_info_json,
-                parse_status="parsed",
+            shutil.copy2(staged_parquet, tmp_parquet)
+            shutil.copy2(staged_csv, tmp_csv)
+            os.replace(tmp_parquet, new_parquet_path)
+            os.replace(tmp_csv, new_csv_path)
+
+        existing_primary_file: Optional[DatasetFile] = (
+            target_dataset.files[0] if target_dataset.files else None
+        )
+
+        now = datetime.utcnow()
+        target_dataset.source_dataset_id = target_source.id
+        target_dataset.script_id = script.id
+        target_dataset.patient_id_column = (
+            target_dataset.patient_id_column or target_source.patient_id_column or "SUBJID"
+        )
+        target_dataset.study_name = target_source.study_name or target_dataset.study_name
+        target_dataset.version_name = (
+            target_source.version_name or target_source.crf_version or target_dataset.version_name
+        )
+        target_dataset.description = (
+            f"Derived from {target_source.name} via script {script.display_name or script.name}"
+        )
+        target_dataset.row_count = row_count
+        target_dataset.column_count = column_count
+        target_dataset.folder_path = str(target_dir)
+        target_dataset.file_count = 1
+        target_dataset.total_size = csv_size
+        target_dataset.is_stale = False
+        target_dataset.stale_reason = None
+        target_dataset.is_manual = False
+        target_dataset.updated_at = now
+
+        if existing_primary_file is not None:
+            existing_primary_file.file_name = new_csv_filename
+            existing_primary_file.original_name = (
+                existing_primary_file.original_name or f"{target_dataset.name}.csv"
             )
-        )
-
-    # Replace superseded DERIVED_FROM lineage edges cleanly so old version ghost edges never linger
-    prior_derived_edges = (
-        db.query(DatasetLineage)
-        .filter(
-            DatasetLineage.child_id == target_dataset.id,
-            DatasetLineage.relationship == "DERIVED_FROM",
-        )
-        .all()
-    )
-    kept_target_edge: Optional[DatasetLineage] = None
-    for edge in prior_derived_edges:
-        if edge.parent_id == target_source.id and kept_target_edge is None:
-            edge.script_id = script.id
-            kept_target_edge = edge
+            existing_primary_file.file_path = str(new_csv_path)
+            existing_primary_file.file_type = "csv"
+            existing_primary_file.file_size = csv_size
+            existing_primary_file.row_count = row_count
+            existing_primary_file.column_count = column_count
+            existing_primary_file.column_info = column_info_json
+            existing_primary_file.parse_status = "parsed"
+            existing_primary_file.parse_error = None
+            for extra_file in list(target_dataset.files[1:]):
+                db.delete(extra_file)
         else:
-            db.delete(edge)
-
-    if kept_target_edge is None:
-        db.add(
-            DatasetLineage(
-                id=str(uuid.uuid4()),
-                parent_id=target_source.id,
-                child_id=target_dataset.id,
-                relationship="DERIVED_FROM",
-                script_id=script.id,
+            db.add(
+                DatasetFile(
+                    id=str(uuid.uuid4()),
+                    dataset_id=target_dataset.id,
+                    file_name=new_csv_filename,
+                    original_name=f"{target_dataset.name}.csv",
+                    file_path=str(new_csv_path),
+                    file_type="csv",
+                    file_size=csv_size,
+                    row_count=row_count,
+                    column_count=column_count,
+                    column_info=column_info_json,
+                    parse_status="parsed",
+                )
             )
+
+        # Replace superseded DERIVED_FROM lineage edges cleanly so old version ghost edges never linger
+        prior_derived_edges = (
+            db.query(DatasetLineage)
+            .filter(
+                DatasetLineage.child_id == target_dataset.id,
+                DatasetLineage.relationship == "DERIVED_FROM",
+            )
+            .all()
+        )
+        kept_target_edge: Optional[DatasetLineage] = None
+        for edge in prior_derived_edges:
+            if edge.parent_id == target_source.id and kept_target_edge is None:
+                edge.script_id = script.id
+                kept_target_edge = edge
+            else:
+                db.delete(edge)
+
+        if kept_target_edge is None:
+            db.add(
+                DatasetLineage(
+                    id=str(uuid.uuid4()),
+                    parent_id=target_source.id,
+                    child_id=target_dataset.id,
+                    relationship="DERIVED_FROM",
+                    script_id=script.id,
+                )
+            )
+
+        script.usage_count = (script.usage_count or 0) + 1
+        script.last_used_at = now
+
+        # Any downstream DERIVED children of `target_dataset` must now be marked stale until refreshed
+        propagate_stale_downstream_of_dataset(
+            db,
+            refreshed_dataset=target_dataset,
+            bound_project_id=bound_project_id,
+            upstream_version_label=_format_dataset_version_label(target_source),
         )
 
-    script.usage_count = (script.usage_count or 0) + 1
-    script.last_used_at = now
+        if raw_snapshot is not None:
+            guard.verify_raw_files_unchanged(raw_snapshot)
 
-    # Any downstream DERIVED children of `target_dataset` must now be marked stale until refreshed
-    propagate_stale_downstream_of_dataset(
-        db,
-        refreshed_dataset=target_dataset,
-        bound_project_id=bound_project_id,
-        upstream_version_label=_format_dataset_version_label(target_source),
-    )
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        for created_p in created_new_paths:
+            try:
+                created_p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if isinstance(exc, StaleRederiveError):
+            raise
+        raise StaleRederiveError(
+            code="REDERIVE_COMMIT_FAILED",
+            message=f"Failed to commit re-derived dataset atomically: {exc}",
+            status_code=500,
+            extra={"dataset_id": target_dataset.id},
+        ) from exc
 
-    if raw_snapshot is not None:
-        guard.verify_raw_files_unchanged(raw_snapshot)
+    # ONLY AFTER `db.commit()` succeeds: best-effort cleanup of superseded old CSV/Parquet files
+    resolved_new_csv = new_csv_path.resolve()
+    resolved_new_parquet = new_parquet_path.resolve()
+    for old_p in superseded_files:
+        if old_p != resolved_new_csv and old_p != resolved_new_parquet:
+            try:
+                old_p.unlink(missing_ok=True)
+            except OSError:
+                pass
 
-    db.commit()
     db.refresh(target_dataset)
-
     return target_dataset

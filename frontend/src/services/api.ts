@@ -372,8 +372,9 @@ export const api = {
     if (typeof options?.offset === 'number') {
       params.set('offset', String(options.offset));
     }
-    if (options?.columnFilter && options.columnFilter.trim()) {
-      params.set('column_filter', options.columnFilter.trim());
+    const effectiveCol = (options?.column ?? options?.columnFilter ?? '').trim();
+    if (effectiveCol) {
+      params.set('column', effectiveCol);
     }
     if (options?.search && options.search.trim()) {
       params.set('search', options.search.trim());

@@ -2,32 +2,39 @@
 Vectorized single-column unique primary-key dataset version diff service (`PIS-F05` / `qitong/ICDE#5` v1).
 
 Guarantees:
-1. Single-Column Unique PK v1 Scope:
+1. Single-Column Unique PK v1 Scope & Lexical PK Preservation:
    - Deterministically resolves a single primary-key column (`explicit key_column` -> `#17`
      `DatasetVariable` `primary_key` -> `dataset.patient_id_column` -> shared `"SUBJID"`).
+   - Preserves exact lexical PK strings (`"001"` vs `"1"`, `"00101"`, `" A "` vs `"A"`) when
+     loading CSV/Excel tabular files while still rejecting empty/null/whitespace-only PK cells
+     (`NULL_OR_BLANK_PRIMARY_KEY`).
    - Explicitly rejects composite primary-key requests (e.g. `SUBJID,AESEQ`, `SUBJID+AESEQ`, or
      multi-column arrays) with structured `HTTP 422 (COMPOSITE_PRIMARY_KEY_UNSUPPORTED)` rather
      than silently truncating to the first column.
-   - Rejects missing PK columns (`MISSING_PRIMARY_KEY_COLUMN`), null/blank PK values
-     (`NULL_OR_BLANK_PRIMARY_KEY`), and duplicate PK values (`DUPLICATE_PRIMARY_KEY_VALUES`) with
-     structured `HTTP 422` diagnostics respecting `#17` Q2 no-leak discipline (never dumping
-     free-text or individual cell values into error payloads).
-2. Vectorized Index-Aligned DataFrame Mask Diff with Strict NaN-Equivalence:
+   - Rejects missing PK columns (`MISSING_PRIMARY_KEY_COLUMN`) and duplicate PK values
+     (`DUPLICATE_PRIMARY_KEY_VALUES`) with structured `HTTP 422` diagnostics respecting `#17` Q2
+     no-leak discipline (never dumping free-text or individual cell values into error payloads).
+2. Vectorized Index-Aligned DataFrame Mask Diff with Strict NaN-Equivalence, Exact `> 2^53`
+   Integer Precision & `±Infinity` Distinction:
    - Replaces `O(N^2)` row-by-row `.iloc[0]` Python loops with `O(N)` `pd.Index` alignment and
      per-column dtype-safe NumPy/Cython mask operations (`< 1.0s` on `5,000 × 30` tables).
    - Dual-missing cells (`NaN` / `None` / `pd.NA` / `pd.NaT` in both old and new) produce `0`
      false-positive modifications, while `NaN -> value` and `value -> NaN` are 100% detected.
-   - Handles numeric `int64` vs `float64` promotion (`10 == 10.0`), numeric-to-object coercion,
-     and `bool` vs `int` distinction (`True != 1`) without false diffs or `TypeError` crashes.
-3. Bounded Memory Pagination:
-   - Extracts sparse changed cell coordinates via `np.nonzero(diff_matrix)` and serializes only
-     the requested `[offset : offset + limit]` slice.
+   - Eliminates `int64 > 2^53` vs `float64` precision false negatives (e.g. `9007199254740993` vs
+     `9007199254740992.0` is strictly reported as modified via exact `int`/`Decimal` comparison).
+   - Serializes `+inf` / `-inf` distinctly as `"+Infinity"` / `"-Infinity"` (never `null`).
+3. Server-Side Search, Column Filtering & Bounded Memory Pagination:
+   - Supports optional server-side `search`, `column` (`column_filter`), `offset`, and `limit`
+     over sparse changed coordinates (`np.nonzero(diff_matrix)`), returning `total_cell_changes`,
+     `filtered_cell_changes`, `returned_cell_changes`, `offset`, `limit`, and `truncated`.
 """
 
 from __future__ import annotations
 
-import time
+from decimal import Decimal, InvalidOperation
+import math
 from pathlib import Path
+import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from fastapi.responses import JSONResponse
@@ -39,10 +46,11 @@ from .file_parser import FileParser
 DEFAULT_CELL_DIFF_LIMIT = 500
 MAX_CELL_DIFF_LIMIT = 5000
 MAX_SUBJECT_ID_LIST = 5000
+MAX_EXACT_FLOAT64_INT = 1 << 53  # 9007199254740992
 
 
 class DiffValidationError(Exception):
-    """Structured `HTTP 422` defensive error for single-column unique PK version diff validation."""
+    """Structured defensive error (`HTTP 404/422`) for single-column unique PK version diff."""
 
     def __init__(
         self,
@@ -71,6 +79,7 @@ class DiffValidationError(Exception):
         }
         return {
             "code": self.code,
+            "message": prefixed,
             **self.extra,
             "detail": detail_obj,
         }
@@ -172,10 +181,81 @@ def validate_single_column_pk_input(
     return candidate
 
 
+def _serialize_diff_cell_value(value: Any) -> Any:
+    """
+    Convert a DataFrame cell value into a JSON-safe scalar for diff payloads:
+    - `NaN` / `None` / `pd.NA` / `pd.NaT` -> `None` (`null`)
+    - `+inf` / `-inf` -> `"+Infinity"` / `"-Infinity"` (strictly distinct from `null`/`NaN`)
+    - Exact `int` preserved for arbitrary precision integers (including `> 2^53`).
+    """
+    if value is None or value is pd.NA or value is pd.NaT:
+        return None
+    if type(value) is bool or isinstance(value, np.bool_):
+        return bool(value)
+    if type(value) is int or isinstance(value, np.integer):
+        return int(value)
+    if type(value) is float or isinstance(value, np.floating):
+        f = float(value)
+        if math.isnan(f):
+            return None
+        if math.isinf(f):
+            return "+Infinity" if f > 0 else "-Infinity"
+        return f
+    if isinstance(value, Decimal):
+        if value.is_nan():
+            return None
+        if value.is_infinite():
+            return "+Infinity" if value > 0 else "-Infinity"
+        if value == value.to_integral_value():
+            return int(value)
+        return float(value)
+    return FileParser.convert_to_serializable(value)
+
+
+def _format_cell_for_search(serialized_val: Any) -> str:
+    """Return lowercase searchable text representation of a serialized diff cell."""
+    if serialized_val is None:
+        return "null (nan)"
+    if serialized_val == "":
+        return '"" (empty)'
+    return str(serialized_val).lower()
+
+
+def _to_exact_decimal(val: Any) -> Optional[Decimal]:
+    """
+    Convert a non-boolean numeric scalar or numeric string into an exact `Decimal`
+    (preserving full `int64 > 2^53` precision and exact IEEE-754 float values, including `±Infinity`).
+    Returns `None` if `val` is boolean, `NaN`, or non-numeric.
+    """
+    if type(val) is bool or isinstance(val, np.bool_):
+        return None
+    if isinstance(val, Decimal):
+        return None if val.is_nan() else val
+    if type(val) is int or isinstance(val, np.integer):
+        return Decimal(int(val))
+    if type(val) is float or isinstance(val, np.floating):
+        f = float(val)
+        if math.isnan(f):
+            return None
+        return Decimal(f)
+    if isinstance(val, str):
+        s = val.strip()
+        if not s or s.lower() in {"nan", "+nan", "-nan", "true", "false"}:
+            return None
+        try:
+            d = Decimal(s)
+            return None if d.is_nan() else d
+        except InvalidOperation:
+            return None
+    return None
+
+
 def _mixed_scalars_differ(a: Any, b: Any) -> bool:
     """
-    Type-safe scalar inequality helper for heterogeneous `object` columns ( neither side is NA ).
-    Prevents Python's `True == 1` / `False == 0` trap while preserving `10 == 10.0` numeric equality.
+    Type-safe scalar inequality helper for heterogeneous `object` columns (neither side is NA).
+    - Prevents Python's `True == 1` / `False == 0` trap.
+    - Preserves `10 == 10.0` numeric equality AND exact `int > 2^53` vs `float` inequality
+      (`9007199254740993 != 9007199254740992.0`).
     """
     is_bool_a = type(a) is bool or isinstance(a, np.bool_)
     is_bool_b = type(b) is bool or isinstance(b, np.bool_)
@@ -184,10 +264,22 @@ def _mixed_scalars_differ(a: Any, b: Any) -> bool:
     if is_bool_a and is_bool_b:
         return bool(a) != bool(b)
 
-    is_num_a = isinstance(a, (int, float, np.number))
-    is_num_b = isinstance(b, (int, float, np.number))
+    is_num_a = isinstance(a, (int, float, np.number, Decimal))
+    is_num_b = isinstance(b, (int, float, np.number, Decimal))
     if is_num_a and is_num_b:
-        return float(a) != float(b)
+        da = _to_exact_decimal(a)
+        db = _to_exact_decimal(b)
+        if da is None or db is None:
+            return (da is None) != (db is None)
+        return da != db
+
+    # Numeric vs string representation inside heterogeneous object columns
+    if (is_num_a and isinstance(b, str)) or (isinstance(a, str) and is_num_b):
+        da = _to_exact_decimal(a)
+        db = _to_exact_decimal(b)
+        if da is not None and db is not None:
+            return da != db
+        return True
 
     if type(a) is type(b):
         try:
@@ -198,10 +290,39 @@ def _mixed_scalars_differ(a: Any, b: Any) -> bool:
     return str(a) != str(b)
 
 
+def _compare_int_and_float_arrays(int_arr: np.ndarray, flt_arr: np.ndarray) -> np.ndarray:
+    """
+    Compare a 1D integer NumPy array against a 1D float64 NumPy array (neither contains NaN).
+    Uses fast vectorized float64 comparison for `|int_val| <= 2^53` and exact CPython
+    `int != float` comparison for any row exceeding `2^53`.
+    """
+    if len(int_arr) == 0:
+        return np.zeros(0, dtype=bool)
+
+    if np.issubdtype(int_arr.dtype, np.unsignedinteger):
+        large_mask = int_arr > MAX_EXACT_FLOAT64_INT
+    else:
+        large_mask = (int_arr > MAX_EXACT_FLOAT64_INT) | (int_arr < -MAX_EXACT_FLOAT64_INT)
+
+    if not large_mask.any():
+        return int_arr.astype(np.float64) != flt_arr
+
+    result = np.empty(len(int_arr), dtype=bool)
+    small_mask = ~large_mask
+    if small_mask.any():
+        result[small_mask] = int_arr[small_mask].astype(np.float64) != flt_arr[small_mask]
+
+    for idx in np.nonzero(large_mask)[0].tolist():
+        result[idx] = int(int_arr[idx]) != float(flt_arr[idx])
+
+    return result
+
+
 def _compute_column_diff_mask(s_old: pd.Series, s_new: pd.Series) -> np.ndarray:
     """
     Compute a 1D boolean NumPy mask (`shape=(N,)`) where `True` indicates the cell changed
-    between `s_old` and `s_new`, strictly enforcing `NaN == NaN` equivalence (`False`).
+    between `s_old` and `s_new`, strictly enforcing `NaN == NaN` equivalence (`False`),
+    `±Infinity` distinction, and exact `int64 > 2^53` precision.
     """
     n_rows = len(s_old)
     if n_rows == 0:
@@ -232,8 +353,20 @@ def _compute_column_diff_mask(s_old: pd.Series, s_new: pd.Series) -> np.ndarray:
         return changed
 
     if is_num_old and is_num_new:
-        if pd.api.types.is_integer_dtype(dt_old) and pd.api.types.is_integer_dtype(dt_new):
+        is_int_old = pd.api.types.is_integer_dtype(dt_old)
+        is_int_new = pd.api.types.is_integer_dtype(dt_new)
+        if is_int_old and is_int_new:
             changed[both_valid] = v_old.to_numpy() != v_new.to_numpy()
+        elif is_int_old and not is_int_new:
+            changed[both_valid] = _compare_int_and_float_arrays(
+                v_old.to_numpy(),
+                v_new.to_numpy(dtype=np.float64),
+            )
+        elif not is_int_old and is_int_new:
+            changed[both_valid] = _compare_int_and_float_arrays(
+                v_new.to_numpy(),
+                v_old.to_numpy(dtype=np.float64),
+            )
         else:
             changed[both_valid] = v_old.to_numpy(dtype=np.float64) != v_new.to_numpy(
                 dtype=np.float64
@@ -243,6 +376,34 @@ def _compute_column_diff_mask(s_old: pd.Series, s_new: pd.Series) -> np.ndarray:
     if (is_num_old and dt_new == object) or (dt_old == object and is_num_new):
         num_s = v_old if is_num_old else v_new
         obj_s = v_new if is_num_old else v_old
+        num_arr = num_s.to_numpy()
+        obj_arr = obj_s.to_numpy()
+
+        is_int_num = pd.api.types.is_integer_dtype(num_s.dtype)
+        has_large_int = False
+        if is_int_num and len(num_arr) > 0:
+            if np.issubdtype(num_arr.dtype, np.unsignedinteger):
+                has_large_int = bool((num_arr > MAX_EXACT_FLOAT64_INT).any())
+            else:
+                has_large_int = bool(
+                    ((num_arr > MAX_EXACT_FLOAT64_INT) | (num_arr < -MAX_EXACT_FLOAT64_INT)).any()
+                )
+
+        # Also check if object array has long digit strings (> 15 chars) needing exact Decimal precision
+        has_precision_sensitive_obj = any(
+            (type(x) is int and abs(x) > MAX_EXACT_FLOAT64_INT)
+            or (isinstance(x, str) and len(x.strip()) >= 16)
+            for x in obj_arr
+        )
+
+        if has_large_int or has_precision_sensitive_obj:
+            changed[both_valid] = np.fromiter(
+                (_mixed_scalars_differ(a, b) for a, b in zip(num_arr, obj_arr)),
+                dtype=bool,
+                count=len(num_arr),
+            )
+            return changed
+
         is_obj_bool = obj_s.map(lambda x: type(x) is bool or isinstance(x, np.bool_)).to_numpy(
             dtype=bool
         )
@@ -283,8 +444,10 @@ def _compute_column_diff_mask(s_old: pd.Series, s_new: pd.Series) -> np.ndarray:
 
 def _normalize_pk_series(series: pd.Series) -> Tuple[pd.Index, int]:
     """
-    Validate non-null / non-blank PK values and normalize to canonical string `pd.Index`.
-    Returns `(normalized_index, null_or_blank_count)`.
+    Validate non-null / non-blank PK values and normalize to canonical lexical string `pd.Index`.
+    - Preserves exact lexical identity for non-blank strings (`"001"` != `"1"`, `" A "` != `"A"`).
+    - Counts `NaN`, `None`, non-finite floats, `""`, and whitespace-only strings (`"   "`) as
+      invalid null/blank primary keys (`null_or_blank_count`).
     """
     if len(series) == 0:
         return pd.Index([], dtype="object"), 0
@@ -305,26 +468,30 @@ def _normalize_pk_series(series: pd.Series) -> Tuple[pd.Index, int]:
             inf_count = int((~finite_mask).sum())
             return pd.Index([], dtype="object"), int(na_mask.sum()) + inf_count
         if len(vals) > 0 and np.all(vals == np.floor(vals)):
-            str_non_na = pd.Series(vals.astype(np.int64), index=non_na.index).astype(str)
+            str_non_na = pd.Series(
+                [str(int(v)) for v in vals.tolist()],
+                index=non_na.index,
+                dtype="object",
+            )
         else:
             str_non_na = non_na.astype(str)
         blank_non_na_count = 0
     else:
-        # Check for boolean objects or non-finite floats embedded in object columns
-        str_non_na = non_na.map(
-            lambda v: (
-                ""
-                if (isinstance(v, (float, np.floating)) and not np.isfinite(float(v)))
-                else (
-                    str(int(v))
-                    if (
-                        isinstance(v, (float, np.floating))
-                        and float(v).is_integer()
-                    )
-                    else str(v).strip()
-                )
-            )
-        )
+        def _lexical_pk_cell(v: Any) -> str:
+            if isinstance(v, str):
+                # Reject empty or whitespace-only strings, but preserve exact lexical string otherwise!
+                return "" if v.strip() == "" else v
+            if isinstance(v, (float, np.floating)):
+                f = float(v)
+                if not math.isfinite(f):
+                    return ""
+                if f.is_integer():
+                    return str(int(f))
+                return str(f)
+            s = str(v)
+            return "" if s.strip() == "" else s
+
+        str_non_na = non_na.map(_lexical_pk_cell)
         blank_non_na_count = int((str_non_na == "").sum())
 
     total_null_or_blank = int(na_mask.sum()) + blank_non_na_count
@@ -472,6 +639,7 @@ class DiffCalculator:
         column_labels: Optional[Mapping[str, Optional[str]]] = None,
         limit: int = DEFAULT_CELL_DIFF_LIMIT,
         offset: int = 0,
+        column: Optional[str] = None,
         column_filter: Optional[str] = None,
         search: Optional[str] = None,
     ) -> Dict[str, Any]:
@@ -551,11 +719,11 @@ class DiffCalculator:
             col_coords = np.empty(0, dtype=np.intp)
             total_cell_changes = 0
 
-        # Optional column & keyword filtering over sparse changed cell coordinates
+        # Optional server-side column (`column` or `column_filter`) & keyword `search` over sparse changed cells
         filtered_row_coords = row_coords
         filtered_col_coords = col_coords
 
-        norm_col_filter = (column_filter or "").strip()
+        norm_col_filter = ((column or "").strip() or (column_filter or "").strip())
         if norm_col_filter and len(filtered_col_coords) > 0:
             if norm_col_filter in compare_columns:
                 target_cidx = compare_columns.index(norm_col_filter)
@@ -566,9 +734,14 @@ class DiffCalculator:
                 filtered_row_coords = np.empty(0, dtype=np.intp)
                 filtered_col_coords = np.empty(0, dtype=np.intp)
 
+        old_col_arrays: Optional[List[np.ndarray]] = None
+        new_col_arrays: Optional[List[np.ndarray]] = None
+
         norm_search = (search or "").strip().lower()
-        if norm_search and len(filtered_row_coords) > 0:
+        if norm_search and len(filtered_row_coords) > 0 and aligned_old is not None and aligned_new is not None:
             common_id_arr = common_ids.to_numpy()
+            old_col_arrays = [aligned_old[col_name].to_numpy() for col_name in compare_columns]
+            new_col_arrays = [aligned_new[col_name].to_numpy() for col_name in compare_columns]
             col_search_tokens = [
                 f"{col_name} {labels_map.get(col_name) or ''}".lower()
                 for col_name in compare_columns
@@ -580,6 +753,12 @@ class DiffCalculator:
                 subj_str = str(common_id_arr[r_i]).lower()
                 if norm_search in subj_str or norm_search in col_search_tokens[c_i]:
                     keep_indices.append(idx_pos)
+                    continue
+                old_ser = _serialize_diff_cell_value(old_col_arrays[c_i][r_i])
+                new_ser = _serialize_diff_cell_value(new_col_arrays[c_i][r_i])
+                if norm_search in _format_cell_for_search(old_ser) or norm_search in _format_cell_for_search(new_ser):
+                    keep_indices.append(idx_pos)
+
             if keep_indices:
                 keep_arr = np.asarray(keep_indices, dtype=np.intp)
                 filtered_row_coords = filtered_row_coords[keep_arr]
@@ -598,8 +777,10 @@ class DiffCalculator:
         cell_changes: List[Dict[str, Any]] = []
         if len(sliced_rows) > 0 and aligned_old is not None and aligned_new is not None:
             common_id_list = common_ids.tolist()
-            old_col_arrays = [aligned_old[col_name].to_numpy() for col_name in compare_columns]
-            new_col_arrays = [aligned_new[col_name].to_numpy() for col_name in compare_columns]
+            if old_col_arrays is None:
+                old_col_arrays = [aligned_old[col_name].to_numpy() for col_name in compare_columns]
+            if new_col_arrays is None:
+                new_col_arrays = [aligned_new[col_name].to_numpy() for col_name in compare_columns]
 
             for r_idx, c_idx in zip(sliced_rows.tolist(), sliced_cols.tolist()):
                 col_name = compare_columns[c_idx]
@@ -608,8 +789,8 @@ class DiffCalculator:
                         "subject_id": str(common_id_list[r_idx]),
                         "column": col_name,
                         "column_label": labels_map.get(col_name),
-                        "old_value": FileParser.convert_to_serializable(old_col_arrays[c_idx][r_idx]),
-                        "new_value": FileParser.convert_to_serializable(new_col_arrays[c_idx][r_idx]),
+                        "old_value": _serialize_diff_cell_value(old_col_arrays[c_idx][r_idx]),
+                        "new_value": _serialize_diff_cell_value(new_col_arrays[c_idx][r_idx]),
                     }
                 )
 
@@ -666,27 +847,27 @@ class DiffCalculator:
         column_labels: Optional[Mapping[str, Optional[str]]] = None,
         limit: int = DEFAULT_CELL_DIFF_LIMIT,
         offset: int = 0,
+        column: Optional[str] = None,
         column_filter: Optional[str] = None,
         search: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Calculate vectorized differences between two dataset files (`v1_path` -> `v2_path`).
-
-        Preserves backward-compatible legacy dictionary keys (`patients_added`, `patients_removed`,
-        `patients_modified`, `columns_added`, `columns_removed`, `total_cells_changed`,
-        `total_rows_v1`, `total_rows_v2`, `total_columns_v1`, `total_columns_v2`) alongside the
-        rich `PIS-F05` v1 payload.
+        Calculate vectorized differences between two dataset files (`v1_path` -> `v2_path`),
+        preserving exact lexical PK identity on `key_column` / `self.patient_id_column`.
         """
-        df1 = FileParser.read_file(Path(v1_path))
-        df2 = FileParser.read_file(Path(v2_path))
+        effective_key = key_column if key_column is not None else self.patient_id_column
+        pk_cols = [effective_key] if effective_key else None
+        df1 = FileParser.read_file(Path(v1_path), string_columns=pk_cols)
+        df2 = FileParser.read_file(Path(v2_path), string_columns=pk_cols)
 
         rich = self.calculate_dataframe_diff(
             df1,
             df2,
-            key_column=key_column,
+            key_column=effective_key,
             column_labels=column_labels,
             limit=limit,
             offset=offset,
+            column=column,
             column_filter=column_filter,
             search=search,
         )
@@ -793,19 +974,13 @@ def resolve_version_diff_primary_key(
     norm_new_pid = (new_patient_id_col or "").strip() or None
     norm_old_pid = (old_patient_id_col or "").strip() or None
 
-    # Prefer explicitly customized (non-"SUBJID") patient_id_column if one version customized it
     for candidate in (norm_new_pid, norm_old_pid):
         if candidate and candidate != "SUBJID":
             return candidate
 
-    # If either dataset metadata specifies "SUBJID", use it if present in at least one table
-    # (so missing-in-one-side still reports `"SUBJID"` clearly), or if neither table has "SUBJID",
-    # still surface `"SUBJID"` for a clear MISSING_PRIMARY_KEY_COLUMN diagnostic.
     if norm_new_pid == "SUBJID" or norm_old_pid == "SUBJID":
         return "SUBJID"
 
-    # Both `patient_id_column` fields are None (e.g. cleared via #17 reset): fallback to "SUBJID"
-    # ONLY if present in BOTH datasets.
     if "SUBJID" in cols_old_set and "SUBJID" in cols_new_set:
         return "SUBJID"
 
@@ -823,12 +998,13 @@ def compare_project_datasets(
     raw_key_columns: Optional[Sequence[str]] = None,
     limit: int = DEFAULT_CELL_DIFF_LIMIT,
     offset: int = 0,
+    column: Optional[str] = None,
     column_filter: Optional[str] = None,
     search: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Compare `base_dataset` (older) -> `target_dataset` (newer) strictly within `bound_project_id`,
-    preserving `RAW 0o444` immutability and attaching `#17` variable labels.
+    preserving lexical PK identity, `RAW 0o444` immutability, and `#17` variable labels.
     """
     from fastapi import HTTPException
 
@@ -879,7 +1055,12 @@ def compare_project_datasets(
 
     base_dataset = db.query(Dataset).filter(Dataset.id == resolved_base_id).first()
     if not base_dataset:
-        raise HTTPException(status_code=404, detail="Base comparison dataset not found")
+        raise DiffValidationError(
+            code="DATASET_NOT_FOUND",
+            message="Base comparison dataset not found.",
+            status_code=404,
+            extra={"base_dataset_id": resolved_base_id},
+        )
 
     if base_dataset.project_id != bound_project_id:
         raise DiffValidationError(
@@ -900,13 +1081,27 @@ def compare_project_datasets(
             message=exc.message,
             extra=exc.extra,
         ) from exc
+    except HTTPException as exc:
+        raise DiffValidationError(
+            code="TABULAR_FILE_NOT_FOUND",
+            message=str(exc.detail),
+            status_code=exc.status_code,
+        ) from exc
 
     old_path = Path(old_file.file_path)
     new_path = Path(new_file.file_path)
     if not old_path.is_file():
-        raise HTTPException(status_code=404, detail="Base dataset tabular file not found on disk")
+        raise DiffValidationError(
+            code="TABULAR_FILE_NOT_FOUND",
+            message="Base dataset tabular file not found on disk.",
+            status_code=404,
+        )
     if not new_path.is_file():
-        raise HTTPException(status_code=404, detail="Target dataset tabular file not found on disk")
+        raise DiffValidationError(
+            code="TABULAR_FILE_NOT_FOUND",
+            message="Target dataset tabular file not found on disk.",
+            status_code=404,
+        )
 
     raw_ids_to_guard = [
         ds.id
@@ -917,8 +1112,8 @@ def compare_project_datasets(
     raw_snapshot = guard.snapshot_raw_files(dataset_ids=raw_ids_to_guard) if raw_ids_to_guard else None
 
     try:
-        df_old = FileParser.read_file(old_path)
-        df_new = FileParser.read_file(new_path)
+        cols_old_set = set(FileParser.read_header_columns(old_path))
+        cols_new_set = set(FileParser.read_header_columns(new_path))
     except UnicodeDecodeError as exc:
         raise DiffValidationError(
             code="INVALID_CSV_ENCODING",
@@ -927,13 +1122,10 @@ def compare_project_datasets(
     except Exception as exc:
         raise DiffValidationError(
             code="MALFORMED_TABULAR_FILE",
-            message=f"Failed to parse tabular dataset file for version diff: {exc}",
+            message=f"Failed to parse tabular dataset header for version diff: {exc}",
         ) from exc
 
-    cols_old_set = {str(c) for c in df_old.columns}
-    cols_new_set = {str(c) for c in df_new.columns}
     known_cols = cols_old_set | cols_new_set
-
     explicit_key = validate_single_column_pk_input(
         raw_key_column=raw_key_column,
         raw_key_columns=raw_key_columns,
@@ -956,6 +1148,21 @@ def compare_project_datasets(
         cols_new_set=cols_new_set,
     )
 
+    pk_string_cols = [resolved_pk_candidate] if resolved_pk_candidate else None
+    try:
+        df_old = FileParser.read_file(old_path, string_columns=pk_string_cols)
+        df_new = FileParser.read_file(new_path, string_columns=pk_string_cols)
+    except UnicodeDecodeError as exc:
+        raise DiffValidationError(
+            code="INVALID_CSV_ENCODING",
+            message=f"Failed to decode tabular dataset file as UTF-8: {exc}",
+        ) from exc
+    except Exception as exc:
+        raise DiffValidationError(
+            code="MALFORMED_TABULAR_FILE",
+            message=f"Failed to parse tabular dataset file for version diff: {exc}",
+        ) from exc
+
     calculator = DiffCalculator(patient_id_column=resolved_pk_candidate or "")
     diff_result = calculator.calculate_dataframe_diff(
         df_old,
@@ -964,6 +1171,7 @@ def compare_project_datasets(
         column_labels=merged_labels,
         limit=limit,
         offset=offset,
+        column=column,
         column_filter=column_filter,
         search=search,
     )

@@ -682,6 +682,7 @@ export interface DatasetDiffOptions {
   keyColumn?: string;
   limit?: number;
   offset?: number;
+  column?: string;
   columnFilter?: string;
   search?: string;
 }

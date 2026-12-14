@@ -1,6 +1,6 @@
 import json
 from pathlib import Path
-from typing import Tuple, List, Any, Optional
+from typing import Tuple, List, Any, Optional, Sequence
 import pandas as pd
 import numpy as np
 
@@ -12,16 +12,58 @@ class FileParser:
     """Service for parsing Excel and CSV files."""
 
     @staticmethod
-    def read_file(file_path: Path) -> pd.DataFrame:
-        """Read a file into a pandas DataFrame."""
+    def read_header_columns(file_path: Path) -> List[str]:
+        """Read only column header names (`nrows=0`) without parsing full table rows."""
         suffix = file_path.suffix.lower()
 
         if suffix == ".csv":
-            return pd.read_csv(file_path)
+            df_head = pd.read_csv(file_path, nrows=0)
         elif suffix == ".xlsx":
-            return pd.read_excel(file_path, engine="openpyxl")
+            df_head = pd.read_excel(file_path, nrows=0, engine="openpyxl")
         elif suffix == ".xls":
-            return pd.read_excel(file_path, engine="xlrd")
+            df_head = pd.read_excel(file_path, nrows=0, engine="xlrd")
+        else:
+            raise ValueError(f"Unsupported file type: {suffix}")
+
+        return [str(c) for c in df_head.columns]
+
+    @classmethod
+    def read_file(
+        cls,
+        file_path: Path,
+        *,
+        string_columns: Optional[Sequence[str]] = None,
+    ) -> pd.DataFrame:
+        """
+        Read a file into a pandas DataFrame.
+
+        When `string_columns` is supplied, preserves exact lexical string values (e.g. `"001"` vs
+        `"1"`, `" A "` vs `"A"`) on matching columns while retaining `NaN` detection on empty cells.
+        """
+        suffix = file_path.suffix.lower()
+
+        dtype_map = None
+        if string_columns:
+            wanted = {str(c) for c in string_columns if c is not None and str(c) != ""}
+            if wanted:
+                if suffix == ".csv":
+                    raw_cols = pd.read_csv(file_path, nrows=0).columns
+                elif suffix == ".xlsx":
+                    raw_cols = pd.read_excel(file_path, nrows=0, engine="openpyxl").columns
+                elif suffix == ".xls":
+                    raw_cols = pd.read_excel(file_path, nrows=0, engine="xlrd").columns
+                else:
+                    raise ValueError(f"Unsupported file type: {suffix}")
+                matched = {raw_c: str for raw_c in raw_cols if str(raw_c) in wanted}
+                if matched:
+                    dtype_map = matched
+
+        if suffix == ".csv":
+            return pd.read_csv(file_path, dtype=dtype_map)
+        elif suffix == ".xlsx":
+            return pd.read_excel(file_path, dtype=dtype_map, engine="openpyxl")
+        elif suffix == ".xls":
+            return pd.read_excel(file_path, dtype=dtype_map, engine="xlrd")
         else:
             raise ValueError(f"Unsupported file type: {suffix}")
 

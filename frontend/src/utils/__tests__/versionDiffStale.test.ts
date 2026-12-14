@@ -106,10 +106,20 @@ describe('PIS-F05 (ICDE#5): Version Family Resolution, Cell Diff Formatting & Ep
     assert.equal(canCompareDatasetVersions(standalone, all, edges), true);
   });
 
-  it('formats null/NaN vs empty strings distinctly and filters cell changes by SUBJID, variable, and #17 Chinese label', () => {
+  it('formats null/NaN, ±Infinity, and empty strings distinctly and filters cell changes by SUBJID, variable, and #17 Chinese label', () => {
     assert.deepEqual(formatDiffCellValue(null), { text: 'null (NaN)', isNull: true });
     assert.deepEqual(formatDiffCellValue(undefined), { text: 'null (NaN)', isNull: true });
     assert.deepEqual(formatDiffCellValue(Number.NaN), { text: 'null (NaN)', isNull: true });
+    assert.deepEqual(formatDiffCellValue('+Infinity'), { text: '+Infinity', isNull: false });
+    assert.deepEqual(formatDiffCellValue('-Infinity'), { text: '-Infinity', isNull: false });
+    assert.deepEqual(formatDiffCellValue(Number.POSITIVE_INFINITY), {
+      text: '+Infinity',
+      isNull: false,
+    });
+    assert.deepEqual(formatDiffCellValue(Number.NEGATIVE_INFINITY), {
+      text: '-Infinity',
+      isNull: false,
+    });
     assert.deepEqual(formatDiffCellValue(''), { text: '"" (empty)', isNull: false });
     assert.deepEqual(formatDiffCellValue(62), { text: '62', isNull: false });
 

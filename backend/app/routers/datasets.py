@@ -771,6 +771,61 @@ async def get_dataset_versions(
     return versions
 
 
+def _resolve_f05_project_scope(
+    query_project_id: Optional[str],
+    body_project_id: Optional[str] = None,
+    *,
+    mismatch_code: str,
+    error_cls=DiffValidationError,
+) -> str:
+    q_norm = (query_project_id or "").strip() or None
+    b_norm = (body_project_id or "").strip() or None
+    if q_norm is not None and b_norm is not None and q_norm != b_norm:
+        raise error_cls(
+            code=mismatch_code,
+            message=f"{mismatch_code}: Conflicting project_id in query and request body.",
+            status_code=422,
+        )
+    resolved = q_norm if q_norm is not None else b_norm
+    if not resolved:
+        raise error_cls(
+            code="PROJECT_SCOPE_REQUIRED",
+            message=(
+                "PROJECT_SCOPE_REQUIRED: Explicit project_id is required for project-scoped "
+                "dataset operations."
+            ),
+            status_code=422,
+        )
+    return resolved
+
+
+def _get_f05_scoped_dataset(
+    db: Session,
+    dataset_id: str,
+    *,
+    required_project_id: str,
+    cross_project_code: str = "CROSS_PROJECT_DATASET_ACCESS_DENIED",
+    cross_project_status: int = 404,
+    error_cls=DiffValidationError,
+) -> Dataset:
+    dataset = db.query(Dataset).filter(Dataset.id == dataset_id).first()
+    if not dataset:
+        raise error_cls(
+            code="DATASET_NOT_FOUND",
+            message="Dataset not found.",
+            status_code=404,
+        )
+    if dataset.project_id != required_project_id:
+        raise error_cls(
+            code=cross_project_code,
+            message=(
+                f"{cross_project_code}: Dataset does not belong to requested project_id."
+            ),
+            status_code=cross_project_status,
+        )
+    return dataset
+
+
 @router.get("/{dataset_id}/diff", response_model=DatasetDiffResponse)
 async def get_dataset_version_diff(
     dataset_id: str,
@@ -779,6 +834,7 @@ async def get_dataset_version_diff(
     key_column: Optional[List[str]] = Query(None),
     limit: int = Query(DEFAULT_CELL_DIFF_LIMIT, ge=1, le=5000),
     offset: int = Query(0, ge=0),
+    column: Optional[str] = Query(None),
     column_filter: Optional[str] = Query(None),
     search: Optional[str] = Query(None),
     db: Session = Depends(get_db),
@@ -787,18 +843,30 @@ async def get_dataset_version_diff(
     Compare `base_dataset_id` (or linked parent version) against `dataset_id` using vectorized
     single-column unique PK mask comparison (`PIS-F05` v1).
     """
-    target_dataset = _get_scoped_dataset(db, dataset_id, project_id=project_id)
-    assert target_dataset.project_id is not None
     try:
+        required_pid = _resolve_f05_project_scope(
+            project_id,
+            mismatch_code="CROSS_PROJECT_DIFF_FORBIDDEN",
+            error_cls=DiffValidationError,
+        )
+        target_dataset = _get_f05_scoped_dataset(
+            db,
+            dataset_id,
+            required_project_id=required_pid,
+            cross_project_code="CROSS_PROJECT_DATASET_ACCESS_DENIED",
+            cross_project_status=404,
+            error_cls=DiffValidationError,
+        )
         return compare_project_datasets(
             db,
             target_dataset=target_dataset,
-            bound_project_id=target_dataset.project_id,
+            bound_project_id=required_pid,
             upload_dir=UPLOAD_DIR,
             base_dataset_id=base_dataset_id,
             raw_key_column=key_column,
             limit=limit,
             offset=offset,
+            column=column,
             column_filter=column_filter,
             search=search,
         )
@@ -817,13 +885,21 @@ async def post_dataset_version_diff(
     POST variant of vectorized single-column unique PK version diff accepting JSON body options.
     """
     req = diff_request or DatasetDiffRequest()
-    required_pid = _resolve_dual_project_scope(
-        project_id,
-        req.project_id,
-        "CROSS_PROJECT_DIFF_FORBIDDEN",
-    )
-    target_dataset = _get_scoped_dataset(db, dataset_id, project_id=required_pid)
     try:
+        required_pid = _resolve_f05_project_scope(
+            project_id,
+            req.project_id,
+            mismatch_code="CROSS_PROJECT_DIFF_FORBIDDEN",
+            error_cls=DiffValidationError,
+        )
+        target_dataset = _get_f05_scoped_dataset(
+            db,
+            dataset_id,
+            required_project_id=required_pid,
+            cross_project_code="CROSS_PROJECT_DATASET_ACCESS_DENIED",
+            cross_project_status=404,
+            error_cls=DiffValidationError,
+        )
         return compare_project_datasets(
             db,
             target_dataset=target_dataset,
@@ -834,6 +910,7 @@ async def post_dataset_version_diff(
             raw_key_columns=req.key_columns,
             limit=req.limit,
             offset=req.offset,
+            column=req.column,
             column_filter=req.column_filter,
             search=req.search,
         )
@@ -850,24 +927,24 @@ async def rederive_stale_dataset(
 ):
     """
     One-click re-derive of a `DERIVED` dataset against its latest upstream lock version (or an
-    explicit same-project `source_dataset_id`) via the isolated `ScriptExecutor` subprocess.
+    explicit same-version-chain `source_dataset_id`) via the isolated `ScriptExecutor` subprocess.
     """
     req = rederive_request or ReDeriveDatasetRequest()
-    required_pid = _resolve_dual_project_scope(
-        project_id,
-        req.project_id,
-        "CROSS_PROJECT_REDERIVE_FORBIDDEN",
-    )
-    dataset = db.query(Dataset).filter(Dataset.id == dataset_id).first()
-    if not dataset:
-        raise HTTPException(status_code=404, detail="Dataset not found")
-    if dataset.project_id != required_pid:
-        raise HTTPException(
-            status_code=422,
-            detail="CROSS_PROJECT_REDERIVE_FORBIDDEN: Target dataset does not belong to requested project_id",
-        )
-
     try:
+        required_pid = _resolve_f05_project_scope(
+            project_id,
+            req.project_id,
+            mismatch_code="CROSS_PROJECT_REDERIVE_FORBIDDEN",
+            error_cls=StaleRederiveError,
+        )
+        dataset = _get_f05_scoped_dataset(
+            db,
+            dataset_id,
+            required_project_id=required_pid,
+            cross_project_code="CROSS_PROJECT_REDERIVE_FORBIDDEN",
+            cross_project_status=422,
+            error_cls=StaleRederiveError,
+        )
         return re_derive_dataset(
             db,
             target_dataset=dataset,

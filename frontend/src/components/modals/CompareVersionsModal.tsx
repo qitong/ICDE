@@ -129,6 +129,14 @@ function CompareVersionsModalInner({
   const [showSubjectLists, setShowSubjectLists] = useState<boolean>(false);
 
   const guardRef = useRef(new ScopedDatasetRequestGuard('versionDiff'));
+  const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearPendingSearchDebounce = useCallback(() => {
+    if (searchDebounceRef.current !== null) {
+      clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
+    }
+  }, []);
 
   const executeComparison = useCallback(
     (params: {
@@ -155,6 +163,7 @@ function CompareVersionsModalInner({
               keyColumn: params.keyCol || undefined,
               limit: PAGE_LIMIT,
               offset: params.offset,
+              column: params.colFilter || undefined,
               columnFilter: params.colFilter || undefined,
               search: params.search || undefined,
             },
@@ -215,11 +224,21 @@ function CompareVersionsModalInner({
       });
     }
     return () => {
+      clearPendingSearchDebounce();
       guard.invalidate();
     };
-  }, [coordinator, initialBaseId, initialTargetId, projectId]);
+  }, [clearPendingSearchDebounce, coordinator, initialBaseId, initialTargetId, projectId]);
+
+  const requiresServerFiltering = Boolean(
+    diffData &&
+      (diffData.truncated ||
+        diffData.total_cell_changes > diffData.limit ||
+        pageOffset > 0 ||
+        diffData.filtered_cell_changes !== diffData.total_cell_changes)
+  );
 
   const handleRunCompare = () => {
+    clearPendingSearchDebounce();
     const trimmedKey = keyColumnInput.trim();
     setAppliedKeyColumn(trimmedKey);
     setPageOffset(0);
@@ -233,9 +252,45 @@ function CompareVersionsModalInner({
     });
   };
 
+  const handleSearchChange = (nextSearch: string) => {
+    setSearchQuery(nextSearch);
+    clearPendingSearchDebounce();
+    if (requiresServerFiltering) {
+      searchDebounceRef.current = setTimeout(() => {
+        searchDebounceRef.current = null;
+        setPageOffset(0);
+        executeComparison({
+          baseId: baseDatasetId,
+          targetId: targetDatasetId,
+          keyCol: appliedKeyColumn,
+          offset: 0,
+          colFilter: columnFilter,
+          search: nextSearch,
+        });
+      }, 180);
+    }
+  };
+
+  const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      clearPendingSearchDebounce();
+      setPageOffset(0);
+      executeComparison({
+        baseId: baseDatasetId,
+        targetId: targetDatasetId,
+        keyCol: appliedKeyColumn,
+        offset: 0,
+        colFilter: columnFilter,
+        search: searchQuery,
+      });
+    }
+  };
+
   const handleColumnFilterChange = (nextColumn: string) => {
+    clearPendingSearchDebounce();
     setColumnFilter(nextColumn);
-    if (diffData && (diffData.truncated || pageOffset > 0 || diffData.filtered_cell_changes !== diffData.total_cell_changes)) {
+    if (requiresServerFiltering) {
       setPageOffset(0);
       executeComparison({
         baseId: baseDatasetId,
@@ -249,6 +304,7 @@ function CompareVersionsModalInner({
   };
 
   const handlePageChange = (nextOffset: number) => {
+    clearPendingSearchDebounce();
     setPageOffset(nextOffset);
     executeComparison({
       baseId: baseDatasetId,
@@ -261,8 +317,14 @@ function CompareVersionsModalInner({
   };
 
   const visibleCellChanges = diffData
-    ? filterDiffCellChanges(diffData.cell_changes, searchQuery, columnFilter)
+    ? requiresServerFiltering
+      ? diffData.cell_changes
+      : filterDiffCellChanges(diffData.cell_changes, searchQuery, columnFilter)
     : [];
+
+  const hasNextPage = Boolean(
+    diffData && diffData.offset + diffData.returned_cell_changes < diffData.filtered_cell_changes
+  );
 
   const modifiedColumnEntries = diffData
     ? Object.entries(diffData.per_column_change_counts).sort((a, b) => b[1] - a[1])
@@ -620,7 +682,8 @@ function CompareVersionsModalInner({
                   <input
                     type="text"
                     value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
+                    onChange={(e) => handleSearchChange(e.target.value)}
+                    onKeyDown={handleSearchKeyDown}
                     placeholder="Filter changed cells by SUBJID, column, Chinese label, or value..."
                     aria-label="Search changed cells"
                     className="w-full h-8 pl-8 pr-3 bg-white border border-border rounded-md text-xs text-foreground placeholder:text-muted focus:outline-none focus:border-primary"
@@ -651,7 +714,8 @@ function CompareVersionsModalInner({
                 </div>
               ) : visibleCellChanges.length === 0 ? (
                 <div className="py-10 text-center border border-dashed border-border rounded-lg text-xs text-muted">
-                  No cell changes on this page match your current filter.
+                  No cell changes match your current filter (0 of{' '}
+                  {diffData.total_cell_changes.toLocaleString()} total modified cells).
                 </div>
               ) : (
                 <div className="border border-border rounded-lg overflow-hidden">
@@ -726,20 +790,48 @@ function CompareVersionsModalInner({
                   </div>
 
                   {/* Pagination Footer */}
-                  <div className="px-4 py-2.5 bg-surface border-t border-border flex items-center justify-between text-xs text-muted">
+                  <div
+                    className="px-4 py-2.5 bg-surface border-t border-border flex items-center justify-between text-xs text-muted"
+                    data-testid="diff-pagination-footer"
+                  >
                     <span>
-                      Showing {visibleCellChanges.length.toLocaleString()} of{' '}
-                      {diffData.total_cell_changes.toLocaleString()} total modified cells
-                      {diffData.truncated ? ' (paginated)' : ''}
+                      {diffData.filtered_cell_changes !== diffData.total_cell_changes ? (
+                        <>
+                          Showing{' '}
+                          {visibleCellChanges.length > 0
+                            ? `${(diffData.offset + 1).toLocaleString()}–${(
+                                diffData.offset + visibleCellChanges.length
+                              ).toLocaleString()}`
+                            : '0'}{' '}
+                          of {diffData.filtered_cell_changes.toLocaleString()} matching (
+                          {diffData.total_cell_changes.toLocaleString()} total) modified cells
+                        </>
+                      ) : diffData.truncated || diffData.offset > 0 ? (
+                        <>
+                          Showing{' '}
+                          {visibleCellChanges.length > 0
+                            ? `${(diffData.offset + 1).toLocaleString()}–${(
+                                diffData.offset + visibleCellChanges.length
+                              ).toLocaleString()}`
+                            : '0'}{' '}
+                          of {diffData.total_cell_changes.toLocaleString()} total modified cells
+                          (paginated)
+                        </>
+                      ) : (
+                        <>
+                          Showing {visibleCellChanges.length.toLocaleString()} of{' '}
+                          {diffData.total_cell_changes.toLocaleString()} total modified cells
+                        </>
+                      )}
                     </span>
 
-                    {(pageOffset > 0 || diffData.truncated) && (
+                    {(pageOffset > 0 || diffData.offset > 0 || hasNextPage) && (
                       <div className="inline-flex items-center gap-2">
                         <button
                           type="button"
-                          disabled={pageOffset === 0 || loading}
+                          disabled={(pageOffset === 0 && diffData.offset === 0) || loading}
                           onClick={() =>
-                            handlePageChange(Math.max(0, pageOffset - PAGE_LIMIT))
+                            handlePageChange(Math.max(0, diffData.offset - PAGE_LIMIT))
                           }
                           className="px-2 py-1 rounded border border-border bg-white text-foreground disabled:opacity-40 inline-flex items-center gap-1 cursor-pointer"
                         >
@@ -748,8 +840,8 @@ function CompareVersionsModalInner({
                         </button>
                         <button
                           type="button"
-                          disabled={!diffData.truncated || loading}
-                          onClick={() => handlePageChange(pageOffset + PAGE_LIMIT)}
+                          disabled={!hasNextPage || loading}
+                          onClick={() => handlePageChange(diffData.offset + PAGE_LIMIT)}
                           className="px-2 py-1 rounded border border-border bg-white text-foreground disabled:opacity-40 inline-flex items-center gap-1 cursor-pointer"
                         >
                           Next

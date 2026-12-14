@@ -151,6 +151,7 @@ class DatasetDiffRequest(BaseModel):
     key_columns: Optional[List[str]] = None
     limit: int = Field(500, ge=1, le=5000)
     offset: int = Field(0, ge=0)
+    column: Optional[str] = None
     column_filter: Optional[str] = None
     search: Optional[str] = None
 

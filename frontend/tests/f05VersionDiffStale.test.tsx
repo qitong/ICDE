@@ -404,4 +404,142 @@ describe('PIS-F05 (ICDE#5) 100% SYN-* Compare Versions Modal, Yellow Stale Badge
     expect(subgrpTreeBadge?.textContent).toContain('Stale');
     expect(subgrpTreeBadge?.getAttribute('title')).toContain('hop 2');
   });
+
+  it('renders ±Infinity distinctly from null (NaN) and triggers server-side search/column queries on truncated diffs', async () => {
+    vi.useFakeTimers();
+    try {
+      const coordinator = new ProjectEpochCoordinator('syn-f05-proj');
+      const adslV1 = buildDataset({ id: 'syn-v1', name: 'SYNTH_ADSL_V1', version_name: 'v1.0' });
+      const adslV2 = buildDataset({
+        id: 'syn-v2',
+        name: 'SYNTH_ADSL_V2',
+        version_name: 'v2.0',
+        parent_dataset_id: 'syn-v1',
+      });
+
+      const truncatedPage1: DatasetDiffResponse = {
+        project_id: 'syn-f05-proj',
+        old_dataset_id: 'syn-v1',
+        old_dataset_name: 'SYNTH_ADSL_V1',
+        old_version_name: 'v1.0',
+        new_dataset_id: 'syn-v2',
+        new_dataset_name: 'SYNTH_ADSL_V2',
+        new_version_name: 'v2.0',
+        key_column: 'SUBJID',
+        key_column_label: null,
+        old_row_count: 500,
+        new_row_count: 500,
+        old_column_count: 4,
+        new_column_count: 4,
+        added_subjects: 0,
+        removed_subjects: 0,
+        modified_subjects: 350,
+        unchanged_subjects: 150,
+        added_columns: [],
+        removed_columns: [],
+        common_columns: ['SUBJID', 'RATIO', 'ARM'],
+        column_labels: {},
+        per_column_change_counts: { RATIO: 300, ARM: 50 },
+        added_subject_ids: [],
+        removed_subject_ids: [],
+        modified_subject_ids: ['SYN-SUBJ-0001'],
+        subject_ids_truncated: false,
+        cell_changes: [
+          {
+            subject_id: 'SYN-SUBJ-0001',
+            column: 'RATIO',
+            column_label: null,
+            old_value: '+Infinity',
+            new_value: '-Infinity',
+          },
+        ],
+        total_cell_changes: 350,
+        filtered_cell_changes: 350,
+        returned_cell_changes: 1,
+        truncated: true,
+        offset: 0,
+        limit: 200,
+        elapsed_ms: 5.1,
+      };
+
+      const serverFilteredResult: DatasetDiffResponse = {
+        ...truncatedPage1,
+        cell_changes: [
+          {
+            subject_id: 'SYN-SUBJ-0499',
+            column: 'ARM',
+            column_label: null,
+            old_value: 'SYN-ARM-CTRL',
+            new_value: 'SYN-ARM-BEYOND-PAGE1',
+          },
+        ],
+        filtered_cell_changes: 1,
+        returned_cell_changes: 1,
+        truncated: false,
+      };
+
+      const diffSpy = vi
+        .spyOn(api, 'getDatasetVersionDiff')
+        .mockResolvedValueOnce(truncatedPage1)
+        .mockResolvedValueOnce(serverFilteredResult);
+
+      await act(async () => {
+        root!.render(
+          <CompareVersionsModal
+            isOpen={true}
+            onClose={() => {}}
+            focusDataset={adslV2}
+            projectDatasets={[adslV1, adslV2]}
+            projectId="syn-f05-proj"
+            coordinator={coordinator}
+          />
+        );
+      });
+
+      // P2-2: "+Infinity" and "-Infinity" render distinctly and NEVER as "null (NaN)"
+      const initialTableText =
+        container.querySelector('[data-testid="diff-cell-table"]')?.textContent ?? '';
+      expect(initialTableText).toContain('+Infinity');
+      expect(initialTableText).toContain('-Infinity');
+      expect(initialTableText).not.toContain('null (NaN)');
+
+      // P2-3: Typing a search query when truncated=true queries the server and finds beyond-page-1 match
+      const searchInput = container.querySelector(
+        'input[aria-label="Search changed cells"]'
+      ) as HTMLInputElement;
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(
+          window.HTMLInputElement.prototype,
+          'value'
+        )?.set;
+        setter?.call(searchInput, 'SYN-SUBJ-0499');
+        searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+        searchInput.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+
+      await act(async () => {
+        vi.advanceTimersByTime(220);
+        await Promise.resolve();
+      });
+
+      expect(diffSpy).toHaveBeenCalledTimes(2);
+      expect(diffSpy.mock.calls[1][2]).toMatchObject({
+        baseDatasetId: 'syn-v1',
+        offset: 0,
+        search: 'SYN-SUBJ-0499',
+      });
+
+      const updatedTableText =
+        container.querySelector('[data-testid="diff-cell-table"]')?.textContent ?? '';
+      expect(updatedTableText).toContain('SYN-SUBJ-0499');
+      expect(updatedTableText).toContain('SYN-ARM-BEYOND-PAGE1');
+
+      const footerText =
+        container.querySelector('[data-testid="diff-pagination-footer"]')?.textContent ?? '';
+      expect(footerText).toContain('1 matching');
+      expect(footerText).toContain('350 total');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

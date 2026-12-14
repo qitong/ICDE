@@ -243,14 +243,29 @@ export function canCompareDatasetVersions(
 }
 
 /**
- * Format a cell value for `old -> new` diff display, distinguishing `null`/`NaN` from empty strings.
+ * Format a cell value for `old -> new` diff display, distinguishing `null`/`NaN`, `±Infinity`,
+ * and empty strings cleanly.
  */
 export function formatDiffCellValue(value: unknown): FormattedDiffCell {
   if (value === null || value === undefined) {
     return { text: 'null (NaN)', isNull: true };
   }
-  if (typeof value === 'number' && Number.isNaN(value)) {
-    return { text: 'null (NaN)', isNull: true };
+  if (typeof value === 'number') {
+    if (Number.isNaN(value)) {
+      return { text: 'null (NaN)', isNull: true };
+    }
+    if (value === Number.POSITIVE_INFINITY) {
+      return { text: '+Infinity', isNull: false };
+    }
+    if (value === Number.NEGATIVE_INFINITY) {
+      return { text: '-Infinity', isNull: false };
+    }
+  }
+  if (value === '+Infinity') {
+    return { text: '+Infinity', isNull: false };
+  }
+  if (value === '-Infinity') {
+    return { text: '-Infinity', isNull: false };
   }
   if (value === '') {
     return { text: '"" (empty)', isNull: false };

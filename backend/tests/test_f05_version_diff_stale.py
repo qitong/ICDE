@@ -1000,3 +1000,454 @@ class TestF05NegativeDefensiveContracts:
         ).json()
         assert still_intact["is_stale"] is True
         assert still_intact["row_count"] == 1
+
+
+class TestF05CodexRound1Regressions:
+    """
+    Targeted 100% `SYN-*` regression tests for all 7 Codex Round 1 Independent Review findings
+    (`P1-1`, `P1-2`, `P1-3`, `P2-1`, `P2-2`, `P2-3`, `P2-4`).
+    """
+
+    def test_p1_1_lexical_pk_preservation_across_csv_and_excel(
+        self,
+        client: TestClient,
+    ):
+        """
+        P1-1: Leading zeros (`"001"` vs `"1"`, `"00101"`) and non-blank padded strings
+        (`" SYN-PAD "` vs `"SYN-PAD"`) must be preserved losslessly on both CSV and Excel,
+        while whitespace-only/empty PK cells still fail closed with `422 NULL_OR_BLANK_PRIMARY_KEY`.
+        """
+        project_id = _create_project(client, "SYN-F05-R1-LEXICAL-PK")
+
+        # 1. Raw CSV upload with leading-zero & whitespace-padded subject IDs
+        ds_csv_v1 = client.post(
+            "/api/datasets",
+            json={"name": "SYNTH_LEX_CSV_V1", "project_id": project_id},
+        ).json()
+        raw_csv_v1 = b'SUBJID,AGE\n001,50\n00101,60\n" SYN-PAD ",70\n'
+        up1 = client.post(
+            f"/api/datasets/{ds_csv_v1['id']}/files?project_id={project_id}",
+            files={"files": ("SYNTH_LEX_CSV_V1.csv", io.BytesIO(raw_csv_v1), "text/csv")},
+        )
+        assert up1.status_code == 200, up1.text
+
+        ds_csv_v2 = client.post(
+            "/api/datasets",
+            json={
+                "name": "SYNTH_LEX_CSV_V2",
+                "project_id": project_id,
+                "parent_dataset_id": ds_csv_v1["id"],
+            },
+        ).json()
+        raw_csv_v2 = b"SUBJID,AGE\n1,50\n00101,61\nSYN-PAD,70\n"
+        up2 = client.post(
+            f"/api/datasets/{ds_csv_v2['id']}/files?project_id={project_id}",
+            files={"files": ("SYNTH_LEX_CSV_V2.csv", io.BytesIO(raw_csv_v2), "text/csv")},
+        )
+        assert up2.status_code == 200, up2.text
+
+        csv_diff_resp = client.get(
+            f"/api/datasets/{ds_csv_v2['id']}/diff?project_id={project_id}"
+        )
+        assert csv_diff_resp.status_code == 200, csv_diff_resp.text
+        csv_diff = csv_diff_resp.json()
+        assert csv_diff["added_subjects"] == 2
+        assert csv_diff["removed_subjects"] == 2
+        assert csv_diff["modified_subjects"] == 1
+        assert csv_diff["unchanged_subjects"] == 0
+        assert set(csv_diff["added_subject_ids"]) == {"1", "SYN-PAD"}
+        assert set(csv_diff["removed_subject_ids"]) == {"001", " SYN-PAD "}
+        assert csv_diff["modified_subject_ids"] == ["00101"]
+        assert csv_diff["cell_changes"][0]["subject_id"] == "00101"
+        assert csv_diff["cell_changes"][0]["old_value"] == 60
+        assert csv_diff["cell_changes"][0]["new_value"] == 61
+
+        # 2. Excel (.xlsx) upload with "001" vs "1"
+        buf_xlsx_v1 = io.BytesIO()
+        pd.DataFrame({"SUBJID": ["001"], "AGE": [52]}).to_excel(buf_xlsx_v1, index=False)
+        buf_xlsx_v1.seek(0)
+        ds_xlsx_v1 = client.post(
+            "/api/datasets",
+            json={"name": "SYNTH_LEX_XLSX_V1", "project_id": project_id},
+        ).json()
+        assert (
+            client.post(
+                f"/api/datasets/{ds_xlsx_v1['id']}/files?project_id={project_id}",
+                files={
+                    "files": (
+                        "SYNTH_LEX_XLSX_V1.xlsx",
+                        buf_xlsx_v1,
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    )
+                },
+            ).status_code
+            == 200
+        )
+
+        buf_xlsx_v2 = io.BytesIO()
+        pd.DataFrame({"SUBJID": ["1"], "AGE": [52]}).to_excel(buf_xlsx_v2, index=False)
+        buf_xlsx_v2.seek(0)
+        ds_xlsx_v2 = client.post(
+            "/api/datasets",
+            json={
+                "name": "SYNTH_LEX_XLSX_V2",
+                "project_id": project_id,
+                "parent_dataset_id": ds_xlsx_v1["id"],
+            },
+        ).json()
+        assert (
+            client.post(
+                f"/api/datasets/{ds_xlsx_v2['id']}/files?project_id={project_id}",
+                files={
+                    "files": (
+                        "SYNTH_LEX_XLSX_V2.xlsx",
+                        buf_xlsx_v2,
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    )
+                },
+            ).status_code
+            == 200
+        )
+
+        xlsx_diff_resp = client.get(
+            f"/api/datasets/{ds_xlsx_v2['id']}/diff?project_id={project_id}"
+        )
+        assert xlsx_diff_resp.status_code == 200, xlsx_diff_resp.text
+        xlsx_diff = xlsx_diff_resp.json()
+        assert xlsx_diff["added_subjects"] == 1
+        assert xlsx_diff["removed_subjects"] == 1
+        assert xlsx_diff["unchanged_subjects"] == 0
+        assert xlsx_diff["added_subject_ids"] == ["1"]
+        assert xlsx_diff["removed_subject_ids"] == ["001"]
+
+        # 3. Whitespace-only PK cell in raw CSV still rejected with 422 NULL_OR_BLANK_PRIMARY_KEY
+        ds_blank = client.post(
+            "/api/datasets",
+            json={
+                "name": "SYNTH_LEX_BLANK_PK",
+                "project_id": project_id,
+                "parent_dataset_id": ds_csv_v1["id"],
+            },
+        ).json()
+        client.post(
+            f"/api/datasets/{ds_blank['id']}/files?project_id={project_id}",
+            files={
+                "files": (
+                    "SYNTH_LEX_BLANK_PK.csv",
+                    io.BytesIO(b'SUBJID,AGE\n"   ",50\n'),
+                    "text/csv",
+                )
+            },
+        )
+        blank_resp = client.get(f"/api/datasets/{ds_blank['id']}/diff?project_id={project_id}")
+        assert blank_resp.status_code == 422
+        assert blank_resp.json()["code"] == "NULL_OR_BLANK_PRIMARY_KEY"
+
+    def test_p1_2_and_p1_3_rederive_atomic_commit_rollback_and_version_chain_guard(
+        self,
+        client: TestClient,
+        test_db,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """
+        P1-2: Injecting a `db.commit()` failure during `re-derive` leaves the previous derived
+        file bytes on disk and DB metadata (`is_stale=True`, old `file_path`) 100% intact with
+        zero orphaned staged/revision files; succeeding commit swaps pointer and removes old files.
+        P1-3: Explicit `source_dataset_id` pointing to an unrelated same-project table (`SYNTH_AE`)
+        is rejected with `422 UNRELATED_REDERIVE_SOURCE_DATASET`.
+        """
+        project_id = _create_project(client, "SYN-F05-R1-ATOMIC-REDERIVE")
+
+        adsl_v1 = _upload_csv_dataset(
+            client,
+            project_id=project_id,
+            name="SYNTH_ADSL_V1",
+            df=pd.DataFrame({"SUBJID": ["SYN-01", "SYN-02"], "AGE": [55, 65]}),
+        )
+        unrelated_ae = _upload_csv_dataset(
+            client,
+            project_id=project_id,
+            name="SYNTH_AE",
+            df=pd.DataFrame({"SUBJID": ["SYN-01"], "AGE": [99]}),
+        )
+        script_id = client.post(
+            "/api/scripts",
+            json={
+                "project_id": project_id,
+                "name": "synth_fas_age60",
+                "display_name": "SYNTH FAS AGE >= 60",
+                "description": "Filter AGE >= 60",
+                "code": (
+                    "import pandas as pd\n"
+                    "def transform(df: pd.DataFrame) -> pd.DataFrame:\n"
+                    "    return df[df['AGE'] >= 60].copy()\n"
+                ),
+            },
+        ).json()["id"]
+
+        fas = client.post(
+            f"/api/datasets/{adsl_v1['id']}/derive?project_id={project_id}",
+            json={
+                "project_id": project_id,
+                "script_id": script_id,
+                "output_name": "SYNTH_FAS",
+            },
+        ).json()
+        assert fas["row_count"] == 1
+
+        adsl_v2 = _upload_csv_dataset(
+            client,
+            project_id=project_id,
+            name="SYNTH_ADSL_V2",
+            df=pd.DataFrame({"SUBJID": ["SYN-01", "SYN-02", "SYN-03"], "AGE": [62, 65, 71]}),
+            parent_dataset_id=adsl_v1["id"],
+        )
+
+        # P1-3: Unrelated same-project SYNTH_AE must be rejected with 422 UNRELATED_REDERIVE_SOURCE_DATASET
+        unrelated_resp = client.post(
+            f"/api/datasets/{fas['id']}/re-derive?project_id={project_id}",
+            json={"project_id": project_id, "source_dataset_id": unrelated_ae["id"]},
+        )
+        assert unrelated_resp.status_code == 422, unrelated_resp.text
+        assert unrelated_resp.json()["code"] == "UNRELATED_REDERIVE_SOURCE_DATASET"
+
+        # Snapshot original live derived file on disk & DB metadata before simulated commit crash
+        fas_db_before = test_db.query(Dataset).filter(Dataset.id == fas["id"]).first()
+        assert fas_db_before is not None and fas_db_before.is_stale is True
+        orig_file_record = fas_db_before.files[0]
+        orig_file_path = Path(orig_file_record.file_path)
+        assert orig_file_path.is_file()
+        orig_csv_bytes = orig_file_path.read_bytes()
+        fas_dir = Path(fas_db_before.folder_path)
+        files_before = sorted(p.name for p in fas_dir.iterdir())
+
+        # P1-2: Inject db.commit() failure during re-derive
+        real_commit = test_db.commit
+
+        def _failing_commit():
+            raise RuntimeError("Simulated DB commit failure during atomic re-derive")
+
+        monkeypatch.setattr(test_db, "commit", _failing_commit)
+        commit_fail_resp = client.post(
+            f"/api/datasets/{fas['id']}/re-derive?project_id={project_id}",
+            json={"project_id": project_id},
+        )
+        monkeypatch.setattr(test_db, "commit", real_commit)
+
+        assert commit_fail_resp.status_code == 500
+        assert commit_fail_resp.json()["code"] == "REDERIVE_COMMIT_FAILED"
+
+        # Verify old live CSV bytes, directory contents (zero orphaned *_r*.csv/.parquet/.tmp), and DB state are 100% intact
+        assert orig_file_path.is_file()
+        assert orig_file_path.read_bytes() == orig_csv_bytes
+        assert sorted(p.name for p in fas_dir.iterdir()) == files_before
+
+        test_db.expire_all()
+        fas_db_after_fail = test_db.query(Dataset).filter(Dataset.id == fas["id"]).first()
+        assert fas_db_after_fail is not None
+        assert fas_db_after_fail.is_stale is True
+        assert fas_db_after_fail.row_count == 1
+        assert fas_db_after_fail.source_dataset_id == adsl_v1["id"]
+        assert fas_db_after_fail.files[0].file_path == str(orig_file_path)
+
+        # Now run normal re-derive with explicit same-version-chain source_dataset_id=adsl_v2["id"]
+        ok_resp = client.post(
+            f"/api/datasets/{fas['id']}/re-derive?project_id={project_id}",
+            json={"project_id": project_id, "source_dataset_id": adsl_v2["id"]},
+        )
+        assert ok_resp.status_code == 200, ok_resp.text
+        assert ok_resp.json()["is_stale"] is False
+        assert ok_resp.json()["row_count"] == 3
+
+        test_db.expire_all()
+        fas_db_after_ok = test_db.query(Dataset).filter(Dataset.id == fas["id"]).first()
+        new_file_path = Path(fas_db_after_ok.files[0].file_path)
+        assert new_file_path != orig_file_path
+        assert new_file_path.is_file()
+        assert not orig_file_path.exists()
+        # Only the active revision's CSV + Parquet exist in fas_dir (superseded files cleaned up post-commit)
+        remaining_files = sorted(p.name for p in fas_dir.iterdir())
+        assert len(remaining_files) == 2
+        assert all("_r" in fname for fname in remaining_files)
+
+    def test_p2_1_and_p2_2_large_int64_precision_and_infinity_serialization(
+        self,
+        client: TestClient,
+    ):
+        """
+        P2-1: `9007199254740993` (int64 > 2^53) vs `9007199254740992.0` (float64) is detected as modified.
+        P2-2: `+inf` and `-inf` serialize as `"+Infinity"` / `"-Infinity"` (never `None`/`null`),
+        with `+inf == +inf` unchanged, `+inf -> -inf` modified, and `NaN -> +inf` modified.
+        """
+        calc = DiffCalculator(patient_id_column="SUBJID")
+        df_old = pd.DataFrame(
+            {
+                "SUBJID": ["SYN-BIG-DIFF", "SYN-BIG-SAME", "SYN-INF-SAME", "SYN-INF-FLIP", "SYN-NAN-TO-INF"],
+                "BIG_ID": pd.Series(
+                    [9007199254740993, 9007199254740992, 42, 100, 200], dtype="int64"
+                ),
+                "RATIO": [1.0, 2.0, np.inf, np.inf, np.nan],
+            }
+        )
+        df_new = pd.DataFrame(
+            {
+                "SUBJID": ["SYN-BIG-DIFF", "SYN-BIG-SAME", "SYN-INF-SAME", "SYN-INF-FLIP", "SYN-NAN-TO-INF"],
+                "BIG_ID": pd.Series(
+                    [9007199254740992.0, 9007199254740992.0, 42.0, 100.0, 200.0], dtype="float64"
+                ),
+                "RATIO": [1.0, 2.0, np.inf, -np.inf, np.inf],
+            }
+        )
+
+        res = calc.calculate_dataframe_diff(df_old, df_new)
+        assert res["modified_subjects"] == 3
+        assert res["unchanged_subjects"] == 2
+        assert res["total_cell_changes"] == 3
+
+        by_key = {(c["subject_id"], c["column"]): c for c in res["cell_changes"]}
+        assert ("SYN-BIG-DIFF", "BIG_ID") in by_key
+        assert by_key[("SYN-BIG-DIFF", "BIG_ID")]["old_value"] == 9007199254740993
+        assert ("SYN-BIG-SAME", "BIG_ID") not in by_key
+        assert ("SYN-INF-SAME", "RATIO") not in by_key
+
+        flip_cell = by_key[("SYN-INF-FLIP", "RATIO")]
+        assert flip_cell["old_value"] == "+Infinity"
+        assert flip_cell["new_value"] == "-Infinity"
+
+        nan_inf_cell = by_key[("SYN-NAN-TO-INF", "RATIO")]
+        assert nan_inf_cell["old_value"] is None
+        assert nan_inf_cell["new_value"] == "+Infinity"
+
+        # Also verify end-to-end JSON serialization over HTTP endpoint with inf values
+        project_id = _create_project(client, "SYN-F05-R1-INF-HTTP")
+        v1 = _upload_csv_dataset(client, project_id=project_id, name="SYNTH_INF_V1", df=df_old)
+        v2 = _upload_csv_dataset(
+            client,
+            project_id=project_id,
+            name="SYNTH_INF_V2",
+            df=df_new,
+            parent_dataset_id=v1["id"],
+        )
+        http_resp = client.get(f"/api/datasets/{v2['id']}/diff?project_id={project_id}")
+        assert http_resp.status_code == 200, http_resp.text
+        http_changes = {
+            (c["subject_id"], c["column"]): c for c in http_resp.json()["cell_changes"]
+        }
+        assert http_changes[("SYN-INF-FLIP", "RATIO")]["old_value"] == "+Infinity"
+        assert http_changes[("SYN-INF-FLIP", "RATIO")]["new_value"] == "-Infinity"
+        assert http_changes[("SYN-NAN-TO-INF", "RATIO")]["old_value"] is None
+        assert http_changes[("SYN-NAN-TO-INF", "RATIO")]["new_value"] == "+Infinity"
+
+    def test_p2_3_and_p2_4_server_side_truncated_search_and_structured_scope_auth_parity(
+        self,
+        client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """
+        P2-3: Server-side `search`, `column`, and `offset` on truncated diffs find matching cell
+        changes beyond page 1 and report exact `total_cell_changes`, `filtered_cell_changes`,
+        `returned_cell_changes`, and `truncated`.
+        P2-4: Missing `project_id` / cross-project scope errors on `/diff` and `/re-derive`
+        consistently return structured `{code, message, detail}` payloads, and `ICDE_TRIAL_MODE=1`
+        enforces `401` on unauthenticated calls.
+        """
+        proj_a = _create_project(client, "SYN-F05-R1-SEARCH-A")
+        proj_b = _create_project(client, "SYN-F05-R1-SEARCH-B")
+
+        df_v1 = pd.DataFrame(
+            {
+                "SUBJID": [f"SYN-S-{i:03d}" for i in range(1, 11)],
+                "AGE": [40 + i for i in range(10)],
+                "ARM": ["SYN-CTRL"] * 10,
+            }
+        )
+        df_v2 = df_v1.copy()
+        df_v2["AGE"] = df_v2["AGE"] + 5  # 10 AGE changes
+        df_v2.loc[8, "ARM"] = "SYN-RARE-COHORT"  # beyond page 1 when limit=2!
+
+        v1 = _upload_csv_dataset(client, project_id=proj_a, name="SYNTH_PAGE_V1", df=df_v1)
+        v2 = _upload_csv_dataset(
+            client,
+            project_id=proj_a,
+            name="SYNTH_PAGE_V2",
+            df=df_v2,
+            parent_dataset_id=v1["id"],
+        )
+
+        # Page 1 truncated (`limit=2`) has 11 total changes, returns only 2
+        page1 = client.get(
+            f"/api/datasets/{v2['id']}/diff?project_id={proj_a}&limit=2&offset=0"
+        )
+        assert page1.status_code == 200
+        p1_json = page1.json()
+        assert p1_json["total_cell_changes"] == 11
+        assert p1_json["filtered_cell_changes"] == 11
+        assert p1_json["returned_cell_changes"] == 2
+        assert p1_json["truncated"] is True
+
+        # Server-side `search=SYN-RARE-COHORT` finds the page-5 match even with `limit=2`!
+        rare_resp = client.get(
+            f"/api/datasets/{v2['id']}/diff?project_id={proj_a}&limit=2&search=SYN-RARE-COHORT"
+        )
+        assert rare_resp.status_code == 200
+        rare_json = rare_resp.json()
+        assert rare_json["total_cell_changes"] == 11
+        assert rare_json["filtered_cell_changes"] == 1
+        assert rare_json["returned_cell_changes"] == 1
+        assert rare_json["truncated"] is False
+        assert rare_json["cell_changes"][0]["subject_id"] == "SYN-S-009"
+        assert rare_json["cell_changes"][0]["new_value"] == "SYN-RARE-COHORT"
+
+        # Server-side `column=ARM` via both GET and POST
+        col_resp = client.post(
+            f"/api/datasets/{v2['id']}/diff",
+            json={"project_id": proj_a, "column": "ARM", "limit": 2, "offset": 0},
+        )
+        assert col_resp.status_code == 200
+        assert col_resp.json()["filtered_cell_changes"] == 1
+        assert col_resp.json()["cell_changes"][0]["column"] == "ARM"
+
+        # P2-4: Structured `{code, message, detail}` payloads on missing/cross-project scope errors
+        for missing_resp in (
+            client.get(f"/api/datasets/{v2['id']}/diff"),
+            client.post(f"/api/datasets/{v2['id']}/diff", json={}),
+            client.post(f"/api/datasets/{v2['id']}/re-derive", json={}),
+        ):
+            assert missing_resp.status_code == 422
+            m_body = missing_resp.json()
+            assert m_body["code"] == "PROJECT_SCOPE_REQUIRED"
+            assert isinstance(m_body["message"], str) and m_body["message"]
+            assert m_body["detail"]["code"] == "PROJECT_SCOPE_REQUIRED"
+
+        cross_diff_get = client.get(f"/api/datasets/{v2['id']}/diff?project_id={proj_b}")
+        assert cross_diff_get.status_code == 404
+        assert cross_diff_get.json()["code"] == "CROSS_PROJECT_DATASET_ACCESS_DENIED"
+        assert cross_diff_get.json()["detail"]["code"] == "CROSS_PROJECT_DATASET_ACCESS_DENIED"
+
+        conflict_post = client.post(
+            f"/api/datasets/{v2['id']}/diff?project_id={proj_a}",
+            json={"project_id": proj_b},
+        )
+        assert conflict_post.status_code == 422
+        assert conflict_post.json()["code"] == "CROSS_PROJECT_DIFF_FORBIDDEN"
+
+        cross_rederive = client.post(f"/api/datasets/{v2['id']}/re-derive?project_id={proj_b}")
+        assert cross_rederive.status_code == 422
+        assert cross_rederive.json()["code"] == "CROSS_PROJECT_REDERIVE_FORBIDDEN"
+        assert cross_rederive.json()["detail"]["code"] == "CROSS_PROJECT_REDERIVE_FORBIDDEN"
+
+        # P2-4: `ICDE_TRIAL_MODE=1` auth enforcement on `/diff` and `/re-derive`
+        monkeypatch.setenv("ICDE_TRIAL_MODE", "1")
+        monkeypatch.setenv("ICDE_AUTH_TOKEN", "syn-r1-trial-secret-token")
+
+        unauth_diff = client.get(f"/api/datasets/{v2['id']}/diff?project_id={proj_a}")
+        assert unauth_diff.status_code == 401
+        unauth_rederive = client.post(f"/api/datasets/{v2['id']}/re-derive?project_id={proj_a}")
+        assert unauth_rederive.status_code == 401
+
+        auth_diff = client.get(
+            f"/api/datasets/{v2['id']}/diff?project_id={proj_a}",
+            headers={"Authorization": "Bearer syn-r1-trial-secret-token"},
+        )
+        assert auth_diff.status_code == 200
+        assert auth_diff.json()["total_cell_changes"] == 11

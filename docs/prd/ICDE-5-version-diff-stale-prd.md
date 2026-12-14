@@ -32,7 +32,7 @@
 - **核心核验信息展示**：
   1. **受试者级 KPI 摘要卡**：清晰展示 `+Added`（新增受试者数）、`-Removed`（移除受试者数）、`~Modified`（发生字段值变更的共同受试者数）、`=Unchanged`（完全一致受试者数）及新旧总行数对比（`old_row_count -> new_row_count`）。
   2. **表结构（Schema）变更徽标**：展示新增列（`+Added Columns`）与移除列（`-Removed Columns`）徽标；若列在 `#17` 临床变量字典（`DatasetVariable`）中配置了中文临床标签（`label`），同步展示 `COLUMN (中文标签)`。
-  3. **可搜索与按列筛选的单元格变更明细表（Cell-Level Diff Table）**：逐条展示 `SUBJID`（受试者主键）、变量名（含可选 `#17` 中文标签）、`Old Value -> New Value`（显式区分 `null / NaN` 与真实值），支持按受试者 ID / 列名实时检索、按变更列过滤及分页加载（当变更单元格超出单页 `limit` 时显式提示 `returned_cell_changes / total_cell_changes` 与分页切换）。
+  3. **可搜索与按列筛选的单元格变更明细表（Cell-Level Diff Table）**：逐条展示 `SUBJID`（受试者主键）、变量名（含可选 `#17` 中文标签）、`Old Value -> New Value`（显式区分 `null / NaN`、`"+Infinity" / "-Infinity"` 与空字符串 `""` 及真实值），支持按受试者 ID / 列名 / 中文标签 / 单元格值实时检索、按变更列过滤及分页加载。当变更单元格超出单页 `limit`（`truncated === true` 或处于服务端筛选分页态）时，搜索输入（含防抖与回车即时查询）、列筛选与翻页自动向后端发起带 `search`、`column`、`offset`、`limit` 的服务端查询，消除仅过滤首页数据的盲区，并在底栏精确展示 `filtered_cell_changes`（匹配数）与 `total_cell_changes`（总变更数）。
   4. **内联防御性错误诊断卡**：当后端返回 `HTTP 400/422`（如纵向表存在重复 `SUBJID`、缺失主键列、空主键值、或请求了 v1 不支持的复合主键 `SUBJID,AESEQ`）时，在弹窗内联展示可读结构化诊断说明（含重复键计数、候选辅助列名提示或共享可用列清单），绝不白屏或吞错。
 
 #### `F05-2` — 全工作区黄色 `Stale` 过期警示徽标（Sidebar Tree + Lineage DAG + Meta Panel）
@@ -51,22 +51,25 @@
 
 ### 2.2 `Web Service／性能与工程验收子项`（Vectorized Engine, Defensive Contracts, DAG BFS & Sandbox Safety：`F05-4 .. F05-6`）
 
-#### `F05-4` — 向量化索引对齐版本 Diff 引擎、`NaN` 严格等价与 `< 1.0s`（`5,000 × 30`）性能契约
+#### `F05-4` — 向量化索引对齐版本 Diff 引擎、词法主键无损保留、`NaN`/`±Infinity`/`>2^53` 精确语义与 `< 1.0s`（`5,000 × 30`）性能契约
 - **接口路由**：
-  - `GET /api/datasets/{dataset_id}/diff`（支持查询参数 `project_id`、`base_dataset_id`、`key_column`、`limit`、`offset`、`column_filter`、`search`）
+  - `GET /api/datasets/{dataset_id}/diff`（支持查询参数 `project_id`、`base_dataset_id`、`key_column`、`limit`、`offset`、`column` / `column_filter`、`search`）
   - `POST /api/datasets/{dataset_id}/diff`（支持 JSON 请求体传入同构参数，兼容 `key_column` 字符串或列表校验）
-- **单列主键确定性解析优先级**：
+- **单列主键确定性解析优先级与词法字符串无损读取（Lexical PK Preservation）**：
   1. 请求显式指定的单列 `key_column`（经复合主键拦截校验后）；
   2. `#17` 临床变量字典（`DatasetVariable.clinical_role == "primary_key"`，优先读取目标新版本主表配置，其次基准旧版本主表配置）；
   3. 数据集元数据 `dataset.patient_id_column`（优先目标版本，其次基准版本）；
   4. 默认列名 `"SUBJID"`（仅当新旧两张表均存在 `"SUBJID"` 列时回退生效）。
+  - **CSV / Excel 词法主键保真**：先通过 `FileParser.read_header_columns` 读取表头解析候选主键列，再以 `dtype={resolved_pk: str}` 读取 CSV/Excel，100% 保留前导零（如 `"001"` vs `"1"` 严格判定为 `1 added ("1"), 1 removed ("001"), 0 unchanged`；`"00101"` 保持 `"00101"`）及非空首尾空格差异（`" A "` 与 `"A"` 不静默折叠合并），同时仍将空单元格、`NaN` 或纯空白字符串（`"   "`）拦截为 `HTTP 422 NULL_OR_BLANK_PRIMARY_KEY`。
 - **向量化索引对齐掩码算法（Index-Aligned DataFrame Mask Diff with NaN-Equivalence）**：
-  - 彻底移除逐行 `.iloc[0]` Python 循环：校验主键非空且唯一后，以规范化主键构造 `pd.Index`，通过 C 层哈希 `.isin()` 与 `.reindex(common_ids)` 在 `O(N)` 时间内对齐共同受试者子表。
-  - **严格 `NaN` 等价与混合类型安全比较**：
-    - 双端均为缺失值（`na_old & na_new`，涵盖 `NaN / None / pd.NA / pd.NaT`）严格判定为 **未变更（`False`，`0` 误报）**；
+  - 彻底移除逐行 `.iloc[0]` Python 循环：校验主键非空且唯一后，以无损词法字符串主键构造 `pd.Index`，通过 C 层哈希 `.isin()` 与 `.reindex(common_ids)` 在 `O(N)` 时间内对齐共同受试者子表。
+  - **严格 `NaN` 等价、`> 2^{53}` 大整数精确比较、`±Infinity` 显式区分与混合类型安全比较**：
+    - 双端均为缺失值（`na_old & na_new`，涵盖 `NaN / None / pd.NA / pd.NaT`）严格判定为 **未变更（`False`，`0` 误报）**，JSON 序列化为 `null`；
     - 单端缺失（`na_old ^ na_new`，即 `NaN -> value` 或 `value -> NaN`）严格判定为 **已变更（`True`）**；
-    - 双端非空（`~(na_old | na_new)`）时按列执行类型安全向量比较：数值列间（含 `int64` `10` 与因同列其他行引入 `NaN` 退化为 `float64` 的 `10.0`）按精确数值语义等价比较避免 `"10" != "10.0"` 假阳性；一端数值、一端 `object` 字符串（如某行新增 `"PENDING"` 导致整列退化为 `object`）对可解析有限数值按数值比较、不可解析文本判定变更；其余文本/日期/混合对象列安全向量比较且零 `TypeError`。
-  - **稀疏坐标提取与内存有界分页**：通过 `np.nonzero(diff_matrix)` 直接定位变更坐标，仅对当前分页窗口 `[offset : offset + limit]`（默认 `limit=500`，上限 `5000`）序列化 `old_value` / `new_value`，返回 `total_cell_changes`、`returned_cell_changes`、`truncated`，杜绝大表全量变更撑爆响应内存。
+    - **`±Infinity` 语义与 JSON 安全序列化**：`+inf == +inf` 与 `-inf == -inf` 判定为未变更；`+inf` vs `-inf` 及 `±inf` vs `NaN` 严格判定为已变更；JSON 响应中分别序列化为字符串 `"+Infinity"` 与 `"-Infinity"`（绝不与 `null / NaN` 混淆），前端 `formatDiffCellValue` 独立渲染为 `+Infinity` / `-Infinity`；
+    - **双端非空数值与 `int64 > 2^{53}` 精确语义**：常规范围（`|val| <= 2^{53}`）走 NumPy `float64` 向量化快速路径（确保 `10 == 10.0` 零假阳性）；当 `int64` 与 `float64`（或 `object` 混合数值列）存在超过 IEEE-754 双精度精确整数上限（`|val| > 2^{53}`，如 `9007199254740993` vs `9007199254740992.0`）时，自动回退至 Python `int != float` / `Decimal` 精确比较，严格消除大整数精度丢失导致的假阴性；
+    - 一端数值、一端 `object` 字符串对可解析数值按 `Decimal` 精确比较、不可解析文本判定变更；布尔与数值严格区分（防止 `True == 1` 陷阱）。
+  - **服务端过滤与稀疏坐标内存有界分页**：通过 `np.nonzero(diff_matrix)` 定位全部变更坐标，服务端原生支持按 `column`（或 `column_filter`）精确列过滤与按 `search`（匹配 `subject_id`、列名、`#17` 中文标签、序列化 `old_value`/`new_value`）全文检索，再对过滤后坐标切片 `[offset : offset + limit]`（默认 `limit=500`，上限 `5000`），返回 `total_cell_changes`、`filtered_cell_changes`、`returned_cell_changes`、`offset`、`limit`、`truncated`。
 - **性能硬指标**：`5,000 rows × 30 columns`（`150,000` 单元格，含双端 `NaN`、单端 `NaN` 与混合类型列）合成锁库表服务端 Diff 全流程耗时严格 **`< 1.0s`**。
 
 #### `F05-5` — 单列唯一主键防御性 `HTTP 422` 契约、`#17` Q2 零泄露纪律与 `#3` `project_id` 严格隔离
@@ -76,7 +79,7 @@
   3. **空或空白主键值（`NULL_OR_BLANK_PRIMARY_KEY`）**：任一版本主键列含 `NaN / None / ""` 或纯空白字符串时返回 `HTTP 422`，附带 `old_null_or_blank_count`、`new_null_or_blank_count`、`old_row_count`、`new_row_count`。
   4. **重复主键值（`DUPLICATE_PRIMARY_KEY_VALUES`）与 `#17` Q2 零泄露纪律**：纵向多行随访/不良事件表出现重复 `SUBJID` 时返回 `HTTP 422`，附带 `duplicate_key_count`、`old_duplicate_key_count`、`new_duplicate_key_count`、`old_duplicate_row_count`、`new_duplicate_row_count`、`max_occurrences`、`old_row_count`、`new_row_count` 以及候选区分列头提示 `candidate_extra_columns`（**仅输出非主键列头名称，严禁在错误响应中倾倒任何自由文本列或个体单元格原始值**，100% 遵守 `#17` Q2 防泄露纪律）。
   5. **同版本自比与缺省基准防御（`MISSING_COMPARE_TARGET` / `IDENTICAL_DATASET_DIFF_INVALID`）**：缺少可解析对比基准或指定自身对比时返回结构化 `HTTP 422`。
-  6. **`#3` 项目空间 Fail-Closed 隔离**：缺省/空白 `project_id` 返回 `HTTP 422 (PROJECT_SCOPE_REQUIRED)`；目标数据集不属于 `project_id` 返回 `HTTP 404`；跨项目 `base_dataset_id` 对比返回 `HTTP 422 (CROSS_PROJECT_DIFF_FORBIDDEN)`。
+  6. **`#3` 项目空间 Fail-Closed 隔离与 `ICDE_TRIAL_MODE` 鉴权对齐**：`/diff` 与 `/re-derive` 所有范围与资源错误统一返回结构化 `{code, message, detail}` JSON 载荷：缺省/空白 `project_id` 返回 `HTTP 422 (PROJECT_SCOPE_REQUIRED)`；不存在的数据集返回 `HTTP 404 (DATASET_NOT_FOUND)`；缺少可解析表格文件返回 `HTTP 404 (TABULAR_FILE_NOT_FOUND)`；目标数据集不属于 `project_id` 在 `/diff` 返回 `HTTP 404 (CROSS_PROJECT_DATASET_ACCESS_DENIED)`、在 `/re-derive` 返回 `HTTP 422 (CROSS_PROJECT_REDERIVE_FORBIDDEN)`；跨项目 `base_dataset_id` 或 query/body `project_id` 冲突返回 `HTTP 422 (CROSS_PROJECT_DIFF_FORBIDDEN / CROSS_PROJECT_REDERIVE_FORBIDDEN)`。同时在 `ICDE_TRIAL_MODE=1` 下受全局 `TrialAuthMiddleware` 强制保护，未携带有效凭据请求 `/diff` 与 `/re-derive` 均返回 `HTTP 401`。
 
 #### `F05-6` — 版本链环路拦截、多跳 DAG BFS `Stale` 传播、原子子进程 `Re-derive` 与 `RAW 0o444` 守卫
 - **版本与派生关系环路防护（`HTTP 422`）**：
@@ -87,12 +90,13 @@
 - **一键 `Re-derive` 原子重算接口（`POST /api/datasets/{dataset_id}/re-derive`）**：
   - 强制校验 `project_id`（`422 PROJECT_SCOPE_REQUIRED`；跨项目 `404` / `422 CROSS_PROJECT_REDERIVE_FORBIDDEN`）。
   - 校验目标必须为关联了有效同项目 `Script` 的 `DERIVED` 数据集：对 `RAW` 数据集、手工上传（`is_manual=True` 且无脚本）或缺失脚本的数据集返回结构化 `HTTP 422`（`REDERIVE_NON_DERIVED_DATASET` / `REDERIVE_SCRIPT_REQUIRED`）；对多输入双父汇聚派生表返回结构化 `HTTP 422`（`MULTI_INPUT_REDERIVE_UNSUPPORTED`），绝不静默丢列。
-  - **上游版本解析与多跳顺序一致性**：
-    - 支持可选显式指定同项目 `source_dataset_id`，或默认沿当前上游数据源的 `VERSION_OF` 演进链自动解析唯一最新叶子版本（若上游存在分叉双叶子版本且未显式指定 `source_dataset_id`，返回 `HTTP 422 AMBIGUOUS_UPSTREAM_VERSION` 拒绝盲猜）。
+  - **上游版本链边界约束与多跳顺序一致性**：
+    - 默认沿当前上游数据源的 `VERSION_OF` 演进链自动解析唯一最新叶子版本（若上游存在分叉双叶子版本且未显式指定 `source_dataset_id`，返回 `HTTP 422 AMBIGUOUS_UPSTREAM_VERSION` 拒绝盲猜）。
+    - 当请求显式指定 `source_dataset_id` 时，严格校验该数据集不仅属于同一 `project_id`，且**必须位于当前直接上游数据源的连通 `VERSION_OF` 版本家族链内**；若传入同项目但不相关的其他数据表（如试图将源自 `SYNTH_ADSL_V1` 的 `SYNTH_FAS` 重绑至无关的 `SYNTH_AE`），立即返回结构化 `HTTP 422 (UNRELATED_REDERIVE_SOURCE_DATASET)` 拒绝越界重绑。
     - 若解析出的直接上游父表本身为 `is_stale == True` 的 `DERIVED` 表：默认（`cascade_upstream=False`）返回结构化 `HTTP 422 (UPSTREAM_DATASET_STALE)` 提示先重算上游父表；当显式传入 `cascade_upstream=True` 时，按拓扑顺序自顶向下依次通过 `ScriptExecutor` 重算上游过期 `DERIVED` 祖先再重算当前节点。
-  - **既有 `ScriptExecutor` 隔离执行与暂存原子替换**：
+  - **既有 `ScriptExecutor` 隔离执行与跨磁盘/数据库事务的原子指针切换（Atomic Revision Pointer Swap）**：
     - 100% 复用既有 5 层隔离 `ScriptExecutor`（`_script_runner.py` 独立子进程 + AST 白名单 + `RLIMIT_NOFILE=(0,0)` + PEP 578 审计钩子 + 纯 JSON IPC，零 `eval`/`exec` 弱化）。
-    - 先在临时暂存目录完成脚本执行与 CSV/Parquet 生成解析，并用 `WorkspaceGuard` 校验上游 `RAW` 文件 `0o444` 与 SHA-256 零变化；仅在执行完全成功后原子替换目标 `DERIVED` 数据集文件、同步更新 `source_dataset_id` 与 `DatasetLineage`（清理已被取代的旧版本 `DERIVED_FROM` 边避免产生幽灵双父边）、清除 `is_stale = False` (`stale_reason = None`)，并将该节点尚未刷新的更下游 `DERIVED` 子孙标记为 `is_stale = True`。若脚本执行失败，原派生表文件与数据库状态完整保留，`backend/uploads/` 零临时残留。
+    - **严格跨文件系统与 `db.commit()` 原子性**：先在临时暂存目录执行脚本并通过 `WorkspaceGuard` 校验上游 `RAW` 文件 `0o444` 与 SHA-256 零变化；随后在目标 `DERIVED` 目录写入带唯一修订令牌的新文件名（`{dataset_id}_r{rev_token}.csv` 与 `.parquet`，**在 `db.commit()` 成功前绝不原地覆盖旧派生文件**），在 SQLAlchemy 会话中更新 `DatasetFile.file_path`、`source_dataset_id`、`DatasetLineage` 及 `is_stale = False` (`stale_reason = None`)（同时标记更下游未刷新 `DERIVED` 子孙为 `is_stale = True`），执行 `db.commit()`；**仅当 `db.commit()` 成功后**才清理已被取代的旧版 `.csv`/`.parquet` 文件。若在 `db.commit()` 之前或提交过程中发生任何异常，立即执行 `db.rollback()` 并仅删除本次新建的修订文件，100% 保留原有线上派生文件字节与数据库 `is_stale=True` 元数据且零孤儿文件残留。
 
 ---
 
