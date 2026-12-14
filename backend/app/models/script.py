@@ -1,8 +1,19 @@
+import hashlib
 import uuid
 from datetime import datetime
-from sqlalchemy import String, Integer, Text, DateTime, ForeignKey, Index, text
+from typing import List, Optional, TYPE_CHECKING
+
+from sqlalchemy import (
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
-from typing import Optional, List, TYPE_CHECKING
 
 from .base import Base
 
@@ -13,6 +24,21 @@ if TYPE_CHECKING:
 
 def generate_uuid() -> str:
     return str(uuid.uuid4())
+
+
+def compute_code_sha256(code: Optional[str]) -> str:
+    """Compute canonical 64-char lowercase hex SHA-256 over UTF-8 script code."""
+    return hashlib.sha256((code or "").encode("utf-8")).hexdigest()
+
+
+def compute_code_line_count(code: Optional[str]) -> int:
+    """Return non-negative line count of script source code."""
+    return len((code or "").splitlines())
+
+
+def compute_code_byte_length(code: Optional[str]) -> int:
+    """Return non-negative UTF-8 byte length of script source code."""
+    return len((code or "").encode("utf-8"))
 
 
 class Script(Base):
@@ -61,31 +87,10 @@ class Script(Base):
     output_description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
     # Structured metadata for LLM tool calling
-    # parameters_schema: JSON Schema for input parameters (OpenAI function calling format)
-    # {
-    #   "type": "object",
-    #   "properties": {
-    #     "adsl_df": {"type": "DataFrame", "description": "Subject-level dataset"},
-    #     "population": {"type": "string", "enum": ["all", "safety", "itt"]}
-    #   },
-    #   "required": ["adsl_df"]
-    # }
     parameters_schema: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # JSON
-
-    # returns_schema: JSON Schema for return value
-    # {"type": "DataFrame", "description": "Summary statistics table"}
     returns_schema: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # JSON
-
-    # functions: JSON array of functions/methods provided by this script
-    # [{"name": "count_patients", "description": "Count unique patients", "is_main": true}]
     functions: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # JSON
-
-    # use_cases: JSON array of example use cases for LLM to understand when to use this script
-    # ["Count total patients in study", "Get patient distribution by treatment arm"]
     use_cases: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # JSON
-
-    # example_calls: JSON array of example function calls
-    # [{"input": "count_patients(adsl_df)", "output": "{'total': 100, 'by_arm': {...}}"}]
     example_calls: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # JSON
 
     # Origin
@@ -96,8 +101,10 @@ class Script(Base):
     usage_count: Mapped[int] = mapped_column(Integer, default=0)
     last_used_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
-    # Versioning
+    # Versioning & content-addressed revision tracking (PIS-F18 / ICDE#18)
     version: Mapped[int] = mapped_column(Integer, default=1)
+    current_revision_number: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    code_sha256: Mapped[str] = mapped_column(String(64), default="", nullable=False)
     parent_script_id: Mapped[Optional[str]] = mapped_column(
         String(36),
         ForeignKey("scripts.id", ondelete="SET NULL"),
@@ -124,3 +131,51 @@ class Script(Base):
         remote_side=[id],
         backref="child_scripts"
     )
+
+    revisions: Mapped[List["ScriptRevision"]] = relationship(
+        "ScriptRevision",
+        back_populates="script",
+        cascade="all, delete-orphan",
+        order_by="desc(ScriptRevision.revision_number)",
+    )
+
+
+class ScriptRevision(Base):
+    """
+    Append-only immutable content-addressed revision snapshot of a `Script` (`qitong/ICDE#18`).
+
+    Note: `code` is strictly restricted to same-project local editor preview/diff/rollback APIs
+    and MUST NEVER be queried or serialized into external `manifest.json` exports (`#19` boundary).
+    """
+    __tablename__ = "script_revisions"
+    __table_args__ = (
+        UniqueConstraint(
+            "script_id",
+            "revision_number",
+            name="uq_script_revisions_script_rev",
+        ),
+        Index("ix_script_revisions_project_id", "project_id"),
+        Index("ix_script_revisions_script_id", "script_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
+    script_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("scripts.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    project_id: Mapped[Optional[str]] = mapped_column(
+        String(36),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=True,
+    )
+    revision_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    code: Mapped[str] = mapped_column(Text, nullable=False)
+    code_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    line_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    byte_length: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    change_kind: Mapped[str] = mapped_column(String(20), default="initial", nullable=False)
+    source_revision_number: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+    script: Mapped["Script"] = relationship("Script", back_populates="revisions")

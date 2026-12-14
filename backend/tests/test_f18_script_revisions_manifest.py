@@ -1,0 +1,909 @@
+"""
+100% Synthetic Blackbox & Whitebox Test Suite for `PIS-F18` (`qitong/ICDE#18`):
+- Content-addressed immutable `ScriptRevision` chain (`initial`, `edit`, `rollback`)
+- Deterministic Myers line-level diff (`/api/scripts/{id}/revisions/diff`)
+- Append-only rollback (`/api/scripts/{id}/revisions/{rev}/rollback`) preserving `v1..v_{max}`
+- Permanent derived `DatasetLineage` script version & SHA-256 locking across `/execute`, `/derive`,
+  MCP `icde_derive_dataset`, and `SYN-LINEAGE-DEMO`
+- Type-level closed-set zero-free-text `manifest.json` export (`/api/projects/{id}/lineage-manifest`)
+  with full-stream canary zero-leakage assertion (`#19` boundary)
+- `#3` cross-project 404 isolation, `DeletionCoordinator` cascade cleanup, and `ICDE_TRIAL_MODE=1` 401 gate
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import stat
+from typing import Dict
+import uuid
+
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
+
+import app.config as app_config
+from app.database import get_db, init_db
+from app.harness.workspace_guard import WorkspaceGuard
+from app.main import create_app
+from app.mcp.tools import ICDEMCPTools
+from app.models.base import Base
+from app.models.dataset import Dataset, DatasetFile
+from app.models.dataset_variable import DatasetVariable
+from app.models.lineage import DatasetLineage
+from app.models.script import Script, ScriptRevision, compute_code_sha256
+from app.services.lineage_manifest_service import (
+    LineageManifestDocument,
+    compute_canonical_manifest_sha256,
+)
+
+SYN_RAW_CSV = """SUBJID,AGE,SEX,ARM,RANDFL,PPROTFL,SAFFL
+SYN-SUBJ-0001,58,M,SYN-ARM-A,Y,N,Y
+SYN-SUBJ-0002,64,F,SYN-ARM-B,Y,N,Y
+SYN-SUBJ-0003,71,M,SYN-ARM-A,Y,Y,Y
+SYN-SUBJ-0004,49,F,SYN-ARM-B,Y,N,Y
+SYN-SUBJ-0005,53,M,SYN-ARM-A,N,N,N
+"""
+
+SYN_SCRIPT_V1 = """import pandas as pd
+
+
+def transform(df: pd.DataFrame) -> pd.DataFrame:
+    fas = df[(df["RANDFL"] == "Y") & (df["PPROTFL"] != "Y")].copy()
+    fas["POP_FLAG"] = "SYNTH_FAS_V1"
+    return fas
+"""
+
+SYN_SCRIPT_V2 = """import pandas as pd
+
+
+def transform(df: pd.DataFrame) -> pd.DataFrame:
+    fas = df[(df["RANDFL"] == "Y") & (df["PPROTFL"] != "Y") & (df["AGE"] >= 50)].copy()
+    fas["POP_FLAG"] = "SYNTH_FAS_V2"
+    fas["AGE_BAND"] = "50_PLUS"
+    return fas
+"""
+
+
+@pytest.fixture
+def f18_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    upload_dir = tmp_path / "f18_uploads"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(app_config, "UPLOAD_DIR", upload_dir)
+    import app.routers.datasets as datasets_router
+
+    monkeypatch.setattr(datasets_router, "UPLOAD_DIR", upload_dir)
+
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    init_db(engine)
+    SessionFactory = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+    application = create_app(static_dir=tmp_path / "no_static")
+
+    def override_get_db():
+        db = SessionFactory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    application.dependency_overrides[get_db] = override_get_db
+
+    with TestClient(application) as client:
+        yield {
+            "app": application,
+            "client": client,
+            "engine": engine,
+            "SessionFactory": SessionFactory,
+            "upload_dir": upload_dir,
+        }
+
+    application.dependency_overrides.clear()
+    Base.metadata.drop_all(bind=engine)
+
+
+def _create_project(client: TestClient, name: str, description: str = "SYN study") -> Dict:
+    resp = client.post("/api/projects", json={"name": name, "description": description})
+    assert resp.status_code == 201, resp.text
+    return resp.json()
+
+
+def _upload_raw_dataset(
+    client: TestClient,
+    *,
+    project_id: str,
+    name: str,
+    filename: str,
+    csv_text: str,
+) -> Dict:
+    create_resp = client.post(
+        "/api/datasets",
+        json={
+            "name": name,
+            "project_id": project_id,
+            "study_name": "SYN-F18-STUDY",
+            "version_name": "v1.0",
+        },
+    )
+    assert create_resp.status_code == 201, create_resp.text
+    ds = create_resp.json()
+
+    up_resp = client.post(
+        f"/api/datasets/{ds['id']}/files?project_id={project_id}",
+        files={"files": (filename, io.BytesIO(csv_text.encode("utf-8")), "text/csv")},
+    )
+    assert up_resp.status_code == 200, up_resp.text
+
+    detail = client.get(f"/api/datasets/{ds['id']}?project_id={project_id}")
+    assert detail.status_code == 200, detail.text
+    return detail.json()
+
+
+class TestF18ScriptRevisionsAndLineageLock:
+    """Acceptance Case 1: Multi-version Myers diff, append-only rollback & derived version lock."""
+
+    def test_acceptance_1_diff_append_rollback_and_permanent_derived_version_lock(
+        self,
+        f18_env,
+    ):
+        client: TestClient = f18_env["client"]
+        SessionFactory = f18_env["SessionFactory"]
+
+        proj = _create_project(client, "SYN-REPRO-F18")
+        pid = proj["id"]
+
+        raw_ds = _upload_raw_dataset(
+            client,
+            project_id=pid,
+            name="SYN_DM_RAW",
+            filename="SYN_DM_RAW.csv",
+            csv_text=SYN_RAW_CSV,
+        )
+        raw_id = raw_ds["id"]
+
+        with SessionFactory() as db:
+            raw_file_row = (
+                db.query(DatasetFile).filter(DatasetFile.dataset_id == raw_id).one()
+            )
+            raw_csv_path = Path(raw_file_row.file_path)
+
+        assert stat.S_IMODE(os.lstat(raw_csv_path).st_mode) == 0o444
+        raw_initial_sha256 = WorkspaceGuard.compute_sha256(raw_csv_path)
+
+        # 1. Create transformation script v1
+        v1_expected_sha = compute_code_sha256(SYN_SCRIPT_V1)
+        sc_resp = client.post(
+            "/api/scripts",
+            json={
+                "project_id": pid,
+                "name": "syn_derive_fas",
+                "display_name": "Derive Synthetic FAS",
+                "description": "Synthetic FAS cohort derivation",
+                "code": SYN_SCRIPT_V1,
+            },
+        )
+        assert sc_resp.status_code == 201, sc_resp.text
+        sc_v1 = sc_resp.json()
+        script_id = sc_v1["id"]
+        assert sc_v1["current_revision_number"] == 1
+        assert sc_v1["code_sha256"] == v1_expected_sha
+
+        # Execute v1 via POST /api/scripts/{id}/execute to derive SYNTH_FAS
+        exec_resp = client.post(
+            f"/api/scripts/{script_id}/execute?project_id={pid}",
+            json={
+                "source_dataset_id": raw_id,
+                "output_name": "SYNTH_FAS",
+                "project_id": pid,
+            },
+        )
+        assert exec_resp.status_code == 201, exec_resp.text
+        synth_fas = exec_resp.json()
+        synth_fas_id = synth_fas["id"]
+        assert synth_fas["row_count"] == 3
+
+        # 2. Metadata-only update MUST NOT append a redundant code revision
+        meta_only_resp = client.put(
+            f"/api/scripts/{script_id}?project_id={pid}",
+            json={"description": "Updated description without changing code"},
+        )
+        assert meta_only_resp.status_code == 200
+        assert meta_only_resp.json()["current_revision_number"] == 1
+
+        # Re-saving identical code MUST NOT append a redundant revision either
+        same_code_resp = client.put(
+            f"/api/scripts/{script_id}?project_id={pid}",
+            json={"code": SYN_SCRIPT_V1},
+        )
+        assert same_code_resp.status_code == 200
+        assert same_code_resp.json()["current_revision_number"] == 1
+
+        # 3. Edit code and save as v2
+        v2_expected_sha = compute_code_sha256(SYN_SCRIPT_V2)
+        assert v2_expected_sha != v1_expected_sha
+        edit_resp = client.put(
+            f"/api/scripts/{script_id}?project_id={pid}",
+            json={"code": SYN_SCRIPT_V2},
+        )
+        assert edit_resp.status_code == 200, edit_resp.text
+        sc_v2 = edit_resp.json()
+        assert sc_v2["current_revision_number"] == 2
+        assert sc_v2["code_sha256"] == v2_expected_sha
+
+        # 4. Compute Myers line-level diff v1 -> v2
+        diff_resp = client.get(
+            f"/api/scripts/{script_id}/revisions/diff"
+            f"?project_id={pid}&from_revision=1&to_revision=2"
+        )
+        assert diff_resp.status_code == 200, diff_resp.text
+        diff_body = diff_resp.json()
+        assert diff_body["from_revision"] == 1
+        assert diff_body["to_revision"] == 2
+        assert diff_body["from_sha256"] == v1_expected_sha
+        assert diff_body["to_sha256"] == v2_expected_sha
+        assert diff_body["removed_lines"] == 2
+        assert diff_body["added_lines"] == 3
+        assert diff_body["unchanged_lines"] == 5
+
+        deleted_contents = [
+            line["content"].strip()
+            for line in diff_body["lines"]
+            if line["tag"] == "delete"
+        ]
+        inserted_contents = [
+            line["content"].strip()
+            for line in diff_body["lines"]
+            if line["tag"] == "insert"
+        ]
+        assert any('SYNTH_FAS_V1' in item for item in deleted_contents)
+        assert any('AGE_BAND' in item for item in inserted_contents)
+        assert all(
+            (line["old_line_no"] is not None and line["new_line_no"] is None)
+            for line in diff_body["lines"]
+            if line["tag"] == "delete"
+        )
+        assert all(
+            (line["old_line_no"] is None and line["new_line_no"] is not None)
+            for line in diff_body["lines"]
+            if line["tag"] == "insert"
+        )
+
+        # 5. Append-only rollback to v1 -> creates v3 while keeping v1 and v2 immutable!
+        rb_resp = client.post(
+            f"/api/scripts/{script_id}/revisions/1/rollback?project_id={pid}"
+        )
+        assert rb_resp.status_code == 200, rb_resp.text
+        rb_body = rb_resp.json()
+        assert rb_body["revision_number"] == 3
+        assert rb_body["change_kind"] == "rollback"
+        assert rb_body["source_revision_number"] == 1
+        assert rb_body["code_sha256"] == v1_expected_sha
+        assert rb_body["script"]["current_revision_number"] == 3
+        assert rb_body["script"]["code"] == SYN_SCRIPT_V1
+
+        # Verify all 3 revisions exist in DESC order (v3, v2, v1) and v1 owns SYNTH_FAS lock
+        revs_resp = client.get(f"/api/scripts/{script_id}/revisions?project_id={pid}")
+        assert revs_resp.status_code == 200, revs_resp.text
+        revs = revs_resp.json()
+        assert [r["revision_number"] for r in revs] == [3, 2, 1]
+        assert revs[0]["change_kind"] == "rollback"
+        assert revs[0]["source_revision_number"] == 1
+        assert revs[0]["code_sha256"] == v1_expected_sha
+        assert revs[0]["is_current"] is True
+        assert revs[0]["locked_datasets"] == []
+
+        assert revs[1]["change_kind"] == "edit"
+        assert revs[1]["code_sha256"] == v2_expected_sha
+        assert revs[1]["is_current"] is False
+
+        assert revs[2]["change_kind"] == "initial"
+        assert revs[2]["code_sha256"] == v1_expected_sha
+        assert [d["dataset_name"] for d in revs[2]["locked_datasets"]] == ["SYNTH_FAS"]
+
+        # Verify individual revision detail endpoint
+        v2_detail = client.get(f"/api/scripts/{script_id}/revisions/2?project_id={pid}")
+        assert v2_detail.status_code == 200
+        assert v2_detail.json()["code"] == SYN_SCRIPT_V2
+
+        # 6. Verify SYNTH_FAS lineage graph & manifest.json STILL permanently lock v1!
+        ds_lin_resp = client.get(
+            f"/api/datasets/{synth_fas_id}/lineage?project_id={pid}"
+        )
+        assert ds_lin_resp.status_code == 200, ds_lin_resp.text
+        derived_edges = [
+            e
+            for e in ds_lin_resp.json()["edges"]
+            if e["target_id"] == synth_fas_id and e["relationship"] == "derived_from"
+        ]
+        assert len(derived_edges) == 1
+        assert derived_edges[0]["script_revision_number"] == 1
+        assert derived_edges[0]["script_code_sha256"] == v1_expected_sha
+
+        manifest_resp = client.get(f"/api/projects/{pid}/lineage-manifest?download=1")
+        assert manifest_resp.status_code == 200, manifest_resp.text
+        assert f'filename="icde-lineage-manifest-{pid}.json"' in manifest_resp.headers.get(
+            "content-disposition", ""
+        )
+        manifest = LineageManifestDocument.model_validate(manifest_resp.json())
+        assert manifest.script_count == 1
+        assert manifest.scripts[0].current_revision_number == 3
+        assert manifest.scripts[0].total_revisions == 3
+        assert [r.revision_number for r in manifest.scripts[0].revisions] == [1, 2, 3]
+        assert manifest.lineage_edge_count == 1
+        edge_manifest = manifest.lineage_edges[0]
+        assert edge_manifest.is_locked_to_script_revision is True
+        assert edge_manifest.locked_script_revision_number == 1
+        assert edge_manifest.locked_script_code_sha256 == v1_expected_sha
+
+        # 7. Verify RAW file remained 0o444 and byte-for-byte unchanged throughout
+        assert stat.S_IMODE(os.lstat(raw_csv_path).st_mode) == 0o444
+        assert WorkspaceGuard.compute_sha256(raw_csv_path) == raw_initial_sha256
+
+    def test_mcp_derive_and_datasets_derive_routes_also_freeze_exact_revision(
+        self,
+        f18_env,
+    ):
+        client: TestClient = f18_env["client"]
+        SessionFactory = f18_env["SessionFactory"]
+        upload_dir: Path = f18_env["upload_dir"]
+
+        proj = _create_project(client, "SYN-MCP-LOCK")
+        pid = proj["id"]
+        raw_ds = _upload_raw_dataset(
+            client,
+            project_id=pid,
+            name="SYN_RAW_BASE",
+            filename="SYN_RAW_BASE.csv",
+            csv_text=SYN_RAW_CSV,
+        )
+
+        with SessionFactory() as db:
+            mcp = ICDEMCPTools(db, upload_dir=upload_dir, project_id=pid)
+            saved_v1 = mcp.icde_save_script(
+                name="syn_mcp_filter",
+                display_name="SYN MCP Filter",
+                description="MCP v1 filter",
+                code=SYN_SCRIPT_V1,
+            )
+            script_id = saved_v1["script"]["id"]
+
+            derived_v1 = mcp.icde_derive_dataset(
+                source_dataset_id=raw_ds["id"],
+                script_id=script_id,
+                output_name="SYNTH_MCP_V1",
+            )
+            ds_v1_id = derived_v1["dataset"]["id"]
+
+            # Update script via MCP to v2
+            mcp.icde_save_script(
+                script_id=script_id,
+                name="syn_mcp_filter",
+                display_name="SYN MCP Filter",
+                description="MCP v2 filter",
+                code=SYN_SCRIPT_V2,
+            )
+
+        # Derive a second dataset at v2 via `/api/datasets/{id}/derive`
+        derive_v2_resp = client.post(
+            f"/api/datasets/{raw_ds['id']}/derive?project_id={pid}",
+            json={"script_id": script_id, "output_name": "SYNTH_API_V2"},
+        )
+        assert derive_v2_resp.status_code == 201, derive_v2_resp.text
+        ds_v2_id = derive_v2_resp.json()["id"]
+
+        manifest_resp = client.get(f"/api/projects/{pid}/lineage-manifest")
+        assert manifest_resp.status_code == 200
+        manifest = LineageManifestDocument.model_validate(manifest_resp.json())
+        edges_by_target = {e.target_dataset_id: e for e in manifest.lineage_edges}
+
+        assert edges_by_target[ds_v1_id].locked_script_revision_number == 1
+        assert edges_by_target[ds_v1_id].locked_script_code_sha256 == compute_code_sha256(
+            SYN_SCRIPT_V1
+        )
+        assert edges_by_target[ds_v2_id].locked_script_revision_number == 2
+        assert edges_by_target[ds_v2_id].locked_script_code_sha256 == compute_code_sha256(
+            SYN_SCRIPT_V2
+        )
+
+
+class TestF18ZeroFreeTextManifestCanaryGate:
+    """Acceptance Case 2: Closed-set `manifest.json` zero canary literal leakage proof."""
+
+    def test_acceptance_2_canary_injection_across_all_layers_produces_zero_leakage(
+        self,
+        f18_env,
+    ):
+        client: TestClient = f18_env["client"]
+        SessionFactory = f18_env["SessionFactory"]
+
+        canary_subj = "CANARY_SUBJ_999"
+        canary_host_prefix = "/" + "Users" + "/"
+        canary_host_path = canary_host_prefix + "canary_path/secret_table.csv"
+        canary_secret = "sk-canary-12345"
+
+        # 1. Inject canaries into project name & description
+        proj = _create_project(
+            client,
+            name=f"SYN-PROJ-{canary_subj}-{canary_secret}",
+            description=f"Study at {canary_host_path} for {canary_subj} ({canary_secret})",
+        )
+        pid = proj["id"]
+
+        # 2. Inject canaries into CSV data rows, dataset name, study_name, version_name, description
+        canary_csv = (
+            "SUBJID,AGE,RANDFL,PPROTFL,SECRET_NOTE,HOST_TRACE\n"
+            f"{canary_subj},61,Y,N,{canary_secret},{canary_host_path}\n"
+            f"SYN-SUBJ-0002,55,Y,N,{canary_secret},{canary_host_path}\n"
+        )
+        raw_ds = _upload_raw_dataset(
+            client,
+            project_id=pid,
+            name=f"SYN_RAW_{canary_subj}_{canary_secret}",
+            filename=f"{canary_subj}_canary_path.csv",
+            csv_text=canary_csv,
+        )
+        raw_id = raw_ds["id"]
+
+        # 3. Inject canaries into script name, display_name, description, code, and prompt (v1 & v2)
+        canary_code_v1 = (
+            "import pandas as pd\n\n"
+            "def transform(df: pd.DataFrame) -> pd.DataFrame:\n"
+            f'    # {canary_subj} {canary_host_path} {canary_secret}\n'
+            "    out = df[df['RANDFL'] == 'Y'].copy()\n"
+            "    return out\n"
+        )
+        canary_code_v2 = (
+            "import pandas as pd\n\n"
+            "def transform(df: pd.DataFrame) -> pd.DataFrame:\n"
+            f'    """Canary v2: {canary_subj} | {canary_host_path} | {canary_secret}"""\n'
+            "    return df.copy()\n"
+        )
+        sc_resp = client.post(
+            "/api/scripts",
+            json={
+                "project_id": pid,
+                "name": f"syn_canary_{canary_subj.lower()}",
+                "display_name": f"Script {canary_subj} {canary_host_path}",
+                "description": f"Desc {canary_subj} {canary_secret} {canary_host_path}",
+                "code": canary_code_v1,
+                "created_from_prompt": f"Prompt mentioning {canary_subj} {canary_secret} {canary_host_path}",
+                "input_requirements": canary_host_path,
+                "output_description": canary_secret,
+            },
+        )
+        assert sc_resp.status_code == 201, sc_resp.text
+        script_id = sc_resp.json()["id"]
+
+        derive_resp = client.post(
+            f"/api/scripts/{script_id}/execute?project_id={pid}",
+            json={
+                "source_dataset_id": raw_id,
+                "output_name": f"SYNTH_DERIVED_{canary_subj}",
+                "project_id": pid,
+            },
+        )
+        assert derive_resp.status_code == 201, derive_resp.text
+
+        # Append v2 with canary code as well
+        assert (
+            client.put(
+                f"/api/scripts/{script_id}?project_id={pid}",
+                json={"code": canary_code_v2},
+            ).status_code
+            == 200
+        )
+
+        # 4. Inject canaries into DatasetVariable codebook (sample_values, missing_codes, labels)
+        #    AND inject a simulated unconfined host path row directly in SQLite
+        with SessionFactory() as db:
+            raw_file = db.query(DatasetFile).filter(DatasetFile.dataset_id == raw_id).one()
+            raw_file.column_info = json.dumps(
+                [
+                    {
+                        "name": "SUBJID",
+                        "data_type": "text",
+                        "non_null_count": 2,
+                        "unique_count": 2,
+                        "sample_values": [canary_subj, canary_host_path, canary_secret],
+                    }
+                ]
+            )
+            db.add(
+                DatasetVariable(
+                    id=str(uuid.uuid4()),
+                    dataset_id=raw_id,
+                    file_id=raw_file.id,
+                    column_name="SUBJID",
+                    column_order=0,
+                    inferred_data_type="identifier",
+                    effective_data_type="identifier",
+                    label=f"Label {canary_subj}",
+                    description=f"Notes {canary_host_path} {canary_secret}",
+                    value_labels=json.dumps({canary_subj: canary_secret}),
+                    missing_codes=json.dumps([canary_subj, canary_secret, canary_host_path]),
+                )
+            )
+            unconfined_ds_id = str(uuid.uuid4())
+            db.add(
+                Dataset(
+                    id=unconfined_ds_id,
+                    name=f"SYN_HOST_PATH_{canary_subj}",
+                    description=canary_host_path,
+                    project_id=pid,
+                    folder_path=canary_host_path,
+                    file_count=1,
+                    total_size=128,
+                    row_count=2,
+                    column_count=2,
+                )
+            )
+            db.add(
+                DatasetFile(
+                    id=str(uuid.uuid4()),
+                    dataset_id=unconfined_ds_id,
+                    file_name=f"{canary_subj}.csv",
+                    original_name=f"{canary_secret}.csv",
+                    file_path=canary_host_path,
+                    file_type="csv",
+                    file_size=128,
+                    row_count=2,
+                    column_count=2,
+                    parse_status="parsed",
+                )
+            )
+            db.commit()
+
+        # 5. Export manifest.json and assert 0 canary occurrences in raw bytes & headers
+        export_resp = client.get(f"/api/projects/{pid}/lineage-manifest?download=1")
+        assert export_resp.status_code == 200, export_resp.text
+
+        raw_bytes = export_resp.content
+        raw_text = raw_bytes.decode("utf-8")
+        headers_blob = "\n".join(f"{k}: {v}" for k, v in export_resp.headers.items())
+
+        forbidden_canaries = (
+            canary_subj,
+            "CANARY_SUBJ",
+            "canary_path",
+            canary_host_prefix,
+            canary_secret,
+            "sk-canary",
+        )
+        for token in forbidden_canaries:
+            assert token.encode("utf-8") not in raw_bytes, f"Canary leaked in JSON body: {token}"
+            assert token.lower() not in raw_text.lower(), f"Case-insensitive canary leak: {token}"
+            assert token.lower() not in headers_blob.lower(), f"Canary leaked in headers: {token}"
+
+        # 6. Validate strict extra='forbid' Pydantic schema & cryptographic self-hash
+        parsed = json.loads(raw_text)
+        validated = LineageManifestDocument.model_validate(parsed)
+        assert validated.source_code_included is False
+        assert validated.tabular_data_included is False
+        assert validated.free_text_included is False
+        assert validated.dataset_count == 3
+        assert validated.script_count == 1
+        assert validated.scripts[0].total_revisions == 2
+        assert validated.scripts[0].revisions[0].code_sha256 == compute_code_sha256(canary_code_v1)
+        assert validated.scripts[0].revisions[1].code_sha256 == compute_code_sha256(canary_code_v2)
+        assert validated.lineage_edges[0].locked_script_revision_number == 1
+        assert validated.lineage_edges[0].locked_script_code_sha256 == compute_code_sha256(
+            canary_code_v1
+        )
+
+        # Verify self-hash matches canonical payload digest
+        without_self_hash = {k: v for k, v in parsed.items() if k != "manifest_content_sha256"}
+        assert (
+            compute_canonical_manifest_sha256(without_self_hash)
+            == validated.manifest_content_sha256
+        )
+
+        # Confirm closed-set schema actively rejects any injected free-text field
+        with pytest.raises(ValidationError):
+            LineageManifestDocument.model_validate({**parsed, "project_name": "SYN-FORBIDDEN"})
+
+
+class TestF18IsolationCascadeAndAuthGates:
+    """Security, cross-project 404 isolation, cascade deletion, TrialAuth 401 & SYN-LINEAGE-DEMO."""
+
+    def test_cross_project_404_missing_rev_404_cascade_delete_and_trial_auth_401(
+        self,
+        f18_env,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        client: TestClient = f18_env["client"]
+        SessionFactory = f18_env["SessionFactory"]
+
+        proj_a = _create_project(client, "SYN-ISO-A")
+        proj_b = _create_project(client, "SYN-ISO-B")
+        pid_a, pid_b = proj_a["id"], proj_b["id"]
+
+        sc_a = client.post(
+            "/api/scripts",
+            json={
+                "project_id": pid_a,
+                "name": "syn_script_a",
+                "display_name": "SYN Script A",
+                "description": "Scoped to project A",
+                "code": SYN_SCRIPT_V1,
+            },
+        ).json()
+        sid_a = sc_a["id"]
+
+        # Append v2 in project A
+        assert (
+            client.put(
+                f"/api/scripts/{sid_a}?project_id={pid_a}",
+                json={"code": SYN_SCRIPT_V2},
+            ).status_code
+            == 200
+        )
+
+        # 1. Cross-project access MUST return HTTP 404 across all new F18 endpoints
+        assert (
+            client.get(f"/api/scripts/{sid_a}/revisions?project_id={pid_b}").status_code
+            == 404
+        )
+        assert (
+            client.get(f"/api/scripts/{sid_a}/revisions/1?project_id={pid_b}").status_code
+            == 404
+        )
+        assert (
+            client.get(
+                f"/api/scripts/{sid_a}/revisions/diff?project_id={pid_b}&from_revision=1&to_revision=2"
+            ).status_code
+            == 404
+        )
+        assert (
+            client.post(
+                f"/api/scripts/{sid_a}/revisions/1/rollback?project_id={pid_b}"
+            ).status_code
+            == 404
+        )
+        assert (
+            client.get(f"/api/projects/{str(uuid.uuid4())}/lineage-manifest").status_code
+            == 404
+        )
+        assert (
+            client.get(
+                f"/api/projects/{pid_a}/lineage-manifest?project_id={pid_b}"
+            ).status_code
+            == 404
+        )
+
+        # Missing project_id fails closed with HTTP 422
+        assert client.get(f"/api/scripts/{sid_a}/revisions").status_code == 422
+
+        # 2. Non-existent revision numbers return HTTP 404 SCRIPT_REVISION_NOT_FOUND
+        for bad_url, method in (
+            (f"/api/scripts/{sid_a}/revisions/99?project_id={pid_a}", "GET"),
+            (f"/api/scripts/{sid_a}/revisions/0?project_id={pid_a}", "GET"),
+            (
+                f"/api/scripts/{sid_a}/revisions/diff?project_id={pid_a}&from_revision=1&to_revision=99",
+                "GET",
+            ),
+            (f"/api/scripts/{sid_a}/revisions/99/rollback?project_id={pid_a}", "POST"),
+        ):
+            resp = client.request(method, bad_url)
+            assert resp.status_code == 404, f"{method} {bad_url} -> {resp.status_code}"
+            assert resp.json()["code"] == "SCRIPT_REVISION_NOT_FOUND"
+
+        # 3. ICDE_TRIAL_MODE=1 unauthenticated requests return 401 with ZERO DB writes
+        monkeypatch.setenv("ICDE_TRIAL_MODE", "1")
+        monkeypatch.setenv("ICDE_AUTH_TOKEN", "syn-trial-f18-token")
+
+        assert client.get(f"/api/scripts/{sid_a}/revisions?project_id={pid_a}").status_code == 401
+        assert (
+            client.get(
+                f"/api/scripts/{sid_a}/revisions/diff?project_id={pid_a}&from_revision=1&to_revision=2"
+            ).status_code
+            == 401
+        )
+        unauth_rb = client.post(
+            f"/api/scripts/{sid_a}/revisions/1/rollback?project_id={pid_a}"
+        )
+        assert unauth_rb.status_code == 401
+        assert client.get(f"/api/projects/{pid_a}/lineage-manifest").status_code == 401
+
+        # Verify unauthenticated rollback performed ZERO writes (still 2 revisions, not 3!)
+        auth_headers = {"Authorization": "Bearer syn-trial-f18-token"}
+        authed_revs = client.get(
+            f"/api/scripts/{sid_a}/revisions?project_id={pid_a}",
+            headers=auth_headers,
+        )
+        assert authed_revs.status_code == 200
+        assert len(authed_revs.json()) == 2
+
+        monkeypatch.delenv("ICDE_TRIAL_MODE", raising=False)
+        monkeypatch.delenv("ICDE_AUTH_TOKEN", raising=False)
+
+        # 4. Script deletion & Project DeletionCoordinator cascade leave ZERO orphan ScriptRevisions
+        sc_b = client.post(
+            "/api/scripts",
+            json={
+                "project_id": pid_b,
+                "name": "syn_script_b",
+                "display_name": "SYN Script B",
+                "description": "Scoped to project B",
+                "code": SYN_SCRIPT_V1,
+            },
+        ).json()
+        sid_b = sc_b["id"]
+        assert (
+            client.delete(f"/api/scripts/{sid_b}?project_id={pid_b}").status_code == 204
+        )
+        with SessionFactory() as db:
+            assert (
+                db.query(ScriptRevision).filter(ScriptRevision.script_id == sid_b).count()
+                == 0
+            )
+            assert (
+                db.query(ScriptRevision).filter(ScriptRevision.script_id == sid_a).count()
+                == 2
+            )
+
+        assert client.delete(f"/api/projects/{pid_a}").status_code == 204
+        with SessionFactory() as db:
+            assert db.query(ScriptRevision).count() == 0
+            assert db.query(Script).count() == 0
+
+    def test_legacy_sqlite_backfill_null_lineage_compat_syn_lineage_demo_and_uploads_clean(
+        self,
+        f18_env,
+        tmp_path: Path,
+    ):
+        client: TestClient = f18_env["client"]
+
+        # 1. Legacy pre-F18 SQLite file migration backfills v1 and tolerates NULL lineage lock cols
+        legacy_db_path = tmp_path / "legacy_pre_f18.db"
+        legacy_engine = create_engine(f"sqlite:///{legacy_db_path}")
+        with legacy_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE TABLE projects ("
+                    "id VARCHAR(36) PRIMARY KEY, name VARCHAR(255) NOT NULL, "
+                    "description TEXT, created_at DATETIME, updated_at DATETIME)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE TABLE datasets ("
+                    "id VARCHAR(36) PRIMARY KEY, name VARCHAR(255) NOT NULL, "
+                    "description TEXT, type VARCHAR(20) NOT NULL, project_id VARCHAR(36), "
+                    "study_name VARCHAR(255), version_name VARCHAR(100), "
+                    "parent_dataset_id VARCHAR(36), source_dataset_id VARCHAR(36), "
+                    "script_id VARCHAR(36), crf_version VARCHAR(50), crf_name VARCHAR(255), "
+                    "patient_id_column VARCHAR(100), row_count INTEGER, column_count INTEGER, "
+                    "diff_summary TEXT, is_stale BOOLEAN DEFAULT 0, stale_reason TEXT, "
+                    "is_manual BOOLEAN DEFAULT 0, folder_path VARCHAR(512) NOT NULL DEFAULT '', "
+                    "file_count INTEGER DEFAULT 0, total_size INTEGER DEFAULT 0, "
+                    "created_at DATETIME, updated_at DATETIME)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE TABLE scripts ("
+                    "id VARCHAR(36) PRIMARY KEY, project_id VARCHAR(36), "
+                    "name VARCHAR(100) NOT NULL, display_name VARCHAR(255) NOT NULL, "
+                    "description TEXT NOT NULL, keywords TEXT, language VARCHAR(20), "
+                    "code TEXT NOT NULL, input_requirements TEXT, output_description TEXT, "
+                    "parameters_schema TEXT, returns_schema TEXT, functions TEXT, "
+                    "use_cases TEXT, example_calls TEXT, created_by VARCHAR(50), "
+                    "created_from_prompt TEXT, usage_count INTEGER DEFAULT 0, "
+                    "last_used_at DATETIME, version INTEGER DEFAULT 1, "
+                    "parent_script_id VARCHAR(36), created_at DATETIME, updated_at DATETIME)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE TABLE dataset_lineage ("
+                    "id VARCHAR(36) PRIMARY KEY, parent_id VARCHAR(36) NOT NULL, "
+                    "child_id VARCHAR(36) NOT NULL, relationship VARCHAR(50) NOT NULL, "
+                    "script_id VARCHAR(36), created_at DATETIME)"
+                )
+            )
+            leg_pid = str(uuid.uuid4())
+            leg_raw_id = str(uuid.uuid4())
+            leg_der_id = str(uuid.uuid4())
+            leg_sc_id = str(uuid.uuid4())
+            conn.execute(
+                text("INSERT INTO projects (id, name) VALUES (:id, 'SYN-LEGACY')"),
+                {"id": leg_pid},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO scripts (id, project_id, name, display_name, description, code) "
+                    "VALUES (:id, :pid, 'syn_leg', 'Legacy', 'Legacy desc', :code)"
+                ),
+                {"id": leg_sc_id, "pid": leg_pid, "code": SYN_SCRIPT_V1},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO datasets (id, name, type, project_id) "
+                    "VALUES (:id, 'SYN_LEG_RAW', 'RAW', :pid)"
+                ),
+                {"id": leg_raw_id, "pid": leg_pid},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO datasets (id, name, type, project_id, source_dataset_id, script_id) "
+                    "VALUES (:id, 'SYN_LEG_DER', 'DERIVED', :pid, :src, :sc)"
+                ),
+                {"id": leg_der_id, "pid": leg_pid, "src": leg_raw_id, "sc": leg_sc_id},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO dataset_lineage (id, parent_id, child_id, relationship, script_id) "
+                    "VALUES (:id, :p, :c, 'DERIVED_FROM', :sc)"
+                ),
+                {
+                    "id": str(uuid.uuid4()),
+                    "p": leg_raw_id,
+                    "c": leg_der_id,
+                    "sc": leg_sc_id,
+                },
+            )
+
+        # Running init_db twice must idempotently migrate & backfill v1 revision
+        init_db(legacy_engine)
+        init_db(legacy_engine)
+        LegacySession = sessionmaker(bind=legacy_engine)
+        with LegacySession() as leg_db:
+            backfilled_revs = (
+                leg_db.query(ScriptRevision)
+                .filter(ScriptRevision.script_id == leg_sc_id)
+                .all()
+            )
+            assert len(backfilled_revs) == 1
+            assert backfilled_revs[0].revision_number == 1
+            assert backfilled_revs[0].change_kind == "initial"
+            assert backfilled_revs[0].code_sha256 == compute_code_sha256(SYN_SCRIPT_V1)
+
+            from app.services.lineage_manifest_service import LineageManifestService
+
+            leg_manifest = LineageManifestService.build_project_lineage_manifest(
+                leg_db, project_id=leg_pid
+            )
+            assert leg_manifest is not None
+            assert leg_manifest.lineage_edges[0].is_locked_to_script_revision is False
+            assert leg_manifest.lineage_edges[0].locked_script_revision_number is None
+        legacy_engine.dispose()
+
+        # 2. Official SYN-LINEAGE-DEMO zero regression + manifest export verification
+        seed_resp = client.post("/api/projects/seed-lineage-demo")
+        assert seed_resp.status_code == 200, seed_resp.text
+        demo_pid = seed_resp.json()["project_id"]
+
+        reseed_resp = client.post("/api/projects/seed-lineage-demo")
+        assert reseed_resp.status_code == 200
+        assert reseed_resp.json()["status"] == "already_seeded"
+
+        demo_manifest_resp = client.get(f"/api/projects/{demo_pid}/lineage-manifest")
+        assert demo_manifest_resp.status_code == 200
+        demo_manifest = LineageManifestDocument.model_validate(demo_manifest_resp.json())
+        assert demo_manifest.dataset_count == 6
+        assert demo_manifest.script_count == 3
+        assert demo_manifest.lineage_edge_count == 5
+        derived_locked = [
+            e for e in demo_manifest.lineage_edges if e.relationship_type == "DERIVED_FROM"
+        ]
+        assert len(derived_locked) == 4
+        assert all(
+            e.is_locked_to_script_revision and e.locked_script_revision_number == 1
+            for e in derived_locked
+        )
+
+        # 3. Repository backend/uploads/ hygiene gate: strictly only `.gitkeep`
+        repo_uploads = Path(__file__).resolve().parent.parent / "uploads"
+        if repo_uploads.exists():
+            entries = sorted(p.name for p in repo_uploads.iterdir())
+            assert entries == [".gitkeep"], f"Unexpected residue in backend/uploads: {entries}"

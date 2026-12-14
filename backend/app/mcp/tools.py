@@ -18,10 +18,11 @@ from app.harness.approval_store import ApprovalStore
 from app.harness.events import HarnessEvent
 from app.harness.workspace_guard import ReadOnlyDatasetViolationError, WorkspaceGuard
 from app.models.dataset import Dataset, DatasetFile, DatasetLineage, DatasetType
-from app.models.script import Script
+from app.models.script import Script, compute_code_sha256
 from app.services.codebook_service import CodebookService
 from app.services.file_parser import FileParser
 from app.services.script_executor import ScriptExecutor
+from app.services.script_revision_service import ScriptRevisionService
 
 
 EventSink = Callable[[HarnessEvent], None]
@@ -636,7 +637,6 @@ class ICDEMCPTools:
         if existing:
             existing.display_name = display_name
             existing.description = description
-            existing.code = code
             existing.language = language
             if keywords_json is not None:
                 existing.keywords = keywords_json
@@ -644,16 +644,22 @@ class ICDEMCPTools:
                 existing.input_requirements = input_requirements
             if output_description is not None:
                 existing.output_description = output_description
+            ScriptRevisionService.record_edit_if_changed(self.db, existing, code)
             existing.version = (existing.version or 1) + 1
             existing.updated_at = datetime.utcnow()
             script = existing
         else:
+            new_script_id = str(uuid.uuid4())
+            initial_sha = compute_code_sha256(code)
             script = Script(
+                id=new_script_id,
                 project_id=scope_project_id,
                 name=name,
                 display_name=display_name,
                 description=description,
                 code=code,
+                current_revision_number=1,
+                code_sha256=initial_sha,
                 language=language,
                 keywords=keywords_json,
                 input_requirements=input_requirements,
@@ -663,6 +669,16 @@ class ICDEMCPTools:
                 version=1,
             )
             self.db.add(script)
+            self.db.add(
+                ScriptRevisionService.build_revision_entity(
+                    script_id=new_script_id,
+                    project_id=scope_project_id,
+                    revision_number=1,
+                    code=code,
+                    change_kind="initial",
+                    source_revision_number=None,
+                )
+            )
 
         self.db.commit()
         self.db.refresh(script)
@@ -775,6 +791,10 @@ class ICDEMCPTools:
         row_count, column_count, _, column_info_json = FileParser.parse_file(csv_path)
         csv_size = csv_path.stat().st_size
 
+        latest_rev = ScriptRevisionService.ensure_initial_revision(self.db, script)
+        frozen_revision_number = script.current_revision_number or latest_rev.revision_number
+        frozen_code_sha256 = script.code_sha256 or latest_rev.code_sha256
+
         # 4. Atomic SQLite persistence: Dataset (DERIVED) + DatasetFile + DatasetLineage + Script stats
         try:
             derived_dataset = Dataset(
@@ -817,6 +837,8 @@ class ICDEMCPTools:
                 child_id=derived_id,
                 relationship="DERIVED_FROM",
                 script_id=script.id,
+                script_revision_number=frozen_revision_number,
+                script_code_sha256=frozen_code_sha256,
             )
             self.db.add(lineage_record)
 

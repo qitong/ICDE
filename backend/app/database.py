@@ -110,6 +110,8 @@ def migrate_sqlite_schema(target_engine: Optional[Engine] = None) -> bool:
                 ("usage_count", "INTEGER DEFAULT 0"),
                 ("last_used_at", "DATETIME"),
                 ("version", "INTEGER DEFAULT 1"),
+                ("current_revision_number", "INTEGER NOT NULL DEFAULT 1"),
+                ("code_sha256", "VARCHAR(64) NOT NULL DEFAULT ''"),
                 ("parent_script_id", "VARCHAR(36) REFERENCES scripts(id) ON DELETE SET NULL"),
                 ("created_at", "DATETIME"),
                 ("updated_at", "DATETIME"),
@@ -182,6 +184,26 @@ def migrate_sqlite_schema(target_engine: Optional[Engine] = None) -> bool:
             text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='scripts'")
         ).fetchone()
         if tbl_exists is not None:
+            sc_cols = {
+                row[1]
+                for row in conn.execute(text("PRAGMA table_info('scripts')")).fetchall()
+            }
+            if "current_revision_number" not in sc_cols:
+                conn.execute(
+                    text(
+                        "ALTER TABLE scripts ADD COLUMN current_revision_number "
+                        "INTEGER NOT NULL DEFAULT 1"
+                    )
+                )
+                migrated = True
+            if "code_sha256" not in sc_cols:
+                conn.execute(
+                    text(
+                        "ALTER TABLE scripts ADD COLUMN code_sha256 "
+                        "VARCHAR(64) NOT NULL DEFAULT ''"
+                    )
+                )
+                migrated = True
             conn.execute(
                 text("CREATE INDEX IF NOT EXISTS ix_scripts_project_id ON scripts (project_id)")
             )
@@ -197,6 +219,110 @@ def migrate_sqlite_schema(target_engine: Optional[Engine] = None) -> bool:
                     "ON scripts (name) WHERE project_id IS NULL"
                 )
             )
+
+        dl_exists = conn.execute(
+            text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dataset_lineage'")
+        ).fetchone()
+        if dl_exists is not None:
+            dl_cols = {
+                row[1]
+                for row in conn.execute(text("PRAGMA table_info('dataset_lineage')")).fetchall()
+            }
+            if "script_revision_number" not in dl_cols:
+                conn.execute(
+                    text("ALTER TABLE dataset_lineage ADD COLUMN script_revision_number INTEGER")
+                )
+                migrated = True
+            if "script_code_sha256" not in dl_cols:
+                conn.execute(
+                    text("ALTER TABLE dataset_lineage ADD COLUMN script_code_sha256 VARCHAR(64)")
+                )
+                migrated = True
+
+        sr_exists = conn.execute(
+            text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='script_revisions'")
+        ).fetchone()
+        if sr_exists is not None and tbl_exists is not None:
+            import hashlib
+            import uuid
+            from datetime import datetime
+
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_script_revisions_project_id "
+                    "ON script_revisions (project_id)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_script_revisions_script_id "
+                    "ON script_revisions (script_id)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_script_revisions_script_rev "
+                    "ON script_revisions (script_id, revision_number)"
+                )
+            )
+
+            legacy_scripts = conn.execute(
+                text(
+                    "SELECT s.id, s.project_id, s.code, s.code_sha256, "
+                    "s.current_revision_number, s.created_at, "
+                    "(SELECT COUNT(*) FROM script_revisions sr WHERE sr.script_id = s.id) AS rev_cnt "
+                    "FROM scripts s"
+                )
+            ).fetchall()
+            for row in legacy_scripts:
+                sc_id, sc_pid, sc_code, sc_sha, sc_cur_rev, sc_created_at, rev_cnt = row
+                code_str = sc_code or ""
+                computed_sha = hashlib.sha256(code_str.encode("utf-8")).hexdigest()
+                if int(rev_cnt or 0) == 0:
+                    conn.execute(
+                        text(
+                            "INSERT INTO script_revisions "
+                            "(id, script_id, project_id, revision_number, code, code_sha256, "
+                            "line_count, byte_length, change_kind, source_revision_number, created_at) "
+                            "VALUES (:id, :script_id, :project_id, 1, :code, :code_sha256, "
+                            ":line_count, :byte_length, 'initial', NULL, :created_at)"
+                        ),
+                        {
+                            "id": str(uuid.uuid4()),
+                            "script_id": sc_id,
+                            "project_id": sc_pid,
+                            "code": code_str,
+                            "code_sha256": computed_sha,
+                            "line_count": len(code_str.splitlines()),
+                            "byte_length": len(code_str.encode("utf-8")),
+                            "created_at": sc_created_at or datetime.utcnow().isoformat(sep=" "),
+                        },
+                    )
+                    conn.execute(
+                        text(
+                            "UPDATE scripts SET current_revision_number = 1, "
+                            "code_sha256 = :sha WHERE id = :id"
+                        ),
+                        {"sha": computed_sha, "id": sc_id},
+                    )
+                    migrated = True
+                elif not sc_sha or not sc_cur_rev or int(sc_cur_rev) < 1:
+                    max_rev_row = conn.execute(
+                        text(
+                            "SELECT MAX(revision_number) FROM script_revisions "
+                            "WHERE script_id = :id"
+                        ),
+                        {"id": sc_id},
+                    ).fetchone()
+                    effective_rev = int(max_rev_row[0]) if (max_rev_row and max_rev_row[0]) else 1
+                    conn.execute(
+                        text(
+                            "UPDATE scripts SET current_revision_number = :rev, "
+                            "code_sha256 = :sha WHERE id = :id"
+                        ),
+                        {"rev": effective_rev, "sha": computed_sha, "id": sc_id},
+                    )
+                    migrated = True
 
         proj_exists = conn.execute(
             text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects'")
@@ -249,7 +375,7 @@ def init_db(target_engine: Optional[Engine] = None) -> None:
     """Initialize database tables and apply idempotent SQLite schema migrations."""
     active_engine = target_engine or engine
     from .models.base import Base
-    from .models import project, dataset, dataset_variable, script, chat  # noqa: F401
+    from .models import project, dataset, dataset_variable, lineage, script, chat  # noqa: F401
 
     # Migrate legacy pre-S1 `scripts` table BEFORE `create_all` attempts partial index creation
     migrate_sqlite_schema(active_engine)

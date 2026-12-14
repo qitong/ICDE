@@ -519,6 +519,8 @@ export interface Script {
   usage_count: number;
   last_used_at: string | null;
   version: number;
+  current_revision_number?: number;
+  code_sha256?: string;
   parent_script_id: string | null;
   created_at: string;
   updated_at: string;
@@ -580,6 +582,8 @@ export interface LineageGraphEdge {
   relationship: LineageEdgeRelationship;
   script_id?: string | null;
   script_name?: string | null;
+  script_revision_number?: number | null;
+  script_code_sha256?: string | null;
 }
 
 export interface ProjectLineageGraph {
@@ -841,4 +845,70 @@ export interface ApiKeyValidation {
   };
   error_type?: string;
   error_detail?: string;
+}
+
+// ============== Immutable Script Revisions, Myers Diff & Manifest Export (PIS-F18) ==============
+
+export type ScriptRevisionChangeKind = 'initial' | 'edit' | 'rollback';
+export type ScriptDiffLineTag = 'equal' | 'insert' | 'delete';
+
+export interface LockedDerivedDatasetRef {
+  dataset_id: string;
+  dataset_name: string;
+  lineage_id: string;
+  locked_at: string;
+}
+
+export interface ScriptRevisionSummary {
+  id: string;
+  script_id: string;
+  project_id: string | null;
+  revision_number: number;
+  code_sha256: string;
+  line_count: number;
+  byte_length: number;
+  change_kind: ScriptRevisionChangeKind;
+  source_revision_number: number | null;
+  is_current: boolean;
+  locked_datasets: LockedDerivedDatasetRef[];
+  created_at: string;
+}
+
+export interface ScriptRevisionDetail extends ScriptRevisionSummary {
+  code: string;
+}
+
+export interface ScriptDiffLineItem {
+  tag: ScriptDiffLineTag;
+  old_line_no: number | null;
+  new_line_no: number | null;
+  content: string;
+}
+
+export interface ScriptRevisionDiffResponse {
+  script_id: string;
+  project_id: string;
+  from_revision: number;
+  to_revision: number;
+  from_sha256: string;
+  to_sha256: string;
+  added_lines: number;
+  removed_lines: number;
+  unchanged_lines: number;
+  lines: ScriptDiffLineItem[];
+}
+
+export interface ScriptRollbackResponse {
+  script: Script;
+  revision: ScriptRevisionDetail;
+  revision_number: number;
+  code_sha256: string;
+  change_kind: 'rollback';
+  source_revision_number: number;
+}
+
+export interface LineageManifestExportResult {
+  content: string;
+  filename: string;
+  contentType: string;
 }

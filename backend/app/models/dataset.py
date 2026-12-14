@@ -161,25 +161,4 @@ class DatasetFile(Base):
     )
 
 
-class DatasetLineage(Base):
-    """Explicit lineage tracking between datasets."""
-    __tablename__ = "dataset_lineage"
-
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
-    parent_id: Mapped[str] = mapped_column(
-        String(36),
-        ForeignKey("datasets.id", ondelete="CASCADE"),
-        nullable=False
-    )
-    child_id: Mapped[str] = mapped_column(
-        String(36),
-        ForeignKey("datasets.id", ondelete="CASCADE"),
-        nullable=False
-    )
-    relationship: Mapped[str] = mapped_column(String(50), nullable=False)  # VERSION_OF, DERIVED_FROM
-    script_id: Mapped[Optional[str]] = mapped_column(
-        String(36),
-        ForeignKey("scripts.id", ondelete="SET NULL"),
-        nullable=True
-    )
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+from .lineage import DatasetLineage  # noqa: F401

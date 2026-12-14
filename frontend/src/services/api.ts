@@ -27,6 +27,11 @@ import type {
   CodebookExportFormat,
   DatasetVariableUpdateItem,
   DatasetVariablesResponse,
+  LineageManifestExportResult,
+  ScriptRevisionDetail,
+  ScriptRevisionDiffResponse,
+  ScriptRevisionSummary,
+  ScriptRollbackResponse,
 } from '../types';
 
 const API_BASE_URL = ((import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '').replace(/\/$/, '');
@@ -759,6 +764,100 @@ export const api = {
       }
     );
     return handleResponse<ApprovalItem>(response);
+  },
+
+  // ============== Script Revisions, Myers Diff, Rollback & Lineage Manifest (PIS-F18) ==============
+
+  async listScriptRevisions(
+    scriptId: string,
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<ScriptRevisionSummary[]> {
+    const scopedId = requireClientProjectScope(projectId, 'listScriptRevisions');
+    const params = new URLSearchParams({ project_id: scopedId });
+    const response = await fetch(
+      `${API_BASE_URL}/api/scripts/${encodeURIComponent(scriptId)}/revisions?${params.toString()}`,
+      { signal }
+    );
+    return handleResponse<ScriptRevisionSummary[]>(response);
+  },
+
+  async getScriptRevisionDetail(
+    scriptId: string,
+    revisionNumber: number,
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<ScriptRevisionDetail> {
+    const scopedId = requireClientProjectScope(projectId, 'getScriptRevisionDetail');
+    const params = new URLSearchParams({ project_id: scopedId });
+    const response = await fetch(
+      `${API_BASE_URL}/api/scripts/${encodeURIComponent(scriptId)}/revisions/${encodeURIComponent(
+        String(revisionNumber)
+      )}?${params.toString()}`,
+      { signal }
+    );
+    return handleResponse<ScriptRevisionDetail>(response);
+  },
+
+  async diffScriptRevisions(
+    scriptId: string,
+    fromRevision: number,
+    toRevision: number,
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<ScriptRevisionDiffResponse> {
+    const scopedId = requireClientProjectScope(projectId, 'diffScriptRevisions');
+    const params = new URLSearchParams({
+      project_id: scopedId,
+      from_revision: String(fromRevision),
+      to_revision: String(toRevision),
+    });
+    const response = await fetch(
+      `${API_BASE_URL}/api/scripts/${encodeURIComponent(scriptId)}/revisions/diff?${params.toString()}`,
+      { signal }
+    );
+    return handleResponse<ScriptRevisionDiffResponse>(response);
+  },
+
+  async rollbackScriptRevision(
+    scriptId: string,
+    targetRevision: number,
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<ScriptRollbackResponse> {
+    const scopedId = requireClientProjectScope(projectId, 'rollbackScriptRevision');
+    const params = new URLSearchParams({ project_id: scopedId });
+    const response = await fetch(
+      `${API_BASE_URL}/api/scripts/${encodeURIComponent(scriptId)}/revisions/${encodeURIComponent(
+        String(targetRevision)
+      )}/rollback?${params.toString()}`,
+      {
+        method: 'POST',
+        signal,
+      }
+    );
+    return handleResponse<ScriptRollbackResponse>(response);
+  },
+
+  async exportProjectLineageManifest(
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<LineageManifestExportResult> {
+    const scopedId = requireClientProjectScope(projectId, 'exportProjectLineageManifest');
+    const response = await fetch(
+      `${API_BASE_URL}/api/projects/${encodeURIComponent(scopedId)}/lineage-manifest?download=1`,
+      { signal }
+    );
+    if (!response.ok) {
+      await handleResponse<never>(response);
+    }
+    const content = await response.text();
+    const disposition = response.headers.get('Content-Disposition') || '';
+    const match = disposition.match(/filename="?([^";]+)"?/i);
+    const filename = match?.[1] || `icde-lineage-manifest-${scopedId}.json`;
+    const contentType =
+      response.headers.get('Content-Type') || 'application/json; charset=utf-8';
+    return { content, filename, contentType };
   },
 };
 

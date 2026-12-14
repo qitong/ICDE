@@ -61,7 +61,7 @@ from app.models.chat import ChatMessage, Conversation
 from app.models.dataset import Dataset, DatasetFile, DatasetLineage, DatasetType
 from app.models.dataset_variable import DatasetVariable
 from app.models.project import Project
-from app.models.script import Script
+from app.models.script import Script, ScriptRevision
 
 logger = logging.getLogger(__name__)
 
@@ -1071,6 +1071,14 @@ class DeletionCoordinator:
                 synchronize_session="fetch"
             )
             self.db.query(Dataset).filter(Dataset.project_id == target_id).delete(
+                synchronize_session="fetch"
+            )
+
+        if sa_inspect(self.db.connection()).has_table(ScriptRevision.__tablename__):
+            rev_filters = [ScriptRevision.project_id == target_id]
+            if script_ids:
+                rev_filters.append(ScriptRevision.script_id.in_(script_ids))
+            self.db.query(ScriptRevision).filter(or_(*rev_filters)).delete(
                 synchronize_session="fetch"
             )
 

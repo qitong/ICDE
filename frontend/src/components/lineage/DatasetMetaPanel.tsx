@@ -14,6 +14,7 @@ import type {
   LineageGraphNode,
   Script,
 } from '../../types';
+import { resolveDatasetLockedScriptLabel } from '../../utils/scriptRevisions';
 import { getScriptExtension } from '../../utils/treeFilter';
 
 interface DatasetMetaPanelProps {
@@ -117,6 +118,7 @@ export function DatasetMetaPanel({
 
   const versionParentName = resolveDatasetName(dataset.parent_dataset_id);
   const scriptDisplayName = resolveScriptName(dataset.script_id);
+  const lockedScriptLabel = resolveDatasetLockedScriptLabel(dataset.id, lineageEdges);
   const hasUpstream = Boolean(versionParentName || derivedSourceNames.length > 0);
 
   return (
@@ -266,6 +268,14 @@ export function DatasetMetaPanel({
               <dd className="text-xs font-medium font-mono bg-surface text-foreground px-2 py-1 rounded break-all">
                 {scriptDisplayName}
               </dd>
+              {lockedScriptLabel && (
+                <dd
+                  data-testid="locked-script-revision-badge"
+                  className="text-[11px] font-mono bg-emerald-50 text-emerald-800 border border-emerald-200 px-2 py-0.5 rounded break-all"
+                >
+                  {lockedScriptLabel}
+                </dd>
+              )}
             </div>
           )}
           {!hasUpstream && (
