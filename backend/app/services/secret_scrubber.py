@@ -245,6 +245,25 @@ _DANGLING_VALUE_KEYWORDS = frozenset(
     }
 )
 
+_PARTIAL_TOKEN_PREFIX_TRIGGERS = (
+    "sk-",
+    "ant-",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "ghp",
+    "gho",
+    "ghu",
+    "ghs",
+    "ghr",
+    "github_pat",
+    "AIza",
+    "AKIA",
+    "xox",
+)
+
 
 def _find_pem_begin_banner(text: str, start: int = 0) -> Optional[tuple[int, int]]:
     """Locate earliest `-----BEGIN <LABEL>PRIVATE KEY-----` at or after `start` in `O(N)`."""
@@ -984,18 +1003,128 @@ class StreamingSecretScrubber:
         self._pending = self._pending[cut_idx:]
         return SecretScrubber.scrub_string(ready_raw)
 
-    def flush(self) -> str:
-        """Flush and scrub all remaining buffered text at turn / tool / approval / error boundaries."""
-        self._in_pem_block = False
-        self._pem_tail = ""
-        if not self._pending:
-            return ""
-        remaining = self._pending
-        self._pending = ""
-        scrubbed_val = SecretScrubber.scrub_data(remaining)
+    @staticmethod
+    def _scrub_chunk_preserving_json(chunk: str) -> str:
+        scrubbed_val = SecretScrubber.scrub_data(chunk)
         scrubbed_str = (
             scrubbed_val
             if isinstance(scrubbed_val, str)
             else json.dumps(scrubbed_val, ensure_ascii=False)
         )
         return SecretScrubber.scrub_string(scrubbed_str)
+
+    @classmethod
+    def _tail_needs_non_terminal_holdback(cls, tail: str) -> bool:
+        """
+        Return True if trailing `tail` (from the last safe whitespace boundary to end of
+        `_pending`) could start or continue a secret across a mid-turn non-terminal flush.
+        """
+        if not tail:
+            return False
+
+        # 1. Incomplete `-----BEGIN <LABEL>PRIVATE KEY-----` prefix at buffer tail
+        if _find_partial_pem_begin_tail(tail) is not None:
+            return True
+
+        # 2. Trailing whitespace rejected by `_is_safe_prefix_end` (e.g. `"Authorization: Bearer "`)
+        if tail[-1] in (" ", "\n", "\t", "\r"):
+            return True
+
+        # 3. Dangling operator / quote / escape (`api_key=`, `token:`, `{"api_key":"`)
+        if tail[-1] in (":", "=", "'", '"', "\\"):
+            return True
+
+        # 4. Active Layer-2 secret match that has not hit a closing whitespace boundary yet
+        if not tail.endswith((REDACTED_VALUE, REDACTED_PATH_VALUE)):
+            if SecretScrubber.scrub_string(tail) != tail:
+                return True
+
+        # 5. Unfinished URL authority (`https://user:`) or personal path prefix (`/Users/`, `/home/`, `C:\Users\`)
+        scheme_pos = tail.rfind("://")
+        if scheme_pos != -1 and _has_valid_preceding_url_scheme(tail, scheme_pos):
+            after_scheme = tail[scheme_pos + 3 :]
+            if not any(ch in _URL_AUTHORITY_STOP_CHARS for ch in after_scheme):
+                return True
+
+        if "/Users" in tail or "/home" in tail or ":\\" in tail:
+            return True
+
+        # 6. Partial API token prefix (`sk-`, `ant-`, `ghp_`, `github_pat_`, `AIza`, `AKIA`, `xox*`)
+        last_tok = tail.rsplit(None, 1)[-1].lstrip("'\"({[")
+        if last_tok.startswith(_PARTIAL_TOKEN_PREFIX_TRIGGERS):
+            return True
+
+        # 7. Trailing credential keyword without value yet (`Bearer`, `Basic`, `api_key`, `token`, etc.)
+        i = len(tail) - 1
+        while i >= 0 and (tail[i].isalnum() or tail[i] in ("_", "-")):
+            i -= 1
+        trailing_word = tail[i + 1 :]
+        if trailing_word:
+            norm_word = trailing_word.lower()
+            if norm_word in _DANGLING_VALUE_KEYWORDS or SecretScrubber.is_sensitive_key(norm_word):
+                return True
+
+        # 8. Unclosed JSON fragment containing `:` / `=` whose value has not finished streaming
+        if ("{" in tail or "[" in tail) and (":" in tail or "=" in tail):
+            stripped_tail = tail.strip()
+            is_closed_json = False
+            if (stripped_tail.startswith("{") and stripped_tail.endswith("}")) or (
+                stripped_tail.startswith("[") and stripped_tail.endswith("]")
+            ):
+                try:
+                    json.loads(stripped_tail)
+                    is_closed_json = True
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    is_closed_json = False
+            if not is_closed_json:
+                return True
+
+        return False
+
+    def flush(self, *, terminal: bool = True) -> str:
+        """
+        Flush and scrub buffered text at turn (`terminal=True`) or mid-turn interleaved event
+        (`terminal=False`) boundaries.
+        """
+        if terminal:
+            self._in_pem_block = False
+            self._pem_tail = ""
+            if not self._pending:
+                return ""
+            remaining = self._pending
+            self._pending = ""
+            return self._scrub_chunk_preserving_json(remaining)
+
+        if not self._pending:
+            return ""
+
+        # Active PEM suppression: `_pending` ends with `[REDACTED]`; emit `prefix + [REDACTED]`
+        # once while keeping `_in_pem_block = True` and `_pem_tail` intact across `tool_call`!
+        if self._in_pem_block:
+            ready_pem_prefix = self._pending
+            self._pending = ""
+            return self._scrub_chunk_preserving_json(ready_pem_prefix)
+
+        buf = self._pending
+        partial_pem_pos = _find_partial_pem_begin_tail(buf)
+        search_limit = partial_pem_pos if partial_pem_pos is not None else len(buf)
+
+        last_safe_ws = 0
+        idx = search_limit
+        while idx > 0:
+            if buf[idx - 1] in (" ", "\n", "\t", "\r") and self._is_safe_prefix_end(buf, idx):
+                last_safe_ws = idx
+                break
+            idx -= 1
+
+        tail = buf[last_safe_ws:]
+        if not self._tail_needs_non_terminal_holdback(tail):
+            self._pending = ""
+            return self._scrub_chunk_preserving_json(buf)
+
+        if last_safe_ws <= 0:
+            return ""
+
+        ready_prefix = buf[:last_safe_ws]
+        self._pending = tail
+        return SecretScrubber.scrub_string(ready_prefix)

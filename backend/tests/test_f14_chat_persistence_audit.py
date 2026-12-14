@@ -2097,3 +2097,279 @@ def test_f14_r2_p2_1_preserve_exact_non_secret_json_bytes_and_redact_secret_json
             assert parsed["name"] == "SYN-safe"
             assert parsed["api_key"] == "[REDACTED]"
             assert canary not in scrubber.full_scrubbed_text()
+
+
+# ==============================================================================
+# Round 3 Codex Regression Suite (R3 P1-1 Non-Terminal Interleaved Flush)
+# ==============================================================================
+
+
+def test_f14_r3_p1_1_over_16kb_pem_split_across_interleaved_tool_call_zero_sse_and_sqlite_leak(
+    tmp_path: Path,
+):
+    """
+    R3 P1-1 Regression (Test 1 — Exact Codex R3 Repro):
+    A >16KB PEM private key block split mid-body by an interleaved `tool_call` event MUST
+    preserve `_in_pem_block` / `_pem_tail` across `flush(terminal=False)`, yielding 0 canary
+    hits in SSE and SQLite, emitting `[REDACTED]` once, and preserving `SYN-safe-before`
+    and `SYN-safe-after`.
+    """
+    db_path = tmp_path / "syn_f14_r3_pem_tool_1.sqlite"
+    upload_dir = tmp_path / "syn_uploads_r3_1"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    engine, SessionCls, db_url = _create_file_sqlite_session(db_path)
+    seed_db = SessionCls()
+    project, _, _ = _seed_syn_project_with_dataset_and_script(seed_db, upload_dir)
+    project_id = project.id
+    seed_db.close()
+
+    canary = "SYN-PEM-SECRET-TAIL"
+
+    async def turn_r3_exact_codex_repro(**kwargs):
+        yield {
+            "type": "text_delta",
+            "delta": "SYN-safe-before -----BEGIN RSA PRIVATE KEY-----\n" + ("A" * 18000),
+        }
+        yield {
+            "type": "tool_call",
+            "call_id": "syn-tool-1",
+            "tool_name": "icde_inspect_dataset",
+            "status": "completed",
+            "summary": "SYN safe tool event",
+            "arguments": {},
+        }
+        yield {
+            "type": "text_delta",
+            "delta": canary + ("B" * 7000) + "\n-----END RSA PRIVATE KEY----- SYN-safe-after",
+        }
+
+    adapter = OpenCodeHarnessAdapter(
+        transport=_ScriptedOpenCodeTransport([turn_r3_exact_codex_repro]),
+        database_url=db_url,
+        upload_dir=upload_dir,
+    )
+    client = _build_client(SessionCls, adapter)
+
+    resp = client.post(
+        "/api/chat/stream",
+        json={
+            "message": "Run R3 >16KB PEM split by tool_call regression",
+            "project_id": project_id,
+            "provider": "openai",
+            "mode": "harness",
+        },
+    )
+    assert resp.status_code == 200
+    assert canary not in resp.text, f"Canary '{canary}' leaked in SSE stream!"
+
+    frames = _parse_sse_frames(resp.text)
+    conv_id = next(f["conversation_id"] for f in frames if f.get("conversation_id"))
+    rejoined_sse = "".join(
+        f.get("content") or f.get("delta") or ""
+        for f in frames
+        if f.get("type") in ("content", "text_delta")
+    )
+    assert canary not in rejoined_sse
+    assert "SYN-safe-before" in rejoined_sse
+    assert "SYN-safe-after" in rejoined_sse
+    assert rejoined_sse == "SYN-safe-before [REDACTED] SYN-safe-after"
+    assert rejoined_sse.count("[REDACTED]") == 1
+
+    # Verify causal ordering: `SYN-safe-before` flushed BEFORE `tool_call`, `SYN-safe-after` AFTER `tool_call`
+    tool_idx = next(i for i, f in enumerate(frames) if f.get("type") == "tool_call")
+    before_idx = next(
+        i
+        for i, f in enumerate(frames)
+        if f.get("type") in ("content", "text_delta")
+        and "SYN-safe-before" in (f.get("content") or f.get("delta") or "")
+    )
+    after_idx = next(
+        i
+        for i, f in enumerate(frames)
+        if f.get("type") in ("content", "text_delta")
+        and "SYN-safe-after" in (f.get("content") or f.get("delta") or "")
+    )
+    assert before_idx < tool_idx < after_idx
+
+    for suffix in ("", "/audit", "/audit/export"):
+        check_res = client.get(
+            f"/api/chat/conversations/{conv_id}{suffix}",
+            params={"project_id": project_id},
+        )
+        assert check_res.status_code == 200
+        assert canary not in check_res.text
+
+    engine.dispose()
+    _assert_zero_canary_hits_in_sqlite_file(
+        db_path,
+        [canary, "-----BEGIN RSA PRIVATE KEY-----"],
+    )
+
+
+def test_f14_r3_p1_1_short_pem_and_split_secret_prefixes_across_tool_calls(
+    tmp_path: Path,
+):
+    """
+    R3 P1-1 Regression (Test 2 — <16KB short PEM + split 'Authorization: Bearer ' and
+    dangling secret triggers interrupted by `tool_call`):
+    Zero canary hits in SSE and SQLite for both `SYN-SHORT-PEM-TAIL` and
+    `syn-split-bearer-tail` (plus split `BEGIN` banner, `sk-`, and `api_key=`), while
+    preserving safe surrounding prose.
+    """
+    db_path = tmp_path / "syn_f14_r3_short_pem_bearer.sqlite"
+    upload_dir = tmp_path / "syn_uploads_r3_2"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    engine, SessionCls, db_url = _create_file_sqlite_session(db_path)
+    seed_db = SessionCls()
+    project, _, _ = _seed_syn_project_with_dataset_and_script(seed_db, upload_dir)
+    project_id = project.id
+    seed_db.close()
+
+    canaries = [
+        "SYN-SHORT-PEM-TAIL",
+        "syn-split-bearer-tail",
+        "SYN-SPLIT-BANNER-PEM-BODY",
+        "syn-split-sk-secret-9999",
+        "syn-split-kv-secret-8888",
+    ]
+
+    async def turn_short_pem_and_split_bearer(**kwargs):
+        yield {
+            "type": "text_delta",
+            "delta": "Intro -----BEGIN PRIVATE KEY-----\nSHORT_HEAD",
+        }
+        yield {
+            "type": "tool_call",
+            "call_id": "syn-tool-short-1",
+            "tool_name": "icde_inspect_dataset",
+            "status": "completed",
+            "summary": "SYN tool 1",
+            "arguments": {},
+        }
+        yield {
+            "type": "text_delta",
+            "delta": "SYN-SHORT-PEM-TAIL\n-----END PRIVATE KEY----- and Authorization: Bearer ",
+        }
+        yield {
+            "type": "tool_call",
+            "call_id": "syn-tool-short-2",
+            "tool_name": "icde_inspect_dataset",
+            "status": "completed",
+            "summary": "SYN tool 2",
+            "arguments": {},
+        }
+        yield {
+            "type": "text_delta",
+            "delta": "syn-split-bearer-tail outro",
+        }
+
+    async def turn_split_banner_and_token_prefixes(**kwargs):
+        yield {"type": "text_delta", "delta": "BannerStart -----BEGIN RSA "}
+        yield {
+            "type": "tool_call",
+            "call_id": "syn-tool-b1",
+            "tool_name": "icde_inspect_dataset",
+            "status": "completed",
+            "summary": "SYN tool b1",
+            "arguments": {},
+        }
+        yield {
+            "type": "text_delta",
+            "delta": "PRIVATE KEY-----\nSYN-SPLIT-BANNER-PEM-BODY\n-----END RSA ",
+        }
+        yield {
+            "type": "tool_call",
+            "call_id": "syn-tool-b2",
+            "tool_name": "icde_inspect_dataset",
+            "status": "completed",
+            "summary": "SYN tool b2",
+            "arguments": {},
+        }
+        yield {"type": "text_delta", "delta": "PRIVATE KEY----- mid sk-"}
+        yield {
+            "type": "tool_call",
+            "call_id": "syn-tool-b3",
+            "tool_name": "icde_inspect_dataset",
+            "status": "completed",
+            "summary": "SYN tool b3",
+            "arguments": {},
+        }
+        yield {"type": "text_delta", "delta": "syn-split-sk-secret-9999 and api_key="}
+        yield {
+            "type": "tool_call",
+            "call_id": "syn-tool-b4",
+            "tool_name": "icde_inspect_dataset",
+            "status": "completed",
+            "summary": "SYN tool b4",
+            "arguments": {},
+        }
+        yield {"type": "text_delta", "delta": "syn-split-kv-secret-8888 end."}
+
+    adapter = OpenCodeHarnessAdapter(
+        transport=_ScriptedOpenCodeTransport(
+            [turn_short_pem_and_split_bearer, turn_split_banner_and_token_prefixes]
+        ),
+        database_url=db_url,
+        upload_dir=upload_dir,
+    )
+    client = _build_client(SessionCls, adapter)
+
+    # Sub-turn 1: Required R3 Test 2 (<16KB PEM + split Authorization: Bearer )
+    r1 = client.post(
+        "/api/chat/stream",
+        json={
+            "message": "Run R3 short PEM and split Bearer across tool_calls",
+            "project_id": project_id,
+            "provider": "openai",
+            "mode": "harness",
+        },
+    )
+    assert r1.status_code == 200
+    for canary in canaries:
+        assert canary not in r1.text, f"Canary '{canary}' leaked in R3 Test 2 SSE!"
+
+    f1 = _parse_sse_frames(r1.text)
+    conv_id = next(f["conversation_id"] for f in f1 if f.get("conversation_id"))
+    rejoined_1 = "".join(
+        f.get("content") or f.get("delta") or ""
+        for f in f1
+        if f.get("type") in ("content", "text_delta")
+    )
+    assert rejoined_1 == "Intro [REDACTED] and Authorization: Bearer [REDACTED] outro"
+
+    # Sub-turn 2: Split BEGIN/END banners, `sk-`, and `api_key=` across tool_calls
+    r2 = client.post(
+        "/api/chat/stream",
+        json={
+            "message": "Run R3 split banners and token prefixes across tool_calls",
+            "conversation_id": conv_id,
+            "project_id": project_id,
+            "provider": "openai",
+            "mode": "harness",
+        },
+    )
+    assert r2.status_code == 200
+    for canary in canaries:
+        assert canary not in r2.text, f"Canary '{canary}' leaked in R3 split-prefix SSE!"
+
+    f2 = _parse_sse_frames(r2.text)
+    rejoined_2 = "".join(
+        f.get("content") or f.get("delta") or ""
+        for f in f2
+        if f.get("type") in ("content", "text_delta")
+    )
+    assert rejoined_2 == "BannerStart [REDACTED] mid [REDACTED] and api_key=[REDACTED] end."
+
+    for suffix in ("", "/audit", "/audit/export"):
+        check_res = client.get(
+            f"/api/chat/conversations/{conv_id}{suffix}",
+            params={"project_id": project_id},
+        )
+        assert check_res.status_code == 200
+        for canary in canaries:
+            assert canary not in check_res.text
+
+    engine.dispose()
+    _assert_zero_canary_hits_in_sqlite_file(db_path, canaries)

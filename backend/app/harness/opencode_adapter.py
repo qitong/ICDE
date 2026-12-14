@@ -973,8 +973,11 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
                                     )
                         continue
 
-                    # Flush any held-back text before emitting non-text SSE events so causal ordering holds
-                    flushed_before_event = stream_scrubber.flush()
+                    # Flush any held-back text before emitting non-text SSE events so causal ordering holds;
+                    # use `terminal=False` on mid-turn interleaved events (`tool_call`, `workspace_event`, etc.)
+                    # so active PEM suppression and dangling secret prefixes remain armed across tool calls.
+                    is_terminal_event = translated.type in ("error", "done", "approval_required")
+                    flushed_before_event = stream_scrubber.flush(terminal=is_terminal_event)
                     if flushed_before_event:
                         yield HarnessEvent.content_chunk(
                             flushed_before_event,
