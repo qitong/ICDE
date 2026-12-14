@@ -245,6 +245,46 @@ _DANGLING_VALUE_KEYWORDS = frozenset(
 )
 
 
+def _find_matching_encoded_quote_close(
+    text: str,
+    start: int,
+    quote_char: str,
+    delim_bs: int,
+    *,
+    carry_bs: int = 0,
+) -> Optional[tuple[int, int]]:
+    """
+    Locate the matching closing delimiter for a quoted string opened with `("\\\\" * delim_bs) + quote_char`
+    at arbitrary JSON encoding depth (`delim_bs` = 0 for `"`, 1 for `\\"`, 3 for `\\\\\\"`, etc.).
+
+    Returns `(q_idx, matched_bs)` where `text[q_idx] == quote_char` and `matched_bs` backslashes
+    immediately precede `q_idx` as part of the closing delimiter itself, or `None` if unclosed.
+    """
+    stride = 2 * (delim_bs + 1)
+    q_idx = text.find(quote_char, start)
+    while q_idx != -1:
+        local_bs = 0
+        k = q_idx - 1
+        while k >= start and text[k] == "\\":
+            local_bs += 1
+            k -= 1
+        total_bs = (carry_bs + local_bs) if (k < start) else local_bs
+
+        if total_bs >= delim_bs and (total_bs - delim_bs) % stride == 0:
+            return q_idx, delim_bs
+
+        # Outer enclosing JSON quote safety stop on malformed unclosed inner string
+        if delim_bs > 0 and quote_char == '"' and total_bs < delim_bs:
+            if total_bs % 2 == 0:
+                return q_idx, 0
+            if (total_bs & (total_bs + 1)) == 0:
+                return q_idx, total_bs
+
+        q_idx = text.find(quote_char, q_idx + 1)
+
+    return None
+
+
 def _find_pem_begin_banner(text: str, start: int = 0) -> Optional[tuple[int, int]]:
     """Locate earliest `-----BEGIN <LABEL>PRIVATE KEY-----` at or after `start` in `O(N)`."""
     n = len(text)
@@ -531,48 +571,30 @@ class SecretScrubber:
             if val_start >= n:
                 break
 
-            if val_open_q in ('"', "'"):
-                # Unescaped quote: scan linearly to matching unescaped quote (or EOF if unclosed)
-                escaped = False
-                val_end = n
-                i = val_start
-                while i < n:
-                    ch = text[i]
-                    if escaped:
-                        escaped = False
-                    elif ch == "\\":
-                        escaped = True
-                    elif ch == val_open_q:
-                        val_end = i
-                        break
-                    i += 1
-                raw_val = text[val_start:val_end]
-                if cls._is_already_redacted_kv_value(norm_key, raw_val, text, val_end):
-                    skip_until = min(n, val_end + 1)
-                    continue
-                out_parts.append(text[last_emit:val_start])
-                out_parts.append(REDACTED_VALUE)
-                last_emit = val_end
-                skip_until = min(n, val_end + 1)
-            elif val_open_q:
-                # Backslash-escaped quote delimiter (e.g. `\"` or `\\\"`)
-                close_idx = text.find(val_open_q, val_start)
-                # Also bound at unescaped outer quote or newline if malformed
-                unquoted_stop = text.find('"', val_start)
-                if close_idx != -1:
-                    val_end = close_idx
-                elif unquoted_stop != -1 and (unquoted_stop == 0 or text[unquoted_stop - 1] != "\\"):
-                    val_end = unquoted_stop
+            if val_open_q:
+                quote_char = val_open_q[-1]
+                delim_bs = len(val_open_q) - 1
+                close_match = _find_matching_encoded_quote_close(
+                    text,
+                    val_start,
+                    quote_char,
+                    delim_bs,
+                )
+                if close_match is not None:
+                    q_idx, matched_bs = close_match
+                    val_end = q_idx - matched_bs
+                    next_skip = min(n, q_idx + 1)
                 else:
                     val_end = n
+                    next_skip = n
                 raw_val = text[val_start:val_end]
                 if cls._is_already_redacted_kv_value(norm_key, raw_val, text, val_end):
-                    skip_until = min(n, val_end + len(val_open_q))
+                    skip_until = next_skip
                     continue
                 out_parts.append(text[last_emit:val_start])
                 out_parts.append(REDACTED_VALUE)
                 last_emit = val_end
-                skip_until = min(n, val_end + len(val_open_q))
+                skip_until = next_skip
             else:
                 # Unquoted value: consume contiguous token up to delimiter
                 i = val_start
@@ -1117,9 +1139,9 @@ class StreamingSecretScrubber:
         self._raw_parts: List[str] = []
         self._in_pem_block: bool = False
         self._pem_tail: str = ""
-        self._suppress_quote_delim: Optional[str] = None
-        self._suppress_quote_escaped: bool = False
-        self._suppress_quote_tail: str = ""
+        self._suppress_quote_char: Optional[str] = None
+        self._suppress_quote_bs: int = 0
+        self._suppress_trailing_bs: int = 0
         self._suppress_unquoted_token: bool = False
         self._suppress_unquoted_stops: frozenset[str] = _UNQUOTED_VALUE_STOP_CHARS
 
@@ -1350,10 +1372,11 @@ class StreamingSecretScrubber:
         return best_cut
 
     @staticmethod
-    def _find_unclosed_sensitive_quote(buf: str) -> Optional[tuple[int, str, bool]]:
+    def _find_unclosed_sensitive_quote(buf: str) -> Optional[tuple[int, str, int, int]]:
         """
-        If `buf` currently ends inside an unclosed quoted value assigned to a sensitive key,
-        return `(val_start_idx, quote_delim, trailing_escape_active)`.
+        If `buf` currently ends inside an unclosed quoted value assigned to a sensitive key
+        (at any JSON encoding depth `delim_bs >= 0`), return
+        `(val_start_idx, quote_char, delim_bs, trailing_backslashes)`.
         """
         if ('"' not in buf and "'" not in buf) or (":" not in buf and "=" not in buf):
             return None
@@ -1366,35 +1389,26 @@ class StreamingSecretScrubber:
             if not val_open_q or not SecretScrubber.is_sensitive_key(key_name):
                 continue
             val_start = m.end()
-            if val_open_q in ('"', "'"):
-                escaped = False
-                closed_at = -1
-                i = val_start
-                while i < n:
-                    ch = buf[i]
-                    if escaped:
-                        escaped = False
-                    elif ch == "\\":
-                        escaped = True
-                    elif ch == val_open_q:
-                        closed_at = i
-                        break
-                    i += 1
-                if closed_at == -1:
-                    return val_start, val_open_q, escaped
-                skip_until = closed_at + 1
-            else:
-                close_pos = buf.find(val_open_q, val_start)
-                if close_pos == -1:
-                    trailing_bs = len(buf) - len(buf.rstrip("\\"))
-                    return val_start, val_open_q, (trailing_bs > 0)
-                skip_until = close_pos + len(val_open_q)
+            quote_char = val_open_q[-1]
+            delim_bs = len(val_open_q) - 1
+            close_match = _find_matching_encoded_quote_close(
+                buf,
+                val_start,
+                quote_char,
+                delim_bs,
+            )
+            if close_match is None:
+                body = buf[val_start:]
+                trailing_bs = len(body) - len(body.rstrip("\\"))
+                return val_start, quote_char, delim_bs, trailing_bs
+            q_idx, _ = close_match
+            skip_until = q_idx + 1
         return None
 
     def _consume_active_suppression(self, text: str) -> str:
         """
         Consume incoming characters while stateful long-value suppression (`_in_pem_block`,
-        `_suppress_quote_delim`, or `_suppress_unquoted_token`) is armed, returning any
+        `_suppress_quote_char`, or `_suppress_unquoted_token`) is armed, returning any
         unsuppressed suffix after the closing banner/quote/delimiter.
         """
         cur = text
@@ -1422,50 +1436,30 @@ class StreamingSecretScrubber:
                 cur = combined[closed_end_pos:]
                 continue
 
-            if self._suppress_quote_delim is not None:
-                delim = self._suppress_quote_delim
-                if len(delim) == 1:
-                    search_pos = 0
-                    if self._suppress_quote_escaped:
-                        self._suppress_quote_escaped = False
-                        search_pos = 1
-                    found_close = -1
-                    q_idx = cur.find(delim, search_pos)
-                    while q_idx != -1:
-                        bs = 0
-                        k = q_idx - 1
-                        while k >= search_pos and cur[k] == "\\":
-                            bs += 1
-                            k -= 1
-                        if bs % 2 == 0:
-                            found_close = q_idx
-                            break
-                        q_idx = cur.find(delim, q_idx + 1)
-                    if found_close == -1:
-                        rem = cur[search_pos:]
-                        if rem:
-                            trailing_bs = len(rem) - len(rem.rstrip("\\"))
-                            self._suppress_quote_escaped = (trailing_bs % 2 == 1)
-                        return ""
-                    self._suppress_quote_delim = None
-                    self._suppress_quote_escaped = False
-                    # Include the closing quote `delim` so JSON structure stays 100% valid!
-                    cur = cur[found_close:]
-                    continue
-                else:
-                    combined_q = self._suppress_quote_tail + cur
-                    c_idx = combined_q.find(delim)
-                    if c_idx == -1:
-                        keep = len(delim)
-                        self._suppress_quote_tail = (
-                            combined_q[-keep:] if len(combined_q) > keep else combined_q
-                        )
-                        return ""
-                    self._suppress_quote_delim = None
-                    self._suppress_quote_tail = ""
-                    self._suppress_quote_escaped = False
-                    cur = combined_q[c_idx:]
-                    continue
+            if self._suppress_quote_char is not None:
+                q_char = self._suppress_quote_char
+                delim_bs = self._suppress_quote_bs
+                carry = self._suppress_trailing_bs
+                close_match = _find_matching_encoded_quote_close(
+                    cur,
+                    0,
+                    q_char,
+                    delim_bs,
+                    carry_bs=carry,
+                )
+                if close_match is None:
+                    trailing = len(cur) - len(cur.rstrip("\\"))
+                    self._suppress_trailing_bs = (
+                        (carry + len(cur)) if (trailing == len(cur)) else trailing
+                    )
+                    return ""
+                q_idx, matched_bs = close_match
+                self._suppress_quote_char = None
+                self._suppress_quote_bs = 0
+                self._suppress_trailing_bs = 0
+                # Re-attach exact `matched_bs` closing-delimiter backslashes + closing quote `q_char`
+                cur = ("\\" * matched_bs) + cur[q_idx:]
+                continue
 
             if self._suppress_unquoted_token:
                 stops = self._suppress_unquoted_stops
@@ -1519,26 +1513,27 @@ class StreamingSecretScrubber:
 
         if (
             not self._in_pem_block
-            and self._suppress_quote_delim is None
+            and self._suppress_quote_char is None
             and len(buf) >= _LONG_SENSITIVE_QUOTE_TRIGGER_CHARS
             and ('"' in buf or "'" in buf)
             and (":" in buf or "=" in buf)
         ):
             unclosed_q = self._find_unclosed_sensitive_quote(buf)
             if unclosed_q is not None:
-                val_start, q_delim, q_escaped = unclosed_q
+                val_start, q_char, q_bs, trailing_bs = unclosed_q
                 if len(buf) - val_start >= _LONG_SENSITIVE_QUOTE_TRIGGER_CHARS:
                     collapsed = buf[:val_start] + REDACTED_VALUE
                     self._set_pending_str(collapsed)
-                    self._suppress_quote_delim = q_delim
-                    self._suppress_quote_escaped = q_escaped
-                    self._suppress_quote_tail = "\\" if (len(q_delim) > 1 and q_escaped) else ""
+                    self._suppress_quote_char = q_char
+                    self._suppress_quote_bs = q_bs
+                    self._suppress_trailing_bs = trailing_bs
                     return collapsed
-            # Scrub any already-closed long sensitive quoted values in place before window cutting
-            scrubbed_closed_kv = SecretScrubber._scrub_kv_secrets_linear(buf)
-            if scrubbed_closed_kv != buf:
-                self._set_pending_str(scrubbed_closed_kv)
-                buf = scrubbed_closed_kv
+            else:
+                # Scrub any already-closed long sensitive quoted values in place before window cutting
+                scrubbed_closed_kv = SecretScrubber._scrub_kv_secrets_linear(buf)
+                if scrubbed_closed_kv != buf:
+                    self._set_pending_str(scrubbed_closed_kv)
+                    buf = scrubbed_closed_kv
 
         return buf
 
@@ -1550,12 +1545,12 @@ class StreamingSecretScrubber:
         # 1. Check any unclosed quoted sensitive value regardless of body length
         unclosed_q = self._find_unclosed_sensitive_quote(buf)
         if unclosed_q is not None:
-            val_start, q_delim, q_escaped = unclosed_q
+            val_start, q_char, q_bs, trailing_bs = unclosed_q
             collapsed = buf[:val_start] + REDACTED_VALUE
             self._set_pending_str(collapsed)
-            self._suppress_quote_delim = q_delim
-            self._suppress_quote_escaped = q_escaped
-            self._suppress_quote_tail = "\\" if (len(q_delim) > 1 and q_escaped) else ""
+            self._suppress_quote_char = q_char
+            self._suppress_quote_bs = q_bs
+            self._suppress_trailing_bs = trailing_bs
             if len(collapsed) > self._max_buffer_chars:
                 return len(collapsed)
             return 0
@@ -1616,7 +1611,7 @@ class StreamingSecretScrubber:
         remaining_in = chunk
         if (
             self._in_pem_block
-            or self._suppress_quote_delim is not None
+            or self._suppress_quote_char is not None
             or self._suppress_unquoted_token
         ):
             remaining_in = self._consume_active_suppression(chunk)
@@ -1632,7 +1627,7 @@ class StreamingSecretScrubber:
             return ""
 
         buf = self._compact_and_scan_suppression()
-        if self._in_pem_block or self._suppress_quote_delim is not None:
+        if self._in_pem_block or self._suppress_quote_char is not None:
             if len(buf) <= self._holdback_chars:
                 return ""
 
@@ -1683,9 +1678,9 @@ class StreamingSecretScrubber:
         if terminal:
             self._in_pem_block = False
             self._pem_tail = ""
-            self._suppress_quote_delim = None
-            self._suppress_quote_escaped = False
-            self._suppress_quote_tail = ""
+            self._suppress_quote_char = None
+            self._suppress_quote_bs = 0
+            self._suppress_trailing_bs = 0
             self._suppress_unquoted_token = False
             self._suppress_unquoted_stops = _UNQUOTED_VALUE_STOP_CHARS
             if not buf:
@@ -1707,7 +1702,7 @@ class StreamingSecretScrubber:
 
         # Active quoted sensitive-value suppression: keep unclosed JSON/quote prefix buffered
         # until matching closing quote arrives (unless prefix itself > max_buffer_chars)
-        if self._suppress_quote_delim is not None:
+        if self._suppress_quote_char is not None:
             last_safe = self._find_last_safe_cut_index(buf, len(buf))
             if last_safe <= 0:
                 return ""

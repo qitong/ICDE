@@ -2854,3 +2854,266 @@ def test_f14_r5_p1_2_true_on_streaming_150kb_and_1byte_30kb_unmatched_brace_benc
         f"1-byte 30KB unmatched-brace stream took {brace_elapsed_ms:.2f}ms (must be < 100ms)"
     )
     assert brace_out == unmatched_brace_30kb
+
+
+# ==============================================================================
+# Round 6 Codex Regression Suite (Multi-Level Backslash-Parity Quote Suppression)
+# ==============================================================================
+
+
+def test_f14_r6_p1_1_multilevel_json_encoded_17kb_escaped_inner_quotes_and_trailing_backslash_zero_leak(
+    tmp_path: Path,
+):
+    """
+    R6 P1-1 Regression:
+    1x and 2x JSON-encoded 17KB sensitive values containing inner escaped quotes
+    (`"SYN-VALID-INNER"SYN-VALID-TAIL`) and trailing literal backslashes (`SYN-BS-END\\`),
+    split mid-secret AND split right between `\\` and `"` of the closing delimiter across
+    interleaved `tool_call` events, must yield 0 canary hits in raw SSE and SQLite while
+    emitting 100% valid multi-layer JSON at every nesting level.
+    """
+    canary_inner = "SYN-VALID-INNER"
+    canary_tail = "SYN-VALID-TAIL"
+    canary_bs = "SYN-BS-END"
+    canaries = [canary_inner, canary_tail, canary_bs]
+
+    # 1. 1x JSON-encoded (`B = 1`: opening `\"`, inner quote `\\\"`, closing `\"`)
+    inner_1x = json.dumps(
+        {
+            "custom_api_key": ("A" * 17000) + f'"{canary_inner}"{canary_tail}',
+            "safe_inner": "SYN-INNER-OK",
+        }
+    )
+    outer_1x = json.dumps({"payload": inner_1x, "safe_outer": "SYN-OUTER-OK"})
+
+    # 2. 2x JSON-encoded (`B = 3`: opening `\\\"`, inner quote `\\\\\\\"`, closing `\\\"`)
+    outer_2x = json.dumps({"wrap": outer_1x, "safe_top": "SYN-TOP-OK"})
+
+    # 3. 1x JSON-encoded with trailing literal backslash inside secret (`"A"*17000 + '..."SYN-BS-END\\'`)
+    inner_bs = json.dumps(
+        {
+            "custom_api_key": ("A" * 17000) + f'"{canary_inner}"{canary_bs}\\',
+            "safe_inner": "SYN-INNER-OK",
+        }
+    )
+    outer_bs = json.dumps({"payload": inner_bs, "safe_outer": "SYN-OUTER-OK"})
+
+    # Unit check on SecretScrubber.scrub_string AND 1-byte StreamingSecretScrubber across all 3 payloads
+    for label, payload, depth in (
+        ("1x_inner_quotes", outer_1x, 2),
+        ("2x_inner_quotes", outer_2x, 3),
+        ("1x_trailing_backslash", outer_bs, 2),
+    ):
+        s_str = SecretScrubber.scrub_string(payload)
+        for c in canaries:
+            assert c not in s_str, f"Canary '{c}' survived scrub_string on {label}!"
+
+        scrubber_1b = StreamingSecretScrubber()
+        streamed_1b = "".join(scrubber_1b.feed(ch) for ch in payload) + scrubber_1b.flush()
+        for c in canaries:
+            assert c not in streamed_1b, f"Canary '{c}' leaked in 1-byte stream on {label}!"
+
+        parsed_top = json.loads(streamed_1b)
+        if depth == 2:
+            assert parsed_top["safe_outer"] == "SYN-OUTER-OK"
+            parsed_inner = json.loads(parsed_top["payload"])
+            assert parsed_inner == {
+                "custom_api_key": "[REDACTED]",
+                "safe_inner": "SYN-INNER-OK",
+            }
+        else:
+            assert parsed_top["safe_top"] == "SYN-TOP-OK"
+            parsed_mid = json.loads(parsed_top["wrap"])
+            assert parsed_mid["safe_outer"] == "SYN-OUTER-OK"
+            parsed_inner = json.loads(parsed_mid["payload"])
+            assert parsed_inner == {
+                "custom_api_key": "[REDACTED]",
+                "safe_inner": "SYN-INNER-OK",
+            }
+
+    # End-to-end Harness SSE turns splitting mid-secret AND right inside the closing `\"` / `\\\"` across `tool_call`!
+    db_path = tmp_path / "syn_f14_r6_multilevel_bs.sqlite"
+    upload_dir = tmp_path / "syn_uploads_r6_1"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    engine, SessionCls, db_url = _create_file_sqlite_session(db_path)
+    seed_db = SessionCls()
+    project, _, _ = _seed_syn_project_with_dataset_and_script(seed_db, upload_dir)
+    project_id = project.id
+    seed_db.close()
+
+    # Locate the exact index of the closing quote `"` of `custom_api_key`'s value in `outer_1x`
+    close_delim_pos_1x = outer_1x.index(canary_tail) + len(canary_tail)
+    assert outer_1x[close_delim_pos_1x : close_delim_pos_1x + 2] == '\\"'
+
+    close_delim_pos_2x = outer_2x.index(canary_tail) + len(canary_tail)
+    assert outer_2x[close_delim_pos_2x : close_delim_pos_2x + 4] == '\\\\\\"'
+
+    close_quote_pos_bs = outer_bs.index(', \\"safe_inner\\"') - 1
+    assert outer_bs[close_quote_pos_bs] == '"' and outer_bs[close_quote_pos_bs - 1] == "\\"
+
+    async def turn_1_outer_1x_split_mid_and_inside_closing_delim(**kwargs):
+        mid_1 = 9000
+        # Split 1: after 9,000 'A's -> tool_call -> rest up through `\` of closing `\"` -> tool_call -> `"` + remainder!
+        yield {"type": "text_delta", "delta": outer_1x[:mid_1]}
+        yield {
+            "type": "tool_call",
+            "call_id": "syn-r6-1x-t1",
+            "tool_name": "icde_inspect_dataset",
+            "status": "completed",
+            "summary": "SYN R6 1x tool 1",
+            "arguments": {},
+        }
+        yield {"type": "text_delta", "delta": outer_1x[mid_1 : close_delim_pos_1x + 1]}
+        yield {
+            "type": "tool_call",
+            "call_id": "syn-r6-1x-t2",
+            "tool_name": "icde_inspect_dataset",
+            "status": "completed",
+            "summary": "SYN R6 1x tool 2 (between \\ and \")",
+            "arguments": {},
+        }
+        yield {"type": "text_delta", "delta": outer_1x[close_delim_pos_1x + 1 :]}
+
+    async def turn_2_outer_2x_split_inside_closing_delim(**kwargs):
+        mid_2 = 17100
+        # Split inside 2x-encoded `\\\"` (2 backslashes before tool_call, 1 backslash + `"` after tool_call!)
+        yield {"type": "text_delta", "delta": outer_2x[:mid_2]}
+        yield {
+            "type": "tool_call",
+            "call_id": "syn-r6-2x-t1",
+            "tool_name": "icde_inspect_dataset",
+            "status": "completed",
+            "summary": "SYN R6 2x tool 1",
+            "arguments": {},
+        }
+        yield {"type": "text_delta", "delta": outer_2x[mid_2 : close_delim_pos_2x + 2]}
+        yield {
+            "type": "tool_call",
+            "call_id": "syn-r6-2x-t2",
+            "tool_name": "icde_inspect_dataset",
+            "status": "completed",
+            "summary": "SYN R6 2x tool 2 (inside \\\\\\\")",
+            "arguments": {},
+        }
+        yield {"type": "text_delta", "delta": outer_2x[close_delim_pos_2x + 2 :]}
+
+    async def turn_3_trailing_backslash_split_before_quote(**kwargs):
+        yield {"type": "text_delta", "delta": outer_bs[:close_quote_pos_bs]}
+        yield {
+            "type": "tool_call",
+            "call_id": "syn-r6-bs-t1",
+            "tool_name": "icde_inspect_dataset",
+            "status": "completed",
+            "summary": "SYN R6 trailing backslash tool",
+            "arguments": {},
+        }
+        yield {"type": "text_delta", "delta": outer_bs[close_quote_pos_bs:]}
+
+    adapter = OpenCodeHarnessAdapter(
+        transport=_ScriptedOpenCodeTransport(
+            [
+                turn_1_outer_1x_split_mid_and_inside_closing_delim,
+                turn_2_outer_2x_split_inside_closing_delim,
+                turn_3_trailing_backslash_split_before_quote,
+            ]
+        ),
+        database_url=db_url,
+        upload_dir=upload_dir,
+    )
+    client = _build_client(SessionCls, adapter)
+
+    # Execute Turn 1 (1x JSON-encoded)
+    r1 = client.post(
+        "/api/chat/stream",
+        json={
+            "message": "Run R6 1x JSON-encoded 17KB inner-quote split test",
+            "project_id": project_id,
+            "provider": "openai",
+            "mode": "harness",
+        },
+    )
+    assert r1.status_code == 200
+    for c in canaries:
+        assert c not in r1.text, f"Canary '{c}' leaked in R6 Turn 1 raw SSE!"
+    f1 = _parse_sse_frames(r1.text)
+    conv_id = next(f["conversation_id"] for f in f1 if f.get("conversation_id"))
+    rejoined_1 = "".join(
+        f.get("content") or f.get("delta") or ""
+        for f in f1
+        if f.get("type") in ("content", "text_delta")
+    )
+    p1_outer = json.loads(rejoined_1)
+    assert p1_outer["safe_outer"] == "SYN-OUTER-OK"
+    assert json.loads(p1_outer["payload"]) == {
+        "custom_api_key": "[REDACTED]",
+        "safe_inner": "SYN-INNER-OK",
+    }
+
+    # Execute Turn 2 (2x JSON-encoded)
+    r2 = client.post(
+        "/api/chat/stream",
+        json={
+            "message": "Run R6 2x JSON-encoded 17KB inner-quote split test",
+            "conversation_id": conv_id,
+            "project_id": project_id,
+            "provider": "openai",
+            "mode": "harness",
+        },
+    )
+    assert r2.status_code == 200
+    for c in canaries:
+        assert c not in r2.text, f"Canary '{c}' leaked in R6 Turn 2 raw SSE!"
+    f2 = _parse_sse_frames(r2.text)
+    rejoined_2 = "".join(
+        f.get("content") or f.get("delta") or ""
+        for f in f2
+        if f.get("type") in ("content", "text_delta")
+    )
+    p2_top = json.loads(rejoined_2)
+    assert p2_top["safe_top"] == "SYN-TOP-OK"
+    p2_mid = json.loads(p2_top["wrap"])
+    assert p2_mid["safe_outer"] == "SYN-OUTER-OK"
+    assert json.loads(p2_mid["payload"]) == {
+        "custom_api_key": "[REDACTED]",
+        "safe_inner": "SYN-INNER-OK",
+    }
+
+    # Execute Turn 3 (1x JSON-encoded with trailing literal backslash in secret)
+    r3 = client.post(
+        "/api/chat/stream",
+        json={
+            "message": "Run R6 trailing backslash 17KB split test",
+            "conversation_id": conv_id,
+            "project_id": project_id,
+            "provider": "openai",
+            "mode": "harness",
+        },
+    )
+    assert r3.status_code == 200
+    for c in canaries:
+        assert c not in r3.text, f"Canary '{c}' leaked in R6 Turn 3 raw SSE!"
+    f3 = _parse_sse_frames(r3.text)
+    rejoined_3 = "".join(
+        f.get("content") or f.get("delta") or ""
+        for f in f3
+        if f.get("type") in ("content", "text_delta")
+    )
+    p3_outer = json.loads(rejoined_3)
+    assert p3_outer["safe_outer"] == "SYN-OUTER-OK"
+    assert json.loads(p3_outer["payload"]) == {
+        "custom_api_key": "[REDACTED]",
+        "safe_inner": "SYN-INNER-OK",
+    }
+
+    for suffix in ("", "/audit", "/audit/export"):
+        check_res = client.get(
+            f"/api/chat/conversations/{conv_id}{suffix}",
+            params={"project_id": project_id},
+        )
+        assert check_res.status_code == 200
+        for c in canaries:
+            assert c not in check_res.text
+
+    engine.dispose()
+    _assert_zero_canary_hits_in_sqlite_file(db_path, canaries)
