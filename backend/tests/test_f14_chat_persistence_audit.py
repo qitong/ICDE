@@ -2373,3 +2373,233 @@ def test_f14_r3_p1_1_short_pem_and_split_secret_prefixes_across_tool_calls(
 
     engine.dispose()
     _assert_zero_canary_hits_in_sqlite_file(db_path, canaries)
+
+
+# ==============================================================================
+# Round 4 Codex Regression Suite (Provable Exhaustive 1-Byte Interleaved Splits)
+# ==============================================================================
+
+
+def test_f14_r4_p1_1_sub_trigger_single_byte_splits_across_tool_calls_zero_sse_and_sqlite_leak(
+    tmp_path: Path,
+):
+    """
+    R4 P1-1 Regression (Test 1 — Exact Codex R4 Repro):
+    Sub-trigger partial words (`"s"`, `"Be"`, `"gh"`, `"ap"`, `"/U"`, `"ht"`) interrupted
+    by mid-turn `tool_call` events MUST remain held in `StreamingSecretScrubber._pending`
+    across `flush(terminal=False)` so zero secret tails leak in raw SSE or SQLite.
+    """
+    db_path = tmp_path / "syn_f14_r4_sub_trigger.sqlite"
+    upload_dir = tmp_path / "syn_uploads_r4_1"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    engine, SessionCls, db_url = _create_file_sqlite_session(db_path)
+    seed_db = SessionCls()
+    project, _, _ = _seed_syn_project_with_dataset_and_script(seed_db, upload_dir)
+    project_id = project.id
+    seed_db.close()
+
+    canaries = [
+        "SYN-SECRET-TAIL-1234567890",
+        "syn-bearer-r4",
+        "SYNGHPSECRET1234567890",
+        "syn-ap-kv-secret-777",
+        "synr4user",
+        "synu",
+        "synp",
+    ]
+
+    async def turn_r4_sub_trigger_splits(**kwargs):
+        split_pairs = [
+            ("s", "k-SYN-SECRET-TAIL-1234567890 "),
+            ("Be", "arer syn-bearer-r4 "),
+            ("gh", "p_SYNGHPSECRET1234567890 "),
+            ("ap", 'i_key = "syn-ap-kv-secret-777" '),
+            ("/U", "sers/synr4user/a.py "),
+            ("ht", "tps://synu:synp@example.invalid/x"),
+        ]
+        for idx, (head_frag, tail_frag) in enumerate(split_pairs, start=1):
+            yield {"type": "text_delta", "delta": head_frag}
+            yield {
+                "type": "tool_call",
+                "call_id": f"syn-r4-tool-{idx}",
+                "tool_name": "icde_inspect_dataset",
+                "status": "completed",
+                "summary": f"SYN R4 interleaved tool {idx}",
+                "arguments": {},
+            }
+            yield {"type": "text_delta", "delta": tail_frag}
+
+    adapter = OpenCodeHarnessAdapter(
+        transport=_ScriptedOpenCodeTransport([turn_r4_sub_trigger_splits]),
+        database_url=db_url,
+        upload_dir=upload_dir,
+    )
+    client = _build_client(SessionCls, adapter)
+
+    resp = client.post(
+        "/api/chat/stream",
+        json={
+            "message": "Run R4 sub-trigger 1-byte split regression across tool_calls",
+            "project_id": project_id,
+            "provider": "openai",
+            "mode": "harness",
+        },
+    )
+    assert resp.status_code == 200
+    for canary in canaries:
+        assert canary not in resp.text, f"Canary '{canary}' leaked in R4 raw SSE!"
+
+    frames = _parse_sse_frames(resp.text)
+    conv_id = next(f["conversation_id"] for f in frames if f.get("conversation_id"))
+    rejoined_sse = "".join(
+        f.get("content") or f.get("delta") or ""
+        for f in frames
+        if f.get("type") in ("content", "text_delta")
+    )
+    assert rejoined_sse == (
+        '[REDACTED] Bearer [REDACTED] [REDACTED] api_key = "[REDACTED]" '
+        "<REDACTED_PATH> https://[REDACTED]@example.invalid/x"
+    )
+
+    for suffix in ("", "/audit", "/audit/export"):
+        check_res = client.get(
+            f"/api/chat/conversations/{conv_id}{suffix}",
+            params={"project_id": project_id},
+        )
+        assert check_res.status_code == 200
+        for canary in canaries:
+            assert canary not in check_res.text
+
+    engine.dispose()
+    _assert_zero_canary_hits_in_sqlite_file(db_path, canaries)
+
+
+def test_f14_r4_p1_1_exhaustive_1_char_per_tool_call_interleaved_fuzz_all_secret_families(
+    tmp_path: Path,
+):
+    """
+    R4 P1-1 Regression (Test 2 — Exhaustive 1-Char-Per-`tool_call` Fuzz Test):
+    Feed a combined synthetic payload covering ALL secret families 1 character at a time
+    with `flush(terminal=False)` executed after EVERY SINGLE CHARACTER (and also through
+    full `/api/chat/stream` harness SSE), asserting 0 canary hits and exact byte parity
+    `out == s_full` with scrubbing the full unsplit text.
+    """
+    syn_personal_path = "/" + "/".join(["Users", "synfuzzowner", "secret.py"])
+    combined_text = (
+        "SYN-fuzz-start "
+        "sk-syn-fuzz-1234567890 "
+        "ghp_synfuzz1234567890123456 "
+        "github_pat_synfuzz1234567890123456 "
+        "AIzaSynFuzz1234567890123456 "
+        "AKIASYN1234567890123 "
+        "Authorization: Bearer syn-fuzz-bearer-999 "
+        'api_key = "syn-fuzz-kv-888" '
+        "https://synfuzzu:synfuzzp@example.invalid/p "
+        f"{syn_personal_path} "
+        '{"nested":"{\\"token\\":\\"syn-fuzz-dbl\\"}"} '
+        '{"safe": 1, "custom_api_key": "syn-fuzz-json-split", "prompt_tokens": 77} '
+        "-----BEGIN RSA PRIVATE KEY-----\nSYN-FUZZ-PEM-BODY\n-----END RSA PRIVATE KEY----- "
+        "SYN-fuzz-end."
+    )
+
+    canaries = [
+        "syn-fuzz-1234567890",
+        "synfuzz1234567890123456",
+        "SynFuzz1234567890123456",
+        "AKIASYN1234567890123",
+        "syn-fuzz-bearer-999",
+        "syn-fuzz-kv-888",
+        "synfuzzu",
+        "synfuzzp",
+        "synfuzzowner",
+        "syn-fuzz-dbl",
+        "syn-fuzz-json-split",
+        "SYN-FUZZ-PEM-BODY",
+        "-----BEGIN RSA PRIVATE KEY-----",
+    ]
+
+    s_full = SecretScrubber.scrub_text_with_limit(combined_text).text
+    for canary in canaries:
+        assert canary not in s_full, f"Canary '{canary}' survived full-text scrub!"
+    assert "SYN-fuzz-start" in s_full
+    assert "SYN-fuzz-end." in s_full
+    assert '"prompt_tokens": 77' in s_full
+
+    # 1. Direct 1-char-at-a-time + flush(terminal=False) after EVERY SINGLE CHARACTER
+    scrubber = StreamingSecretScrubber()
+    out_parts: List[str] = []
+    for pos, ch in enumerate(combined_text):
+        delta_feed = scrubber.feed(ch)
+        delta_flush = scrubber.flush(terminal=False)
+        for canary in canaries:
+            assert canary not in delta_feed, f"Canary '{canary}' leaked in feed() at pos={pos}"
+            assert canary not in delta_flush, (
+                f"Canary '{canary}' leaked in flush(terminal=False) at pos={pos}"
+            )
+        out_parts.append(delta_feed)
+        out_parts.append(delta_flush)
+    final_flush = scrubber.flush(terminal=True)
+    for canary in canaries:
+        assert canary not in final_flush
+    out_parts.append(final_flush)
+
+    out = "".join(out_parts)
+    for canary in canaries:
+        assert canary not in out, f"Canary '{canary}' leaked in joined 1-char fuzz output!"
+    assert out == s_full
+    assert scrubber.full_scrubbed_text() == s_full
+
+    # 2. Full end-to-end Harness SSE stream with a `tool_call` interleaved after EVERY character
+    db_path = tmp_path / "syn_f14_r4_1char_fuzz.sqlite"
+    upload_dir = tmp_path / "syn_uploads_r4_2"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    engine, SessionCls, db_url = _create_file_sqlite_session(db_path)
+    seed_db = SessionCls()
+    project, _, _ = _seed_syn_project_with_dataset_and_script(seed_db, upload_dir)
+    project_id = project.id
+    seed_db.close()
+
+    async def turn_1char_interleaved_fuzz(**kwargs):
+        for idx, ch in enumerate(combined_text):
+            yield {"type": "text_delta", "delta": ch}
+            yield {
+                "type": "tool_call",
+                "call_id": f"fuzz_c_{idx}",
+                "tool_name": "icde_inspect_dataset",
+                "status": "completed",
+                "summary": "fuzz",
+                "arguments": {},
+            }
+
+    adapter = OpenCodeHarnessAdapter(
+        transport=_ScriptedOpenCodeTransport([turn_1char_interleaved_fuzz]),
+        database_url=db_url,
+        upload_dir=upload_dir,
+    )
+    client = _build_client(SessionCls, adapter)
+
+    sse_resp = client.post(
+        "/api/chat/stream",
+        json={
+            "message": "Run exhaustive 1-char-per-tool_call fuzz turn",
+            "project_id": project_id,
+            "provider": "openai",
+            "mode": "harness",
+        },
+    )
+    assert sse_resp.status_code == 200
+    for canary in canaries:
+        assert canary not in sse_resp.text, f"Canary '{canary}' leaked in 1-char SSE!"
+
+    frames = _parse_sse_frames(sse_resp.text)
+    rejoined_sse = "".join(
+        f.get("content") or f.get("delta") or ""
+        for f in frames
+        if f.get("type") in ("content", "text_delta")
+    )
+    assert rejoined_sse == s_full
+
+    engine.dispose()
+    _assert_zero_canary_hits_in_sqlite_file(db_path, canaries)

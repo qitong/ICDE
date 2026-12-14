@@ -245,25 +245,6 @@ _DANGLING_VALUE_KEYWORDS = frozenset(
     }
 )
 
-_PARTIAL_TOKEN_PREFIX_TRIGGERS = (
-    "sk-",
-    "ant-",
-    "ghp_",
-    "gho_",
-    "ghu_",
-    "ghs_",
-    "ghr_",
-    "ghp",
-    "gho",
-    "ghu",
-    "ghs",
-    "ghr",
-    "github_pat",
-    "AIza",
-    "AKIA",
-    "xox",
-)
-
 
 def _find_pem_begin_banner(text: str, start: int = 0) -> Optional[tuple[int, int]]:
     """Locate earliest `-----BEGIN <LABEL>PRIVATE KEY-----` at or after `start` in `O(N)`."""
@@ -610,7 +591,11 @@ class SecretScrubber:
 
         if isinstance(value, str):
             if _json_depth < MAX_JSON_DECODE_DEPTH:
-                stripped = value.strip()
+                l_stripped = value.lstrip()
+                leading_ws = value[: len(value) - len(l_stripped)]
+                stripped = l_stripped.rstrip()
+                trailing_ws = l_stripped[len(stripped) :]
+
                 if (stripped.startswith("{") and stripped.endswith("}")) or (
                     stripped.startswith("[") and stripped.endswith("]")
                 ):
@@ -627,8 +612,17 @@ class SecretScrubber:
                         if not inner_changed:
                             layer2_str = cls.scrub_string(value)
                             return layer2_str, (layer2_str != value)
-                        re_dumped = json.dumps(scrubbed_parsed, ensure_ascii=False)
-                        return cls.scrub_string(re_dumped), True
+                        seps = (
+                            (",", ":")
+                            if (": " not in stripped and ", " not in stripped)
+                            else None
+                        )
+                        re_dumped = json.dumps(
+                            scrubbed_parsed,
+                            ensure_ascii=False,
+                            separators=seps,
+                        )
+                        return f"{leading_ws}{cls.scrub_string(re_dumped)}{trailing_ws}", True
                 elif (
                     len(stripped) >= 2
                     and stripped.startswith('"')
@@ -653,12 +647,155 @@ class SecretScrubber:
                             else json.dumps(scrubbed_inner, ensure_ascii=False)
                         )
                         re_encoded = json.dumps(inner_str, ensure_ascii=False)
-                        return cls.scrub_string(re_encoded), True
+                        return f"{leading_ws}{cls.scrub_string(re_encoded)}{trailing_ws}", True
+
+                if "{" in stripped or "[" in stripped:
+                    span_scrubbed, span_changed = cls._scrub_embedded_json_spans(
+                        value,
+                        _depth=_depth,
+                        _json_depth=_json_depth,
+                    )
+                    if span_changed:
+                        return cls.scrub_string(span_scrubbed), True
+
             layer2_val = cls.scrub_string(value)
             return layer2_val, (layer2_val != value)
 
         fallback_str = cls.scrub_string(str(value))
         return fallback_str, True
+
+    @classmethod
+    def _scrub_embedded_json_spans(
+        cls,
+        text: str,
+        *,
+        _depth: int,
+        _json_depth: int,
+    ) -> tuple[str, bool]:
+        """
+        Linear `O(N)` scanner locating balanced top-level `{...}` / `[...]` JSON substrings
+        embedded in mixed prose and scrubbing them recursively while preserving exact bytes
+        on unmodified spans.
+        """
+        n = len(text)
+        cursor = 0
+        last_emit = 0
+        out_parts: List[str] = []
+        any_changed = False
+
+        while cursor < n:
+            b_brace = text.find("{", cursor)
+            b_brack = text.find("[", cursor)
+            if b_brace == -1 and b_brack == -1:
+                break
+            if b_brace == -1:
+                start_idx = b_brack
+            elif b_brack == -1:
+                start_idx = b_brace
+            else:
+                start_idx = b_brace if b_brace < b_brack else b_brack
+
+            if text.startswith(REDACTED_VALUE, start_idx):
+                cursor = start_idx + len(REDACTED_VALUE)
+                continue
+
+            # Fast RFC 8259 first-token check to skip prose brackets like `[Note: ...]` in O(1)
+            j = start_idx + 1
+            while j < n and text[j] in (" ", "\t", "\r", "\n"):
+                j += 1
+            if j >= n:
+                break
+            open_ch = text[start_idx]
+            first_inner = text[j]
+            if open_ch == "{" and first_inner not in ('"', "}"):
+                cursor = start_idx + 1
+                continue
+            if open_ch == "[" and first_inner not in (
+                '"',
+                "{",
+                "[",
+                "]",
+                "-",
+                "0",
+                "1",
+                "2",
+                "3",
+                "4",
+                "5",
+                "6",
+                "7",
+                "8",
+                "9",
+                "t",
+                "f",
+                "n",
+            ):
+                cursor = start_idx + 1
+                continue
+
+            depth = 0
+            in_dq = False
+            escaped = False
+            end_idx = -1
+
+            for i in range(start_idx, n):
+                ch = text[i]
+                if in_dq:
+                    if escaped:
+                        escaped = False
+                    elif ch == "\\":
+                        escaped = True
+                    elif ch == '"':
+                        in_dq = False
+                else:
+                    if ch == '"':
+                        in_dq = True
+                    elif ch in ("{", "["):
+                        depth += 1
+                    elif ch in ("}", "]"):
+                        depth -= 1
+                        if depth == 0:
+                            end_idx = i
+                            break
+
+            if end_idx == -1:
+                break
+
+            span = text[start_idx : end_idx + 1]
+            if len(span) >= 4:
+                try:
+                    parsed_span = json.loads(span)
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    parsed_span = None
+                if isinstance(parsed_span, (Mapping, list)):
+                    scrubbed_span_obj, span_changed = cls._scrub_data_tracked(
+                        parsed_span,
+                        _depth=_depth + 1,
+                        _json_depth=_json_depth + 1,
+                    )
+                    if span_changed:
+                        seps = (
+                            (",", ":")
+                            if (": " not in span and ", " not in span)
+                            else None
+                        )
+                        re_dumped = json.dumps(
+                            scrubbed_span_obj,
+                            ensure_ascii=False,
+                            separators=seps,
+                        )
+                        out_parts.append(text[last_emit:start_idx])
+                        out_parts.append(re_dumped)
+                        last_emit = end_idx + 1
+                        any_changed = True
+
+            cursor = end_idx + 1
+
+        if not any_changed:
+            return text, False
+        if last_emit < n:
+            out_parts.append(text[last_emit:])
+        return "".join(out_parts), True
 
     @classmethod
     def scrub_data(
@@ -874,14 +1011,42 @@ class StreamingSecretScrubber:
         return SecretScrubber.scrub_text_with_limit(joined, max_bytes=max_bytes).text
 
     @staticmethod
-    def _is_safe_prefix_end(text: str, cut_idx: int) -> bool:
+    def _is_balanced_json_prefix(text: str, cut_idx: int) -> bool:
         """
-        Verify `text[:cut_idx]` ends on whitespace AND does not end right after a dangling
-        credential keyword or operator (`Bearer `, `Basic `, `api_key: `, `token= `, etc.).
+        Return True iff `text[:cut_idx]` has zero unclosed `{` / `[` containers and is not
+        currently inside an unclosed double-quoted string literal (`"`).
         """
-        if cut_idx <= 0 or cut_idx > len(text):
-            return False
-        if text[cut_idx - 1] not in (" ", "\n", "\t", "\r"):
+        depth = 0
+        in_dq = False
+        escaped = False
+        limit = min(len(text), cut_idx)
+        for i in range(limit):
+            ch = text[i]
+            if in_dq:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_dq = False
+            else:
+                if ch == '"':
+                    in_dq = True
+                elif ch in ("{", "["):
+                    depth += 1
+                elif ch in ("}", "]"):
+                    if depth > 0:
+                        depth -= 1
+        return depth == 0 and not in_dq
+
+    @staticmethod
+    def _is_safe_prefix_end_local(text: str, cut_idx: int) -> bool:
+        """
+        `O(1)` local suffix check verifying `text[:cut_idx]` does not end on an incomplete
+        PEM `BEGIN` banner, a dangling operator/quote/escape (`=`, `:`, `'`, `"`, `\\`),
+        `Bearer`/`Basic`, or any sensitive key name (`SecretScrubber.is_sensitive_key`).
+        """
+        if _find_partial_pem_begin_tail(text[:cut_idx]) is not None:
             return False
 
         tail_window = text[max(0, cut_idx - 96) : cut_idx].rstrip(" \t\r\n")
@@ -896,10 +1061,78 @@ class StreamingSecretScrubber:
         while i >= 0 and (tail_window[i].isalnum() or tail_window[i] in ("_", "-")):
             i -= 1
         last_word = tail_window[i + 1 :].lower()
-        if last_word in _DANGLING_VALUE_KEYWORDS:
+        if last_word and (
+            last_word in _DANGLING_VALUE_KEYWORDS
+            or SecretScrubber.is_sensitive_key(last_word)
+        ):
             return False
 
         return True
+
+    @classmethod
+    def _is_safe_prefix_end(cls, text: str, cut_idx: int) -> bool:
+        """
+        Verify `text[:cut_idx]` ends on whitespace AND is outside any unclosed JSON object/array,
+        double-quoted string, incomplete PEM `BEGIN` banner, or dangling credential keyword/operator.
+        """
+        if cut_idx <= 0 or cut_idx > len(text):
+            return False
+        if text[cut_idx - 1] not in (" ", "\n", "\t", "\r"):
+            return False
+        if not cls._is_balanced_json_prefix(text, cut_idx):
+            return False
+        return cls._is_safe_prefix_end_local(text, cut_idx)
+
+    @classmethod
+    def _find_last_safe_cut_index(cls, buf: str, max_cut_idx: int) -> int:
+        """
+        Single-pass `O(N)` scanner returning the largest `cut_idx <= max_cut_idx` where
+        `buf[:cut_idx]` ends on safe top-level whitespace (`_is_safe_prefix_end` is True).
+        """
+        limit = min(len(buf), max_cut_idx)
+        if limit <= 0:
+            return 0
+
+        partial_pem_pos = _find_partial_pem_begin_tail(buf)
+        if partial_pem_pos is not None:
+            limit = min(limit, partial_pem_pos)
+        if limit <= 0:
+            return 0
+
+        depth = 0
+        in_dq = False
+        escaped = False
+        best_cut = 0
+
+        for i, ch in enumerate(buf):
+            if in_dq:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_dq = False
+            else:
+                if ch == '"':
+                    in_dq = True
+                elif ch in ("{", "["):
+                    depth += 1
+                elif ch in ("}", "]"):
+                    if depth > 0:
+                        depth -= 1
+
+            cut_pos = i + 1
+            if cut_pos > limit:
+                break
+            if (
+                depth == 0
+                and not in_dq
+                and ch in (" ", "\n", "\t", "\r")
+                and cls._is_safe_prefix_end_local(buf, cut_pos)
+            ):
+                best_cut = cut_pos
+
+        return best_cut
 
     def _ingest_chunk(self, chunk: str) -> None:
         """
@@ -961,22 +1194,11 @@ class StreamingSecretScrubber:
             return 0
 
         upper_bound = n - self._holdback_chars
+        safe_cut = self._find_last_safe_cut_index(buf, upper_bound)
+        if safe_cut > 0:
+            return safe_cut
 
-        # Never split an incomplete `-----BEGIN <LABEL>PRIVATE KEY-----` prefix at buffer tail
-        partial_pem_pos = _find_partial_pem_begin_tail(buf)
-        if partial_pem_pos is not None:
-            upper_bound = min(upper_bound, partial_pem_pos)
-
-        if upper_bound <= 0:
-            return 0
-
-        idx = upper_bound
-        while idx > 0:
-            if buf[idx - 1] in (" ", "\n", "\t", "\r") and self._is_safe_prefix_end(buf, idx):
-                return idx
-            idx -= 1
-
-        # Fallback if a single continuous non-whitespace token exceeds `max_buffer_chars`
+        # Fallback if a single continuous non-whitespace / unclosed run exceeds `max_buffer_chars`
         if n > self._max_buffer_chars:
             self._pending = SecretScrubber.scrub_string(buf)
             if len(self._pending) > self._max_buffer_chars:
@@ -1001,7 +1223,7 @@ class StreamingSecretScrubber:
 
         ready_raw = self._pending[:cut_idx]
         self._pending = self._pending[cut_idx:]
-        return SecretScrubber.scrub_string(ready_raw)
+        return self._scrub_chunk_preserving_json(ready_raw)
 
     @staticmethod
     def _scrub_chunk_preserving_json(chunk: str) -> str:
@@ -1013,78 +1235,14 @@ class StreamingSecretScrubber:
         )
         return SecretScrubber.scrub_string(scrubbed_str)
 
-    @classmethod
-    def _tail_needs_non_terminal_holdback(cls, tail: str) -> bool:
-        """
-        Return True if trailing `tail` (from the last safe whitespace boundary to end of
-        `_pending`) could start or continue a secret across a mid-turn non-terminal flush.
-        """
-        if not tail:
-            return False
-
-        # 1. Incomplete `-----BEGIN <LABEL>PRIVATE KEY-----` prefix at buffer tail
-        if _find_partial_pem_begin_tail(tail) is not None:
-            return True
-
-        # 2. Trailing whitespace rejected by `_is_safe_prefix_end` (e.g. `"Authorization: Bearer "`)
-        if tail[-1] in (" ", "\n", "\t", "\r"):
-            return True
-
-        # 3. Dangling operator / quote / escape (`api_key=`, `token:`, `{"api_key":"`)
-        if tail[-1] in (":", "=", "'", '"', "\\"):
-            return True
-
-        # 4. Active Layer-2 secret match that has not hit a closing whitespace boundary yet
-        if not tail.endswith((REDACTED_VALUE, REDACTED_PATH_VALUE)):
-            if SecretScrubber.scrub_string(tail) != tail:
-                return True
-
-        # 5. Unfinished URL authority (`https://user:`) or personal path prefix (`/Users/`, `/home/`, `C:\Users\`)
-        scheme_pos = tail.rfind("://")
-        if scheme_pos != -1 and _has_valid_preceding_url_scheme(tail, scheme_pos):
-            after_scheme = tail[scheme_pos + 3 :]
-            if not any(ch in _URL_AUTHORITY_STOP_CHARS for ch in after_scheme):
-                return True
-
-        if "/Users" in tail or "/home" in tail or ":\\" in tail:
-            return True
-
-        # 6. Partial API token prefix (`sk-`, `ant-`, `ghp_`, `github_pat_`, `AIza`, `AKIA`, `xox*`)
-        last_tok = tail.rsplit(None, 1)[-1].lstrip("'\"({[")
-        if last_tok.startswith(_PARTIAL_TOKEN_PREFIX_TRIGGERS):
-            return True
-
-        # 7. Trailing credential keyword without value yet (`Bearer`, `Basic`, `api_key`, `token`, etc.)
-        i = len(tail) - 1
-        while i >= 0 and (tail[i].isalnum() or tail[i] in ("_", "-")):
-            i -= 1
-        trailing_word = tail[i + 1 :]
-        if trailing_word:
-            norm_word = trailing_word.lower()
-            if norm_word in _DANGLING_VALUE_KEYWORDS or SecretScrubber.is_sensitive_key(norm_word):
-                return True
-
-        # 8. Unclosed JSON fragment containing `:` / `=` whose value has not finished streaming
-        if ("{" in tail or "[" in tail) and (":" in tail or "=" in tail):
-            stripped_tail = tail.strip()
-            is_closed_json = False
-            if (stripped_tail.startswith("{") and stripped_tail.endswith("}")) or (
-                stripped_tail.startswith("[") and stripped_tail.endswith("]")
-            ):
-                try:
-                    json.loads(stripped_tail)
-                    is_closed_json = True
-                except (json.JSONDecodeError, TypeError, ValueError):
-                    is_closed_json = False
-            if not is_closed_json:
-                return True
-
-        return False
-
     def flush(self, *, terminal: bool = True) -> str:
         """
         Flush and scrub buffered text at turn (`terminal=True`) or mid-turn interleaved event
         (`terminal=False`) boundaries.
+
+        When `terminal=False`, NEVER flushes unfinished non-whitespace tokens or unclosed
+        constructs (`buf[last_safe_ws:]`), guaranteeing provable immunity against arbitrary
+        1-byte interleaved `tool_call` splits across all credential families.
         """
         if terminal:
             self._in_pem_block = False
@@ -1098,33 +1256,20 @@ class StreamingSecretScrubber:
         if not self._pending:
             return ""
 
-        # Active PEM suppression: `_pending` ends with `[REDACTED]`; emit `prefix + [REDACTED]`
-        # once while keeping `_in_pem_block = True` and `_pem_tail` intact across `tool_call`!
+        # Active PEM suppression: `_pending` already ends with `[REDACTED]`; emit `prefix + [REDACTED]`
+        # once (unless inside an unclosed JSON container) while keeping `_in_pem_block` & `_pem_tail` armed!
         if self._in_pem_block:
+            if not self._is_balanced_json_prefix(self._pending, len(self._pending)):
+                return ""
             ready_pem_prefix = self._pending
             self._pending = ""
             return self._scrub_chunk_preserving_json(ready_pem_prefix)
 
         buf = self._pending
-        partial_pem_pos = _find_partial_pem_begin_tail(buf)
-        search_limit = partial_pem_pos if partial_pem_pos is not None else len(buf)
-
-        last_safe_ws = 0
-        idx = search_limit
-        while idx > 0:
-            if buf[idx - 1] in (" ", "\n", "\t", "\r") and self._is_safe_prefix_end(buf, idx):
-                last_safe_ws = idx
-                break
-            idx -= 1
-
-        tail = buf[last_safe_ws:]
-        if not self._tail_needs_non_terminal_holdback(tail):
-            self._pending = ""
-            return self._scrub_chunk_preserving_json(buf)
-
+        last_safe_ws = self._find_last_safe_cut_index(buf, len(buf))
         if last_safe_ws <= 0:
             return ""
 
         ready_prefix = buf[:last_safe_ws]
-        self._pending = tail
-        return SecretScrubber.scrub_string(ready_prefix)
+        self._pending = buf[last_safe_ws:]
+        return self._scrub_chunk_preserving_json(ready_prefix)
