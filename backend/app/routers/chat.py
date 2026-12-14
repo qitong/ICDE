@@ -40,7 +40,11 @@ from app.schemas.chat import (
 )
 from app.services.chat_audit_service import ChatAuditService
 from app.services.llm_service import LLMService
-from app.services.secret_scrubber import SecretScrubber
+from app.services.secret_scrubber import (
+    MAX_PAYLOAD_BYTES,
+    SecretScrubber,
+    StreamingSecretScrubber,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -405,7 +409,7 @@ async def stream_message(
         turn_started_perf = time.perf_counter()
         captured_conv_id: Optional[str] = request.conversation_id
         captured_msg_id: Optional[str] = None
-        streamed_parts: List[str] = []
+        direct_stream_scrubber = StreamingSecretScrubber()
 
         def _record_direct_stream_audit(
             *,
@@ -445,6 +449,13 @@ async def stream_message(
                     .first()
                 )
 
+            full_scrubbed_completion = direct_stream_scrubber.full_scrubbed_text(
+                max_bytes=MAX_PAYLOAD_BYTES,
+            )
+            if assistant_row is not None and assistant_row.content != full_scrubbed_completion:
+                assistant_row.content = full_scrubbed_completion
+                db.commit()
+
             resolved_msg_id = assistant_row.id if assistant_row is not None else captured_msg_id
             resolved_model = (
                 (assistant_row.model if assistant_row and assistant_row.model else None)
@@ -475,7 +486,7 @@ async def stream_message(
                 execution_mode=active_exec_mode or "direct_llm",
                 provider_usage=None,
                 prompt_text_for_estimate=request.message,
-                completion_text_for_estimate="".join(streamed_parts),
+                completion_text_for_estimate=full_scrubbed_completion,
                 turn_latency_ms=elapsed_ms,
                 error_code=err_code,
                 raw_error_summary=raw_err_text,
@@ -493,15 +504,25 @@ async def stream_message(
             ):
                 captured_conv_id = conversation_id
                 captured_msg_id = message_id
-                safe_chunk = SecretScrubber.scrub_string(chunk)
-                streamed_parts.append(safe_chunk)
-                data = {
+                ready_prefix = direct_stream_scrubber.feed(chunk)
+                if ready_prefix:
+                    data = {
+                        "type": "content",
+                        "content": ready_prefix,
+                        "conversation_id": conversation_id,
+                        "message_id": message_id,
+                    }
+                    yield f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+            flushed_tail = direct_stream_scrubber.flush()
+            if flushed_tail:
+                tail_data = {
                     "type": "content",
-                    "content": safe_chunk,
-                    "conversation_id": conversation_id,
-                    "message_id": message_id,
+                    "content": flushed_tail,
+                    "conversation_id": captured_conv_id,
+                    "message_id": captured_msg_id,
                 }
-                yield f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+                yield f"data: {json.dumps(tail_data, ensure_ascii=False)}\n\n"
 
             _record_direct_stream_audit()
             yield f"data: {json.dumps({'type': 'done'}, ensure_ascii=False)}\n\n"

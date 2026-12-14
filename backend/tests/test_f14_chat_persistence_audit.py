@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Optional
 
@@ -41,7 +42,11 @@ from app.services.deletion_coordinator import DeletionCoordinator
 from app.services.file_parser import FileParser
 from app.services.llm_providers.base import BaseLLMProvider, LLMMessage, LLMResponse
 from app.services.llm_service import LLMService
-from app.services.secret_scrubber import MAX_PAYLOAD_BYTES, SecretScrubber
+from app.services.secret_scrubber import (
+    MAX_PAYLOAD_BYTES,
+    SecretScrubber,
+    StreamingSecretScrubber,
+)
 
 
 SYN_CSV_CONTENT = """SUBJID,AGE,SEX,RANDFL,PPROTFL,SAFFL
@@ -1119,3 +1124,620 @@ def test_f14_4_security_isolation_cascade_delete_and_trial_auth_zero_mutation(
     if repo_uploads.exists():
         entries = sorted(p.name for p in repo_uploads.iterdir())
         assert entries == [".gitkeep"], f"Unexpected files in backend/uploads: {entries}"
+
+
+# ==============================================================================
+# Round 1 Codex Regression Suite (P1-1, P1-2, P1-3, P1-4, P2-1)
+# ==============================================================================
+
+
+def _assert_zero_canary_hits_in_sqlite_file(db_path: Path, canaries: List[str]) -> List[str]:
+    """Scan EVERY row and EVERY column of EVERY table in `sqlite_master` for canary substrings."""
+    raw_conn = sqlite3.connect(str(db_path))
+    try:
+        cur = raw_conn.cursor()
+        tables = [
+            r[0]
+            for r in cur.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+        ]
+        for tbl in tables:
+            rows = cur.execute(f'SELECT * FROM "{tbl}"').fetchall()
+            for row in rows:
+                for cell in row:
+                    if cell is None:
+                        continue
+                    cell_str = (
+                        cell.decode("utf-8", errors="strict")
+                        if isinstance(cell, (bytes, bytearray))
+                        else str(cell)
+                    )
+                    for canary in canaries:
+                        assert (
+                            canary not in cell_str
+                        ), f"Canary '{canary}' leaked into SQLite table '{tbl}'!"
+        return tables
+    finally:
+        raw_conn.close()
+
+
+def test_f14_r1_p1_1_streaming_holdback_prevents_split_chunk_secret_leak_in_sse_and_db(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """
+    P1-1 Regression: Secrets split across arbitrary SSE delta chunk boundaries
+    (both in OpenCode harness streaming and Direct/Fallback LLM streaming) must NEVER
+    leak in live SSE frames OR persisted `chat_messages`.
+    """
+    db_path = tmp_path / "syn_f14_r1_p1_1.sqlite"
+    upload_dir = tmp_path / "syn_uploads_r1_1"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    engine, SessionCls, db_url = _create_file_sqlite_session(db_path)
+    seed_db = SessionCls()
+    project, _, _ = _seed_syn_project_with_dataset_and_script(seed_db, upload_dir)
+    project_id = project.id
+    seed_db.close()
+
+    split_chunks = [
+        "Hello ",
+        "Authorization: Bearer ",
+        "syn-stream-secret-123",
+        " and sk-",
+        "syn-split-token-987654321",
+        " plus https://synstreamuser:",
+        "synstreampass@example.invalid/v1 ",
+        "at /" + "Users/",
+        "synstreampath/trace.py",
+        "! " + ("Safe clinical synthetic padding words " * 20),
+        "api_key=",
+        "syn-tail-kv-secret-456",
+        " done.",
+    ]
+    canaries = [
+        "syn-stream-secret-123",
+        "syn-split-token-987654321",
+        "synstreamuser",
+        "synstreampass",
+        "synstreampath",
+        "syn-tail-kv-secret-456",
+    ]
+
+    # 1. Unit check on StreamingSecretScrubber progressive emission + flush
+    unit_scrubber = StreamingSecretScrubber()
+    emitted_deltas = [unit_scrubber.feed(ch) for ch in split_chunks]
+    emitted_deltas.append(unit_scrubber.flush())
+    combined_stream = "".join(emitted_deltas)
+    full_joined_scrubbed = unit_scrubber.full_scrubbed_text()
+    for canary in canaries:
+        assert canary not in combined_stream
+        assert canary not in full_joined_scrubbed
+    assert "Authorization: Bearer [REDACTED]" in combined_stream
+    assert "Authorization: Bearer [REDACTED]" in full_joined_scrubbed
+
+    # 2. End-to-end Harness SSE stream (`mode="harness"`)
+    async def split_secret_harness_turn(**kwargs):
+        for ch in split_chunks:
+            yield {"type": "text_delta", "delta": ch}
+
+    adapter = OpenCodeHarnessAdapter(
+        transport=_ScriptedOpenCodeTransport([split_secret_harness_turn]),
+        database_url=db_url,
+        upload_dir=upload_dir,
+    )
+    client = _build_client(SessionCls, adapter)
+
+    harness_resp = client.post(
+        "/api/chat/stream",
+        json={
+            "message": "Run split-chunk harness stream test",
+            "project_id": project_id,
+            "provider": "openai",
+            "mode": "harness",
+        },
+    )
+    assert harness_resp.status_code == 200
+    for canary in canaries:
+        assert canary not in harness_resp.text
+
+    h_frames = _parse_sse_frames(harness_resp.text)
+    h_conv_id = next(f["conversation_id"] for f in h_frames if f.get("conversation_id"))
+    h_rejoined = "".join(
+        f.get("content") or f.get("delta") or ""
+        for f in h_frames
+        if f.get("type") in ("content", "text_delta")
+    )
+    assert "Bearer [REDACTED]" in h_rejoined
+
+    # 3. End-to-end Direct LLM SSE stream (`mode="chat"`)
+    class _SplitChunkDirectProvider(_SyntheticDirectProvider):
+        async def stream_chat(
+            self,
+            messages: List[LLMMessage],
+            temperature: float = 0.7,
+            max_tokens: Optional[int] = None,
+        ) -> AsyncIterator[str]:
+            for ch in split_chunks:
+                yield ch
+
+    monkeypatch.setattr(
+        LLMService,
+        "get_provider",
+        lambda self, provider_name=None: _SplitChunkDirectProvider(
+            api_key="sk-syn-mock",
+            model="syn-gpt-4o-direct",
+        ),
+    )
+
+    direct_resp = client.post(
+        "/api/chat/stream",
+        json={
+            "message": "Run split-chunk direct stream test",
+            "conversation_id": h_conv_id,
+            "project_id": project_id,
+            "provider": "openai",
+            "mode": "chat",
+        },
+    )
+    assert direct_resp.status_code == 200
+    for canary in canaries:
+        assert canary not in direct_resp.text
+
+    conv_detail = client.get(
+        f"/api/chat/conversations/{h_conv_id}",
+        params={"project_id": project_id},
+    )
+    assert conv_detail.status_code == 200
+    for canary in canaries:
+        assert canary not in conv_detail.text
+
+    engine.dispose()
+    tables = _assert_zero_canary_hits_in_sqlite_file(db_path, canaries)
+    assert "chat_messages" in tables
+
+
+def test_f14_r1_p1_2_recursive_multilayer_json_and_escaped_quotes_scrubbing(
+    tmp_path: Path,
+):
+    """
+    P1-2 Regression: Double-encoded, triple-encoded, and malformed/truncated
+    backslash-escaped JSON strings containing sensitive keys must be 100% redacted
+    across SQLite, conversation detail, `/audit`, and `/audit/export`.
+    """
+    db_path = tmp_path / "syn_f14_r1_p1_2.sqlite"
+    upload_dir = tmp_path / "syn_uploads_r1_2"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    engine, SessionCls, db_url = _create_file_sqlite_session(db_path)
+    seed_db = SessionCls()
+    project, dataset, _ = _seed_syn_project_with_dataset_and_script(seed_db, upload_dir)
+    project_id, dataset_id = project.id, dataset.id
+    seed_db.close()
+
+    double_nested_arg = {
+        "dataset_id": dataset_id,
+        "payload": json.dumps(
+            {
+                "nested": json.dumps(
+                    {
+                        "api_key": "syn-double-secret-val",
+                        "prompt_tokens": 144,
+                    }
+                )
+            }
+        ),
+        "double_string_literal": json.dumps(
+            json.dumps({"password": "syn-double-literal-pass"})
+        ),
+        "triple_encoded": json.dumps(
+            json.dumps(
+                json.dumps(
+                    {
+                        "x-icde-trial-token": "syn-triple-encoded-tok",
+                        "completion_tokens": 55,
+                    }
+                )
+            )
+        ),
+        "malformed_escaped": (
+            'corrupted {\\"api_key\\": \\"syn-escaped-malformed-key\\", '
+            '\\\\\\"token\\\\\\":\\\\\\"syn-triple-backslash-tok'
+        ),
+    }
+
+    canaries = [
+        "syn-double-secret-val",
+        "syn-double-literal-pass",
+        "syn-triple-encoded-tok",
+        "syn-escaped-malformed-key",
+        "syn-triple-backslash-tok",
+    ]
+
+    async def turn_with_multi_encoded_json(**kwargs):
+        yield {
+            "type": "tool_call",
+            "call_id": "call_syn_multi_json",
+            "tool_name": "icde_inspect_dataset",
+            "status": "completed",
+            "duration_ms": 12,
+            "arguments": double_nested_arg,
+            "output": json.dumps(json.dumps({"client_secret": "syn-double-out-secret"})),
+        }
+        yield {"type": "content", "content": "Multi-encoded JSON scrub check done."}
+
+    canaries.append("syn-double-out-secret")
+
+    adapter = OpenCodeHarnessAdapter(
+        transport=_ScriptedOpenCodeTransport([turn_with_multi_encoded_json]),
+        database_url=db_url,
+        upload_dir=upload_dir,
+    )
+    client = _build_client(SessionCls, adapter)
+
+    stream_res = client.post(
+        "/api/chat/stream",
+        json={
+            "message": "Verify multi-encoded JSON scrubbing",
+            "project_id": project_id,
+            "provider": "openai",
+            "mode": "harness",
+        },
+    )
+    assert stream_res.status_code == 200
+    for canary in canaries:
+        assert canary not in stream_res.text
+
+    frames = _parse_sse_frames(stream_res.text)
+    conv_id = next(f["conversation_id"] for f in frames if f.get("conversation_id"))
+
+    for path_suffix in ("", "/audit", "/audit/export"):
+        res = client.get(
+            f"/api/chat/conversations/{conv_id}{path_suffix}",
+            params={"project_id": project_id},
+        )
+        assert res.status_code == 200
+        for canary in canaries:
+            assert canary not in res.text
+        assert "[REDACTED]]" not in res.text
+        if path_suffix == "/audit":
+            # Verify whitelisted integer token counters inside nested JSON were preserved
+            assert "144" in res.text
+            assert "55" in res.text
+
+    # Verify strict multi-pass idempotency of SecretScrubber on already-redacted KV pairs
+    once = SecretScrubber.scrub_string('inline {"api_key": "syn-once", "token": "syn-twice"}')
+    for _ in range(5):
+        assert SecretScrubber.scrub_string(once) == once
+    assert "[REDACTED]]" not in once
+
+    engine.dispose()
+    _assert_zero_canary_hits_in_sqlite_file(db_path, canaries)
+
+
+def test_f14_r1_p1_3_approval_store_and_outgoing_sse_full_field_scrubbing(
+    tmp_path: Path,
+):
+    """
+    P1-3 Regression: Approval checkpoints whose `action`, `options`, `arguments`,
+    `title`, `summary`, and resolution `selected_option` / `comment` carry synthetic
+    secrets must have ZERO canary hits in raw SSE AND every column of `harness_approvals`
+    and all other SQLite tables.
+    """
+    db_path = tmp_path / "syn_f14_r1_p1_3.sqlite"
+    upload_dir = tmp_path / "syn_uploads_r1_3"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    engine, SessionCls, db_url = _create_file_sqlite_session(db_path)
+    seed_db = SessionCls()
+    project, _, _ = _seed_syn_project_with_dataset_and_script(seed_db, upload_dir)
+    project_id = project.id
+    seed_db.close()
+
+    canaries = [
+        "syn-option-secret",
+        "syn-action-secret",
+        "syn-arg-secret",
+        "sk-syn-title-secret-12345678",
+        "syn-mcp-option-secret",
+        "syn-resolve-comment-secret",
+    ]
+
+    async def turn_with_secret_bearing_approvals(**kwargs):
+        call_db = SessionCls()
+        try:
+            mcp = ICDEMCPServer.from_session(
+                call_db,
+                upload_dir=upload_dir,
+                project_id=project_id,
+            )
+            mcp_appr = mcp.handle_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "syn-appr-mcp",
+                    "method": "tools/call",
+                    "params": {
+                        "name": "icde_request_approval",
+                        "arguments": {
+                            "action": "confirm_cohort Bearer syn-action-secret",
+                            "title": "Gate sk-syn-title-secret-12345678",
+                            "summary": "Review cohort gate",
+                            "options": [
+                                "Approve api_key=syn-mcp-option-secret",
+                                "Reject",
+                            ],
+                        },
+                    },
+                }
+            )["result"]["structuredContent"]
+        finally:
+            call_db.close()
+
+        yield {
+            "type": "tool_call",
+            "call_id": "call_syn_appr_mcp",
+            "tool_name": "icde_request_approval",
+            "status": "completed",
+            "duration_ms": 7,
+            "arguments": {"password": "syn-arg-secret"},
+            "output": mcp_appr,
+        }
+        yield {
+            "type": "approval_required",
+            "approval_id": "appr_syn_direct_p1_3",
+            "action": "auth_header Bearer syn-action-secret",
+            "title": "Direct Gate sk-syn-title-secret-12345678",
+            "summary": "Direct approval summary",
+            "options": ["Allow api_key=syn-option-secret", "Deny"],
+            "arguments": {"password": "syn-arg-secret"},
+        }
+        yield {"type": "content", "content": "Awaiting scrubbed approval decision."}
+
+    adapter = OpenCodeHarnessAdapter(
+        transport=_ScriptedOpenCodeTransport([turn_with_secret_bearing_approvals]),
+        database_url=db_url,
+        upload_dir=upload_dir,
+    )
+    client = _build_client(SessionCls, adapter)
+
+    stream_res = client.post(
+        "/api/chat/stream",
+        json={
+            "message": "Trigger secret-bearing approval checkpoints",
+            "project_id": project_id,
+            "provider": "openai",
+            "mode": "harness",
+        },
+    )
+    assert stream_res.status_code == 200
+    for canary in canaries:
+        assert canary not in stream_res.text, f"Canary '{canary}' leaked in SSE approval stream!"
+
+    resolve_res = client.post(
+        "/api/harness/approvals/appr_syn_direct_p1_3",
+        params={"project_id": project_id},
+        json={
+            "decision": "approved",
+            "selected_option": "Allow api_key=syn-option-secret",
+            "comment": "Approved with token=syn-resolve-comment-secret",
+        },
+    )
+    assert resolve_res.status_code == 200
+    for canary in canaries:
+        assert canary not in resolve_res.text
+
+    frames = _parse_sse_frames(stream_res.text)
+    conv_id = next(f["conversation_id"] for f in frames if f.get("conversation_id"))
+    for suffix in ("", "/audit", "/audit/export"):
+        res = client.get(
+            f"/api/chat/conversations/{conv_id}{suffix}",
+            params={"project_id": project_id},
+        )
+        assert res.status_code == 200
+        for canary in canaries:
+            assert canary not in res.text
+
+    engine.dispose()
+    tables = _assert_zero_canary_hits_in_sqlite_file(db_path, canaries)
+    assert "harness_approvals" in tables
+
+    # Confirm `harness_approvals` physically contains the 2 scrubbed checkpoint rows
+    raw_conn = sqlite3.connect(str(db_path))
+    try:
+        appr_count = raw_conn.execute("SELECT COUNT(*) FROM harness_approvals").fetchone()[0]
+        assert appr_count == 2
+    finally:
+        raw_conn.close()
+
+
+def test_f14_r1_p1_4_linear_time_150kb_adversarial_scrubber_benchmarks():
+    """
+    P1-4 Regression: `SecretScrubber.scrub_text_with_limit` must run in strict `O(N)`
+    linear time (`< 100 ms` per `150KB` adversarial input) with zero quadratic backtracking.
+    """
+    size_150kb = 150 * 1024  # 153,600 bytes
+
+    cases = [
+        ("plain_ascii_150kb", "a" * size_150kb, []),
+        (
+            "url_userinfo_after_150kb_ascii",
+            ("a" * size_150kb) + "://synbenchuser:synbenchpass@example.invalid/data",
+            ["synbenchuser", "synbenchpass"],
+        ),
+        (
+            "unclosed_pem_150kb",
+            "-----BEGIN RSA PRIVATE KEY-----" + ("A" * size_150kb),
+            ["-----BEGIN RSA PRIVATE KEY-----"],
+        ),
+        (
+            "repeated_token_keyword_150kb",
+            ("token " * (size_150kb // 6)) + "api_key=synbenchkvsecret",
+            ["synbenchkvsecret"],
+        ),
+    ]
+
+    # Warm regex/scanner caches once
+    SecretScrubber.scrub_text_with_limit("warmup https://u:p@example.invalid")
+
+    for case_name, payload, forbidden in cases:
+        t0 = time.perf_counter()
+        # Use max_bytes > len(payload) as well as default 100KB ceiling to test full-string scan
+        full_scan = SecretScrubber.scrub_text_with_limit(payload, max_bytes=size_150kb + 4096)
+        capped_scan = SecretScrubber.scrub_text_with_limit(payload, max_bytes=MAX_PAYLOAD_BYTES)
+        # Check average per-call time across the 2 full scans is strictly < 100 ms
+        elapsed_per_call_ms = ((time.perf_counter() - t0) * 1000.0) / 2.0
+
+        assert elapsed_per_call_ms < 100.0, (
+            f"Adversarial 150KB scrubber case '{case_name}' took {elapsed_per_call_ms:.2f}ms "
+            f"(must be < 100ms)"
+        )
+        assert capped_scan.byte_length <= MAX_PAYLOAD_BYTES
+        for lit in forbidden:
+            assert lit not in full_scan.text
+            assert lit not in capped_scan.text
+
+
+def test_f14_r1_p2_1_multistep_provider_token_usage_aggregation_without_double_counting(
+    tmp_path: Path,
+):
+    """
+    P2-1 Regression: Multi-step turns (including pre-approval + post-approval steps)
+    must sum provider token usage across distinct steps `(10, 3) + (20, 5) = (30, 8, 38)`
+    while deduplicating repeated updates carrying the same `step_id` / `part.id`.
+    """
+    db_path = tmp_path / "syn_f14_r1_p2_1.sqlite"
+    upload_dir = tmp_path / "syn_uploads_r1_5"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    engine, SessionCls, db_url = _create_file_sqlite_session(db_path)
+    seed_db = SessionCls()
+    project, dataset, _ = _seed_syn_project_with_dataset_and_script(seed_db, upload_dir)
+    project_id, dataset_id = project.id, dataset.id
+    seed_db.close()
+
+    # Turn 1: Anonymous two-step usage (pre-approval step 1: 10/3 + post-approval step 2: 20/5)
+    async def turn_1_two_steps_with_approval(**kwargs):
+        yield {
+            "type": "tool_call",
+            "call_id": "call_step_1",
+            "tool_name": "icde_inspect_dataset",
+            "status": "completed",
+            "duration_ms": 10,
+            "arguments": {"dataset_id": dataset_id},
+            "output": {"ok": True},
+            "usage": {"prompt_tokens": 10, "completion_tokens": 3},
+        }
+        yield {
+            "type": "approval_required",
+            "approval_id": "appr_syn_multistep",
+            "action": "confirm_syn_step",
+            "title": "Confirm SYN Step",
+            "summary": "Pause and resume within turn",
+        }
+        yield {
+            "type": "content",
+            "content": "Completed step 2 after checkpoint.",
+            "usage": {"prompt_tokens": 20, "completion_tokens": 5},
+        }
+
+    # Turn 2: Keyed OpenCode `message.part.updated` frames where `step_a` fires twice
+    # (partial 10/1 -> final 10/3) and `step_b` fires once (20/5) -> must equal (30, 8, 38)!
+    async def turn_2_dedup_same_step_id(**kwargs):
+        yield {
+            "type": "message.part.updated",
+            "properties": {
+                "part": {
+                    "id": "prt_syn_step_a",
+                    "type": "step-finish",
+                    "tokens": {"input": 10, "output": 1},
+                }
+            },
+        }
+        yield {
+            "type": "message.part.updated",
+            "properties": {
+                "part": {
+                    "id": "prt_syn_step_a",
+                    "type": "step-finish",
+                    "tokens": {"input": 10, "output": 3},
+                }
+            },
+        }
+        yield {
+            "type": "message.part.updated",
+            "properties": {
+                "part": {
+                    "id": "prt_syn_step_b",
+                    "type": "step-finish",
+                    "tokens": {"input": 20, "output": 5},
+                }
+            },
+        }
+        yield {"type": "content", "content": "Keyed multi-step turn complete."}
+
+    adapter = OpenCodeHarnessAdapter(
+        transport=_ScriptedOpenCodeTransport(
+            [turn_1_two_steps_with_approval, turn_2_dedup_same_step_id]
+        ),
+        database_url=db_url,
+        upload_dir=upload_dir,
+    )
+    client = _build_client(SessionCls, adapter)
+
+    r1 = client.post(
+        "/api/chat/stream",
+        json={
+            "message": "Run multi-step turn 1",
+            "project_id": project_id,
+            "provider": "openai",
+            "mode": "harness",
+        },
+    )
+    assert r1.status_code == 200
+    conv_id = next(
+        f["conversation_id"]
+        for f in _parse_sse_frames(r1.text)
+        if f.get("conversation_id")
+    )
+
+    r2 = client.post(
+        "/api/chat/stream",
+        json={
+            "message": "Run multi-step turn 2 with duplicate step_id updates",
+            "conversation_id": conv_id,
+            "project_id": project_id,
+            "provider": "openai",
+            "mode": "harness",
+        },
+    )
+    assert r2.status_code == 200
+
+    audit_res = client.get(
+        f"/api/chat/conversations/{conv_id}/audit",
+        params={"project_id": project_id},
+    )
+    assert audit_res.status_code == 200
+    audit = audit_res.json()
+
+    assert len(audit["turns"]) == 2
+    for idx in (0, 1):
+        t = audit["turns"][idx]
+        assert t["token_source"] == "provider"
+        assert t["prompt_tokens"] == 30
+        assert t["completion_tokens"] == 8
+        assert t["total_tokens"] == 38
+
+    assert audit["summary"]["total_prompt_tokens"] == 60
+    assert audit["summary"]["total_completion_tokens"] == 16
+    assert audit["summary"]["total_tokens"] == 76
+
+    export_res = client.get(
+        f"/api/chat/conversations/{conv_id}/audit/export",
+        params={"project_id": project_id},
+    )
+    assert export_res.status_code == 200
+    export_data = export_res.json()
+    assert export_data["summary"]["total_tokens"] == 76
+
+    engine.dispose()

@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.models.base import Base
 from app.models.chat import Conversation
+from app.services.secret_scrubber import MAX_PAYLOAD_BYTES, SecretScrubber
 from .events import ApprovalCheckpoint, ApprovalStatus, utc_now_iso
 
 
@@ -34,6 +35,18 @@ def _require_approval_project_scope(project_id: Optional[str]) -> str:
             "PROJECT_SCOPE_REQUIRED: Explicit project_id is required for harness approval operations"
         )
     return normalized
+
+
+def _scrub_checkpoint_options(options: Optional[List[str]]) -> List[str]:
+    cleaned: List[str] = []
+    for opt in options or ["Approve", "Reject"]:
+        raw_opt = str(opt).strip()
+        if not raw_opt:
+            continue
+        safe_opt = SecretScrubber.scrub_text_with_limit(raw_opt, max_bytes=4096).text.strip()
+        if safe_opt:
+            cleaned.append(safe_opt)
+    return cleaned or ["Approve", "Reject"]
 
 
 class HarnessApprovalRecord(Base):
@@ -102,24 +115,54 @@ class ApprovalStore:
 
     def _to_checkpoint(self, row: HarnessApprovalRecord) -> ApprovalCheckpoint:
         try:
-            options = json.loads(row.options_json) if row.options_json else ["Approve", "Reject"]
+            raw_options = json.loads(row.options_json) if row.options_json else ["Approve", "Reject"]
+            if not isinstance(raw_options, list):
+                raw_options = ["Approve", "Reject"]
         except json.JSONDecodeError:
-            options = ["Approve", "Reject"]
+            raw_options = ["Approve", "Reject"]
+
+        safe_options = _scrub_checkpoint_options([str(o) for o in raw_options])
 
         status_val: ApprovalStatus = "pending"
         if row.status in ("pending", "approved", "rejected"):
             status_val = row.status  # type: ignore[assignment]
 
+        safe_action = (
+            SecretScrubber.scrub_string(str(row.action or "clinical_confirmation").strip())[:120]
+            or "clinical_confirmation"
+        )
+        safe_title = (
+            SecretScrubber.scrub_string(str(row.title or "Confirmation Required").strip())[:255]
+            or "Confirmation Required"
+        )
+        safe_summary = SecretScrubber.scrub_text_with_limit(
+            row.summary or "",
+            max_bytes=MAX_PAYLOAD_BYTES,
+        ).text
+        safe_selected = (
+            SecretScrubber.scrub_string(row.selected_option)[:255]
+            if row.selected_option is not None
+            else None
+        )
+        safe_comment = (
+            SecretScrubber.scrub_text_with_limit(
+                row.comment,
+                max_bytes=MAX_PAYLOAD_BYTES,
+            ).text
+            if row.comment is not None
+            else None
+        )
+
         return ApprovalCheckpoint(
             approval_id=row.approval_id,
             project_id=self._resolve_owning_project_id(row),
-            action=row.action,
-            title=row.title,
-            summary=row.summary,
-            options=options,
+            action=safe_action,
+            title=safe_title,
+            summary=safe_summary,
+            options=safe_options,
             status=status_val,
-            selected_option=row.selected_option,
-            comment=row.comment,
+            selected_option=safe_selected,
+            comment=safe_comment,
             conversation_id=row.conversation_id,
             session_id=row.session_id,
             permission_id=row.permission_id,
@@ -140,12 +183,27 @@ class ApprovalStore:
         session_id: Optional[str] = None,
         permission_id: Optional[str] = None,
     ) -> ApprovalCheckpoint:
-        """Persist a new `pending` approval checkpoint bound to its owning `project_id`."""
-        normalized_options = [
-            str(opt) for opt in (options or ["Approve", "Reject"]) if str(opt).strip()
-        ]
-        if not normalized_options:
-            normalized_options = ["Approve", "Reject"]
+        """
+        Persist a new `pending` approval checkpoint bound to its owning `project_id`.
+        Dual-layer scrubs `action`, `title`, `summary`, and `options` BEFORE writing to SQLite.
+        """
+        safe_options = _scrub_checkpoint_options(options)
+        safe_action = (
+            SecretScrubber.scrub_string(str(action or "clinical_confirmation").strip())[:120]
+            or "clinical_confirmation"
+        )
+        safe_title = (
+            SecretScrubber.scrub_string(str(title or "Confirmation Required").strip())[:255]
+            or "Confirmation Required"
+        )
+        safe_summary = SecretScrubber.scrub_text_with_limit(
+            str(summary or ""),
+            max_bytes=MAX_PAYLOAD_BYTES,
+        ).text
+        safe_options_json = SecretScrubber.scrub_json_with_limit(
+            safe_options,
+            max_bytes=MAX_PAYLOAD_BYTES,
+        ).text
 
         resolved_pid = (project_id or "").strip() or None
         if resolved_pid is None and conversation_id:
@@ -163,10 +221,10 @@ class ApprovalStore:
         record = HarnessApprovalRecord(
             approval_id=approval_id or f"appr_{uuid.uuid4().hex[:12]}",
             project_id=required_pid,
-            action=action,
-            title=title,
-            summary=summary,
-            options_json=json.dumps(normalized_options, ensure_ascii=False),
+            action=safe_action,
+            title=safe_title,
+            summary=safe_summary,
+            options_json=safe_options_json,
             status="pending",
             conversation_id=conversation_id,
             session_id=session_id,
@@ -217,7 +275,7 @@ class ApprovalStore:
     ) -> ApprovalCheckpoint:
         """
         Resolve an existing checkpoint as `approved` or `rejected` within mandatory `project_id`.
-        Fails closed with zero state mutation if `project_id` is omitted or mismatched.
+        Scrubs `selected_option` and `comment` BEFORE writing to SQLite.
         """
         required_pid = _require_approval_project_scope(project_id)
         row = (
@@ -239,11 +297,14 @@ class ApprovalStore:
             row.project_id = required_pid
         row.status = decision
         if selected_option is not None:
-            row.selected_option = selected_option
+            row.selected_option = SecretScrubber.scrub_string(str(selected_option))[:255]
         elif row.selected_option is None:
             row.selected_option = "Approve" if decision == "approved" else "Reject"
         if comment is not None:
-            row.comment = comment
+            row.comment = SecretScrubber.scrub_text_with_limit(
+                str(comment),
+                max_bytes=MAX_PAYLOAD_BYTES,
+            ).text
         row.resolved_at = datetime.now(timezone.utc).isoformat()
 
         self.db.commit()

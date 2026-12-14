@@ -457,6 +457,7 @@ class ChatAuditService:
         title: str,
         summary: str,
         options: Optional[List[str]] = None,
+        arguments: Optional[Dict[str, Any]] = None,
         status: str = "pending",
     ) -> ChatTurnEvent:
         """Persist an `approval` checkpoint event scoped to `turn_audit`."""
@@ -476,12 +477,14 @@ class ChatAuditService:
             .first()
         )
 
-        input_payload = {
+        input_payload: Dict[str, Any] = {
             "action": safe_action,
             "title": title or "Confirmation Required",
             "summary": summary or "",
             "options": list(options or ["Approve", "Reject"]),
         }
+        if arguments is not None:
+            input_payload["arguments"] = arguments
         input_scrubbed = SecretScrubber.scrub_json_with_limit(
             input_payload,
             max_bytes=MAX_PAYLOAD_BYTES,

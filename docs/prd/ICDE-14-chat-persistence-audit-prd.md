@@ -32,19 +32,21 @@
 
 ### 2.1 双层密钥擦除器（`SecretScrubber`）与 `102,400` UTF-8 字节安全截断
 位于 `backend/app/services/secret_scrubber.py`，作为落库前（Pre-Persistence）与查询/导出序列化前（Pre-Serialization）的双重强制防线：
-1. **第 1 层 — 敏感键名字典递归擦除**：
-   - 对 `dict` / `list` / JSON 结构递归归一化键名（小写并将连字符/空白归一为下划线）。
+1. **第 1 层 — 敏感键名字典与多层嵌套 JSON（`MAX_JSON_DECODE_DEPTH = 6`）递归擦除**：
+   - 对 `dict` / `list` / JSON 结构（含多层 `json.dumps` 套娃编码的 `{...}`、`[...]` 及 `"..."` JSON 字符串字面量，最多递归解码 `6` 层并确定性重编码）递归归一化键名（小写并将连字符/空白归一为下划线）。
    - **统计计数字段精确白名单保护**：`prompt_tokens`、`completion_tokens`、`total_tokens`、`max_tokens`、`min_tokens`、`input_tokens`、`output_tokens`、`tokens_used`、`token_count`、`token_source`、`token_usage` 等统计计数键严禁误杀，确保整数统计值原样保留。
    - **敏感凭据键黑名单**：匹配 `api_key`、`apikey`、`x_api_key`、`openai_api_key`、`anthropic_api_key`、`authorization`、`proxy_authorization`、`bearer`、`token`、`access_token`、`refresh_token`、`id_token`、`auth_token`、`x_icde_trial_token`、`trial_auth_token`、`secret`、`client_secret`、`password`、`passwd`、`pwd`、`private_key`、`access_key`、`secret_key`、`cookie`、`set_cookie`、`session_key` 等键名时，统一将值替换为 `"[REDACTED]"`。
-2. **第 2 层 — 字符串与堆栈正则模式擦除（兼容中英文多字节无缝拼接边界）**：
+2. **第 2 层 — 严格 `O(N)` 线性时间字符串与堆栈擦除 + 流式跨分块回退窗口（`StreamingSecretScrubber`）**：
+   - **零二次回溯（`O(N)` Linear Time）**：URL 内嵌凭据（围绕 `"://"` 线性前向探测最多 32 位 RFC-3986 scheme 与有界 authority 段）与 PEM 私钥块（围绕 `"-----BEGIN "` / `"PRIVATE KEY-----"` 的 `str.find` 线性扫描，含未闭合块）均采用纯线性扫描器，所有正则均消除重叠回溯，确保 `150KB` 极端字符串单次脱敏耗时 `< 100 ms`。
    - 使用 ASCII 非标识符边界 `(?<![A-Za-z0-9_-])` 防止中文字符与英文密钥相连时因 Unicode `\b` 失效而漏擦：
      - OpenAI / Anthropic / 通用 `sk-` 密钥：`sk-[A-Za-z0-9_-]{8,}` → `"[REDACTED]"`
-     - HTTP `Bearer` / `Basic` 认证头：`(?i)(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+` → `"\1 [REDACTED]"`
+     - HTTP `Bearer` / `Basic` 认证头：`(?i)(Bearer|Basic)[ \t]+[A-Za-z0-9._~+/=-]+` → `"\1 [REDACTED]"`
      - GitHub / Google / AWS / Slack 等令牌前缀（`gh[pousr]_...`, `github_pat_...`, `AIza...`, `AKIA...`）→ `"[REDACTED]"`
-     - PEM 私钥块：`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`（含截断未闭合块）→ `"[REDACTED]"`
+     - PEM 私钥块：`-----BEGIN [A-Z0-9 ]*PRIVATE KEY----- ... -----END [A-Z0-9 ]*PRIVATE KEY-----`（含截断未闭合块）→ `"[REDACTED]"`
      - URL 内嵌凭据：`scheme://user:pass@host` / `scheme://token@host` → `"scheme://[REDACTED]@host"`
-     - 字符串内键值赋值：`(api_key|access_token|auth_token|client_secret|password|passwd|x-icde-trial-token|...)\s*[:=]\s*...` → 保留键名，值替换为 `"[REDACTED]"`
+     - 字符串内键值赋值（含任意层反斜杠转义引号 `\"api_key\": \"...\"` / `\\\"token\\\":\\\"...\\\"`，兼容截断/畸形 JSON）：保留键名与转义引号结构，值替换为 `"[REDACTED]"`
      - 宿主个人绝对路径脱敏：`/Users/<username>/...`（含 `/private/Users/...`、`/home/<username>/...`、`C:\Users\<username>\...`）→ `"<REDACTED_PATH>"`。
+   - **流式跨分块防泄漏（`StreamingSecretScrubber`）与全字段出站防护**：SSE 文本增量流维护至少 `256` 字符空白边界回退窗口（未闭合 PEM 上限 `16KB`），在 `tool_call`、`approval_required`、`error`、`done` 前自动 `flush()`，落库 `chat_messages.content` 前对完整拼接原始文本整体执行双层擦除；`ApprovalStore`（`harness_approvals` 的 `action`、`title`、`summary`、`options_json`、`selected_option`、`comment`）在写入前与读取时均执行双层擦除，所有出站 SSE 帧均经 `_sanitize_outgoing_harness_event` 脱敏。
 3. **`100KB`（`MAX_PAYLOAD_BYTES = 102,400`）UTF-8 安全截断顺序**：
    - **先双层擦除，后按 UTF-8 字节截断**：保证恰好横跨 `102,400` 字节边界的长密钥先被完整替换为 `"[REDACTED]"`，绝不因先截断成半截密钥而逃逸正则匹配。
    - 超出 `102,400` UTF-8 bytes 时，预留 `"...[TRUNCATED]"`（或 JSON 包装载荷）预算，采用 `encoded[:budget].decode("utf-8", errors="ignore")` 在合法多字节字符边界截断，并对截断后尾部再做一次快速脱敏校验，保证最终落库字节数**严格 `<= 102,400` bytes**，返回 `(sanitized_text, truncated=True, original_bytes=...)`。
@@ -64,7 +66,7 @@
    - `prompt_tokens` (`Integer`, `>= 0`)
    - `completion_tokens` (`Integer`, `>= 0`)
    - `total_tokens` (`Integer`, `>= 0`)
-   - `token_source` (`String(32)`: `"provider"` 真实底层 usage，或 `"estimated"` 确定性 UTF-8 token 估算，绝不为 `None`)
+   - `token_source` (`String(32)`: `"provider"` 真实底层 usage——单轮包含多个模型调用步时通过 `_TurnTokenUsageAggregator` 按 `step_id` / `part.id` / `info.id` 去重原地更新并跨不同 step 累加，或 `"estimated"` 确定性 UTF-8 token 估算，绝不为 `None`)
    - `turn_latency_ms` (`Integer`, `>= 0`, 端到端毫秒耗时)
    - `status` (`String(32)`: `"completed"` | `"error"` | `"awaiting_approval"`)
    - `artifact_ids_json` (`Text`, 闭集 JSON `{"dataset_ids": [...], "script_ids": [...]}`)

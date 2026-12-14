@@ -18,6 +18,7 @@ from app.models.chat import LLMSetting, Conversation, ChatMessage
 from app.models.dataset import Dataset, DatasetFile
 from app.models.script import Script
 from app.services.codebook_service import CodebookService
+from app.services.secret_scrubber import MAX_PAYLOAD_BYTES, SecretScrubber
 from app.schemas.chat import (
     ChatContext,
     FileContext,
@@ -526,8 +527,18 @@ class LLMService:
         user_msg = ChatMessage(
             conversation_id=conversation.id,
             role="user",
-            content=message,
-            mentions=json.dumps([m.dict() for m in mentions]) if mentions else None,
+            content=SecretScrubber.scrub_text_with_limit(
+                message,
+                max_bytes=MAX_PAYLOAD_BYTES,
+            ).text,
+            mentions=(
+                SecretScrubber.scrub_json_with_limit(
+                    [m.model_dump() for m in mentions],
+                    max_bytes=MAX_PAYLOAD_BYTES,
+                ).text
+                if mentions
+                else None
+            ),
         )
         self.db.add(user_msg)
         self.db.commit()
@@ -568,10 +579,14 @@ class LLMService:
             response.error = sanitized_resp_err
 
         # Save assistant message
+        safe_resp_content = SecretScrubber.scrub_text_with_limit(
+            response.content,
+            max_bytes=MAX_PAYLOAD_BYTES,
+        ).text
         assistant_msg = ChatMessage(
             conversation_id=conversation.id,
             role="assistant",
-            content=response.content,
+            content=safe_resp_content,
             provider=response.provider,
             model=response.model,
             tokens_used=response.usage.get("total_tokens") if response.usage else None,
@@ -585,8 +600,10 @@ class LLMService:
 
         # Update conversation title from first message
         if not conversation.title and len(history_messages) == 0:
-            # Generate title from first message (truncate to 50 chars)
-            conversation.title = message[:50] + ("..." if len(message) > 50 else "")
+            safe_title_src = SecretScrubber.scrub_string(message)
+            conversation.title = safe_title_src[:50] + (
+                "..." if len(safe_title_src) > 50 else ""
+            )
         conversation.updated_at = datetime.now(timezone.utc)
 
         self.db.commit()
@@ -656,8 +673,18 @@ class LLMService:
         user_msg = ChatMessage(
             conversation_id=conversation.id,
             role="user",
-            content=message,
-            mentions=json.dumps([m.dict() for m in mentions]) if mentions else None,
+            content=SecretScrubber.scrub_text_with_limit(
+                message,
+                max_bytes=MAX_PAYLOAD_BYTES,
+            ).text,
+            mentions=(
+                SecretScrubber.scrub_json_with_limit(
+                    [m.model_dump() for m in mentions],
+                    max_bytes=MAX_PAYLOAD_BYTES,
+                ).text
+                if mentions
+                else None
+            ),
         )
         self.db.add(user_msg)
         self.db.commit()
@@ -690,14 +717,20 @@ class LLMService:
                 full_content += chunk
                 yield chunk, conversation.id, assistant_msg.id
 
-            # Update assistant message with full content
-            assistant_msg.content = full_content
+            # Update assistant message with full joined scrubbed content
+            assistant_msg.content = SecretScrubber.scrub_text_with_limit(
+                full_content,
+                max_bytes=MAX_PAYLOAD_BYTES,
+            ).text
             assistant_msg.status = "success"
             assistant_msg.model = provider.model
 
             # Update conversation title from first message
             if not conversation.title and len(history_messages) == 0:
-                conversation.title = message[:50] + ("..." if len(message) > 50 else "")
+                safe_title_src = SecretScrubber.scrub_string(message)
+                conversation.title = safe_title_src[:50] + (
+                    "..." if len(safe_title_src) > 50 else ""
+                )
             conversation.updated_at = datetime.now(timezone.utc)
 
             self.db.commit()
