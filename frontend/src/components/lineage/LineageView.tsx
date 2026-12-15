@@ -8,11 +8,16 @@ import {
   X,
 } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext';
-import { projectsApi } from '../../services/api';
+import { api, projectsApi } from '../../services/api';
 import type { ProjectLineageGraph } from '../../types';
 import { isSyntheticLineageDemoProject } from '../../utils/lineageLayout';
+import {
+  ScopedDatasetRequestGuard,
+  type StructuredDiffDiagnostic,
+} from '../../utils/versionDiffStale';
 import type { ScopedOperationHandle } from '../../utils/workspaceState';
 import { isAbortError } from '../../utils/workspaceState';
+import { CompareVersionsModal } from '../modals';
 import { LineageGraph } from './LineageGraph';
 import { DatasetMetaPanel } from './DatasetMetaPanel';
 
@@ -20,6 +25,8 @@ export function MetadataView() {
   const {
     state,
     viewDatasetMetadata,
+    refreshDatasets,
+    projectEpochCoordinator,
     beginScopedOperation,
     lineageDemoLoading,
     lineageDemoError,
@@ -57,15 +64,47 @@ export function MetadataView() {
   const projectGraphReqSeqRef = useRef(0);
   const activeProjectGraphOpRef = useRef<ScopedOperationHandle | null>(null);
 
+  const currentScopeKey = `${currentProjectId ?? ''}::${effectiveDatasetId ?? ''}`;
+  const [compareOpenScopeKey, setCompareOpenScopeKey] = useState<string | null>(null);
+  const [reDeriveLoadingScopeKey, setReDeriveLoadingScopeKey] = useState<string | null>(null);
+  const [reDeriveErrorState, setReDeriveErrorState] = useState<{
+    scopeKey: string;
+    diag: StructuredDiffDiagnostic;
+  } | null>(null);
+  const [reDeriveSuccessState, setReDeriveSuccessState] = useState<{
+    scopeKey: string;
+    message: string;
+  } | null>(null);
+
+  const compareModalOpen = compareOpenScopeKey === currentScopeKey;
+  const reDeriveLoading = reDeriveLoadingScopeKey === currentScopeKey;
+  const reDeriveError =
+    reDeriveErrorState?.scopeKey === currentScopeKey ? reDeriveErrorState.diag : null;
+  const reDeriveSuccessMessage =
+    reDeriveSuccessState?.scopeKey === currentScopeKey
+      ? reDeriveSuccessState.message
+      : null;
+
+  const reDeriveGuardRef = useRef(new ScopedDatasetRequestGuard('reDeriveDataset'));
+  const latestScopeKeyRef = useRef<string>(currentScopeKey);
+
+  // Abort any in-flight re-derive request when project or active dataset switches
+  useEffect(() => {
+    latestScopeKeyRef.current = currentScopeKey;
+    reDeriveGuardRef.current.invalidate();
+  }, [currentScopeKey]);
+
   const projectGraph =
     projectGraphState && projectGraphState.projectId === currentProjectId
       ? projectGraphState.graph
       : null;
 
-  // Abort any in-flight project lineage fetch on unmount or project remount
+  // Abort any in-flight project lineage fetch or re-derive request on unmount
   useEffect(() => {
+    const guard = reDeriveGuardRef.current;
     return () => {
       activeProjectGraphOpRef.current?.abort();
+      guard.invalidate();
     };
   }, []);
 
@@ -153,6 +192,88 @@ export function MetadataView() {
     if (lineageDemoLoading) return;
     void loadSyntheticLineageDemo();
   };
+
+  const handleReDerive = useCallback(
+    async (options?: { cascadeUpstream?: boolean }) => {
+      if (!currentProjectId || !selectedDataset) {
+        return;
+      }
+      const targetDatasetId = selectedDataset.id;
+      const targetProjectId = currentProjectId;
+
+      const scopeKeyForRun = `${targetProjectId}::${targetDatasetId}`;
+      const updatedDataset = await reDeriveGuardRef.current.run({
+        coordinator: projectEpochCoordinator,
+        projectId: targetProjectId,
+        datasetId: targetDatasetId,
+        getCurrentDatasetId: () =>
+          latestScopeKeyRef.current === scopeKeyForRun ? targetDatasetId : null,
+        task: (signal) =>
+          api.reDeriveDataset(
+            targetDatasetId,
+            targetProjectId,
+            { cascadeUpstream: Boolean(options?.cascadeUpstream) },
+            signal
+          ),
+        onStart: () => {
+          setReDeriveLoadingScopeKey(scopeKeyForRun);
+          setReDeriveErrorState(null);
+          setReDeriveSuccessState(null);
+        },
+        onSuccess: (refreshed) => {
+          setReDeriveErrorState(null);
+          const rowsInfo =
+            typeof refreshed.row_count === 'number'
+              ? ` (${refreshed.row_count.toLocaleString()} rows)`
+              : '';
+          setReDeriveSuccessState({
+            scopeKey: scopeKeyForRun,
+            message: `Re-derived '${refreshed.name}' successfully${rowsInfo}.`,
+          });
+        },
+        onError: (diag) => {
+          setReDeriveErrorState({ scopeKey: scopeKeyForRun, diag });
+        },
+        onSettled: () => {
+          setReDeriveLoadingScopeKey((prev) =>
+            prev === scopeKeyForRun ? null : prev
+          );
+        },
+      });
+
+      if (updatedDataset) {
+        await Promise.all([
+          refreshDatasets(),
+          viewDatasetMetadata(targetDatasetId, targetProjectId),
+        ]);
+        if (scopeMode === 'project') {
+          fetchFullProjectGraph(targetProjectId, targetDatasetId);
+        }
+      }
+    },
+    [
+      currentProjectId,
+      fetchFullProjectGraph,
+      projectEpochCoordinator,
+      refreshDatasets,
+      scopeMode,
+      selectedDataset,
+      viewDatasetMetadata,
+    ]
+  );
+
+  const handleDismissReDeriveFeedback = useCallback(() => {
+    setReDeriveErrorState(null);
+    setReDeriveSuccessState(null);
+  }, []);
+
+  const handleOpenCompareModal = useCallback(() => {
+    setCompareOpenScopeKey(currentScopeKey);
+  }, [currentScopeKey]);
+
+  const handleCloseCompareModal = useCallback(() => {
+    setCompareOpenScopeKey(null);
+  }, []);
 
   const activeError = lineageDemoError || projectGraphError;
 
@@ -357,9 +478,24 @@ export function MetadataView() {
               dataset={selectedDataset}
               datasets={datasets}
               scripts={scripts}
+              onOpenCompareVersions={handleOpenCompareModal}
+              onReDerive={handleReDerive}
+              reDeriveLoading={reDeriveLoading}
+              reDeriveError={reDeriveError}
+              reDeriveSuccessMessage={reDeriveSuccessMessage}
+              onDismissReDeriveFeedback={handleDismissReDeriveFeedback}
             />
           </div>
         </div>
+        <CompareVersionsModal
+          isOpen={compareModalOpen}
+          onClose={handleCloseCompareModal}
+          focusDataset={selectedDataset}
+          projectDatasets={datasets}
+          lineageEdges={[]}
+          projectId={currentProjectId}
+          coordinator={projectEpochCoordinator}
+        />
       </div>
     );
   }
@@ -395,9 +531,25 @@ export function MetadataView() {
             scripts={scripts}
             lineageNodes={activeNodes}
             lineageEdges={activeEdges}
+            onOpenCompareVersions={handleOpenCompareModal}
+            onReDerive={handleReDerive}
+            reDeriveLoading={reDeriveLoading}
+            reDeriveError={reDeriveError}
+            reDeriveSuccessMessage={reDeriveSuccessMessage}
+            onDismissReDeriveFeedback={handleDismissReDeriveFeedback}
           />
         </div>
       </div>
+
+      <CompareVersionsModal
+        isOpen={compareModalOpen}
+        onClose={handleCloseCompareModal}
+        focusDataset={selectedDataset}
+        projectDatasets={datasets}
+        lineageEdges={activeEdges}
+        projectId={currentProjectId}
+        coordinator={projectEpochCoordinator}
+      />
     </div>
   );
 }

@@ -27,6 +27,9 @@ import type {
   CodebookExportFormat,
   DatasetVariableUpdateItem,
   DatasetVariablesResponse,
+  DatasetDiffOptions,
+  DatasetDiffResponse,
+  ReDeriveDatasetOptions,
 } from '../types';
 
 const API_BASE_URL = ((import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '').replace(/\/$/, '');
@@ -36,11 +39,17 @@ class ApiError extends Error {
   code?: string;
   opId?: string;
   reconciliationStatus?: string;
+  details?: Record<string, unknown>;
 
   constructor(
     status: number,
     message: string,
-    extra?: { code?: string; opId?: string; reconciliationStatus?: string }
+    extra?: {
+      code?: string;
+      opId?: string;
+      reconciliationStatus?: string;
+      details?: Record<string, unknown>;
+    }
   ) {
     super(message);
     this.status = status;
@@ -48,6 +57,7 @@ class ApiError extends Error {
     this.code = extra?.code;
     this.opId = extra?.opId;
     this.reconciliationStatus = extra?.reconciliationStatus;
+    this.details = extra?.details;
   }
 }
 
@@ -73,13 +83,24 @@ function formatErrorMessage(status: number, errorData: Record<string, unknown>):
 async function handleResponse<T>(response: Response): Promise<T> {
   if (!response.ok) {
     const errorData = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+    const detailObj =
+      errorData.detail && typeof errorData.detail === 'object' && !Array.isArray(errorData.detail)
+        ? (errorData.detail as Record<string, unknown>)
+        : undefined;
+    const resolvedCode =
+      typeof errorData.code === 'string'
+        ? errorData.code
+        : detailObj && typeof detailObj.code === 'string'
+        ? detailObj.code
+        : undefined;
     throw new ApiError(response.status, formatErrorMessage(response.status, errorData), {
-      code: typeof errorData.code === 'string' ? errorData.code : undefined,
+      code: resolvedCode,
       opId: typeof errorData.op_id === 'string' ? errorData.op_id : undefined,
       reconciliationStatus:
         typeof errorData.reconciliation_status === 'string'
           ? errorData.reconciliation_status
           : undefined,
+      details: detailObj ?? errorData,
     });
   }
 
@@ -317,7 +338,7 @@ export const api = {
     return handleResponse<DatasetFile[]>(response);
   },
 
-  // Dataset Versioning
+  // Dataset Versioning & Single-Column PK Diff (PIS-F05 / ICDE#5)
   async getDatasetVersions(
     datasetId: string,
     projectId: string,
@@ -329,6 +350,68 @@ export const api = {
       { signal }
     );
     return handleResponse<Dataset[]>(response);
+  },
+
+  async getDatasetVersionDiff(
+    targetDatasetId: string,
+    projectId: string,
+    options?: DatasetDiffOptions,
+    signal?: AbortSignal
+  ): Promise<DatasetDiffResponse> {
+    const scopedId = requireClientProjectScope(projectId, 'getDatasetVersionDiff');
+    const params = new URLSearchParams({ project_id: scopedId });
+    if (options?.baseDatasetId && options.baseDatasetId.trim()) {
+      params.set('base_dataset_id', options.baseDatasetId.trim());
+    }
+    if (options?.keyColumn && options.keyColumn.trim()) {
+      params.set('key_column', options.keyColumn.trim());
+    }
+    if (typeof options?.limit === 'number') {
+      params.set('limit', String(options.limit));
+    }
+    if (typeof options?.offset === 'number') {
+      params.set('offset', String(options.offset));
+    }
+    const effectiveCol = (options?.column ?? options?.columnFilter ?? '').trim();
+    if (effectiveCol) {
+      params.set('column', effectiveCol);
+    }
+    if (options?.search && options.search.trim()) {
+      params.set('search', options.search.trim());
+    }
+    const response = await fetch(
+      `${API_BASE_URL}/api/datasets/${encodeURIComponent(targetDatasetId)}/diff?${params.toString()}`,
+      { signal }
+    );
+    return handleResponse<DatasetDiffResponse>(response);
+  },
+
+  async reDeriveDataset(
+    datasetId: string,
+    projectId: string,
+    options?: ReDeriveDatasetOptions,
+    signal?: AbortSignal
+  ): Promise<Dataset> {
+    const scopedId = requireClientProjectScope(projectId, 'reDeriveDataset');
+    const body: Record<string, unknown> = {
+      project_id: scopedId,
+      cascade_upstream: Boolean(options?.cascadeUpstream),
+    };
+    if (options?.sourceDatasetId && options.sourceDatasetId.trim()) {
+      body.source_dataset_id = options.sourceDatasetId.trim();
+    }
+    const response = await fetch(
+      `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/re-derive?project_id=${encodeURIComponent(scopedId)}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+        signal,
+      }
+    );
+    return handleResponse<Dataset>(response);
   },
 
   // Dataset Derivation

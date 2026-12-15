@@ -566,6 +566,7 @@ export interface LineageGraphNode {
   version?: string | null;
   is_focused: boolean;
   is_stale?: boolean;
+  stale_reason?: string | null;
   script_id?: string | null;
   script_name?: string | null;
   row_count?: number | null;
@@ -628,6 +629,68 @@ export interface DatasetMetadata {
 // Legacy alias for backward compatibility
 export type DatasetLineage = DatasetMetadata;
 export type LineageNode = RelatedDataset;
+
+// ============== Version Diff & Stale Re-derive Types (PIS-F05 / ICDE#5) ==============
+
+export interface CellChangeItem {
+  subject_id: string;
+  column: string;
+  column_label: string | null;
+  old_value: unknown;
+  new_value: unknown;
+}
+
+export interface DatasetDiffResponse {
+  project_id: string;
+  old_dataset_id: string;
+  old_dataset_name: string;
+  old_version_name: string | null;
+  new_dataset_id: string;
+  new_dataset_name: string;
+  new_version_name: string | null;
+  key_column: string;
+  key_column_label: string | null;
+  old_row_count: number;
+  new_row_count: number;
+  old_column_count: number;
+  new_column_count: number;
+  added_subjects: number;
+  removed_subjects: number;
+  modified_subjects: number;
+  unchanged_subjects: number;
+  added_columns: string[];
+  removed_columns: string[];
+  common_columns: string[];
+  column_labels: Record<string, string | null>;
+  per_column_change_counts: Record<string, number>;
+  added_subject_ids: string[];
+  removed_subject_ids: string[];
+  modified_subject_ids: string[];
+  subject_ids_truncated: boolean;
+  cell_changes: CellChangeItem[];
+  total_cell_changes: number;
+  filtered_cell_changes: number;
+  returned_cell_changes: number;
+  truncated: boolean;
+  offset: number;
+  limit: number;
+  elapsed_ms: number;
+}
+
+export interface DatasetDiffOptions {
+  baseDatasetId?: string;
+  keyColumn?: string;
+  limit?: number;
+  offset?: number;
+  column?: string;
+  columnFilter?: string;
+  search?: string;
+}
+
+export interface ReDeriveDatasetOptions {
+  sourceDatasetId?: string;
+  cascadeUpstream?: boolean;
+}
 
 // ============== Chat Types ==============
 
