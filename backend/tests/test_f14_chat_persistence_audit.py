@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import sqlite3
 import time
@@ -24,7 +25,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
 
 import app.config as app_config
@@ -3117,3 +3118,319 @@ def test_f14_r6_p1_1_multilevel_json_encoded_17kb_escaped_inner_quotes_and_trail
 
     engine.dispose()
     _assert_zero_canary_hits_in_sqlite_file(db_path, canaries)
+
+
+# ==============================================================================
+# Combined #30 (Cohort/Adjudication) x #31 (Chat Turn Audit/Events) Deletion Gate
+# ==============================================================================
+
+
+def test_delete_project_cleans_both_cohort_and_chat_audit_subtrees(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """
+    Combined PIS-F06 (#30) x PIS-F14 (#31) regression gate:
+    Deleting a project that holds BOTH `CohortDraft` + `CohortDateAdjudication` (partial date
+    `2025-06`) AND `Conversation` + `ChatMessage` + `ChatTurnAudit` + `ChatTurnEvent` +
+    `HarnessApprovalRecord` must succeed cleanly under `PRAGMA foreign_keys = ON`, leaving
+    0 rows across all 9 tables and 0 leftover upload directories on disk.
+    """
+    import app.routers.datasets as datasets_router_mod
+    import app.routers.projects as projects_router_mod
+
+    db_path = tmp_path / "syn_f06_f14_join_del.sqlite"
+    upload_dir = tmp_path / "syn_uploads_join_del"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(app_config, "UPLOAD_DIR", upload_dir)
+    monkeypatch.setattr(datasets_router_mod, "UPLOAD_DIR", upload_dir)
+    if hasattr(projects_router_mod, "UPLOAD_DIR"):
+        monkeypatch.setattr(projects_router_mod, "UPLOAD_DIR", upload_dir)
+
+    engine, SessionCls, db_url = _create_file_sqlite_session(db_path)
+
+    seed_db = SessionCls()
+    try:
+        LLMService(seed_db).update_setting(
+            "openai",
+            api_key="sk-syn-config-key-00000001",
+            model="syn-gpt-4o-2026",
+            enabled=True,
+            is_default=True,
+        )
+    finally:
+        seed_db.close()
+
+    holder: Dict[str, str] = {}
+
+    async def turn_with_tool_and_approval(**kwargs):
+        call_db = SessionCls()
+        try:
+            mcp = ICDEMCPServer.from_session(
+                call_db,
+                upload_dir=upload_dir,
+                project_id=holder["project_id"],
+            )
+            inspect_res = mcp.handle_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "syn-join-rpc-1",
+                    "method": "tools/call",
+                    "params": {
+                        "name": "icde_inspect_dataset",
+                        "arguments": {"dataset_id": holder["dataset_id"]},
+                    },
+                }
+            )["result"]["structuredContent"]
+            appr_res = mcp.handle_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "syn-join-rpc-2",
+                    "method": "tools/call",
+                    "params": {
+                        "name": "icde_request_approval",
+                        "arguments": {
+                            "action": "confirm_syn_join_cohort",
+                            "title": "Confirm SYN-DM-JOIN Partial-Date Cohort",
+                            "summary": "Approve adjudicated 2025-06 partial date cohort for SYN-DM-JOIN.",
+                            "options": ["Approve", "Reject"],
+                        },
+                    },
+                }
+            )["result"]["structuredContent"]
+        finally:
+            call_db.close()
+
+        yield {
+            "type": "tool_call",
+            "call_id": "call_syn_join_inspect_01",
+            "tool_name": "icde_inspect_dataset",
+            "status": "completed",
+            "duration_ms": 14,
+            "arguments": {"dataset_id": holder["dataset_id"]},
+            "output": inspect_res,
+        }
+        yield {
+            "type": "tool_call",
+            "call_id": "call_syn_join_appr_02",
+            "tool_name": "icde_request_approval",
+            "status": "completed",
+            "duration_ms": 7,
+            "arguments": {
+                "action": "confirm_syn_join_cohort",
+                "title": "Confirm SYN-DM-JOIN Partial-Date Cohort",
+            },
+            "output": appr_res,
+        }
+        yield {
+            "type": "content",
+            "content": "Inspected SYN-DM-JOIN and logged PI approval checkpoint.",
+        }
+
+    adapter = OpenCodeHarnessAdapter(
+        transport=_ScriptedOpenCodeTransport([turn_with_tool_and_approval]),
+        database_url=db_url,
+        upload_dir=upload_dir,
+    )
+    client = _build_client(SessionCls, adapter)
+
+    # 1. Create synthetic project `SYN-F06-F14-JOIN-DEL`
+    proj_resp = client.post(
+        "/api/projects",
+        json={
+            "name": "SYN-F06-F14-JOIN-DEL",
+            "description": "100% SYN-* combined F06 cohort + F14 chat audit deletion project",
+        },
+    )
+    assert proj_resp.status_code == 201, proj_resp.text
+    project_id = proj_resp.json()["id"]
+    holder["project_id"] = project_id
+
+    # 2. Create synthetic RAW dataset `SYN-DM-JOIN` and upload CSV with partial date `2025-06`
+    ds_resp = client.post(
+        "/api/datasets",
+        json={
+            "name": "SYN-DM-JOIN",
+            "description": "Synthetic demographics dataset with partial clinical date",
+            "project_id": project_id,
+            "patient_id_column": "SUBJID",
+            "study_name": "SYN-JOIN-STUDY",
+            "version_name": "v1.0",
+        },
+    )
+    assert ds_resp.status_code == 201, ds_resp.text
+    dataset_id = ds_resp.json()["id"]
+    holder["dataset_id"] = dataset_id
+
+    syn_dm_csv = (
+        "SUBJID,RANDFL,AGE,RANDDT\n"
+        "SYN-SUBJ-0001,Y,54,2025-03-15\n"
+        "SYN-SUBJ-0002,Y,61,2025-06\n"
+        "SYN-SUBJ-0003,Y,47,2024-11-20\n"
+        "SYN-SUBJ-0004,N,50,2025-04-10\n"
+    ).encode("utf-8")
+    up_resp = client.post(
+        f"/api/datasets/{dataset_id}/files?project_id={project_id}",
+        files=[("files", ("SYN-DM-JOIN.csv", io.BytesIO(syn_dm_csv), "text/csv"))],
+    )
+    assert up_resp.status_code == 200, up_resp.text
+    file_id = up_resp.json()[0]["id"]
+
+    var_resp = client.patch(
+        f"/api/datasets/{dataset_id}/variables?project_id={project_id}&file_id={file_id}",
+        json={
+            "variables": [
+                {
+                    "column_name": "SUBJID",
+                    "effective_data_type": "identifier",
+                    "clinical_role": "primary_key",
+                },
+                {
+                    "column_name": "RANDFL",
+                    "effective_data_type": "categorical",
+                    "clinical_role": "general",
+                },
+                {
+                    "column_name": "AGE",
+                    "effective_data_type": "numeric",
+                    "clinical_role": "baseline_covariate",
+                },
+                {
+                    "column_name": "RANDDT",
+                    "effective_data_type": "date",
+                    "clinical_role": "visit_time",
+                },
+            ]
+        },
+    )
+    assert var_resp.status_code == 200, var_resp.text
+
+    # 3. Create CohortDraft + CohortDateAdjudication (`2025-06`) and confirm derived cohort
+    draft_resp = client.post(
+        f"/api/datasets/{dataset_id}/cohorts/drafts?project_id={project_id}",
+        json={
+            "name": "SYN-JOIN-COHORT-DRAFT",
+            "criteria": [
+                {
+                    "step_id": "inc_rand",
+                    "criterion_type": "inclusion",
+                    "column_name": "RANDFL",
+                    "operator": "eq",
+                    "value": "Y",
+                },
+                {
+                    "step_id": "inc_dt",
+                    "criterion_type": "inclusion",
+                    "column_name": "RANDDT",
+                    "operator": "gte",
+                    "value": "2025-01-01",
+                },
+            ],
+        },
+    )
+    assert draft_resp.status_code == 201, draft_resp.text
+    draft_id = draft_resp.json()["id"]
+
+    adj_resp = client.put(
+        f"/api/cohorts/drafts/{draft_id}/adjudications?project_id={project_id}",
+        json={
+            "items": [
+                {
+                    "step_id": "inc_dt",
+                    "subject_id": "SYN-SUBJ-0002",
+                    "raw_date_value": "2025-06",
+                    "decision": "pass_step",
+                    "note": "SYN CRF review confirmed June 2025 randomization",
+                }
+            ]
+        },
+    )
+    assert adj_resp.status_code == 200, adj_resp.text
+
+    confirm_resp = client.post(
+        f"/api/cohorts/drafts/{draft_id}/confirm?project_id={project_id}",
+        json={"output_dataset_name": "SYN-DM-JOIN-FAS"},
+    )
+    assert confirm_resp.status_code in (200, 201), confirm_resp.text
+
+    # 4. Execute chat turn with tool call + approval record
+    chat_resp = client.post(
+        "/api/chat/stream",
+        json={
+            "message": "Inspect @SYN-DM-JOIN and request approval for cohort derivation",
+            "project_id": project_id,
+            "provider": "openai",
+            "mode": "harness",
+        },
+    )
+    assert chat_resp.status_code == 200, chat_resp.text
+    sse_frames = _parse_sse_frames(chat_resp.text)
+    conv_id = next(f["conversation_id"] for f in sse_frames if f.get("conversation_id"))
+
+    target_tables = (
+        "projects",
+        "datasets",
+        "cohort_drafts",
+        "cohort_date_adjudications",
+        "conversations",
+        "chat_messages",
+        "chat_turn_audits",
+        "chat_turn_events",
+        "harness_approvals",
+    )
+
+    # Verify all 9 target tables and upload directories are populated before deletion
+    with sqlite3.connect(db_path) as conn:
+        for table in target_tables:
+            count_before = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            assert count_before >= 1, f"Expected >= 1 row in {table} before delete, got 0"
+    assert any(upload_dir.iterdir()), "Expected dataset directories in upload_dir before delete"
+
+    # 5. Enable SQLite FK enforcement for deletion to prove strict topological delete ordering,
+    #    then delete project via HTTP endpoint and verify 0 remaining rows + 0 leftover upload dirs
+    @event.listens_for(engine, "connect")
+    def _enable_sqlite_fks_for_delete(dbapi_conn, _connection_record):
+        cursor = dbapi_conn.cursor()
+        cursor.execute("PRAGMA foreign_keys = ON")
+        cursor.close()
+
+    engine.dispose()
+
+    del_resp = client.delete(f"/api/projects/{project_id}")
+    assert del_resp.status_code in (200, 204), del_resp.text
+
+    with sqlite3.connect(db_path) as conn:
+        assert (
+            conn.execute("SELECT COUNT(*) FROM projects WHERE id = ?", (project_id,)).fetchone()[0]
+            == 0
+        )
+        for scoped_table in (
+            "datasets",
+            "cohort_drafts",
+            "cohort_date_adjudications",
+            "conversations",
+            "chat_turn_audits",
+            "chat_turn_events",
+            "harness_approvals",
+        ):
+            rem = conn.execute(
+                f"SELECT COUNT(*) FROM {scoped_table} WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()[0]
+            assert rem == 0, f"Expected 0 rows for project in {scoped_table}, got {rem}"
+
+        rem_msgs = conn.execute(
+            "SELECT COUNT(*) FROM chat_messages WHERE conversation_id = ?",
+            (conv_id,),
+        ).fetchone()[0]
+        assert rem_msgs == 0, f"Expected 0 chat_messages for deleted project, got {rem_msgs}"
+
+        for table in target_tables:
+            total_after = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            assert total_after == 0, f"Expected 0 total rows in {table} after delete, got {total_after}"
+
+    leftover_uploads = list(upload_dir.iterdir())
+    assert leftover_uploads == [], f"Expected 0 leftover upload dirs, found: {leftover_uploads}"
+
+    engine.dispose()
