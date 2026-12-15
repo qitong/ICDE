@@ -1,13 +1,15 @@
-import { BookOpen, FileText, GitBranch, ListFilter } from 'lucide-react';
+import { BookMarked, BookOpen, FileText, GitBranch, ListFilter } from 'lucide-react';
 import type { TabType } from '../../types';
 import { useApp } from '../../contexts/AppContext';
 import { isCohortTabAvailable } from '../../utils/cohortConsort';
+import { isReferenceTabAvailable } from '../../utils/referenceLibrary';
 import { isVariablesTabAvailable } from '../../utils/variablesCodebook';
 
 export function TabBar() {
   const { state, setActiveTab } = useApp();
   const showVariablesTab = isVariablesTabAvailable(state);
   const showCohortTab = isCohortTabAvailable(state);
+  const showReferenceTab = state.activeTab === 'reference' || isReferenceTabAvailable(state);
 
   const visibleTabs: { type: TabType; label: string; title?: string; icon: typeof FileText }[] = [
     { type: 'content', label: 'Content', icon: FileText },
@@ -28,6 +30,16 @@ export function TabBar() {
             label: 'Cohort',
             title: '入排与 CONSORT 瀑布流 (Cohort & CONSORT)',
             icon: ListFilter,
+          },
+        ]
+      : []),
+    ...(showReferenceTab
+      ? [
+          {
+            type: 'reference' as const,
+            label: 'References',
+            title: '临床方案与统计分析计划 (Protocol & SAP Reference Reader)',
+            icon: BookMarked,
           },
         ]
       : []),

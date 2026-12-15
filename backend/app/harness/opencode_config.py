@@ -351,6 +351,7 @@ class OpenCodeConfigBuilder:
             "   - `icde_list_datasets` / `icde_inspect_dataset` to inspect columns, types, missingness, and lineage.",
             "   - `icde_list_scripts` / `icde_save_script` to search or persist reusable Python `transform(df)` scripts.",
             "   - `icde_derive_dataset` to generate `DERIVED` datasets with atomic SQLite lineage registration.",
+            "   - `icde_read_reference` to query project-scoped clinical Protocol & SAP `references/` documents via pure local Okapi BM25.",
             "   - `icde_request_approval` to obtain Principal Investigator (PI) sign-off before locking cohort inclusion/exclusion criteria or statistical models.",
         ]
 
@@ -373,6 +374,16 @@ class OpenCodeConfigBuilder:
                 lines.append(
                     f"- `{sc['name']}` (id=`{sc['id']}`, {sc.get('language', 'python')}): "
                     f"{sc.get('description', '')[:120]}"
+                )
+
+        if context.available_references:
+            lines.extend(["", "## Protocol & SAP Reference Documents (`references/`)"])
+            for ref_item in context.available_references:
+                status_tag = "text-layer" if ref_item.get("has_text_layer") else "no-text-layer"
+                lines.append(
+                    f"- `@references/{ref_item['filename']}` (id=`{ref_item['id']}`, "
+                    f"format=`{ref_item.get('file_type', '')}`, {status_tag}, "
+                    f"sections={ref_item.get('section_count', 0)})"
                 )
 
         if context.mentioned_files:

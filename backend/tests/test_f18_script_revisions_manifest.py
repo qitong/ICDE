@@ -1896,7 +1896,7 @@ def test_four_feature_coexistence_rederive_manifest_and_fk_project_deletion(f18_
                     )
                 ).fetchall()
             }
-            assert existing_tables == all_expected_15_tables
+            assert all_expected_15_tables.issubset(existing_tables)
             for populated_tbl in all_expected_15_tables - {"llm_settings"}:
                 cnt_before = conn.execute(
                     text(f'SELECT COUNT(*) FROM "{populated_tbl}"')

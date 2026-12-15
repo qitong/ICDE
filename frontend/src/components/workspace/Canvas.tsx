@@ -7,6 +7,7 @@ import { isVariablesTabAvailable } from '../../utils/variablesCodebook';
 import { ScriptView } from './ScriptView';
 import { ScriptMetadataView } from './ScriptMetadataView';
 import { FilePreviewView } from './FilePreviewView';
+import { ReferenceReaderView } from './ReferenceReaderView';
 import { VariablesCodebookView } from './VariablesCodebookView';
 
 export function Canvas() {
@@ -67,6 +68,15 @@ export function Canvas() {
         </div>
       </div>
     );
+  }
+
+  // Protocol & SAP Reference Reader tab (PIS-F15 / ICDE#15)
+  if (activeTab === 'reference') {
+    const refInstanceKey = [
+      state.currentProjectId ?? '',
+      state.selectedReferenceId ?? '',
+    ].join('::');
+    return <ReferenceReaderView key={refInstanceKey} />;
   }
 
   // Content tab: render based on what's selected

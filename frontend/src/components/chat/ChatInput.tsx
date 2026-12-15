@@ -4,6 +4,10 @@ import { useApp } from '../../contexts/AppContext';
 import { MentionDropdown, MentionTag } from './MentionDropdown';
 import type { MentionableItem, MentionRef } from '../../types';
 import { getMentionableItems } from '../../services/api';
+import {
+  insertMentionPathIntoMessage,
+  mergeProjectReferencesIntoMentionables,
+} from '../../utils/referenceLibrary';
 import { runFetchMentionablesFlow } from '../../utils/workspaceAsyncFlows';
 
 interface ChatInputProps {
@@ -53,6 +57,16 @@ export function ChatInput({ onOpenSettings }: ChatInputProps) {
     }
 
     const activeProjectId = state.currentProjectId;
+    const localRefs = state.references;
+    // Immediately populate local @references/<filename> items before debounced network fetch resolves
+    setMentionableItems((prev) =>
+      mergeProjectReferencesIntoMentionables(
+        prev.filter((item) => item.type !== 'reference'),
+        localRefs,
+        activeProjectId,
+        mentionQuery
+      )
+    );
     let abortActiveFetch: (() => void) | null = null;
 
     const debounceTimer = setTimeout(() => {
@@ -63,7 +77,14 @@ export function ChatInput({ onOpenSettings }: ChatInputProps) {
         fetchMentionables: getMentionableItems,
         onLoading: setMentionLoading,
         onResolved: (items) => {
-          setMentionableItems(items);
+          setMentionableItems(
+            mergeProjectReferencesIntoMentionables(
+              items,
+              localRefs,
+              activeProjectId,
+              mentionQuery
+            )
+          );
           setSelectedMentionIndex(0);
         },
         onError: (error) => {
@@ -77,7 +98,13 @@ export function ChatInput({ onOpenSettings }: ChatInputProps) {
       clearTimeout(debounceTimer);
       abortActiveFetch?.();
     };
-  }, [mentionQuery, projectEpochCoordinator, showMentionDropdown, state.currentProjectId]);
+  }, [
+    mentionQuery,
+    projectEpochCoordinator,
+    showMentionDropdown,
+    state.currentProjectId,
+    state.references,
+  ]);
 
   // Handle text input changes
   const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -128,11 +155,14 @@ export function ChatInput({ onOpenSettings }: ChatInputProps) {
 
       // Replace @ query with the mention path in the message
       if (mentionStartIndex !== -1) {
-        const beforeAt = message.slice(0, mentionStartIndex);
-        const afterQuery = message.slice(
-          mentionStartIndex + 1 + mentionQuery.length
+        setMessage(
+          insertMentionPathIntoMessage(
+            message,
+            mentionStartIndex,
+            mentionQuery,
+            item.path
+          )
         );
-        setMessage(beforeAt + item.path + ' ' + afterQuery);
       }
 
       setShowMentionDropdown(false);

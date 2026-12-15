@@ -27,6 +27,7 @@ from app.harness.events import (
 from app.harness.protocol import ApprovalDecisionRequest, HarnessTurnRequest, ICDEHarnessAdapter
 from app.models.chat import ChatMessage, Conversation
 from app.models.dataset import Dataset, DatasetFile
+from app.models.reference import ReferenceDocument
 from app.models.script import Script
 from app.routers.harness import get_harness_adapter
 from app.schemas.chat import (
@@ -40,6 +41,10 @@ from app.schemas.chat import (
 )
 from app.services.chat_audit_service import ChatAuditService
 from app.services.llm_service import LLMService
+from app.services.reference_service import (
+    ReferenceNotFoundInProjectError,
+    resolve_chat_reference_documents,
+)
 from app.services.secret_scrubber import (
     MAX_PAYLOAD_BYTES,
     SecretScrubber,
@@ -108,12 +113,14 @@ def validate_chat_project_scope(
     conversation_id: Optional[str],
     project_id: Optional[str],
     mentions: Optional[List[MentionRef]] = None,
+    message: Optional[str] = None,
 ) -> str:
     """
     Fail closed BEFORE streaming or persisting any chat message if:
     0. `project_id` is omitted or blank (`HTTP 422 PROJECT_SCOPE_REQUIRED`),
     1. `conversation_id` belongs to a different `project_id` (or does not exist under `project_id`), OR
-    2. Any explicitly `@`-mentioned dataset, file, or script belongs to a different `project_id`.
+    2. Any explicitly `@`-mentioned dataset, file, script, or `@references/<filename>` belongs to a different
+       `project_id` or does not exist in `project_id` (`HTTP 404` for cross-project/missing `@references`).
     """
     required_project_id = _require_project_scope(project_id)
 
@@ -132,6 +139,17 @@ def validate_chat_project_scope(
                     "requested project_id"
                 ),
             )
+
+    if message and "@references/" in message.lower():
+        try:
+            resolve_chat_reference_documents(
+                db,
+                project_id=required_project_id,
+                message=message,
+                mentions=None,
+            )
+        except ReferenceNotFoundInProjectError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     if not mentions:
         return required_project_id
@@ -185,6 +203,16 @@ def validate_chat_project_scope(
                         "requested project_id"
                     ),
                 )
+        elif mention.type == "reference":
+            try:
+                resolve_chat_reference_documents(
+                    db,
+                    project_id=required_project_id,
+                    message="",
+                    mentions=[mention],
+                )
+            except ReferenceNotFoundInProjectError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     return required_project_id
 
@@ -203,6 +231,7 @@ async def send_message(
         conversation_id=request.conversation_id,
         project_id=request.project_id,
         mentions=request.mentions,
+        message=request.message,
     )
 
     turn_started_perf = time.perf_counter()
@@ -270,6 +299,11 @@ async def send_message(
             usage=response.usage,
         )
 
+    except ReferenceNotFoundInProjectError as e:
+        raise HTTPException(
+            status_code=404,
+            detail=sanitize_diagnostic_message(str(e)),
+        )
     except PermissionError as e:
         raise HTTPException(
             status_code=422,
@@ -315,6 +349,7 @@ async def stream_message(
         conversation_id=request.conversation_id,
         project_id=request.project_id,
         mentions=request.mentions,
+        message=request.message,
     )
 
     leading_mode_event: Optional[HarnessEvent] = None
@@ -773,6 +808,7 @@ async def get_mentionable_items(
         "datasets": [],
         "files": [],
         "scripts": [],
+        "references": [],
     }
 
     dataset_query = db.query(Dataset).filter(Dataset.project_id == required_project_id)
@@ -830,6 +866,34 @@ async def get_mentionable_items(
             "display_name": script.display_name,
             "description": script.description,
             "language": script.language,
+        })
+
+    ref_query = db.query(ReferenceDocument).filter(
+        ReferenceDocument.project_id == required_project_id
+    )
+    if query:
+        cleaned_ref_q = query.strip()
+        if cleaned_ref_q.lower().startswith("references/"):
+            cleaned_ref_q = cleaned_ref_q[len("references/") :]
+        if cleaned_ref_q and cleaned_ref_q.lower() != "references":
+            ref_query = ref_query.filter(
+                (ReferenceDocument.filename.ilike(f"%{cleaned_ref_q}%"))
+                | (ReferenceDocument.title.ilike(f"%{cleaned_ref_q}%"))
+            )
+
+    references = ref_query.order_by(ReferenceDocument.created_at.desc()).limit(30).all()
+    for ref_doc in references:
+        result["references"].append({
+            "type": "reference",
+            "id": ref_doc.id,
+            "name": ref_doc.filename,
+            "title": ref_doc.title,
+            "path": f"@references/{ref_doc.filename}",
+            "file_type": ref_doc.file_type,
+            "page_count": ref_doc.page_count,
+            "section_count": ref_doc.section_count,
+            "has_text_layer": bool(ref_doc.has_text_layer),
+            "parse_status": ref_doc.parse_status,
         })
 
     return result

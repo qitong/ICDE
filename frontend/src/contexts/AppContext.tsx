@@ -6,6 +6,8 @@ import type {
   TabType,
   MentionRef,
   MessageRetryPayload,
+  ReferenceDocumentDetail,
+  ReferenceDocumentSummary,
   Script,
   ScriptCreate,
   SeedLineageDemoResponse,
@@ -157,6 +159,10 @@ interface AppContextValue {
   updateScript: (scriptId: string, data: Partial<ScriptCreate>) => Promise<void>;
   createScript: (data: ScriptCreate, signal?: AbortSignal) => Promise<Script>;
   deleteScript: (scriptId: string) => Promise<void>;
+  loadReferences: (projectIdOverride?: string | null) => Promise<void>;
+  uploadReferenceDocument: (file: File) => Promise<ReferenceDocumentDetail>;
+  viewReference: (referenceId: string) => void;
+  deleteReferenceDocument: (referenceId: string) => Promise<void>;
   viewFile: (datasetId: string, fileId: string, fileName: string, fileType: string) => Promise<void>;
 }
 
@@ -314,6 +320,35 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [state.currentProjectId]
   );
 
+  const loadReferences = useCallback(
+    async (projectIdOverride?: string | null) => {
+      const targetProjectId =
+        projectIdOverride !== undefined ? projectIdOverride : state.currentProjectId;
+      if (!targetProjectId) {
+        if (projectEpochRef.current.currentProjectId === null) {
+          dispatch({ type: 'SET_REFERENCES', payload: [] });
+        }
+        return;
+      }
+      const op = projectEpochRef.current.beginOperation('references', targetProjectId);
+      if (!op.isCurrent()) {
+        op.release();
+        return;
+      }
+      try {
+        const references = await api.listReferences(targetProjectId, op.signal);
+        if (!op.isCurrent()) return;
+        dispatch({ type: 'SET_REFERENCES', payload: references });
+      } catch (error) {
+        if (!op.isCurrent() || isAbortError(error)) return;
+        console.error('Failed to load references:', error);
+      } finally {
+        op.release();
+      }
+    },
+    [state.currentProjectId]
+  );
+
   const loadProjectTree = useCallback(
     async (projectIdOverride?: string | null) => {
       const targetProjectId =
@@ -374,6 +409,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     await Promise.all([
       loadDatasets(targetProjectId),
       loadScripts(targetProjectId),
+      loadReferences(targetProjectId),
       loadProjectTree(targetProjectId),
       loadUnassignedAssets(),
       refreshProjectsListOnly(),
@@ -381,6 +417,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [
     loadDatasets,
     loadScripts,
+    loadReferences,
     loadProjectTree,
     loadUnassignedAssets,
     refreshProjectsListOnly,
@@ -712,6 +749,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
 
       dispatch({ type: 'SET_SELECTED_SCRIPT', payload: null });
+      dispatch({ type: 'SET_SELECTED_REFERENCE', payload: null });
       dispatch({ type: 'SET_SELECTED_FILE_PREVIEW', payload: null });
       dispatch({ type: 'SET_FILE_PREVIEW_DATA', payload: null });
       dispatch({ type: 'SET_SELECTED_DATASET', payload: datasetId });
@@ -784,10 +822,93 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const viewScript = (scriptId: string) => {
     dispatch({ type: 'SET_SELECTED_FILE_PREVIEW', payload: null });
     dispatch({ type: 'SET_SELECTED_DATASET', payload: null });
+    dispatch({ type: 'SET_SELECTED_REFERENCE', payload: null });
     dispatch({ type: 'SET_METADATA_DATA', payload: null });
     dispatch({ type: 'SET_SELECTED_SCRIPT', payload: scriptId });
     dispatch({ type: 'SET_ACTIVE_TAB', payload: 'content' });
   };
+
+  const viewReference = useCallback((referenceId: string) => {
+    dispatch({ type: 'SET_SELECTED_FILE_PREVIEW', payload: null });
+    dispatch({ type: 'SET_SELECTED_SCRIPT', payload: null });
+    dispatch({ type: 'SET_SELECTED_REFERENCE', payload: referenceId });
+    dispatch({ type: 'SET_ACTIVE_TAB', payload: 'reference' });
+  }, []);
+
+  const uploadReferenceDocument = useCallback(
+    async (file: File): Promise<ReferenceDocumentDetail> => {
+      const activeProjectId = state.currentProjectId;
+      if (!activeProjectId) {
+        throw new Error('请先选择课题项目后再上传临床方案或 SAP 参考文档');
+      }
+      const op = projectEpochRef.current.beginOperation('referenceUpload', activeProjectId);
+      if (!op.isCurrent()) {
+        op.release();
+        throw new Error('Project changed before reference upload started');
+      }
+      try {
+        const uploaded = await api.uploadReference(file, activeProjectId, op.signal);
+        if (op.isCurrent() && uploaded.project_id === activeProjectId) {
+          const summary: ReferenceDocumentSummary = {
+            id: uploaded.id,
+            project_id: uploaded.project_id,
+            filename: uploaded.filename,
+            title: uploaded.title,
+            file_type: uploaded.file_type,
+            file_size: uploaded.file_size,
+            sha256: uploaded.sha256,
+            page_count: uploaded.page_count,
+            section_count: uploaded.section_count,
+            char_count: uploaded.char_count,
+            has_text_layer: uploaded.has_text_layer,
+            parse_status: uploaded.parse_status,
+            parse_warning: uploaded.parse_warning,
+            created_at: uploaded.created_at,
+            updated_at: uploaded.updated_at,
+          };
+          dispatch({ type: 'ADD_REFERENCE', payload: summary });
+          dispatch({ type: 'SET_SELECTED_FILE_PREVIEW', payload: null });
+          dispatch({ type: 'SET_SELECTED_SCRIPT', payload: null });
+          dispatch({ type: 'SET_SELECTED_REFERENCE', payload: uploaded.id });
+          dispatch({ type: 'SET_ACTIVE_TAB', payload: 'reference' });
+        }
+        return uploaded;
+      } finally {
+        op.release();
+      }
+    },
+    [state.currentProjectId]
+  );
+
+  const deleteReferenceDocument = useCallback(
+    async (referenceId: string): Promise<void> => {
+      const activeProjectId = state.currentProjectId;
+      if (!activeProjectId) {
+        throw new Error('请先选择课题项目后再删除参考文档');
+      }
+      const capturedEpoch = projectEpochRef.current.currentEpoch;
+      await api.deleteReference(referenceId, activeProjectId);
+      if (
+        projectEpochRef.current.currentEpoch !== capturedEpoch ||
+        projectEpochRef.current.currentProjectId !== activeProjectId
+      ) {
+        return;
+      }
+      const wasSelected = state.selectedReferenceId === referenceId;
+      dispatch({ type: 'REMOVE_REFERENCE', payload: referenceId });
+      if (wasSelected && state.activeTab === 'reference') {
+        const remaining = state.references.filter(
+          (r) => r.id !== referenceId && r.project_id === activeProjectId
+        );
+        if (remaining.length > 0) {
+          dispatch({ type: 'SET_SELECTED_REFERENCE', payload: remaining[0].id });
+        } else {
+          dispatch({ type: 'SET_ACTIVE_TAB', payload: 'content' });
+        }
+      }
+    },
+    [state.activeTab, state.currentProjectId, state.references, state.selectedReferenceId]
+  );
 
   const updateScript = async (scriptId: string, data: Partial<ScriptCreate>) => {
     const activeProjectId = state.currentProjectId;
@@ -867,6 +988,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
 
     dispatch({ type: 'SET_SELECTED_SCRIPT', payload: null });
+    dispatch({ type: 'SET_SELECTED_REFERENCE', payload: null });
     dispatch({
       type: 'SET_SELECTED_FILE_PREVIEW',
       payload: { datasetId, fileId, fileName, fileType },
@@ -984,6 +1106,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
         updateScript,
         createScript,
         deleteScript,
+        loadReferences,
+        uploadReferenceDocument,
+        viewReference,
+        deleteReferenceDocument,
         viewFile,
       }}
     >

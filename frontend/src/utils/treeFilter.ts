@@ -1,4 +1,11 @@
-import type { AppState, Dataset, DatasetFile, Message, Script } from '../types';
+import type {
+  AppState,
+  Dataset,
+  DatasetFile,
+  Message,
+  ReferenceDocumentSummary,
+  Script,
+} from '../types';
 
 export interface FilterableTreeNode {
   id: string;
@@ -12,7 +19,8 @@ export interface FilterableTreeNode {
     | 'historical_version'
     | 'derived_folder'
     | 'derived_dataset'
-    | 'script';
+    | 'script'
+    | 'reference';
   folderId?: string;
   children?: FilterableTreeNode[];
 }
@@ -47,6 +55,7 @@ export interface ProjectTreeFilterResult {
   sourceEntries: FilteredDatasetEntry[];
   orphanedDerivedEntries: FilteredOrphanDerivedEntry[];
   visibleScripts: Script[];
+  visibleReferences: ReferenceDocumentSummary[];
   effectiveExpandedFolders: Set<string>;
   totalMatches: number;
 }
@@ -239,7 +248,8 @@ export function filterProjectAssetTree(
   datasets: Dataset[],
   scripts: Script[],
   rawQuery: string,
-  baseExpandedFolders: Set<string>
+  baseExpandedFolders: Set<string>,
+  references: ReferenceDocumentSummary[] = []
 ): ProjectTreeFilterResult {
   const normalizedQuery = rawQuery.trim().toLowerCase();
   const isSearching = normalizedQuery.length > 0;
@@ -342,6 +352,7 @@ export function filterProjectAssetTree(
       sourceEntries,
       orphanedDerivedEntries,
       visibleScripts: scripts,
+      visibleReferences: references,
       effectiveExpandedFolders: baseExpandedFolders,
       totalMatches: 0,
     };
@@ -482,12 +493,29 @@ export function filterProjectAssetTree(
     autoExpanded.add('folder-scripts');
   }
 
+  const visibleReferences: ReferenceDocumentSummary[] = [];
+  for (let i = 0; i < references.length; i++) {
+    const refDoc = references[i];
+    if (
+      matchesTerm(refDoc.filename, normalizedQuery) ||
+      matchesTerm(refDoc.title, normalizedQuery) ||
+      matchesTerm(refDoc.file_type, normalizedQuery)
+    ) {
+      visibleReferences.push(refDoc);
+      totalMatches += 1;
+    }
+  }
+  if (visibleReferences.length > 0) {
+    autoExpanded.add('folder-references');
+  }
+
   return {
     isSearching: true,
     normalizedQuery,
     sourceEntries,
     orphanedDerivedEntries,
     visibleScripts,
+    visibleReferences,
     effectiveExpandedFolders: autoExpanded,
     totalMatches,
   };
@@ -508,6 +536,7 @@ export function buildProjectWorkspaceResetState(
     selectedFileId: null,
     selectedDatasetId: null,
     selectedScriptId: null,
+    selectedReferenceId: null,
     selectedFilePreview: null,
     filePreviewData: null,
     filePreviewLoading: false,
@@ -527,6 +556,7 @@ export function buildProjectWorkspaceResetState(
     currentDataSource: '',
     datasets: [],
     scripts: [],
+    references: [],
     projectTree: null,
     sidebarSearchQuery: '',
     preSearchExpandedFolders: null,
