@@ -1,11 +1,13 @@
-import { BookOpen, FileText, GitBranch } from 'lucide-react';
+import { BookOpen, FileText, GitBranch, ListFilter } from 'lucide-react';
 import type { TabType } from '../../types';
 import { useApp } from '../../contexts/AppContext';
+import { isCohortTabAvailable } from '../../utils/cohortConsort';
 import { isVariablesTabAvailable } from '../../utils/variablesCodebook';
 
 export function TabBar() {
   const { state, setActiveTab } = useApp();
   const showVariablesTab = isVariablesTabAvailable(state);
+  const showCohortTab = isCohortTabAvailable(state);
 
   const visibleTabs: { type: TabType; label: string; title?: string; icon: typeof FileText }[] = [
     { type: 'content', label: 'Content', icon: FileText },
@@ -16,6 +18,16 @@ export function TabBar() {
             label: 'Variables',
             title: '临床变量字典 (Clinical Variable Codebook)',
             icon: BookOpen,
+          },
+        ]
+      : []),
+    ...(showCohortTab
+      ? [
+          {
+            type: 'cohort' as const,
+            label: 'Cohort',
+            title: '入排与 CONSORT 瀑布流 (Cohort & CONSORT)',
+            icon: ListFilter,
           },
         ]
       : []),
