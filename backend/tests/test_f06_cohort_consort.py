@@ -1550,3 +1550,434 @@ class TestF06CompareIsolationAndLifecycle:
             },
         )
         assert r_ok.status_code == 201, r_ok.text
+
+
+class TestF05xF06VersionDiffStaleRederiveIntegration:
+    """
+    7. Cross-feature `#29 × #30` (`PIS-F05 × PIS-F06`) end-to-end interoperability (`100% SYN-*`):
+    - `SYNTH_ADSL_V1` cohort confirmation with manual partial-date adjudication -> `DERIVED` dataset +
+      reproducible `.py` script + `DERIVED_FROM` lineage
+    - `SYNTH_ADSL_V2` linked via `VERSION_OF` -> automatic `#29` stale propagation (`is_stale = True`,
+      deterministic `stale_reason`) + version diff verification
+    - Case A (compatible `V2` preserving frozen `(step_id, subject_id, raw_date_value)` with zero new
+      unadjudicated partial dates) -> `POST /api/datasets/{cohort_ds_id}/re-derive` succeeds cleanly,
+      updates derived rows, clears `is_stale = False`, rebinds `DERIVED_FROM` lineage, preserves `RAW 0o444` & SHA-256
+    - Case B (incompatible `V3` introducing new unadjudicated partial date AND incompatible `V4` mutating
+      an adjudicated subject's raw date value) -> `#30` generated script pre-check deterministically rejects
+      execution, and `#29` atomic rollback preserves prior derived file bytes on disk + DB metadata
+      (`is_stale = True`) intact with zero orphaned staged files.
+    """
+
+    @staticmethod
+    def _upload_and_configure_syn_adsl_version(
+        client: TestClient,
+        *,
+        project_id: str,
+        name: str,
+        version_name: str,
+        csv_text: str,
+        parent_dataset_id: str | None = None,
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        ds_payload: Dict[str, Any] = {
+            "name": name,
+            "description": f"Synthetic lock version {version_name} for F05xF06 interop",
+            "project_id": project_id,
+            "patient_id_column": "SUBJID",
+            "study_name": "SYN-F05-F06",
+            "version_name": version_name,
+        }
+        if parent_dataset_id is not None:
+            ds_payload["parent_dataset_id"] = parent_dataset_id
+
+        ds_resp = client.post("/api/datasets", json=ds_payload)
+        assert ds_resp.status_code == 201, ds_resp.text
+        ds = ds_resp.json()
+
+        up_resp = client.post(
+            f"/api/datasets/{ds['id']}/files?project_id={project_id}",
+            files=[("files", (f"{name}.csv", io.BytesIO(csv_text.encode("utf-8")), "text/csv"))],
+        )
+        assert up_resp.status_code == 200, up_resp.text
+        ds_file = up_resp.json()[0]
+
+        patch_resp = client.patch(
+            f"/api/datasets/{ds['id']}/variables?project_id={project_id}&file_id={ds_file['id']}",
+            json={
+                "variables": [
+                    {
+                        "column_name": "SUBJID",
+                        "effective_data_type": "identifier",
+                        "clinical_role": "primary_key",
+                        "label": "受试者唯一编号",
+                    },
+                    {
+                        "column_name": "RANDFL",
+                        "effective_data_type": "categorical",
+                        "clinical_role": "general",
+                        "label": "随机化标志",
+                        "missing_codes": ["UNK"],
+                    },
+                    {
+                        "column_name": "AGE",
+                        "effective_data_type": "numeric",
+                        "clinical_role": "baseline_covariate",
+                        "label": "基线年龄",
+                        "missing_codes": ["999"],
+                    },
+                    {
+                        "column_name": "RANDDT",
+                        "effective_data_type": "date",
+                        "clinical_role": "visit_time",
+                        "label": "随机化日期",
+                        "missing_codes": ["UNK"],
+                    },
+                    {
+                        "column_name": "PPROTFL",
+                        "effective_data_type": "categorical",
+                        "clinical_role": "general",
+                        "label": "重大方案违背",
+                        "missing_codes": ["UNK"],
+                    },
+                ]
+            },
+        )
+        assert patch_resp.status_code == 200, patch_resp.text
+        refreshed = client.get(f"/api/datasets/{ds['id']}?project_id={project_id}")
+        assert refreshed.status_code == 200
+        return refreshed.json(), ds_file
+
+    def test_f05_x_f06_version_stale_compatible_rederive_and_incompatible_partial_date_atomic_rollback(
+        self,
+        f06_app_env,
+    ):
+        client: TestClient = f06_app_env["client"]
+        upload_dir: Path = f06_app_env["upload_dir"]
+
+        proj_resp = client.post("/api/projects", json={"name": "SYN-F05-F06-INTEROP"})
+        assert proj_resp.status_code == 201, proj_resp.text
+        pid = proj_resp.json()["id"]
+
+        # ------------------------------------------------------------------
+        # Step 1: Upload SYNTH_ADSL_V1 with partial dates, adjudicate & confirm cohort (#30)
+        # ------------------------------------------------------------------
+        v1_csv = "\n".join(
+            [
+                "SUBJID,RANDFL,AGE,RANDDT,PPROTFL",
+                "SYN-SUBJ-0001,Y,52,2025-04-10,N",  # clean eligible
+                "SYN-SUBJ-0002,Y,61,2025-06,N",     # partial date -> manual pass_step
+                "SYN-SUBJ-0003,Y,58,2025-UNK,N",    # partial date -> manual exclude_at_step
+                "SYN-SUBJ-0004,Y,16,2025-05-01,N",  # excluded by AGE between [18, 75] in V1
+                "SYN-SUBJ-0005,Y,49,2025-05-12,Y",  # excluded by PPROTFL == 'Y'
+                "SYN-SUBJ-0006,N,45,2025-03,N",     # upstream-excluded partial date (RANDFL == 'N')
+            ]
+        ) + "\n"
+        ds_v1, file_v1 = self._upload_and_configure_syn_adsl_version(
+            client,
+            project_id=pid,
+            name="SYNTH_ADSL_V1",
+            version_name="v1.0",
+            csv_text=v1_csv,
+        )
+        v1_id = ds_v1["id"]
+        v1_raw_path = upload_dir / v1_id / file_v1["file_name"]
+        assert stat.S_IMODE(v1_raw_path.stat().st_mode) == 0o444
+        v1_sha = WorkspaceGuard.compute_sha256(v1_raw_path)
+
+        draft_resp = client.post(
+            f"/api/datasets/{v1_id}/cohorts/drafts?project_id={pid}",
+            json={
+                "name": "SYN-FAS-Confirmed",
+                "criteria": [
+                    {"step_id": "inc_rand", "criterion_type": "inclusion", "column_name": "RANDFL", "operator": "eq", "value": "Y"},
+                    {"step_id": "inc_age", "criterion_type": "inclusion", "column_name": "AGE", "operator": "between", "value": [18, 75]},
+                    {"step_id": "inc_dt", "criterion_type": "inclusion", "column_name": "RANDDT", "operator": "gte", "value": "2025-01-01"},
+                    {"step_id": "exc_pprot", "criterion_type": "exclusion", "column_name": "PPROTFL", "operator": "eq", "value": "Y"},
+                ],
+            },
+        )
+        assert draft_resp.status_code == 201, draft_resp.text
+        draft_id = draft_resp.json()["id"]
+        assert draft_resp.json()["consort"]["total_pending_adjudication_count"] == 2
+        assert draft_resp.json()["consort"]["confirm_ready"] is False
+
+        adj_resp = client.put(
+            f"/api/cohorts/drafts/{draft_id}/adjudications?project_id={pid}",
+            json={
+                "items": [
+                    {
+                        "step_id": "inc_dt",
+                        "subject_id": "SYN-SUBJ-0002",
+                        "raw_date_value": "2025-06",
+                        "decision": "pass_step",
+                        "note": "SYN EDC query confirmed June 2025 enrollment",
+                    },
+                    {
+                        "step_id": "inc_dt",
+                        "subject_id": "SYN-SUBJ-0003",
+                        "raw_date_value": "2025-UNK",
+                        "decision": "exclude_at_step",
+                        "note": "SYN month unverified before database lock",
+                    },
+                ]
+            },
+        )
+        assert adj_resp.status_code == 200, adj_resp.text
+        assert adj_resp.json()["consort"]["confirm_ready"] is True
+
+        confirm_resp = client.post(
+            f"/api/cohorts/drafts/{draft_id}/confirm?project_id={pid}",
+            json={"output_dataset_name": "SYNTH_COHORT_CONFIRMED"},
+        )
+        assert confirm_resp.status_code == 201, confirm_resp.text
+        confirm_payload = confirm_resp.json()
+        cohort_ds = confirm_payload["derived_dataset"]
+        cohort_ds_id = cohort_ds["id"]
+        cohort_script_id = confirm_payload["script"]["id"]
+
+        assert cohort_ds["type"] == "DERIVED"
+        assert cohort_ds["is_stale"] is False
+        assert cohort_ds["stale_reason"] is None
+        assert cohort_ds["row_count"] == 2
+        assert cohort_ds["source_dataset_id"] == v1_id
+        assert cohort_ds["script_id"] == cohort_script_id
+        assert confirm_payload["lineage_relationship"] == "DERIVED_FROM"
+
+        with f06_app_env["SessionLocal"]() as db:
+            lin_v1 = (
+                db.query(DatasetLineage)
+                .filter(
+                    DatasetLineage.child_id == cohort_ds_id,
+                    DatasetLineage.relationship == "DERIVED_FROM",
+                )
+                .all()
+            )
+            assert len(lin_v1) == 1
+            assert lin_v1[0].parent_id == v1_id
+            assert lin_v1[0].script_id == cohort_script_id
+
+        # ------------------------------------------------------------------
+        # Step 2: Upload compatible SYNTH_ADSL_V2 linked via VERSION_OF -> #29 marks cohort stale
+        # ------------------------------------------------------------------
+        v2_csv = "\n".join(
+            [
+                "SUBJID,RANDFL,AGE,RANDDT,PPROTFL",
+                "SYN-SUBJ-0001,Y,52,2025-04-10,N",
+                "SYN-SUBJ-0002,Y,61,2025-06,N",     # frozen adjudicated partial date preserved
+                "SYN-SUBJ-0003,Y,58,2025-UNK,N",    # frozen adjudicated partial date preserved
+                "SYN-SUBJ-0004,Y,34,2025-05-01,N",  # corrected AGE 16 -> 34 (now eligible!)
+                "SYN-SUBJ-0005,Y,49,2025-05-12,Y",
+                "SYN-SUBJ-0006,N,45,2025-03,N",     # frozen upstream-excluded partial date preserved
+                "SYN-SUBJ-0007,Y,44,2025-07-15,N",  # new clean eligible subject
+                "SYN-SUBJ-0008,Y,67,2025-08-20,N",  # new clean eligible subject
+            ]
+        ) + "\n"
+        ds_v2, file_v2 = self._upload_and_configure_syn_adsl_version(
+            client,
+            project_id=pid,
+            name="SYNTH_ADSL_V2",
+            version_name="v2.0",
+            csv_text=v2_csv,
+            parent_dataset_id=v1_id,
+        )
+        v2_id = ds_v2["id"]
+        v2_raw_path = upload_dir / v2_id / file_v2["file_name"]
+        assert stat.S_IMODE(v2_raw_path.stat().st_mode) == 0o444
+        v2_sha = WorkspaceGuard.compute_sha256(v2_raw_path)
+
+        # Verify #29 version diff between V1 and V2
+        diff_v1_v2 = client.get(f"/api/datasets/{v2_id}/diff?project_id={pid}")
+        assert diff_v1_v2.status_code == 200, diff_v1_v2.text
+        diff_body = diff_v1_v2.json()
+        assert diff_body["old_dataset_id"] == v1_id
+        assert diff_body["new_dataset_id"] == v2_id
+        assert diff_body["added_subjects"] == 2
+        assert diff_body["removed_subjects"] == 0
+        assert diff_body["modified_subjects"] == 1
+
+        # Verify #29 automatic BFS stale propagation onto #30's confirmed cohort dataset
+        stale_after_v2 = client.get(f"/api/datasets/{cohort_ds_id}?project_id={pid}")
+        assert stale_after_v2.status_code == 200
+        stale_v2_json = stale_after_v2.json()
+        assert stale_v2_json["is_stale"] is True
+        assert stale_v2_json["stale_reason"] == (
+            "Upstream source 'SYNTH_ADSL_V1 (v1.0)' has a newer lock version "
+            "'SYNTH_ADSL_V2 (v2.0)' (hop 1)."
+        )
+
+        # ------------------------------------------------------------------
+        # Step 3 (Case A): Compatible V2 re-derive succeeds, updates rows & clears is_stale
+        # ------------------------------------------------------------------
+        rederive_v2_resp = client.post(
+            f"/api/datasets/{cohort_ds_id}/re-derive?project_id={pid}",
+            json={"project_id": pid},
+        )
+        assert rederive_v2_resp.status_code == 200, rederive_v2_resp.text
+        refreshed_cohort = rederive_v2_resp.json()
+        assert refreshed_cohort["is_stale"] is False
+        assert refreshed_cohort["stale_reason"] is None
+        assert refreshed_cohort["source_dataset_id"] == v2_id
+        assert refreshed_cohort["version_name"] == "v2.0"
+        assert refreshed_cohort["row_count"] == 5
+
+        cohort_dir = upload_dir / cohort_ds_id
+        cohort_v2_file_name = refreshed_cohort["files"][0]["file_name"]
+        cohort_v2_csv_path = cohort_dir / cohort_v2_file_name
+        cohort_v2_parquet_path = cohort_v2_csv_path.with_suffix(".parquet")
+        assert cohort_v2_csv_path.is_file()
+        assert cohort_v2_parquet_path.is_file()
+
+        df_after_v2 = pd.read_csv(cohort_v2_csv_path, dtype=str, keep_default_na=False)
+        assert df_after_v2["SUBJID"].tolist() == [
+            "SYN-SUBJ-0001",
+            "SYN-SUBJ-0002",
+            "SYN-SUBJ-0004",
+            "SYN-SUBJ-0007",
+            "SYN-SUBJ-0008",
+        ]
+
+        # Snapshot post-V2 derived bytes & directory contents before Case B failure rollback checks
+        cohort_v2_csv_bytes = cohort_v2_csv_path.read_bytes()
+        cohort_v2_parquet_bytes = cohort_v2_parquet_path.read_bytes()
+        cohort_v2_dir_entries = sorted(p.name for p in cohort_dir.iterdir())
+        assert cohort_v2_dir_entries == sorted([cohort_v2_csv_path.name, cohort_v2_parquet_path.name])
+
+        # Verify DERIVED_FROM lineage rebound cleanly to V2 and RAW files remain 0o444 + SHA-256 unchanged
+        with f06_app_env["SessionLocal"]() as db:
+            lin_v2 = (
+                db.query(DatasetLineage)
+                .filter(
+                    DatasetLineage.child_id == cohort_ds_id,
+                    DatasetLineage.relationship == "DERIVED_FROM",
+                )
+                .all()
+            )
+            assert len(lin_v2) == 1
+            assert lin_v2[0].parent_id == v2_id
+            assert lin_v2[0].script_id == cohort_script_id
+
+        assert stat.S_IMODE(v1_raw_path.stat().st_mode) == 0o444
+        assert WorkspaceGuard.compute_sha256(v1_raw_path) == v1_sha
+        assert stat.S_IMODE(v2_raw_path.stat().st_mode) == 0o444
+        assert WorkspaceGuard.compute_sha256(v2_raw_path) == v2_sha
+
+        # ------------------------------------------------------------------
+        # Step 4 (Case B1): Incompatible V3 introduces a new unadjudicated partial date ->
+        # pre-check rejects execution & #29 atomic rollback preserves disk bytes + DB metadata
+        # ------------------------------------------------------------------
+        v3_csv = v2_csv + "SYN-SUBJ-0009,Y,53,2025-09,N\n"
+        ds_v3, file_v3 = self._upload_and_configure_syn_adsl_version(
+            client,
+            project_id=pid,
+            name="SYNTH_ADSL_V3",
+            version_name="v3.0",
+            csv_text=v3_csv,
+            parent_dataset_id=v2_id,
+        )
+        v3_id = ds_v3["id"]
+        v3_raw_path = upload_dir / v3_id / file_v3["file_name"]
+        assert stat.S_IMODE(v3_raw_path.stat().st_mode) == 0o444
+        v3_sha = WorkspaceGuard.compute_sha256(v3_raw_path)
+
+        stale_after_v3 = client.get(f"/api/datasets/{cohort_ds_id}?project_id={pid}").json()
+        assert stale_after_v3["is_stale"] is True
+        expected_v3_stale_reason = (
+            "Upstream source 'SYNTH_ADSL_V2 (v2.0)' has a newer lock version "
+            "'SYNTH_ADSL_V3 (v3.0)' (hop 1)."
+        )
+        assert stale_after_v3["stale_reason"] == expected_v3_stale_reason
+
+        rederive_v3_resp = client.post(
+            f"/api/datasets/{cohort_ds_id}/re-derive?project_id={pid}",
+            json={"project_id": pid},
+        )
+        assert rederive_v3_resp.status_code == 422, rederive_v3_resp.text
+        err_v3 = rederive_v3_resp.json()
+        assert err_v3["code"] == "REDERIVE_EXECUTION_FAILED"
+        assert "UNADJUDICATED_PARTIAL_DATE_IN_SOURCE" in err_v3["message"]
+        assert "SYN-SUBJ-0009" in err_v3["message"]
+
+        # Verify zero orphaned staged files, byte-for-byte intact derived files, and intact DB metadata
+        assert sorted(p.name for p in cohort_dir.iterdir()) == cohort_v2_dir_entries
+        assert cohort_v2_csv_path.read_bytes() == cohort_v2_csv_bytes
+        assert cohort_v2_parquet_path.read_bytes() == cohort_v2_parquet_bytes
+
+        post_v3_fail_ds = client.get(f"/api/datasets/{cohort_ds_id}?project_id={pid}").json()
+        assert post_v3_fail_ds["is_stale"] is True
+        assert post_v3_fail_ds["stale_reason"] == expected_v3_stale_reason
+        assert post_v3_fail_ds["row_count"] == 5
+        assert post_v3_fail_ds["source_dataset_id"] == v2_id
+        assert post_v3_fail_ds["files"][0]["file_name"] == cohort_v2_file_name
+
+        # ------------------------------------------------------------------
+        # Step 4 (Case B2): Incompatible V4 mutates adjudicated subject SYN-SUBJ-0002's raw date
+        # ("2025-06" -> "2025-07") -> tamper guard rejects & atomic rollback preserves prior state
+        # ------------------------------------------------------------------
+        v4_csv = v2_csv.replace("SYN-SUBJ-0002,Y,61,2025-06,N", "SYN-SUBJ-0002,Y,61,2025-07,N")
+        ds_v4, file_v4 = self._upload_and_configure_syn_adsl_version(
+            client,
+            project_id=pid,
+            name="SYNTH_ADSL_V4",
+            version_name="v4.0",
+            csv_text=v4_csv,
+            parent_dataset_id=v3_id,
+        )
+        v4_id = ds_v4["id"]
+        v4_raw_path = upload_dir / v4_id / file_v4["file_name"]
+        assert stat.S_IMODE(v4_raw_path.stat().st_mode) == 0o444
+        v4_sha = WorkspaceGuard.compute_sha256(v4_raw_path)
+
+        stale_after_v4 = client.get(f"/api/datasets/{cohort_ds_id}?project_id={pid}").json()
+        assert stale_after_v4["is_stale"] is True
+        expected_v4_stale_reason = (
+            "Upstream source 'SYNTH_ADSL_V2 (v2.0)' has a newer lock version "
+            "'SYNTH_ADSL_V4 (v4.0)' (hop 1)."
+        )
+        assert stale_after_v4["stale_reason"] == expected_v4_stale_reason
+
+        rederive_v4_resp = client.post(
+            f"/api/datasets/{cohort_ds_id}/re-derive?project_id={pid}",
+            json={"project_id": pid},
+        )
+        assert rederive_v4_resp.status_code == 422, rederive_v4_resp.text
+        err_v4 = rederive_v4_resp.json()
+        assert err_v4["code"] == "REDERIVE_EXECUTION_FAILED"
+        assert "UNRESOLVED_PARTIAL_DATE_ADJUDICATION" in err_v4["message"]
+        assert "SYN-SUBJ-0002" in err_v4["message"]
+
+        # Verify atomic rollback again: zero orphaned staged files, identical disk bytes, DB metadata preserved
+        assert sorted(p.name for p in cohort_dir.iterdir()) == cohort_v2_dir_entries
+        assert cohort_v2_csv_path.read_bytes() == cohort_v2_csv_bytes
+        assert cohort_v2_parquet_path.read_bytes() == cohort_v2_parquet_bytes
+        assert not any(
+            p.name.startswith("icde_rederive_stage_") for p in upload_dir.rglob("*")
+        )
+
+        post_v4_fail_ds = client.get(f"/api/datasets/{cohort_ds_id}?project_id={pid}").json()
+        assert post_v4_fail_ds["is_stale"] is True
+        assert post_v4_fail_ds["stale_reason"] == expected_v4_stale_reason
+        assert post_v4_fail_ds["row_count"] == 5
+        assert post_v4_fail_ds["source_dataset_id"] == v2_id
+        assert post_v4_fail_ds["files"][0]["file_name"] == cohort_v2_file_name
+
+        with f06_app_env["SessionLocal"]() as db:
+            lin_final = (
+                db.query(DatasetLineage)
+                .filter(
+                    DatasetLineage.child_id == cohort_ds_id,
+                    DatasetLineage.relationship == "DERIVED_FROM",
+                )
+                .all()
+            )
+            assert len(lin_final) == 1
+            assert lin_final[0].parent_id == v2_id
+
+        # All RAW files across V1..V4 remain 0o444 with unchanged SHA-256
+        for raw_p, exp_sha in (
+            (v1_raw_path, v1_sha),
+            (v2_raw_path, v2_sha),
+            (v3_raw_path, v3_sha),
+            (v4_raw_path, v4_sha),
+        ):
+            assert stat.S_IMODE(raw_p.stat().st_mode) == 0o444
+            assert WorkspaceGuard.compute_sha256(raw_p) == exp_sha
+
