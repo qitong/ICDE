@@ -1,12 +1,17 @@
+import { useState } from 'react';
 import {
   Database,
   FunctionSquare,
   AlertTriangle,
   AlertCircle,
+  ArrowUpRight,
   CheckCircle2,
   Calendar,
+  ExternalLink,
   GitCompareArrows,
   Hash,
+  Link2,
+  Link2Off,
   Loader2,
   RefreshCw,
   User,
@@ -18,14 +23,30 @@ import type {
   Dataset,
   LineageGraphEdge,
   LineageGraphNode,
+  RelatedDataset,
   Script,
 } from '../../types';
+import {
+  filterCandidateProjectScripts,
+  filterCandidateUpstreamDatasets,
+  formatScriptFilenameFromRecord,
+  hasUpstreamRelationship,
+  resolveUpstreamParents,
+  resolveUpstreamScriptInfo,
+  type EditableRelationshipType,
+  type LineageRelationshipErrorDiagnostic,
+} from '../../utils/lineageWritePath';
 import { resolveDatasetLockedScriptLabel } from '../../utils/scriptRevisions';
-import { getScriptExtension } from '../../utils/treeFilter';
 import {
   canCompareDatasetVersions,
   type StructuredDiffDiagnostic,
 } from '../../utils/versionDiffStale';
+
+export interface RelationshipSubmitInput {
+  relationshipType: 'none' | 'version' | 'derived';
+  sourceDatasetId?: string | null;
+  scriptId?: string | null;
+}
 
 interface DatasetMetaPanelProps {
   dataset: Dataset | null;
@@ -33,7 +54,17 @@ interface DatasetMetaPanelProps {
   scripts?: Script[];
   lineageNodes?: LineageGraphNode[];
   lineageEdges?: LineageGraphEdge[];
+  ancestors?: RelatedDataset[];
+  deletedScriptIds?: ReadonlySet<string>;
   loading?: boolean;
+  onJumpToDataset?: (datasetId: string) => void;
+  onJumpToScript?: (scriptId: string) => Promise<void> | void;
+  scriptJumpLoading?: boolean;
+  onUpdateRelationship?: (input: RelationshipSubmitInput) => Promise<boolean | void> | void;
+  relationshipLoading?: boolean;
+  relationshipError?: LineageRelationshipErrorDiagnostic | null;
+  relationshipSuccessMessage?: string | null;
+  onDismissRelationshipFeedback?: () => void;
   onOpenCompareVersions?: () => void;
   onReDerive?: (options?: { cascadeUpstream?: boolean }) => Promise<void> | void;
   reDeriveLoading?: boolean;
@@ -48,7 +79,17 @@ export function DatasetMetaPanel({
   scripts = [],
   lineageNodes = [],
   lineageEdges = [],
+  ancestors = [],
+  deletedScriptIds,
   loading,
+  onJumpToDataset,
+  onJumpToScript,
+  scriptJumpLoading = false,
+  onUpdateRelationship,
+  relationshipLoading = false,
+  relationshipError = null,
+  relationshipSuccessMessage = null,
+  onDismissRelationshipFeedback,
   onOpenCompareVersions,
   onReDerive,
   reDeriveLoading = false,
@@ -97,59 +138,40 @@ export function DatasetMetaPanel({
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   };
 
-  const resolveDatasetName = (id: string | null | undefined): string | null => {
-    if (!id) return null;
-    const found = datasets.find((d) => d.id === id);
-    if (found) return found.name;
-    const graphNode = lineageNodes.find((n) => n.id === id);
-    if (graphNode) return graphNode.name;
-    return `${id.slice(0, 8)}...`;
-  };
+  const upstreamParents = resolveUpstreamParents({
+    dataset,
+    datasets,
+    lineageNodes,
+    lineageEdges,
+    ancestors,
+  });
+  const versionParents = upstreamParents.filter((p) => p.relationship === 'VERSION_OF');
+  const derivedParents = upstreamParents.filter((p) => p.relationship === 'DERIVED_FROM');
 
-  const resolveScriptName = (id: string | null | undefined): string | null => {
-    if (!id) return null;
-    const found = scripts.find((s) => s.id === id);
-    if (found) {
-      const ext = getScriptExtension(found.language);
-      return found.name.toLowerCase().endsWith(ext.toLowerCase())
-        ? found.name
-        : `${found.name}${ext}`;
-    }
-    const nodeWithScript = lineageNodes.find((n) => n.script_id === id && n.script_name);
-    if (nodeWithScript?.script_name) return nodeWithScript.script_name;
-    const edgeWithScript = lineageEdges.find((e) => e.script_id === id && e.script_name);
-    if (edgeWithScript?.script_name) return edgeWithScript.script_name;
-    return `${id.slice(0, 8)}...`;
-  };
-
-  // Collect all read-only upstream derivation sources (supporting dual-parent convergence)
-  const incomingDerivedEdges = lineageEdges.filter(
-    (e) => e.target_id === dataset.id && e.relationship === 'derived_from'
-  );
-  const derivedSourceNames: string[] = [];
-  if (dataset.source_dataset_id) {
-    const primaryName = resolveDatasetName(dataset.source_dataset_id);
-    if (primaryName) derivedSourceNames.push(primaryName);
-  }
-  for (const edge of incomingDerivedEdges) {
-    const name = resolveDatasetName(edge.source_id);
-    if (name && !derivedSourceNames.includes(name)) {
-      derivedSourceNames.push(name);
-    }
-  }
-
-  const versionParentName = resolveDatasetName(dataset.parent_dataset_id);
-  const effectiveScriptId =
-    dataset.script_id ??
-    incomingDerivedEdges.find((e) => e.script_id)?.script_id ??
-    null;
-  const scriptDisplayName = resolveScriptName(effectiveScriptId);
   const lockedScriptLabel = resolveDatasetLockedScriptLabel(dataset.id, lineageEdges);
-  const hasUpstream = Boolean(versionParentName || derivedSourceNames.length > 0);
+  const scriptInfo = resolveUpstreamScriptInfo({
+    dataset,
+    scripts,
+    lineageNodes,
+    lineageEdges,
+    deletedScriptIds,
+    hasLockedProvenance: Boolean(lockedScriptLabel),
+  });
+
+  const hasUpstream =
+    upstreamParents.length > 0 || hasUpstreamRelationship(dataset, lineageEdges);
+  const candidateUpstreamDatasets = filterCandidateUpstreamDatasets(
+    datasets,
+    dataset.id,
+    dataset.project_id
+  );
+  const candidateScripts = filterCandidateProjectScripts(scripts, dataset.project_id);
+
   const showCompareVersions =
     Boolean(onOpenCompareVersions) &&
     canCompareDatasetVersions(dataset, datasets, lineageEdges);
   const canTriggerReDerive = !isRaw && Boolean(onReDerive);
+  const canManageRelationships = Boolean(onUpdateRelationship && dataset.project_id);
 
   return (
     <div className="h-full bg-white border-l border-border overflow-y-auto">
@@ -387,46 +409,212 @@ export function DatasetMetaPanel({
         </dl>
       </div>
 
-      {/* Read-Only Lineage Section */}
+      {/* Lineage & Upstream Navigation / Write-Path Section */}
       <div className="p-6 border-b border-border">
-        <h3 className="text-xs font-semibold text-muted uppercase tracking-wider mb-4">
-          Lineage (Read-Only)
-        </h3>
+        <div className="flex items-center justify-between gap-2 mb-4">
+          <h3 className="text-xs font-semibold text-muted uppercase tracking-wider">
+            Lineage & Upstream
+          </h3>
+        </div>
+
+        {/* Relationship Success Banner */}
+        {relationshipSuccessMessage && (
+          <div
+            role="status"
+            data-testid="relationship-success-banner"
+            className="mb-3 p-2.5 bg-emerald-50 border border-emerald-200 rounded-lg text-emerald-800 text-xs flex items-start justify-between gap-2"
+          >
+            <div className="flex items-start gap-2 min-w-0">
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 flex-shrink-0 mt-0.5" />
+              <span className="break-words">{relationshipSuccessMessage}</span>
+            </div>
+            {onDismissRelationshipFeedback && (
+              <button
+                type="button"
+                onClick={onDismissRelationshipFeedback}
+                aria-label="Dismiss relationship update message"
+                className="text-emerald-600 hover:text-emerald-800 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Relationship Error / 422 Cycle-Path Alert */}
+        {relationshipError && (
+          <div
+            role="alert"
+            data-testid="relationship-error-banner"
+            className="mb-3 p-2.5 bg-red-50 border border-red-200 rounded-lg text-red-900 text-xs space-y-1.5"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertCircle className="w-3.5 h-3.5 text-red-600 flex-shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  {relationshipError.code && (
+                    <span
+                      data-testid="relationship-error-code"
+                      className="inline-block px-1.5 py-0.5 rounded bg-red-100 border border-red-300 font-mono text-[10px] font-semibold text-red-800 mb-1"
+                    >
+                      {relationshipError.code}
+                    </span>
+                  )}
+                  <p className="break-words text-red-800 font-medium">
+                    {relationshipError.message}
+                  </p>
+                </div>
+              </div>
+              {onDismissRelationshipFeedback && (
+                <button
+                  type="button"
+                  onClick={onDismissRelationshipFeedback}
+                  aria-label="Dismiss relationship error"
+                  className="text-red-500 hover:text-red-700 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         <dl className="space-y-3">
-          {versionParentName && (
-            <div className="flex flex-col gap-1">
+          {versionParents.length > 0 && (
+            <div className="flex flex-col gap-1.5">
               <dt className="text-xs text-muted">Version Parent</dt>
-              <dd className="text-xs font-medium font-mono bg-blue-50 text-blue-800 px-2 py-1 rounded break-all">
-                {versionParentName}
+              <dd className="flex flex-col gap-1.5">
+                {versionParents.map((parent) => {
+                  const interactive = Boolean(onJumpToDataset && parent.canJump);
+                  return interactive ? (
+                    <button
+                      key={`${parent.datasetId}::VERSION_OF`}
+                      type="button"
+                      data-testid={`jump-upstream-dataset-${parent.datasetId}`}
+                      onClick={() => onJumpToDataset?.(parent.datasetId)}
+                      title={`点击在血缘图中聚焦上游版本表 ${parent.datasetName}`}
+                      className="w-full text-left text-xs font-medium font-mono bg-blue-50 hover:bg-blue-100 border border-blue-200 text-blue-900 px-2.5 py-1.5 rounded-md flex items-center justify-between gap-2 transition-colors cursor-pointer"
+                    >
+                      <span className="break-all">{parent.datasetName}</span>
+                      <span className="inline-flex items-center gap-1 flex-shrink-0 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-blue-100 text-blue-700">
+                        <span>VERSION_OF</span>
+                        <ArrowUpRight className="w-3 h-3" />
+                      </span>
+                    </button>
+                  ) : (
+                    <div
+                      key={`${parent.datasetId}::VERSION_OF`}
+                      className="text-xs font-medium font-mono bg-blue-50 text-blue-800 px-2.5 py-1.5 rounded-md flex items-center justify-between gap-2"
+                    >
+                      <span className="break-all">{parent.datasetName}</span>
+                      <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-blue-100 text-blue-700 flex-shrink-0">
+                        VERSION_OF
+                      </span>
+                    </div>
+                  );
+                })}
               </dd>
             </div>
           )}
-          {derivedSourceNames.length > 0 && (
-            <div className="flex flex-col gap-1">
+
+          {derivedParents.length > 0 && (
+            <div className="flex flex-col gap-1.5">
               <dt className="text-xs text-muted">
-                {derivedSourceNames.length > 1 ? 'Source Datasets' : 'Source Dataset'}
+                {derivedParents.length > 1 ? 'Source Datasets' : 'Source Dataset'}
               </dt>
-              <dd className="flex flex-col gap-1">
-                {derivedSourceNames.map((srcName) => (
-                  <span
-                    key={srcName}
-                    className="text-xs font-medium font-mono bg-orange-50 text-orange-800 px-2 py-1 rounded break-all"
-                  >
-                    {srcName}
-                  </span>
-                ))}
+              <dd className="flex flex-col gap-1.5">
+                {derivedParents.map((parent) => {
+                  const interactive = Boolean(onJumpToDataset && parent.canJump);
+                  return interactive ? (
+                    <button
+                      key={`${parent.datasetId}::DERIVED_FROM`}
+                      type="button"
+                      data-testid={`jump-upstream-dataset-${parent.datasetId}`}
+                      onClick={() => onJumpToDataset?.(parent.datasetId)}
+                      title={`点击在血缘图中聚焦上游来源表 ${parent.datasetName}`}
+                      className="w-full text-left text-xs font-medium font-mono bg-orange-50 hover:bg-orange-100 border border-orange-200 text-orange-900 px-2.5 py-1.5 rounded-md flex items-center justify-between gap-2 transition-colors cursor-pointer"
+                    >
+                      <span className="break-all">{parent.datasetName}</span>
+                      <span className="inline-flex items-center gap-1 flex-shrink-0 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-orange-100 text-orange-700">
+                        <span>DERIVED_FROM</span>
+                        <ArrowUpRight className="w-3 h-3" />
+                      </span>
+                    </button>
+                  ) : (
+                    <div
+                      key={`${parent.datasetId}::DERIVED_FROM`}
+                      className="text-xs font-medium font-mono bg-orange-50 text-orange-800 px-2.5 py-1.5 rounded-md flex items-center justify-between gap-2"
+                    >
+                      <span className="break-all">{parent.datasetName}</span>
+                      <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-orange-100 text-orange-700 flex-shrink-0">
+                        DERIVED_FROM
+                      </span>
+                    </div>
+                  );
+                })}
               </dd>
             </div>
           )}
-          {(scriptDisplayName || lockedScriptLabel) && (
-            <div className="flex flex-col gap-1">
+
+          {(scriptInfo || lockedScriptLabel) && (
+            <div className="flex flex-col gap-1.5">
               <dt className="text-xs text-muted flex items-center gap-1.5">
                 <FileCode className="w-3.5 h-3.5" />
                 Transformation Script
               </dt>
-              {scriptDisplayName && (
-                <dd className="text-xs font-medium font-mono bg-surface text-foreground px-2 py-1 rounded break-all">
-                  {scriptDisplayName}
+              {scriptInfo && (
+                <dd>
+                  {scriptInfo.isDeleted ? (
+                    <div
+                      data-testid="upstream-script-deleted-label"
+                      aria-disabled="true"
+                      className="text-xs font-mono bg-gray-100 text-gray-500 border border-gray-200 px-2.5 py-1.5 rounded-md flex items-center justify-between gap-2 select-none"
+                    >
+                      <span className="break-all">
+                        {scriptInfo.filename && scriptInfo.filename !== scriptInfo.displayName
+                          ? `${scriptInfo.displayName} (${scriptInfo.filename})`
+                          : scriptInfo.displayName}
+                      </span>
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-200 text-gray-600 flex-shrink-0">
+                        已删除
+                      </span>
+                    </div>
+                  ) : onJumpToScript && scriptInfo.canJump && scriptInfo.scriptId ? (
+                    <button
+                      type="button"
+                      data-testid="jump-upstream-script-btn"
+                      disabled={scriptJumpLoading}
+                      onClick={() => {
+                        if (scriptInfo.scriptId) {
+                          void onJumpToScript(scriptInfo.scriptId);
+                        }
+                      }}
+                      title="点击在代码编辑器 (ScriptView) 中打开该转换脚本"
+                      className="w-full text-left text-xs font-medium font-mono bg-surface hover:bg-indigo-50 border border-border hover:border-indigo-200 text-foreground hover:text-indigo-900 px-2.5 py-1.5 rounded-md flex items-center justify-between gap-2 transition-colors cursor-pointer disabled:opacity-60"
+                    >
+                      <span className="min-w-0 flex flex-col">
+                        <span className="break-all font-semibold">
+                          {scriptInfo.displayName}
+                        </span>
+                        {scriptInfo.filename &&
+                          scriptInfo.filename !== scriptInfo.displayName &&
+                          !scriptInfo.displayName?.includes(scriptInfo.filename) && (
+                            <span className="text-[11px] text-muted break-all">
+                              {scriptInfo.filename}
+                            </span>
+                          )}
+                      </span>
+                      {scriptJumpLoading ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600 flex-shrink-0" />
+                      ) : (
+                        <ExternalLink className="w-3.5 h-3.5 text-indigo-600 flex-shrink-0" />
+                      )}
+                    </button>
+                  ) : (
+                    <div className="text-xs font-medium font-mono bg-surface text-foreground px-2.5 py-1.5 rounded-md break-all">
+                      {scriptInfo.filename ?? scriptInfo.displayName}
+                    </div>
+                  )}
                 </dd>
               )}
               {lockedScriptLabel && (
@@ -439,34 +627,50 @@ export function DatasetMetaPanel({
               )}
             </div>
           )}
+
           {!hasUpstream && (
             <p className="text-sm text-muted italic">No upstream lineage</p>
           )}
         </dl>
 
-        {!dataset.is_stale && canTriggerReDerive && Boolean(effectiveScriptId) && (
-          <div className="mt-4 pt-3 border-t border-border/70">
-            <button
-              type="button"
-              data-testid="rederive-dataset-btn"
-              disabled={reDeriveLoading}
-              onClick={() => void onReDerive?.({ cascadeUpstream: false })}
-              className="w-full h-8 px-3 rounded-md bg-surface hover:bg-gray-100 border border-border text-foreground text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
-            >
-              {reDeriveLoading ? (
-                <>
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  <span>Re-deriving...</span>
-                </>
-              ) : (
-                <>
-                  <RefreshCw className="w-3.5 h-3.5 text-muted" />
-                  <span>Re-derive</span>
-                </>
-              )}
-            </button>
-          </div>
+        {/* Inline One-Click Unbind & Bind/Rebind Controls */}
+        {canManageRelationships && onUpdateRelationship && (
+          <InlineRelationshipControls
+            key={`${dataset.project_id ?? ''}::${dataset.id}`}
+            dataset={dataset}
+            hasUpstream={hasUpstream}
+            candidateUpstreamDatasets={candidateUpstreamDatasets}
+            candidateScripts={candidateScripts}
+            relationshipLoading={relationshipLoading}
+            onUpdateRelationship={onUpdateRelationship}
+          />
         )}
+
+        {!dataset.is_stale &&
+          canTriggerReDerive &&
+          Boolean(scriptInfo?.scriptId && !scriptInfo.isDeleted) && (
+            <div className="mt-4 pt-3 border-t border-border/70">
+              <button
+                type="button"
+                data-testid="rederive-dataset-btn"
+                disabled={reDeriveLoading}
+                onClick={() => void onReDerive?.({ cascadeUpstream: false })}
+                className="w-full h-8 px-3 rounded-md bg-surface hover:bg-gray-100 border border-border text-foreground text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                {reDeriveLoading ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Re-deriving...</span>
+                  </>
+                ) : (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 text-muted" />
+                    <span>Re-derive</span>
+                  </>
+                )}
+              </button>
+            </div>
+          )}
       </div>
 
       {/* Timestamps Section */}
@@ -491,6 +695,232 @@ export function DatasetMetaPanel({
           </div>
         </dl>
       </div>
+    </div>
+  );
+}
+
+interface InlineRelationshipControlsProps {
+  dataset: Dataset;
+  hasUpstream: boolean;
+  candidateUpstreamDatasets: Dataset[];
+  candidateScripts: Script[];
+  relationshipLoading: boolean;
+  onUpdateRelationship: (input: RelationshipSubmitInput) => Promise<boolean | void> | void;
+}
+
+function InlineRelationshipControls({
+  dataset,
+  hasUpstream,
+  candidateUpstreamDatasets,
+  candidateScripts,
+  relationshipLoading,
+  onUpdateRelationship,
+}: InlineRelationshipControlsProps) {
+  const initialRelType: EditableRelationshipType = dataset.parent_dataset_id
+    ? 'version'
+    : 'derived';
+  const [rebindFormOpen, setRebindFormOpen] = useState(false);
+  const [formRelationshipType, setFormRelationshipType] =
+    useState<EditableRelationshipType>(initialRelType);
+  const [formSourceDatasetId, setFormSourceDatasetId] = useState(
+    initialRelType === 'version'
+      ? dataset.parent_dataset_id ?? ''
+      : dataset.source_dataset_id ?? ''
+  );
+  const [formScriptId, setFormScriptId] = useState(dataset.script_id ?? '');
+  const [localValidationMessage, setLocalValidationMessage] = useState<string | null>(null);
+
+  const handleUnbindClick = async () => {
+    if (relationshipLoading) return;
+    setLocalValidationMessage(null);
+    await onUpdateRelationship({ relationshipType: 'none' });
+  };
+
+  const handleRebindSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (relationshipLoading) return;
+    const trimmedUpstream = formSourceDatasetId.trim();
+    if (!trimmedUpstream) {
+      setLocalValidationMessage('请选择上游数据集后再提交绑定。');
+      return;
+    }
+    setLocalValidationMessage(null);
+    const succeeded = await onUpdateRelationship({
+      relationshipType: formRelationshipType,
+      sourceDatasetId: trimmedUpstream,
+      scriptId: formRelationshipType === 'derived' ? formScriptId.trim() || null : null,
+    });
+    if (succeeded === true) {
+      setRebindFormOpen(false);
+    }
+  };
+
+  return (
+    <div className="mt-4 pt-3 border-t border-border/70 space-y-2.5">
+      {localValidationMessage && (
+        <div
+          role="alert"
+          data-testid="relationship-validation-banner"
+          className="p-2 bg-red-50 border border-red-200 rounded-md text-red-800 text-xs flex items-center justify-between gap-2"
+        >
+          <span>{localValidationMessage}</span>
+          <button
+            type="button"
+            onClick={() => setLocalValidationMessage(null)}
+            aria-label="Dismiss validation error"
+            className="text-red-500 hover:text-red-700 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center gap-2">
+        {hasUpstream && (
+          <button
+            type="button"
+            data-testid="unbind-relationship-btn"
+            disabled={relationshipLoading}
+            onClick={() => void handleUnbindClick()}
+            className="flex-1 h-8 px-2.5 rounded-md bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+          >
+            {relationshipLoading && !rebindFormOpen ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Link2Off className="w-3.5 h-3.5" />
+            )}
+            <span>解除绑定</span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          data-testid="toggle-rebind-form-btn"
+          disabled={relationshipLoading}
+          onClick={() => {
+            setLocalValidationMessage(null);
+            setRebindFormOpen((prev) => !prev);
+          }}
+          className="flex-1 h-8 px-2.5 rounded-md bg-surface hover:bg-gray-100 border border-border text-foreground text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+        >
+          <Link2 className="w-3.5 h-3.5 text-primary" />
+          <span>绑定/重设上游关系</span>
+        </button>
+      </div>
+
+      {rebindFormOpen && (
+        <form
+          data-testid="rebind-relationship-form"
+          onSubmit={(e) => void handleRebindSubmit(e)}
+          className="p-3 rounded-lg bg-surface border border-border space-y-3"
+        >
+          <div>
+            <label
+              htmlFor="f22-rel-type-select"
+              className="block text-[11px] font-semibold text-muted mb-1"
+            >
+              关系类型 (Relationship Type)
+            </label>
+            <select
+              id="f22-rel-type-select"
+              data-testid="rebind-relationship-type-select"
+              value={formRelationshipType}
+              disabled={relationshipLoading}
+              onChange={(e) =>
+                setFormRelationshipType(e.target.value as EditableRelationshipType)
+              }
+              className="w-full h-8 px-2 text-xs bg-white border border-border rounded-md outline-none focus:border-primary"
+            >
+              <option value="version">版本演进 (VERSION_OF)</option>
+              <option value="derived">派生来源 (DERIVED_FROM)</option>
+            </select>
+          </div>
+
+          <div>
+            <label
+              htmlFor="f22-upstream-ds-select"
+              className="block text-[11px] font-semibold text-muted mb-1"
+            >
+              上游数据集 (Upstream Dataset)
+            </label>
+            <select
+              id="f22-upstream-ds-select"
+              data-testid="rebind-source-dataset-select"
+              value={formSourceDatasetId}
+              disabled={relationshipLoading}
+              onChange={(e) => {
+                setLocalValidationMessage(null);
+                setFormSourceDatasetId(e.target.value);
+              }}
+              className="w-full h-8 px-2 text-xs bg-white border border-border rounded-md outline-none focus:border-primary"
+            >
+              <option value="">请选择同项目上游数据集...</option>
+              {candidateUpstreamDatasets.map((cand) => (
+                <option key={cand.id} value={cand.id}>
+                  {cand.name}
+                  {cand.version_name ? ` (${cand.version_name})` : ''} [{cand.type}]
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {formRelationshipType === 'derived' && (
+            <div>
+              <label
+                htmlFor="f22-script-select"
+                className="block text-[11px] font-semibold text-muted mb-1"
+              >
+                关联转换脚本 (Optional Script)
+              </label>
+              <select
+                id="f22-script-select"
+                data-testid="rebind-script-select"
+                value={formScriptId}
+                disabled={relationshipLoading}
+                onChange={(e) => setFormScriptId(e.target.value)}
+                className="w-full h-8 px-2 text-xs bg-white border border-border rounded-md outline-none focus:border-primary"
+              >
+                <option value="">不关联脚本（手动派生）</option>
+                {candidateScripts.map((sc) => {
+                  const fname = formatScriptFilenameFromRecord(sc);
+                  const label =
+                    sc.display_name && sc.display_name !== fname
+                      ? `${sc.display_name} (${fname})`
+                      : fname;
+                  return (
+                    <option key={sc.id} value={sc.id}>
+                      {label}
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+          )}
+
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <button
+              type="button"
+              disabled={relationshipLoading}
+              onClick={() => {
+                setLocalValidationMessage(null);
+                setRebindFormOpen(false);
+              }}
+              className="h-7 px-2.5 rounded border border-border bg-white hover:bg-gray-50 text-xs text-muted cursor-pointer disabled:opacity-50"
+            >
+              取消
+            </button>
+            <button
+              type="submit"
+              data-testid="submit-rebind-relationship-btn"
+              disabled={relationshipLoading}
+              className="h-7 px-3 rounded bg-primary text-white text-xs font-medium hover:opacity-90 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              {relationshipLoading && <Loader2 className="w-3 h-3 animate-spin" />}
+              <span>保存绑定</span>
+            </button>
+          </div>
+        </form>
+      )}
     </div>
   );
 }

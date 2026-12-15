@@ -237,6 +237,8 @@ def sync_dataset_relationship_lineage(
     relationship_type: str,
     parent_id: Optional[str] = None,
     script_id: Optional[str] = None,
+    script_revision_number: Optional[int] = None,
+    script_code_sha256: Optional[str] = None,
 ) -> None:
     """
     Keep `DatasetLineage` rows in sync when setting or clearing single-parent relationship links
@@ -259,6 +261,8 @@ def sync_dataset_relationship_lineage(
                 child_id=dataset_id,
                 relationship="VERSION_OF",
                 script_id=None,
+                script_revision_number=None,
+                script_code_sha256=None,
             )
         )
     elif relationship_type == "derived" and parent_id:
@@ -269,6 +273,8 @@ def sync_dataset_relationship_lineage(
                 child_id=dataset_id,
                 relationship="DERIVED_FROM",
                 script_id=script_id,
+                script_revision_number=script_revision_number if script_id else None,
+                script_code_sha256=script_code_sha256 if script_id else None,
             )
         )
     db.flush()
