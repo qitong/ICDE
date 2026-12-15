@@ -1,29 +1,185 @@
+import io
 import json
 from pathlib import Path
-from typing import Tuple, List, Any, Optional
+from typing import Tuple, List, Any, Optional, Sequence
 import pandas as pd
 import numpy as np
 
 from ..config import PREVIEW_ROWS, MAX_SAMPLE_VALUES
 from ..schemas.dataset import ColumnInfo
 
+DIFF_EMPTY_CELL_NA_VALUES = [""]
+
 
 class FileParser:
     """Service for parsing Excel and CSV files."""
 
     @staticmethod
-    def read_file(file_path: Path) -> pd.DataFrame:
-        """Read a file into a pandas DataFrame."""
+    def read_header_columns(file_path: Path) -> List[str]:
+        """Read only column header names (`nrows=0`) without parsing full table rows."""
         suffix = file_path.suffix.lower()
 
         if suffix == ".csv":
-            return pd.read_csv(file_path)
+            df_head = pd.read_csv(
+                file_path,
+                nrows=0,
+                encoding="utf-8-sig",
+                keep_default_na=False,
+            )
         elif suffix == ".xlsx":
-            return pd.read_excel(file_path, engine="openpyxl")
+            df_head = pd.read_excel(
+                file_path,
+                sheet_name=0,
+                nrows=0,
+                engine="openpyxl",
+                keep_default_na=False,
+            )
         elif suffix == ".xls":
-            return pd.read_excel(file_path, engine="xlrd")
+            df_head = pd.read_excel(
+                file_path,
+                sheet_name=0,
+                nrows=0,
+                engine="xlrd",
+                keep_default_na=False,
+            )
         else:
             raise ValueError(f"Unsupported file type: {suffix}")
+
+        return [str(c) for c in df_head.columns]
+
+    @classmethod
+    def read_file(
+        cls,
+        file_path: Path,
+        *,
+        string_columns: Optional[Sequence[str]] = None,
+    ) -> pd.DataFrame:
+        """
+        Read a file into a pandas DataFrame.
+
+        When `string_columns` is supplied, preserves exact lexical string values (e.g. `"001"` vs
+        `"1"`, `" A "` vs `"A"`) on matching columns while retaining `NaN` detection on empty cells.
+        """
+        suffix = file_path.suffix.lower()
+
+        dtype_map = None
+        if string_columns:
+            wanted = {str(c) for c in string_columns if c is not None and str(c) != ""}
+            if wanted:
+                if suffix == ".csv":
+                    raw_cols = pd.read_csv(file_path, nrows=0).columns
+                elif suffix == ".xlsx":
+                    raw_cols = pd.read_excel(file_path, nrows=0, engine="openpyxl").columns
+                elif suffix == ".xls":
+                    raw_cols = pd.read_excel(file_path, nrows=0, engine="xlrd").columns
+                else:
+                    raise ValueError(f"Unsupported file type: {suffix}")
+                matched = {raw_c: str for raw_c in raw_cols if str(raw_c) in wanted}
+                if matched:
+                    dtype_map = matched
+
+        if suffix == ".csv":
+            return pd.read_csv(file_path, dtype=dtype_map)
+        elif suffix == ".xlsx":
+            return pd.read_excel(file_path, dtype=dtype_map, engine="openpyxl")
+        elif suffix == ".xls":
+            return pd.read_excel(file_path, dtype=dtype_map, engine="xlrd")
+        else:
+            raise ValueError(f"Unsupported file type: {suffix}")
+
+    @classmethod
+    def read_file_for_diff(
+        cls,
+        file_path: Path,
+        *,
+        string_columns: Optional[Sequence[str]] = None,
+    ) -> pd.DataFrame:
+        """
+        Read a CSV / Excel file for version diff under the strict empty-cell-only missing policy:
+        - Disables pandas heuristic NA token guessing (`keep_default_na=False`, `na_values=[""]`),
+          treating ONLY true empty cells (`""` in CSV, empty `None` / `""` in Excel) as missing (`NaN`).
+        - Preserves literal non-empty strings (`"NA"`, `"UNK"`, `"N/A"`, `"null"`, `"NULL"`, etc.)
+          in both data columns and `string_columns` (primary key), while numeric columns whose
+          non-empty values are numeric still parse natively as numeric dtypes for fast vectorization.
+        """
+        suffix = file_path.suffix.lower()
+        wanted = (
+            {str(c) for c in string_columns if c is not None and str(c) != ""}
+            if string_columns
+            else set()
+        )
+
+        if suffix == ".csv":
+            raw_bytes = file_path.read_bytes()
+            decoded_text = raw_bytes.decode("utf-8-sig")
+            if "\x00" in decoded_text or not decoded_text.strip():
+                raise ValueError("Tabular CSV file is malformed or empty.")
+
+            dtype_map = None
+            if wanted:
+                raw_cols = pd.read_csv(
+                    io.StringIO(decoded_text),
+                    nrows=0,
+                    keep_default_na=False,
+                ).columns
+                matched = {raw_c: str for raw_c in raw_cols if str(raw_c) in wanted}
+                if matched:
+                    dtype_map = matched
+
+            return pd.read_csv(
+                io.StringIO(decoded_text),
+                dtype=dtype_map,
+                keep_default_na=False,
+                na_values=DIFF_EMPTY_CELL_NA_VALUES,
+            )
+
+        if suffix == ".xlsx":
+            dtype_map = None
+            if wanted:
+                raw_cols = pd.read_excel(
+                    file_path,
+                    sheet_name=0,
+                    nrows=0,
+                    engine="openpyxl",
+                    keep_default_na=False,
+                ).columns
+                matched = {raw_c: str for raw_c in raw_cols if str(raw_c) in wanted}
+                if matched:
+                    dtype_map = matched
+
+            return pd.read_excel(
+                file_path,
+                sheet_name=0,
+                dtype=dtype_map,
+                engine="openpyxl",
+                keep_default_na=False,
+                na_values=DIFF_EMPTY_CELL_NA_VALUES,
+            )
+
+        if suffix == ".xls":
+            dtype_map = None
+            if wanted:
+                raw_cols = pd.read_excel(
+                    file_path,
+                    sheet_name=0,
+                    nrows=0,
+                    engine="xlrd",
+                    keep_default_na=False,
+                ).columns
+                matched = {raw_c: str for raw_c in raw_cols if str(raw_c) in wanted}
+                if matched:
+                    dtype_map = matched
+
+            return pd.read_excel(
+                file_path,
+                sheet_name=0,
+                dtype=dtype_map,
+                engine="xlrd",
+                keep_default_na=False,
+                na_values=DIFF_EMPTY_CELL_NA_VALUES,
+            )
+
+        raise ValueError(f"Unsupported file type: {suffix}")
 
     @staticmethod
     def infer_data_type(series: pd.Series) -> str:

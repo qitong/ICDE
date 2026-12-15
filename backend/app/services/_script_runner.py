@@ -51,6 +51,7 @@ if __name__ == "__main__":
     sys.meta_path.insert(0, _BlockPyArrowFinder())
     sys.modules.pop("pyarrow", None)
 
+import ast  # noqa: E402
 import builtins as _real_builtins  # noqa: E402
 import collections  # noqa: E402
 import collections.abc  # noqa: E402
@@ -571,15 +572,30 @@ def main() -> int:
             os_close(out_fd)
 
     try:
+        code = code_path.read_text(encoding="utf-8")
+        parsed_tree = ast.parse(code, filename="<icde_transform_script>")
+        lexical_strings_mode = any(
+            isinstance(stmt, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "ICDE_READ_MODE" for t in stmt.targets)
+            and isinstance(stmt.value, ast.Constant)
+            and stmt.value.value == "lexical_strings"
+            for stmt in parsed_tree.body
+        )
+        compiled = compile(code, "<icde_transform_script>", "exec")
+
         suffix = input_path.suffix.lower()
         if suffix in {".xlsx", ".xls"}:
-            input_df = pd.read_excel(input_path)
+            if lexical_strings_mode:
+                input_df = pd.read_excel(input_path, dtype=str, keep_default_na=False)
+            else:
+                input_df = pd.read_excel(input_path)
         else:
-            input_df = pd.read_csv(input_path)
+            if lexical_strings_mode:
+                input_df = pd.read_csv(input_path, dtype=str, keep_default_na=False)
+            else:
+                input_df = pd.read_csv(input_path)
         input_rows = len(input_df)
 
-        code = code_path.read_text(encoding="utf-8")
-        compiled = compile(code, "<icde_transform_script>", "exec")
         _warmup_runtime_submodules()
     except SyntaxError as exc:
         emit_result({"success": False, "error": f"SyntaxError: {exc}"})

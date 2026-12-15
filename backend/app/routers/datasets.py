@@ -3,7 +3,7 @@ from pathlib import Path
 from typing import List, Optional
 import uuid
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
+from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, Response, UploadFile
 from sqlalchemy.orm import Session
 
 from ..config import ALLOWED_EXTENSIONS, MAX_FILE_SIZE, UPLOAD_DIR
@@ -14,16 +14,32 @@ from ..models.script import Script
 from ..schemas.dataset import (
     AssignProjectRequest,
     DatasetCreate,
+    DatasetDiffRequest,
+    DatasetDiffResponse,
     DatasetFileResponse,
     DatasetResponse,
     FilePreview,
+    ReDeriveDatasetRequest,
     SetRelationshipRequest,
 )
 from ..schemas.script import DeriveDatasetRequest
 from ..services.deletion_coordinator import DeletionCoordinator, DeletionError
+from ..services.diff_calculator import (
+    DEFAULT_CELL_DIFF_LIMIT,
+    DiffValidationError,
+    compare_project_datasets,
+)
 from ..services.file_parser import FileParser
 from ..services.lineage_graph_service import build_connected_dataset_lineage_graph
 from ..services.script_executor import ScriptExecutor
+from ..services.stale_propagation import (
+    StaleRederiveError,
+    assert_no_lineage_cycle,
+    propagate_stale_downstream_of_dataset,
+    propagate_stale_on_new_version,
+    re_derive_dataset,
+    sync_dataset_relationship_lineage,
+)
 
 router = APIRouter(prefix="/api/datasets", tags=["datasets"])
 
@@ -82,6 +98,7 @@ async def create_dataset(
         raise HTTPException(status_code=404, detail="Project not found")
 
     dataset_type = DatasetType.RAW
+    parent: Optional[Dataset] = None
     if dataset_in.parent_dataset_id:
         parent = db.query(Dataset).filter(Dataset.id == dataset_in.parent_dataset_id).first()
         if not parent:
@@ -116,6 +133,22 @@ async def create_dataset(
     )
 
     db.add(dataset)
+    db.flush()
+
+    if parent is not None:
+        sync_dataset_relationship_lineage(
+            db,
+            dataset_id=dataset.id,
+            relationship_type="version",
+            parent_id=parent.id,
+        )
+        propagate_stale_on_new_version(
+            db,
+            parent_version=parent,
+            new_version=dataset,
+            bound_project_id=required_project_id,
+        )
+
     db.commit()
     db.refresh(dataset)
 
@@ -194,6 +227,29 @@ async def upload_files(
         + len(uploaded_files)
     )
     dataset.total_size = sum(f.file_size for f in uploaded_files) + dataset.total_size
+
+    if dataset.project_id:
+        if dataset.parent_dataset_id:
+            parent_ver = (
+                db.query(Dataset)
+                .filter(
+                    Dataset.id == dataset.parent_dataset_id,
+                    Dataset.project_id == dataset.project_id,
+                )
+                .first()
+            )
+            if parent_ver is not None:
+                propagate_stale_on_new_version(
+                    db,
+                    parent_version=parent_ver,
+                    new_version=dataset,
+                    bound_project_id=dataset.project_id,
+                )
+        propagate_stale_downstream_of_dataset(
+            db,
+            refreshed_dataset=dataset,
+            bound_project_id=dataset.project_id,
+        )
 
     db.commit()
 
@@ -511,66 +567,130 @@ async def set_dataset_relationship(
             detail="CROSS_PROJECT_LINK_FORBIDDEN: Target dataset does not belong to requested project_id",
         )
 
-    if request.relationship_type == "none":
-        dataset.parent_dataset_id = None
-        dataset.source_dataset_id = None
-        dataset.is_manual = False
-        dataset.type = DatasetType.RAW
-
-    elif request.relationship_type == "version":
-        if not request.parent_dataset_id:
-            raise HTTPException(
-                status_code=400,
-                detail="parent_dataset_id is required for version relationship"
-            )
-        parent = db.query(Dataset).filter(Dataset.id == request.parent_dataset_id).first()
-        if not parent:
-            raise HTTPException(status_code=404, detail="Parent dataset not found")
-        if parent.project_id != dataset.project_id:
-            raise HTTPException(
-                status_code=422,
-                detail=(
-                    "CROSS_PROJECT_LINK_FORBIDDEN: Parent dataset and target dataset must "
-                    "belong to the exact same project_id"
-                ),
+    try:
+        version_parent_for_stale: Optional[Dataset] = None
+        if request.relationship_type == "none":
+            dataset.parent_dataset_id = None
+            dataset.source_dataset_id = None
+            dataset.is_manual = False
+            dataset.type = DatasetType.RAW
+            sync_dataset_relationship_lineage(
+                db,
+                dataset_id=dataset.id,
+                relationship_type="none",
             )
 
-        dataset.parent_dataset_id = request.parent_dataset_id
-        dataset.source_dataset_id = None
-        dataset.is_manual = False
-        dataset.type = DatasetType.RAW
-        if request.version_name:
-            dataset.version_name = request.version_name
-
-    elif request.relationship_type == "derived":
-        if not request.source_dataset_id:
-            raise HTTPException(
-                status_code=400,
-                detail="source_dataset_id is required for derived relationship"
+        elif request.relationship_type == "version":
+            if not request.parent_dataset_id:
+                raise HTTPException(
+                    status_code=400,
+                    detail="parent_dataset_id is required for version relationship"
+                )
+            if request.parent_dataset_id == dataset.id:
+                raise StaleRederiveError(
+                    code="VERSION_CYCLE_DETECTED",
+                    message=f"Dataset '{dataset.name}' cannot be linked as a version of itself.",
+                    extra={"dataset_id": dataset.id, "parent_dataset_id": request.parent_dataset_id},
+                )
+            parent = db.query(Dataset).filter(Dataset.id == request.parent_dataset_id).first()
+            if not parent:
+                raise HTTPException(status_code=404, detail="Parent dataset not found")
+            if parent.project_id != dataset.project_id:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "CROSS_PROJECT_LINK_FORBIDDEN: Parent dataset and target dataset must "
+                        "belong to the exact same project_id"
+                    ),
+                )
+            assert_no_lineage_cycle(
+                db,
+                upstream_id=parent.id,
+                downstream_id=dataset.id,
+                bound_project_id=required_pid,
+                relationship="VERSION_OF",
             )
-        source = db.query(Dataset).filter(Dataset.id == request.source_dataset_id).first()
-        if not source:
-            raise HTTPException(status_code=404, detail="Source dataset not found")
-        if source.project_id != dataset.project_id:
-            raise HTTPException(
-                status_code=422,
-                detail=(
-                    "CROSS_PROJECT_LINK_FORBIDDEN: Source dataset and target dataset must "
-                    "belong to the exact same project_id"
-                ),
+
+            dataset.parent_dataset_id = request.parent_dataset_id
+            dataset.source_dataset_id = None
+            dataset.is_manual = False
+            dataset.type = DatasetType.RAW
+            if request.version_name:
+                dataset.version_name = request.version_name
+            sync_dataset_relationship_lineage(
+                db,
+                dataset_id=dataset.id,
+                relationship_type="version",
+                parent_id=parent.id,
+            )
+            version_parent_for_stale = parent
+
+        elif request.relationship_type == "derived":
+            if not request.source_dataset_id:
+                raise HTTPException(
+                    status_code=400,
+                    detail="source_dataset_id is required for derived relationship"
+                )
+            if request.source_dataset_id == dataset.id:
+                raise StaleRederiveError(
+                    code="LINEAGE_CYCLE_DETECTED",
+                    message=f"Dataset '{dataset.name}' cannot be derived from itself.",
+                    extra={"dataset_id": dataset.id, "source_dataset_id": request.source_dataset_id},
+                )
+            source = db.query(Dataset).filter(Dataset.id == request.source_dataset_id).first()
+            if not source:
+                raise HTTPException(status_code=404, detail="Source dataset not found")
+            if source.project_id != dataset.project_id:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "CROSS_PROJECT_LINK_FORBIDDEN: Source dataset and target dataset must "
+                        "belong to the exact same project_id"
+                    ),
+                )
+            assert_no_lineage_cycle(
+                db,
+                upstream_id=source.id,
+                downstream_id=dataset.id,
+                bound_project_id=required_pid,
+                relationship="DERIVED_FROM",
             )
 
-        dataset.source_dataset_id = request.source_dataset_id
-        dataset.parent_dataset_id = None
-        dataset.is_manual = request.is_manual
-        dataset.type = DatasetType.DERIVED
-        dataset.script_id = None
+            dataset.source_dataset_id = request.source_dataset_id
+            dataset.parent_dataset_id = None
+            dataset.is_manual = request.is_manual
+            dataset.type = DatasetType.DERIVED
+            dataset.script_id = None
+            sync_dataset_relationship_lineage(
+                db,
+                dataset_id=dataset.id,
+                relationship_type="derived",
+                parent_id=source.id,
+            )
 
-    if request.description:
-        dataset.description = request.description
+        if request.description:
+            dataset.description = request.description
+
+        if version_parent_for_stale is not None:
+            propagate_stale_on_new_version(
+                db,
+                parent_version=version_parent_for_stale,
+                new_version=dataset,
+                bound_project_id=required_pid,
+            )
+    except StaleRederiveError as exc:
+        db.rollback()
+        return exc.to_json_response()
 
     db.commit()
     db.refresh(dataset)
+
+    if dataset.type == DatasetType.RAW and dataset.files:
+        from ..harness.workspace_guard import WorkspaceGuard
+        WorkspaceGuard(db, workspace_root=UPLOAD_DIR).lock_raw_dataset_files(dataset.id)
+    elif dataset.type == DatasetType.DERIVED and dataset.folder_path:
+        from ..harness.workspace_guard import WorkspaceGuard
+        WorkspaceGuard.unlock_for_deletion(dataset)
 
     return dataset
 
@@ -581,20 +701,42 @@ async def get_dataset_versions(
     project_id: Optional[str] = Query(None),
     db: Session = Depends(get_db),
 ):
-    """Get version history of a dataset (all versions in the same project lineage)."""
+    """Get cycle-safe version history of a dataset (all versions in the same project lineage)."""
     dataset = _get_scoped_dataset(db, dataset_id, project_id=project_id)
 
-    versions = []
+    up_visited: set[str] = {dataset.id}
     root = dataset
-    while root.parent_dataset_id:
-        parent = db.query(Dataset).filter(Dataset.id == root.parent_dataset_id).first()
+    while True:
+        parent_id = root.parent_dataset_id
+        if not parent_id:
+            ver_edge = (
+                db.query(DatasetLineage)
+                .filter(
+                    DatasetLineage.child_id == root.id,
+                    DatasetLineage.relationship == "VERSION_OF",
+                )
+                .order_by(DatasetLineage.created_at.asc(), DatasetLineage.id.asc())
+                .first()
+            )
+            parent_id = ver_edge.parent_id if ver_edge else None
+        if not parent_id or parent_id in up_visited:
+            break
+        parent = db.query(Dataset).filter(Dataset.id == parent_id).first()
         if not parent or parent.project_id != dataset.project_id:
             break
+        up_visited.add(parent.id)
         root = parent
 
+    versions: List[Dataset] = []
+    down_visited: set[str] = set()
+
     def collect_descendants(node: Dataset):
+        if node.id in down_visited:
+            return
+        down_visited.add(node.id)
         versions.append(node)
-        children = (
+
+        direct_children = (
             db.query(Dataset)
             .filter(
                 Dataset.parent_dataset_id == node.id,
@@ -602,13 +744,218 @@ async def get_dataset_versions(
                 if dataset.project_id is not None
                 else Dataset.project_id.is_(None),
             )
+            .order_by(Dataset.created_at.asc(), Dataset.id.asc())
             .all()
         )
-        for child in children:
+        child_by_id = {c.id: c for c in direct_children}
+
+        lin_edges = (
+            db.query(DatasetLineage)
+            .filter(
+                DatasetLineage.parent_id == node.id,
+                DatasetLineage.relationship == "VERSION_OF",
+            )
+            .order_by(DatasetLineage.created_at.asc(), DatasetLineage.id.asc())
+            .all()
+        )
+        for edge in lin_edges:
+            if edge.child_id and edge.child_id not in child_by_id:
+                extra_child = db.query(Dataset).filter(Dataset.id == edge.child_id).first()
+                if extra_child and extra_child.project_id == dataset.project_id:
+                    child_by_id[extra_child.id] = extra_child
+
+        for child in child_by_id.values():
             collect_descendants(child)
 
     collect_descendants(root)
     return versions
+
+
+def _resolve_f05_project_scope(
+    query_project_id: Optional[str],
+    body_project_id: Optional[str] = None,
+    *,
+    mismatch_code: str,
+    error_cls=DiffValidationError,
+) -> str:
+    q_norm = (query_project_id or "").strip() or None
+    b_norm = (body_project_id or "").strip() or None
+    if q_norm is not None and b_norm is not None and q_norm != b_norm:
+        raise error_cls(
+            code=mismatch_code,
+            message=f"{mismatch_code}: Conflicting project_id in query and request body.",
+            status_code=422,
+        )
+    resolved = q_norm if q_norm is not None else b_norm
+    if not resolved:
+        raise error_cls(
+            code="PROJECT_SCOPE_REQUIRED",
+            message=(
+                "PROJECT_SCOPE_REQUIRED: Explicit project_id is required for project-scoped "
+                "dataset operations."
+            ),
+            status_code=422,
+        )
+    return resolved
+
+
+def _get_f05_scoped_dataset(
+    db: Session,
+    dataset_id: str,
+    *,
+    required_project_id: str,
+    cross_project_code: str = "CROSS_PROJECT_DATASET_ACCESS_DENIED",
+    cross_project_status: int = 404,
+    error_cls=DiffValidationError,
+) -> Dataset:
+    dataset = db.query(Dataset).filter(Dataset.id == dataset_id).first()
+    if not dataset:
+        raise error_cls(
+            code="DATASET_NOT_FOUND",
+            message="Dataset not found.",
+            status_code=404,
+        )
+    if dataset.project_id != required_project_id:
+        raise error_cls(
+            code=cross_project_code,
+            message=(
+                f"{cross_project_code}: Dataset does not belong to requested project_id."
+            ),
+            status_code=cross_project_status,
+        )
+    return dataset
+
+
+@router.get("/{dataset_id}/diff", response_model=DatasetDiffResponse)
+async def get_dataset_version_diff(
+    dataset_id: str,
+    project_id: Optional[str] = Query(None),
+    base_dataset_id: Optional[str] = Query(None),
+    key_column: Optional[List[str]] = Query(None),
+    limit: int = Query(DEFAULT_CELL_DIFF_LIMIT, ge=1, le=5000),
+    offset: int = Query(0, ge=0),
+    column: Optional[str] = Query(None),
+    column_filter: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """
+    Compare `base_dataset_id` (or linked parent version) against `dataset_id` using vectorized
+    single-column unique PK mask comparison (`PIS-F05` v1).
+    """
+    try:
+        required_pid = _resolve_f05_project_scope(
+            project_id,
+            mismatch_code="CROSS_PROJECT_DIFF_FORBIDDEN",
+            error_cls=DiffValidationError,
+        )
+        target_dataset = _get_f05_scoped_dataset(
+            db,
+            dataset_id,
+            required_project_id=required_pid,
+            cross_project_code="CROSS_PROJECT_DATASET_ACCESS_DENIED",
+            cross_project_status=404,
+            error_cls=DiffValidationError,
+        )
+        return compare_project_datasets(
+            db,
+            target_dataset=target_dataset,
+            bound_project_id=required_pid,
+            upload_dir=UPLOAD_DIR,
+            base_dataset_id=base_dataset_id,
+            raw_key_column=key_column,
+            limit=limit,
+            offset=offset,
+            column=column,
+            column_filter=column_filter,
+            search=search,
+        )
+    except DiffValidationError as exc:
+        return exc.to_json_response()
+
+
+@router.post("/{dataset_id}/diff", response_model=DatasetDiffResponse)
+async def post_dataset_version_diff(
+    dataset_id: str,
+    diff_request: Optional[DatasetDiffRequest] = Body(default=None),
+    project_id: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """
+    POST variant of vectorized single-column unique PK version diff accepting JSON body options.
+    """
+    req = diff_request or DatasetDiffRequest()
+    try:
+        required_pid = _resolve_f05_project_scope(
+            project_id,
+            req.project_id,
+            mismatch_code="CROSS_PROJECT_DIFF_FORBIDDEN",
+            error_cls=DiffValidationError,
+        )
+        target_dataset = _get_f05_scoped_dataset(
+            db,
+            dataset_id,
+            required_project_id=required_pid,
+            cross_project_code="CROSS_PROJECT_DATASET_ACCESS_DENIED",
+            cross_project_status=404,
+            error_cls=DiffValidationError,
+        )
+        return compare_project_datasets(
+            db,
+            target_dataset=target_dataset,
+            bound_project_id=required_pid,
+            upload_dir=UPLOAD_DIR,
+            base_dataset_id=req.base_dataset_id,
+            raw_key_column=req.key_column,
+            raw_key_columns=req.key_columns,
+            limit=req.limit,
+            offset=req.offset,
+            column=req.column,
+            column_filter=req.column_filter,
+            search=req.search,
+        )
+    except DiffValidationError as exc:
+        return exc.to_json_response()
+
+
+@router.post("/{dataset_id}/re-derive", response_model=DatasetResponse)
+async def rederive_stale_dataset(
+    dataset_id: str,
+    rederive_request: Optional[ReDeriveDatasetRequest] = Body(default=None),
+    project_id: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """
+    One-click re-derive of a `DERIVED` dataset against its latest upstream lock version (or an
+    explicit same-version-chain `source_dataset_id`) via the isolated `ScriptExecutor` subprocess.
+    """
+    req = rederive_request or ReDeriveDatasetRequest()
+    try:
+        required_pid = _resolve_f05_project_scope(
+            project_id,
+            req.project_id,
+            mismatch_code="CROSS_PROJECT_REDERIVE_FORBIDDEN",
+            error_cls=StaleRederiveError,
+        )
+        dataset = _get_f05_scoped_dataset(
+            db,
+            dataset_id,
+            required_project_id=required_pid,
+            cross_project_code="CROSS_PROJECT_REDERIVE_FORBIDDEN",
+            cross_project_status=422,
+            error_cls=StaleRederiveError,
+        )
+        return re_derive_dataset(
+            db,
+            target_dataset=dataset,
+            bound_project_id=required_pid,
+            upload_dir=UPLOAD_DIR,
+            explicit_source_dataset_id=req.source_dataset_id,
+            cascade_upstream=req.cascade_upstream,
+        )
+    except StaleRederiveError as exc:
+        db.rollback()
+        return exc.to_json_response()
 
 
 @router.post("/{dataset_id}/derive", response_model=DatasetResponse, status_code=201)
