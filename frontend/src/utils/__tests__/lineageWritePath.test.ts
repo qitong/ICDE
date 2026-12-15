@@ -122,6 +122,20 @@ describe('lineageWritePath pure helpers & cycle formatter', () => {
     );
     assert.equal(parsedThreeHop.cyclePath.length, 4);
     assert.equal(formatCyclePathDisplay([], 'SYN_X -> SYN_Y -> SYN_X'), 'SYN_X → SYN_Y → SYN_X');
+
+    const demoReadOnlyErr = {
+      status: 409,
+      details: {
+        code: 'DEMO_PROJECT_READ_ONLY',
+        detail:
+          'DEMO_PROJECT_READ_ONLY: SYN-LINEAGE-DEMO is a canonical verification baseline; duplicate or use a custom project to edit relationships',
+      },
+    };
+    const parsedDemoReadOnly = parseLineageRelationshipError(demoReadOnlyErr);
+    assert.equal(parsedDemoReadOnly.status, 409);
+    assert.equal(parsedDemoReadOnly.code, 'DEMO_PROJECT_READ_ONLY');
+    assert.equal(parsedDemoReadOnly.isCycleError, false);
+    assert.ok(parsedDemoReadOnly.message.includes('SYN-LINEAGE-DEMO'));
   });
 
   it('filters candidate upstream datasets and scripts strictly to active project excluding self', () => {
@@ -355,64 +369,132 @@ describe('LineageRelationshipOpGuard (projectId, datasetId, ticket) race & final
     assert.equal(loadingTicket, null);
   });
 
-  it('protects spinner across Dataset A (ticket 1) -> Dataset B -> Dataset A (ticket 2) and project epoch switch', async () => {
+  it('clears loadingTicket on A -> B -> T1 settles -> A (without B op), and preserves T2 across rapid A(T1)->A(T2) and A(T1)->B->A(T2)', async () => {
     const coordinator = new ProjectEpochCoordinator('syn-proj-a');
     const guard = new LineageRelationshipOpGuard('testReentryGuard');
 
     let activeScope = { projectId: 'syn-proj-a', datasetId: 'ds-a' };
-    const settledTickets: number[] = [];
-    let resolveFirstA!: (val: string) => void;
-    let resolveSecondA!: (val: string) => void;
+    let loadingTicket = null as { scopeKey: string; ticket: number } | null;
+    const settledEvents: Array<{ ticket: number; wasCurrent: boolean }> = [];
+    const banners: string[] = [];
 
-    const firstA = guard.run({
-      projectId: 'syn-proj-a',
-      datasetId: 'ds-a',
-      coordinator,
-      getCurrentScope: () => activeScope,
-      task: () =>
-        new Promise<string>((resolve) => {
-          resolveFirstA = resolve;
-        }),
-      onSettled: (h) => {
-        settledTickets.push(h.ticket);
-      },
-    });
-
-    // Hop to ds-b and back to ds-a with a fresh mutation (ticket 2)
-    activeScope = { projectId: 'syn-proj-a', datasetId: 'ds-b' };
-    guard.setActiveScope('syn-proj-a', 'ds-b');
-    activeScope = { projectId: 'syn-proj-a', datasetId: 'ds-a' };
-    guard.setActiveScope('syn-proj-a', 'ds-a');
-
-    let secondHandleTicket = -1;
-    const secondA = guard.run({
+    // 1. Interleaving P1-2(1): A starts T1 -> switch A -> B (no B op) -> T1 settles -> switch B -> A
+    let rejectT1OnA!: (err: unknown) => void;
+    const runT1 = guard.run({
       projectId: 'syn-proj-a',
       datasetId: 'ds-a',
       coordinator,
       getCurrentScope: () => activeScope,
       onStart: (h) => {
-        secondHandleTicket = h.ticket;
+        loadingTicket = { scopeKey: h.scopeKey, ticket: h.ticket };
       },
       task: () =>
-        new Promise<string>((resolve) => {
-          resolveSecondA = resolve;
+        new Promise<string>((_, reject) => {
+          rejectT1OnA = reject;
         }),
-      onSettled: (h) => {
-        settledTickets.push(h.ticket);
+      onSuccess: (val) => banners.push(val),
+      onError: (diag) => banners.push(diag.message),
+      onSettled: (h, wasCurrent) => {
+        settledEvents.push({ ticket: h.ticket, wasCurrent });
+        if (loadingTicket?.ticket === h.ticket) {
+          loadingTicket = null;
+        }
       },
     });
 
-    // Late resolution of ticket 1 MUST NOT invoke onSettled while ticket 2 is in-flight!
-    resolveFirstA('STALE_A_1');
-    assert.equal(await firstA, null);
-    assert.deepEqual(settledTickets, []);
+    assert.equal(loadingTicket?.scopeKey, 'syn-proj-a::ds-a');
 
-    // Switch to Project B via ProjectEpochCoordinator -> aborts ticket 2 as well!
+    // Switch A -> B without starting any operation on B
+    activeScope = { projectId: 'syn-proj-a', datasetId: 'ds-b' };
+    guard.setActiveScope('syn-proj-a', 'ds-b');
+
+    // Ticket T1 was aborted immediately on scope switch -> loadingTicket ALREADY cleared!
+    assert.equal(loadingTicket, null);
+
+    // Late rejection from T1 settles while on B -> zero stale banners, loadingTicket stays null
+    rejectT1OnA({
+      status: 422,
+      code: 'LINEAGE_CYCLE_DETECTED',
+      details: { cycle_display: 'SYN_A -> SYN_A' },
+    });
+    assert.equal(await runT1, null);
+    assert.equal(banners.length, 0);
+    assert.equal(loadingTicket, null);
+
+    // Switch back B -> A: loading for A is strictly false!
+    activeScope = { projectId: 'syn-proj-a', datasetId: 'ds-a' };
+    guard.setActiveScope('syn-proj-a', 'ds-a');
+    assert.equal(
+      (loadingTicket as { scopeKey: string; ticket: number } | null)?.scopeKey === 'syn-proj-a::ds-a',
+      false
+    );
+
+    // 2. Interleaving P1-2(3): Rapid A(T2) -> A(T3) on the same dataset; T2 settling does NOT clear T3
+    let resolveRapidFirstA!: (val: string) => void;
+    let resolveRapidSecondA!: (val: string) => void;
+
+    const rapidFirstA = guard.run({
+      projectId: 'syn-proj-a',
+      datasetId: 'ds-a',
+      coordinator,
+      getCurrentScope: () => activeScope,
+      onStart: (h) => {
+        loadingTicket = { scopeKey: h.scopeKey, ticket: h.ticket };
+      },
+      task: () =>
+        new Promise<string>((resolve) => {
+          resolveRapidFirstA = resolve;
+        }),
+      onSuccess: (val) => banners.push(val),
+      onSettled: (h, wasCurrent) => {
+        settledEvents.push({ ticket: h.ticket, wasCurrent });
+        if (loadingTicket?.ticket === h.ticket) {
+          loadingTicket = null;
+        }
+      },
+    });
+
+    let rapidSecondTicket = -1;
+    const rapidSecondA = guard.run({
+      projectId: 'syn-proj-a',
+      datasetId: 'ds-a',
+      coordinator,
+      getCurrentScope: () => activeScope,
+      onStart: (h) => {
+        rapidSecondTicket = h.ticket;
+        loadingTicket = { scopeKey: h.scopeKey, ticket: h.ticket };
+      },
+      task: () =>
+        new Promise<string>((resolve) => {
+          resolveRapidSecondA = resolve;
+        }),
+      onSuccess: (val) => banners.push(val),
+      onSettled: (h, wasCurrent) => {
+        settledEvents.push({ ticket: h.ticket, wasCurrent });
+        if (loadingTicket?.ticket === h.ticket) {
+          loadingTicket = null;
+        }
+      },
+    });
+
+    // First same-dataset op resolves late -> MUST NOT clear rapidSecondTicket!
+    resolveRapidFirstA('STALE_RAPID_1');
+    assert.equal(await rapidFirstA, null);
+    assert.deepEqual(loadingTicket, {
+      scopeKey: 'syn-proj-a::ds-a',
+      ticket: rapidSecondTicket,
+    });
+    assert.deepEqual(banners, []);
+
+    // Switch to Project B via ProjectEpochCoordinator -> aborts rapidSecondA and clears loadingTicket!
     activeScope = { projectId: 'syn-proj-b', datasetId: 'ds-x' };
     coordinator.advanceEpoch('syn-proj-b');
-    resolveSecondA('LATE_AFTER_PROJECT_SWITCH');
-    assert.equal(await secondA, null);
-    assert.ok(secondHandleTicket > 1);
-    assert.deepEqual(settledTickets, []);
+    assert.equal(loadingTicket, null);
+
+    resolveRapidSecondA('LATE_AFTER_PROJECT_SWITCH');
+    assert.equal(await rapidSecondA, null);
+    assert.ok(rapidSecondTicket > 1);
+    assert.deepEqual(banners, []);
+    assert.ok(settledEvents.every((ev) => ev.wasCurrent === false));
   });
 });

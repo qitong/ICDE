@@ -729,6 +729,7 @@ export function MetadataView() {
               datasets={datasets}
               scripts={scripts}
               deletedScriptIds={activeDeletedScriptIds}
+              isReadOnlyDemoProject={isSyntheticDemoProject}
               onJumpToDataset={handleJumpToUpstreamDataset}
               onJumpToScript={handleJumpToTransformScript}
               scriptJumpLoading={scriptJumpLoading}
@@ -793,6 +794,7 @@ export function MetadataView() {
             lineageEdges={activeEdges}
             ancestors={metadataData?.ancestors ?? []}
             deletedScriptIds={activeDeletedScriptIds}
+            isReadOnlyDemoProject={isSyntheticDemoProject}
             onJumpToDataset={handleJumpToUpstreamDataset}
             onJumpToScript={handleJumpToTransformScript}
             scriptJumpLoading={scriptJumpLoading}

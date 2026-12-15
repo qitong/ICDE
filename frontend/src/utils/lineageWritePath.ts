@@ -132,6 +132,8 @@ export function parseLineageRelationshipError(
         ? error.message.trim()
         : typeof nestedDetail?.message === 'string' && nestedDetail.message.trim()
         ? nestedDetail.message.trim()
+        : typeof rawDetails?.detail === 'string' && rawDetails.detail.trim()
+        ? rawDetails.detail.trim()
         : '更新上游血缘关系失败，请重试。';
 
     return {
@@ -644,7 +646,7 @@ export class LineageRelationshipOpGuard {
       diagnostic: LineageRelationshipErrorDiagnostic,
       handle: LineageRelationshipOpHandle
     ) => void;
-    onSettled?: (handle: LineageRelationshipOpHandle) => void;
+    onSettled?: (handle: LineageRelationshipOpHandle, wasCurrent: boolean) => void;
   }): Promise<T | null> {
     const handle = this.begin({
       projectId: options.projectId,
@@ -671,6 +673,17 @@ export class LineageRelationshipOpGuard {
       return null;
     }
 
+    let settledNotified = false;
+    const notifySettled = (wasCurrent: boolean) => {
+      if (settledNotified) return;
+      settledNotified = true;
+      options.onSettled?.(handle, wasCurrent);
+    };
+    const onSignalAbort = () => {
+      notifySettled(false);
+    };
+    handle.signal.addEventListener('abort', onSignalAbort, { once: true });
+
     options.onStart?.(handle);
 
     try {
@@ -687,11 +700,10 @@ export class LineageRelationshipOpGuard {
       options.onError?.(parseLineageRelationshipError(err), handle);
       return null;
     } finally {
-      const settleAllowed = isScopeStillActive();
+      handle.signal.removeEventListener('abort', onSignalAbort);
+      const wasCurrent = isScopeStillActive();
       handle.release();
-      if (settleAllowed) {
-        options.onSettled?.(handle);
-      }
+      notifySettled(wasCurrent);
     }
   }
 }

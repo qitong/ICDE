@@ -56,6 +56,7 @@ interface DatasetMetaPanelProps {
   lineageEdges?: LineageGraphEdge[];
   ancestors?: RelatedDataset[];
   deletedScriptIds?: ReadonlySet<string>;
+  isReadOnlyDemoProject?: boolean;
   loading?: boolean;
   onJumpToDataset?: (datasetId: string) => void;
   onJumpToScript?: (scriptId: string) => Promise<void> | void;
@@ -81,6 +82,7 @@ export function DatasetMetaPanel({
   lineageEdges = [],
   ancestors = [],
   deletedScriptIds,
+  isReadOnlyDemoProject = false,
   loading,
   onJumpToDataset,
   onJumpToScript,
@@ -642,6 +644,7 @@ export function DatasetMetaPanel({
             candidateUpstreamDatasets={candidateUpstreamDatasets}
             candidateScripts={candidateScripts}
             relationshipLoading={relationshipLoading}
+            isReadOnlyDemoProject={isReadOnlyDemoProject}
             onUpdateRelationship={onUpdateRelationship}
           />
         )}
@@ -705,6 +708,7 @@ interface InlineRelationshipControlsProps {
   candidateUpstreamDatasets: Dataset[];
   candidateScripts: Script[];
   relationshipLoading: boolean;
+  isReadOnlyDemoProject?: boolean;
   onUpdateRelationship: (input: RelationshipSubmitInput) => Promise<boolean | void> | void;
 }
 
@@ -714,6 +718,7 @@ function InlineRelationshipControls({
   candidateUpstreamDatasets,
   candidateScripts,
   relationshipLoading,
+  isReadOnlyDemoProject = false,
   onUpdateRelationship,
 }: InlineRelationshipControlsProps) {
   const initialRelType: EditableRelationshipType = dataset.parent_dataset_id
@@ -731,14 +736,14 @@ function InlineRelationshipControls({
   const [localValidationMessage, setLocalValidationMessage] = useState<string | null>(null);
 
   const handleUnbindClick = async () => {
-    if (relationshipLoading) return;
+    if (relationshipLoading || isReadOnlyDemoProject) return;
     setLocalValidationMessage(null);
     await onUpdateRelationship({ relationshipType: 'none' });
   };
 
   const handleRebindSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (relationshipLoading) return;
+    if (relationshipLoading || isReadOnlyDemoProject) return;
     const trimmedUpstream = formSourceDatasetId.trim();
     if (!trimmedUpstream) {
       setLocalValidationMessage('请选择上游数据集后再提交绑定。');
@@ -780,7 +785,7 @@ function InlineRelationshipControls({
           <button
             type="button"
             data-testid="unbind-relationship-btn"
-            disabled={relationshipLoading}
+            disabled={relationshipLoading || isReadOnlyDemoProject}
             onClick={() => void handleUnbindClick()}
             className="flex-1 h-8 px-2.5 rounded-md bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
           >
@@ -796,7 +801,7 @@ function InlineRelationshipControls({
         <button
           type="button"
           data-testid="toggle-rebind-form-btn"
-          disabled={relationshipLoading}
+          disabled={relationshipLoading || isReadOnlyDemoProject}
           onClick={() => {
             setLocalValidationMessage(null);
             setRebindFormOpen((prev) => !prev);
@@ -808,7 +813,16 @@ function InlineRelationshipControls({
         </button>
       </div>
 
-      {rebindFormOpen && (
+      {isReadOnlyDemoProject && (
+        <p
+          data-testid="demo-project-readonly-hint"
+          className="text-[11px] text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-md px-2.5 py-1.5"
+        >
+          SYN-LINEAGE-DEMO 为官方只读验证基线；如需解绑或重设上游血缘，请新建或切换至自定义项目。
+        </p>
+      )}
+
+      {rebindFormOpen && !isReadOnlyDemoProject && (
         <form
           data-testid="rebind-relationship-form"
           onSubmit={(e) => void handleRebindSubmit(e)}

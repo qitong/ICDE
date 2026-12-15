@@ -541,7 +541,8 @@ class TestF22CycleDetectionAndWritePath:
         assert sub_stale["is_stale"] is True
 
         # Rebind SYNTH_FAS directly to SYNTH_RAW_V2 (`SYNTH_RAW_V1 -> SYNTH_RAW_V2 -> SYNTH_FAS -> SYNTH_SUBGRP`)
-        # -> clears SYNTH_FAS is_stale=False and establishes clean 4-node 3-hop chain!
+        # -> metadata-only provenance rebind does NOT recompute SYNTH_FAS CSV bytes on disk, so SYNTH_FAS
+        #    and downstream SYNTH_SUBGRP accurately preserve `is_stale = True` until Re-derive runs!
         r_fas_v2 = client.put(
             f"/api/datasets/{fas['id']}/relationship?project_id={pid}",
             json={
@@ -553,8 +554,11 @@ class TestF22CycleDetectionAndWritePath:
         )
         assert r_fas_v2.status_code == 200, r_fas_v2.text
         assert r_fas_v2.json()["source_dataset_id"] == raw_v2["id"]
-        assert r_fas_v2.json()["is_stale"] is False
-        assert r_fas_v2.json()["stale_reason"] is None
+        assert r_fas_v2.json()["is_stale"] is True
+        assert "SYNTH_RAW_V2" in (r_fas_v2.json()["stale_reason"] or "")
+        assert "Re-derive" in (r_fas_v2.json()["stale_reason"] or "")
+        sub_after_rebind = client.get(f"/api/datasets/{subgrp['id']}?project_id={pid}").json()
+        assert sub_after_rebind["is_stale"] is True
 
         # Verify enriched readable metadata on GET /api/projects/{pid}/lineage & GET /api/datasets/{id}/lineage
         proj_graph = client.get(
@@ -890,3 +894,319 @@ class TestF22ProjectIsolationAndTrialAuth:
         engine.dispose()
         sqlite_sha_after = hashlib.sha256(db_file.read_bytes()).hexdigest()
         assert sqlite_sha_after == sqlite_sha_before
+
+
+class TestF22VersionFamilyStaleAndDemoGovernance:
+    """Codex Round-1 regressions: `P1-1` version-family/provenance staleness & `P2-1` SYN-LINEAGE-DEMO contract."""
+
+    def test_p1_1_superseded_source_stale_inheritance_and_provenance_rebind_until_rederive(
+        self,
+        f22w_env,
+    ):
+        """
+        P1-1 Regressions (`100% SYN-*`):
+        (a) `V2 VERSION_OF V1` created first, then `D DERIVED_FROM V1` (with pre-existing `E DERIVED_FROM D`)
+            -> `D.is_stale == True` (hop 1 naming `V2`) AND `E.is_stale == True` (hop 2 via `D`);
+            plus branched multi-tip `V1 -> V2` and `V1 -> V2_ALT` marks `D_BRANCH DERIVED_FROM V1` stale.
+        (b) `D2 DERIVED_FROM V1_B`, then `V2_B VERSION_OF V1_B` (`D2.is_stale == True`), then metadata-only
+            `PUT /relationship` rebinding `D2 DERIVED_FROM V2_B` -> `D2.is_stale` remains `True` until
+            `POST /datasets/{D2}/re-derive` recomputes bytes on disk and clears `D2.is_stale == False`;
+            repointing an initially-fresh `D2` (`was_stale == False`) to another source `V_OTHER` via
+            metadata-only `PUT /relationship` also sets `D2.is_stale == True` until `re-derive`.
+        (c) Binding `F DERIVED_FROM D` where `D.is_stale == True` immediately inherits `F.is_stale == True`.
+        """
+        client: TestClient = f22w_env["client"]
+        proj = _create_project(client, "SYN-F22W-P1-1-STALE-PROP")
+        pid = proj["id"]
+
+        sc_fas = _create_syn_script(
+            client,
+            project_id=pid,
+            name="syn_p1_fas",
+            display_name="Derive SYN P1 FAS",
+            code=SYN_SCRIPT_FAS_V1,
+        )
+        sc_sub = _create_syn_script(
+            client,
+            project_id=pid,
+            name="syn_p1_subgrp",
+            display_name="Derive SYN P1 Subgroup",
+            code=SYN_SCRIPT_SUBGRP_V1,
+        )
+
+        # --- (a) & (c): V2 VERSION_OF V1 FIRST, pre-existing E -> D, then bind D -> V1, then bind F -> D ---
+        v1 = _upload_syn_dataset(
+            client, project_id=pid, name="SYN_P1_RAW_V1", csv_text=SYN_CSV_V1, version_name="v1.0"
+        )
+        v2 = _upload_syn_dataset(
+            client, project_id=pid, name="SYN_P1_RAW_V2", csv_text=SYN_CSV_V2, version_name="v2.0"
+        )
+        bind_v2 = client.put(
+            f"/api/datasets/{v2['id']}/relationship?project_id={pid}",
+            json={
+                "project_id": pid,
+                "relationship_type": "version",
+                "source_dataset_id": v1["id"],
+                "version_name": "v2.0",
+            },
+        )
+        assert bind_v2.status_code == 200, bind_v2.text
+
+        ds_d = _upload_syn_dataset(client, project_id=pid, name="SYN_P1_DERIVED_D", csv_text=SYN_CSV_V1)
+        ds_e = _upload_syn_dataset(client, project_id=pid, name="SYN_P1_DERIVED_E", csv_text=SYN_CSV_V1)
+        ds_f = _upload_syn_dataset(client, project_id=pid, name="SYN_P1_DERIVED_F", csv_text=SYN_CSV_V1)
+
+        # Pre-bind E DERIVED_FROM D while D is still a fresh standalone tip -> E starts fresh
+        bind_e_initial = client.put(
+            f"/api/datasets/{ds_e['id']}/relationship?project_id={pid}",
+            json={
+                "project_id": pid,
+                "relationship_type": "derived",
+                "source_dataset_id": ds_d["id"],
+                "script_id": sc_sub["id"],
+            },
+        )
+        assert bind_e_initial.status_code == 200, bind_e_initial.text
+        assert bind_e_initial.json()["is_stale"] is False
+
+        # Now bind D DERIVED_FROM superseded V1 -> D MUST immediately be stale AND propagate to E!
+        bind_d_to_v1 = client.put(
+            f"/api/datasets/{ds_d['id']}/relationship?project_id={pid}",
+            json={
+                "project_id": pid,
+                "relationship_type": "derived",
+                "source_dataset_id": v1["id"],
+                "script_id": sc_fas["id"],
+            },
+        )
+        assert bind_d_to_v1.status_code == 200, bind_d_to_v1.text
+        d_body = bind_d_to_v1.json()
+        assert d_body["is_stale"] is True
+        assert d_body["stale_reason"] == (
+            "Upstream source 'SYN_P1_RAW_V1 (v1.0)' has a newer lock version "
+            "'SYN_P1_RAW_V2 (v2.0)' (hop 1)."
+        )
+
+        e_after_d_bind = client.get(f"/api/datasets/{ds_e['id']}?project_id={pid}").json()
+        assert e_after_d_bind["is_stale"] is True
+        assert "SYN_P1_RAW_V1 (v1.0)" in (e_after_d_bind["stale_reason"] or "")
+        assert "SYN_P1_RAW_V2 (v2.0)" in (e_after_d_bind["stale_reason"] or "")
+        assert "(hop 2)" in (e_after_d_bind["stale_reason"] or "")
+
+        # (c) Bind F DERIVED_FROM stale D -> F immediately inherits is_stale == True
+        bind_f_to_stale_d = client.put(
+            f"/api/datasets/{ds_f['id']}/relationship?project_id={pid}",
+            json={
+                "project_id": pid,
+                "relationship_type": "derived",
+                "source_dataset_id": ds_d["id"],
+                "script_id": sc_sub["id"],
+            },
+        )
+        assert bind_f_to_stale_d.status_code == 200, bind_f_to_stale_d.text
+        assert bind_f_to_stale_d.json()["is_stale"] is True
+        assert "SYN_P1_DERIVED_D" in (bind_f_to_stale_d.json()["stale_reason"] or "")
+
+        # Multi-tip branched supersession: link V2_ALT VERSION_OF V1, then bind D_BRANCH DERIVED_FROM V1
+        v2_alt = _upload_syn_dataset(
+            client, project_id=pid, name="SYN_P1_RAW_V2_ALT", csv_text=SYN_CSV_V2, version_name="v2.0-alt"
+        )
+        assert (
+            client.put(
+                f"/api/datasets/{v2_alt['id']}/relationship?project_id={pid}",
+                json={
+                    "project_id": pid,
+                    "relationship_type": "version",
+                    "source_dataset_id": v1["id"],
+                    "version_name": "v2.0-alt",
+                },
+            ).status_code
+            == 200
+        )
+        ds_branch = _upload_syn_dataset(
+            client, project_id=pid, name="SYN_P1_DERIVED_BRANCH", csv_text=SYN_CSV_V1
+        )
+        bind_branch = client.put(
+            f"/api/datasets/{ds_branch['id']}/relationship?project_id={pid}",
+            json={
+                "project_id": pid,
+                "relationship_type": "derived",
+                "source_dataset_id": v1["id"],
+                "script_id": sc_fas["id"],
+            },
+        )
+        assert bind_branch.status_code == 200, bind_branch.text
+        assert bind_branch.json()["is_stale"] is True
+        assert "SYN_P1_RAW_V2 (v2.0)" in (bind_branch.json()["stale_reason"] or "")
+        assert "SYN_P1_RAW_V2_ALT (v2.0-alt)" in (bind_branch.json()["stale_reason"] or "")
+
+    def test_p1_1b_provenance_only_rebind_preserves_stale_until_rederive(
+        self,
+        f22w_env,
+    ):
+        """
+        P1-1(b) Regression (`100% SYN-*`):
+        `D2 DERIVED_FROM V1_B` -> `V2_B VERSION_OF V1_B` (`D2.is_stale == True`) -> metadata-only
+        `PUT /relationship` rebinding `D2 DERIVED_FROM V2_B` keeps `D2.is_stale == True` until
+        `POST /datasets/{D2}/re-derive` recomputes bytes on disk; repointing a fresh derived
+        dataset to a different source via metadata-only `PUT /relationship` also sets `is_stale == True`.
+        """
+        client: TestClient = f22w_env["client"]
+        proj = _create_project(client, "SYN-F22W-P1-1B-PROVENANCE-REBIND")
+        pid = proj["id"]
+        sc_fas = _create_syn_script(
+            client,
+            project_id=pid,
+            name="syn_p1b_fas",
+            display_name="Derive SYN P1B FAS",
+            code=SYN_SCRIPT_FAS_V1,
+        )
+
+        # --- (b): D2 DERIVED_FROM V1_B -> V2_B VERSION_OF V1_B -> metadata PUT D2 -> V2_B stays stale until re-derive ---
+        v1_b = _upload_syn_dataset(
+            client, project_id=pid, name="SYN_P1B_RAW_V1", csv_text=SYN_CSV_V1, version_name="v1.0"
+        )
+        v2_b = _upload_syn_dataset(
+            client, project_id=pid, name="SYN_P1B_RAW_V2", csv_text=SYN_CSV_V2, version_name="v2.0"
+        )
+        v_other = _upload_syn_dataset(
+            client, project_id=pid, name="SYN_P1B_RAW_OTHER", csv_text=SYN_CSV_V1, version_name="v1.0"
+        )
+        d2 = _upload_syn_dataset(
+            client, project_id=pid, name="SYN_P1B_DERIVED_D2", csv_text=SYN_CSV_V1, version_name="v1.0"
+        )
+
+        # Initial manual bind D2 -> V1_B (V1_B is currently the sole tip) -> fresh (`is_stale == False`)
+        init_d2 = client.put(
+            f"/api/datasets/{d2['id']}/relationship?project_id={pid}",
+            json={
+                "project_id": pid,
+                "relationship_type": "derived",
+                "source_dataset_id": v1_b["id"],
+                "script_id": sc_fas["id"],
+            },
+        )
+        assert init_d2.status_code == 200, init_d2.text
+        assert init_d2.json()["is_stale"] is False
+        assert d2["row_count"] == 5  # Unfiltered CSV bytes initially had 5 rows
+
+        # Link V2_B VERSION_OF V1_B -> marks D2 stale!
+        assert (
+            client.put(
+                f"/api/datasets/{v2_b['id']}/relationship?project_id={pid}",
+                json={
+                    "project_id": pid,
+                    "relationship_type": "version",
+                    "source_dataset_id": v1_b["id"],
+                    "version_name": "v2.0",
+                },
+            ).status_code
+            == 200
+        )
+        assert client.get(f"/api/datasets/{d2['id']}?project_id={pid}").json()["is_stale"] is True
+
+        # Metadata-only PUT /relationship rebinding D2 -> V2_B does NOT recompute CSV bytes, so is_stale MUST stay True!
+        rebind_d2_v2 = client.put(
+            f"/api/datasets/{d2['id']}/relationship?project_id={pid}",
+            json={
+                "project_id": pid,
+                "relationship_type": "derived",
+                "source_dataset_id": v2_b["id"],
+                "script_id": sc_fas["id"],
+            },
+        )
+        assert rebind_d2_v2.status_code == 200, rebind_d2_v2.text
+        assert rebind_d2_v2.json()["source_dataset_id"] == v2_b["id"]
+        assert rebind_d2_v2.json()["is_stale"] is True
+        assert rebind_d2_v2.json()["row_count"] == 5  # Disk bytes still un-recomputed (5 rows)
+
+        # Running POST /api/datasets/{D2}/re-derive actually recomputes bytes against V2_B (4 FAS rows) and clears is_stale!
+        rederive_d2 = client.post(
+            f"/api/datasets/{d2['id']}/re-derive?project_id={pid}",
+            json={"project_id": pid},
+        )
+        assert rederive_d2.status_code == 200, rederive_d2.text
+        assert rederive_d2.json()["is_stale"] is False
+        assert rederive_d2.json()["stale_reason"] is None
+        assert rederive_d2.json()["row_count"] == 4
+
+        # Repointing now-fresh D2 (`was_stale == False`, `prev_derived_parent_ids == {v2_b}`) to V_OTHER
+        # via metadata-only PUT /relationship MUST mark D2 stale again because bytes on disk came from V2_B!
+        repoint_fresh_d2 = client.put(
+            f"/api/datasets/{d2['id']}/relationship?project_id={pid}",
+            json={
+                "project_id": pid,
+                "relationship_type": "derived",
+                "source_dataset_id": v_other["id"],
+                "script_id": sc_fas["id"],
+            },
+        )
+        assert repoint_fresh_d2.status_code == 200, repoint_fresh_d2.text
+        assert repoint_fresh_d2.json()["is_stale"] is True
+        assert "SYN_P1B_RAW_OTHER" in (repoint_fresh_d2.json()["stale_reason"] or "")
+
+        # Re-deriving against V_OTHER (SYN_CSV_V1 -> 3 FAS rows) refreshes bytes and clears is_stale!
+        rederive_other = client.post(
+            f"/api/datasets/{d2['id']}/re-derive?project_id={pid}",
+            json={"project_id": pid},
+        )
+        assert rederive_other.status_code == 200, rederive_other.text
+        assert rederive_other.json()["is_stale"] is False
+        assert rederive_other.json()["row_count"] == 3
+
+    def test_p2_1_syn_lineage_demo_readonly_governance_preserves_reseed_idempotency(
+        self,
+        f22w_env,
+    ):
+        """
+        P2-1 Regression:
+        `POST /api/projects/seed-lineage-demo` -> `PUT /api/datasets/{SYN_SAFETY_DERIVED}/relationship`
+        (`none`, `derived`, `version`) fails closed with `HTTP 409 DEMO_PROJECT_READ_ONLY` and zero DB/edge
+        drift, so a subsequent `POST /api/projects/seed-lineage-demo` deterministically returns `HTTP 200`
+        (`status == "already_seeded"`, 5 edges, `is_verified_synthetic_lineage_demo == True`).
+        """
+        client: TestClient = f22w_env["client"]
+        SessionFactory = f22w_env["SessionFactory"]
+
+        seed_1 = client.post("/api/projects/seed-lineage-demo")
+        assert seed_1.status_code == 200, seed_1.text
+        body_1 = seed_1.json()
+        assert body_1["status"] == "seeded"
+        demo_pid = body_1["project_id"]
+        assert body_1["edge_count"] == 5
+        id_by_name = {d["name"]: d["id"] for d in body_1["datasets"]}
+        edges_before = _snapshot_lineage_edges(SessionFactory, demo_pid)
+        assert len(edges_before) == 5
+
+        for payload in (
+            {"project_id": demo_pid, "relationship_type": "none"},
+            {
+                "project_id": demo_pid,
+                "relationship_type": "derived",
+                "source_dataset_id": id_by_name["SYN_DM_RAW_V2"],
+            },
+            {
+                "project_id": demo_pid,
+                "relationship_type": "version",
+                "source_dataset_id": id_by_name["SYN_DM_RAW_V2"],
+            },
+        ):
+            mut_resp = client.put(
+                f"/api/datasets/{id_by_name['SYN_SAFETY_DERIVED']}/relationship?project_id={demo_pid}",
+                json=payload,
+            )
+            assert mut_resp.status_code == 409, mut_resp.text
+            mut_body = mut_resp.json()
+            assert mut_body["code"] == "DEMO_PROJECT_READ_ONLY"
+            assert "SYN-LINEAGE-DEMO" in mut_body["detail"]
+
+        assert _snapshot_lineage_edges(SessionFactory, demo_pid) == edges_before
+        proj_meta = client.get(f"/api/projects/{demo_pid}").json()
+        assert proj_meta["is_verified_synthetic_lineage_demo"] is True
+
+        seed_2 = client.post("/api/projects/seed-lineage-demo")
+        assert seed_2.status_code == 200, seed_2.text
+        body_2 = seed_2.json()
+        assert body_2["status"] == "already_seeded"
+        assert body_2["project_id"] == demo_pid
+        assert body_2["edge_count"] == 5

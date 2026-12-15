@@ -409,6 +409,155 @@ def propagate_stale_on_new_version(
     return stale_marked
 
 
+def evaluate_and_propagate_stale_on_derived_bind(
+    db: Session,
+    *,
+    target_dataset: Dataset,
+    source_dataset: Dataset,
+    bound_project_id: str,
+    was_stale: bool,
+    prev_stale_reason: Optional[str],
+    prev_derived_parent_ids: Set[str],
+) -> List[Dataset]:
+    """
+    Evaluate and propagate `#5` staleness after a metadata-only `PUT /api/datasets/{id}/relationship`
+    (`relationship_type="derived"`) bind or rebind (which does NOT recompute disk CSV/Parquet bytes):
+
+    1. Version-family supersession: if `source_dataset` has one or more downstream `VERSION_OF`
+       descendants (`_resolve_latest_version_leaves(source_dataset.id) != [source_dataset.id]`),
+       `target_dataset` is immediately marked `is_stale = True` naming the newer lock version(s).
+    2. Upstream staleness inheritance: if `source_dataset.is_stale` is `True`, `target_dataset`
+       inherits `is_stale = True`.
+    3. Provenance-only rebind staleness preservation: if `target_dataset` was already stale
+       (`was_stale == True`) OR already had prior `DERIVED_FROM` parent(s) different from
+       `{source_dataset.id}`, metadata-only rebinding preserves/marks `is_stale = True` until
+       `POST /api/datasets/{id}/re-derive` recomputes bytes on disk.
+    4. Multi-hop downstream propagation: whenever `target_dataset.is_stale` is `True`, propagates
+       `is_stale = True` via cycle-safe same-project BFS across all downstream `DERIVED` descendants.
+    """
+    db.flush()
+    datasets_by_id, version_children, _, derived_children, _ = _load_scoped_lineage_maps(
+        db, bound_project_id
+    )
+
+    forward_leaf_ids = _resolve_latest_version_leaves(source_dataset.id, version_children)
+    newer_tip_ids = [
+        lid for lid in forward_leaf_ids if lid != source_dataset.id and lid in datasets_by_id
+    ]
+    source_is_superseded = len(newer_tip_ids) > 0
+    source_itself_stale = bool(source_dataset.is_stale)
+    repointed_existing_derived = (
+        bool(prev_derived_parent_ids) and prev_derived_parent_ids != {source_dataset.id}
+    )
+
+    target_is_stale = (
+        source_is_superseded
+        or source_itself_stale
+        or repointed_existing_derived
+        or bool(was_stale)
+    )
+    if not target_is_stale:
+        target_dataset.is_stale = False
+        target_dataset.stale_reason = None
+        db.flush()
+        return []
+
+    source_label = _format_dataset_version_label(source_dataset)
+    newer_ver_summary = ""
+    if source_is_superseded:
+        newer_tips = [datasets_by_id[lid] for lid in newer_tip_ids]
+        if len(newer_tips) == 1:
+            newer_ver_summary = _format_dataset_version_label(newer_tips[0])
+            target_reason = (
+                f"Upstream source '{source_label}' has a newer lock version "
+                f"'{newer_ver_summary}' (hop 1)."
+            )
+        else:
+            newer_ver_summary = ", ".join(
+                _format_dataset_version_label(tip) for tip in newer_tips
+            )
+            target_reason = (
+                f"Upstream source '{source_label}' has newer branched lock versions "
+                f"({newer_ver_summary}) (hop 1)."
+            )
+    elif source_itself_stale:
+        target_reason = (
+            f"Upstream dataset '{source_label}' is stale "
+            f"({source_dataset.stale_reason or 'upstream updated'}) (hop 1); "
+            f"re-derive upstream first."
+        )
+    elif repointed_existing_derived:
+        target_reason = (
+            f"Upstream lineage rebound to '{source_label}' without recomputing derived data; "
+            f"run Re-derive to refresh."
+        )
+    else:
+        target_reason = (
+            prev_stale_reason
+            or f"Upstream lineage updated on '{source_label}' without recomputing derived data; "
+            f"run Re-derive to refresh."
+        )
+
+    now = datetime.utcnow()
+    target_dataset.is_stale = True
+    target_dataset.stale_reason = target_reason
+    target_dataset.updated_at = now
+    stale_marked: List[Dataset] = [target_dataset]
+
+    target_label = _format_dataset_version_label(target_dataset)
+    visited: Set[str] = {source_dataset.id, target_dataset.id}
+    bfs_queue: deque[Tuple[str, int, str]] = deque()
+
+    for child_id in derived_children.get(target_dataset.id, ()):
+        if child_id not in visited:
+            visited.add(child_id)
+            bfs_queue.append((child_id, 1, target_label))
+
+    while bfs_queue:
+        curr_id, hop_from_target, immediate_parent_label = bfs_queue.popleft()
+        curr_ds = datasets_by_id.get(curr_id)
+        if curr_ds is None:
+            continue
+
+        if curr_ds.type == DatasetType.DERIVED:
+            if source_is_superseded:
+                total_hop = hop_from_target + 1
+                if len(newer_tip_ids) == 1:
+                    desc_reason = (
+                        f"Upstream ancestor '{source_label}' has a newer lock version "
+                        f"'{newer_ver_summary}' via '{immediate_parent_label}' (hop {total_hop})."
+                    )
+                else:
+                    desc_reason = (
+                        f"Upstream ancestor '{source_label}' has newer branched lock versions "
+                        f"({newer_ver_summary}) via '{immediate_parent_label}' (hop {total_hop})."
+                    )
+            elif hop_from_target == 1:
+                desc_reason = (
+                    f"Upstream dataset '{target_label}' is stale ({target_reason}) "
+                    f"(hop 1); re-derive upstream first."
+                )
+            else:
+                desc_reason = (
+                    f"Upstream ancestor '{target_label}' is stale via "
+                    f"'{immediate_parent_label}' (hop {hop_from_target}); "
+                    f"re-derive upstream first."
+                )
+            curr_ds.is_stale = True
+            curr_ds.stale_reason = desc_reason
+            curr_ds.updated_at = now
+            stale_marked.append(curr_ds)
+
+        curr_label = _format_dataset_version_label(curr_ds)
+        for next_child_id in derived_children.get(curr_id, ()):
+            if next_child_id not in visited:
+                visited.add(next_child_id)
+                bfs_queue.append((next_child_id, hop_from_target + 1, curr_label))
+
+    db.flush()
+    return stale_marked
+
+
 def propagate_stale_downstream_of_dataset(
     db: Session,
     *,

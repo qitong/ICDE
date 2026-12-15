@@ -560,4 +560,285 @@ describe('PIS-F22 (ICDE#22) Lineage Write-Path, Upstream Dataset/Script Jump & 4
     // Node selection and graph remain intact!
     expect(container.querySelector('h2')?.textContent).toBe('SYN_B');
   });
+
+  it('P1-2 & P2-1 regressions: clears relationshipLoading & scriptJumpLoading across A -> B -> settle -> A (without B op), preserves B spinner on A(T1)->B(T2), and locks verified SYN-LINEAGE-DEMO controls', async () => {
+    const project: Project = {
+      id: 'syn-f22w-race-proj',
+      name: 'SYN-F22W-RACE',
+      description: 'Ticket race test project',
+      is_verified_synthetic_lineage_demo: false,
+      dataset_count: 2,
+      script_count: 0,
+      conversation_count: 0,
+      created_at: '2026-12-15T00:00:00Z',
+      updated_at: '2026-12-15T00:00:00Z',
+    };
+
+    const synA = buildSynDataset({
+      id: 'syn-race-a',
+      name: 'SYN_RACE_A',
+      project_id: project.id,
+      type: 'DERIVED',
+      source_dataset_id: 'syn-race-b',
+      script_id: 'syn-uncached-script',
+    });
+    const synB = buildSynDataset({
+      id: 'syn-race-b',
+      name: 'SYN_RACE_B',
+      project_id: project.id,
+      parent_dataset_id: 'syn-race-a',
+    });
+
+    const edges: LineageGraphEdge[] = [
+      {
+        id: 'e-b-a',
+        source_id: synB.id,
+        target_id: synA.id,
+        parent_name: synB.name,
+        child_name: synA.name,
+        relationship: 'derived_from',
+        script_id: 'syn-uncached-script',
+        script_name: 'syn_uncached_step.py',
+        script_display_name: 'Uncached Synthetic Script',
+      },
+    ];
+    const nodesFor = (focusId: string): LineageGraphNode[] => [
+      { id: synA.id, name: synA.name, type: 'DERIVED', is_focused: focusId === synA.id },
+      { id: synB.id, name: synB.name, type: 'RAW', is_focused: focusId === synB.id },
+    ];
+
+    let rejectRelT1OnA!: (err: unknown) => void;
+    let resolveRelT2OnB!: (ds: Dataset) => void;
+    let rejectScriptJumpOnA!: (err: unknown) => void;
+
+    vi.spyOn(api, 'listProjects')
+      .mockRejectedValueOnce(new Error('skip initial boot switch'))
+      .mockResolvedValue([project]);
+    vi.spyOn(api, 'listDatasets').mockResolvedValue([synA, synB]);
+    vi.spyOn(api, 'listScripts').mockResolvedValue([]);
+    vi.spyOn(api, 'getProjectTree').mockResolvedValue({
+      project_id: project.id,
+      project_name: project.name,
+      studies: [],
+    });
+    vi.spyOn(api, 'listUnassignedAssets').mockResolvedValue({
+      dataset_count: 0,
+      script_count: 0,
+      datasets: [],
+      scripts: [],
+    });
+    vi.spyOn(api, 'getDatasetLineage').mockImplementation(async (datasetId: string) => {
+      const ds = datasetId === synB.id ? synB : synA;
+      return {
+        dataset: { id: ds.id, name: ds.name, type: ds.type },
+        ancestors: [],
+        descendants: [],
+        nodes: nodesFor(ds.id),
+        edges,
+      };
+    });
+
+    vi.spyOn(api, 'updateDatasetRelationship')
+      .mockImplementationOnce(
+        () =>
+          new Promise<Dataset>((_, reject) => {
+            rejectRelT1OnA = reject;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<Dataset>((_, reject) => {
+            rejectRelT1OnA = reject;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<Dataset>((resolve) => {
+            resolveRelT2OnB = resolve;
+          })
+      );
+
+    vi.spyOn(api, 'getScript').mockImplementationOnce(
+      () =>
+        new Promise<Script>((_, reject) => {
+          rejectScriptJumpOnA = reject;
+        })
+    );
+
+    await act(async () => {
+      root?.render(
+        <AppProvider>
+          <WorkspaceHarness
+            project={project}
+            datasets={[synA, synB]}
+            scripts={[]}
+            selectedDatasetId={synA.id}
+            metadataData={{
+              dataset: { id: synA.id, name: synA.name, type: 'DERIVED' },
+              ancestors: [],
+              descendants: [],
+              nodes: nodesFor(synA.id),
+              edges,
+            }}
+          >
+            <MetadataView />
+          </WorkspaceHarness>
+        </AppProvider>
+      );
+    });
+
+    // 1. Start Unbind (T1) AND Script Jump (J1) on SYN_RACE_A -> both show loading=true (disabled)
+    const unbindOnA = container.querySelector(
+      '[data-testid="unbind-relationship-btn"]'
+    ) as HTMLButtonElement;
+    const scriptBtnOnA = container.querySelector(
+      '[data-testid="jump-upstream-script-btn"]'
+    ) as HTMLButtonElement;
+    expect(unbindOnA.disabled).toBe(false);
+    expect(scriptBtnOnA.disabled).toBe(false);
+
+    await act(async () => {
+      unbindOnA.click();
+      scriptBtnOnA.click();
+    });
+    expect(
+      (container.querySelector('[data-testid="unbind-relationship-btn"]') as HTMLButtonElement)
+        .disabled
+    ).toBe(true);
+    expect(
+      (container.querySelector('[data-testid="jump-upstream-script-btn"]') as HTMLButtonElement)
+        .disabled
+    ).toBe(true);
+
+    // 2. Switch selection SYN_RACE_A -> SYN_RACE_B without starting any operation on B
+    const jumpToB = container.querySelector(
+      `[data-testid="jump-upstream-dataset-${synB.id}"]`
+    ) as HTMLButtonElement;
+    await act(async () => {
+      jumpToB.click();
+    });
+    expect(container.querySelector('h2')?.textContent).toBe('SYN_RACE_B');
+
+    // Settle both T1 and J1 while on SYN_RACE_B
+    await act(async () => {
+      rejectRelT1OnA(
+        new ApiError(422, 'LINEAGE_CYCLE_DETECTED: SYN_RACE_A -> SYN_RACE_A', {
+          code: 'LINEAGE_CYCLE_DETECTED',
+          details: { cycle_display: 'SYN_RACE_A -> SYN_RACE_A' },
+        })
+      );
+      rejectScriptJumpOnA(new ApiError(500, 'Stale script fetch failure'));
+    });
+    expect(container.querySelector('[data-testid="relationship-error-banner"]')).toBeNull();
+
+    // Switch back SYN_RACE_B -> SYN_RACE_A: BOTH relationshipLoading and scriptJumpLoading MUST be false!
+    await act(async () => {
+      const nodeA = Array.from(container.querySelectorAll('svg g')).find((g) =>
+        g.textContent?.includes('SYN_RACE_A')
+      );
+      nodeA?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(container.querySelector('h2')?.textContent).toBe('SYN_RACE_A');
+    expect(container.querySelector('[data-testid="relationship-error-banner"]')).toBeNull();
+    expect(
+      (container.querySelector('[data-testid="unbind-relationship-btn"]') as HTMLButtonElement)
+        .disabled
+    ).toBe(false);
+    expect(
+      (container.querySelector('[data-testid="toggle-rebind-form-btn"]') as HTMLButtonElement)
+        .disabled
+    ).toBe(false);
+    expect(
+      (container.querySelector('[data-testid="jump-upstream-script-btn"]') as HTMLButtonElement)
+        .disabled
+    ).toBe(false);
+
+    // 3. Interleaving A (T1) -> switch to B -> B starts T2 (pending) -> T1 settles -> B's T2 stays loading!
+    await act(async () => {
+      (
+        container.querySelector('[data-testid="unbind-relationship-btn"]') as HTMLButtonElement
+      ).click();
+    });
+    await act(async () => {
+      (
+        container.querySelector(
+          `[data-testid="jump-upstream-dataset-${synB.id}"]`
+        ) as HTMLButtonElement
+      ).click();
+    });
+    expect(container.querySelector('h2')?.textContent).toBe('SYN_RACE_B');
+
+    // Start T2 on B
+    await act(async () => {
+      (
+        container.querySelector('[data-testid="unbind-relationship-btn"]') as HTMLButtonElement
+      ).click();
+    });
+    expect(
+      (container.querySelector('[data-testid="unbind-relationship-btn"]') as HTMLButtonElement)
+        .disabled
+    ).toBe(true);
+
+    // Settle T1 from A -> B's T2 loading MUST remain true!
+    await act(async () => {
+      rejectRelT1OnA(new Error('Aborted T1 on A'));
+    });
+    expect(
+      (container.querySelector('[data-testid="unbind-relationship-btn"]') as HTMLButtonElement)
+        .disabled
+    ).toBe(true);
+
+    // Now settle T2 on B -> loading clears cleanly
+    await act(async () => {
+      resolveRelT2OnB({ ...synB, parent_dataset_id: null });
+    });
+    expect(
+      (container.querySelector('[data-testid="toggle-rebind-form-btn"]') as HTMLButtonElement)
+        .disabled
+    ).toBe(false);
+
+    // 4. P2-1 UI Governance: verified SYN-LINEAGE-DEMO disables Unbind/Rebind with clear read-only notice
+    //    while keeping upstream dataset & script jump controls interactive
+    const onUpdateSpy = vi.fn();
+    const onJumpDsSpy = vi.fn();
+    const onJumpScriptSpy = vi.fn();
+    await act(async () => {
+      root?.render(
+        <DatasetMetaPanel
+          dataset={synA}
+          datasets={[synA, synB]}
+          scripts={[]}
+          lineageNodes={nodesFor(synA.id)}
+          lineageEdges={edges}
+          isReadOnlyDemoProject={true}
+          onUpdateRelationship={onUpdateSpy}
+          onJumpToDataset={onJumpDsSpy}
+          onJumpToScript={onJumpScriptSpy}
+        />
+      );
+    });
+
+    expect(
+      container.querySelector('[data-testid="demo-project-readonly-hint"]')?.textContent
+    ).toContain('SYN-LINEAGE-DEMO');
+    expect(
+      (container.querySelector('[data-testid="unbind-relationship-btn"]') as HTMLButtonElement)
+        .disabled
+    ).toBe(true);
+    expect(
+      (container.querySelector('[data-testid="toggle-rebind-form-btn"]') as HTMLButtonElement)
+        .disabled
+    ).toBe(true);
+    expect(
+      (
+        container.querySelector(
+          `[data-testid="jump-upstream-dataset-${synB.id}"]`
+        ) as HTMLButtonElement
+      ).disabled
+    ).toBe(false);
+    expect(
+      (container.querySelector('[data-testid="jump-upstream-script-btn"]') as HTMLButtonElement)
+        .disabled
+    ).toBe(false);
+  });
 });

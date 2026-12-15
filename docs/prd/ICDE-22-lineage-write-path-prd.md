@@ -14,7 +14,7 @@
 
 | 能力维度 | `PR #27` 已交付基线（零回归保留） | 本次 `PIS-F22` 写路径与导航闭环交付范围（In Scope） | 严禁越界红线（Out of Scope / Hard Red Lines） |
 |---|---|---|---|
-| **合成血缘 Demo 与只读多跳图** | `SYN-LINEAGE-DEMO`（6 个 `100% SYN-*` 表 + 3 个转换脚本 + 5 条有向血缘边）、`synthetic_lineage_demo_seeder.py`、`POST /api/projects/seed-lineage-demo`、`LineageGraph.tsx` 分层 DAG 只读渲染 | 在保留全部只读图布局、缩放及 `[SYNTHETIC DEMO]` 权威校验徽标的前提下，补齐上游节点聚焦跳转与视口居中定位 | 严禁破坏 `SYN-LINEAGE-DEMO` 清单完整性校验与幂等播种语义；严禁引入任何真实患者数据（100% `SYN-*` / `SYNTH_*`） |
+| **合成血缘 Demo 与只读多跳图** | `SYN-LINEAGE-DEMO`（6 个 `100% SYN-*` 表 + 3 个转换脚本 + 5 条有向血缘边）、`synthetic_lineage_demo_seeder.py`、`POST /api/projects/seed-lineage-demo`、`LineageGraph.tsx` 分层 DAG 只读渲染 | 在保留全部只读图布局、缩放及 `[SYNTHETIC DEMO]` 权威校验徽标的前提下，补齐上游节点聚焦跳转与视口居中定位；对经清单校验通过的官方 `SYN-LINEAGE-DEMO` 基线项目实施写路径只读保护（`PUT /api/datasets/{id}/relationship` Fail-Closed 返回 `HTTP 409 DEMO_PROJECT_READ_ONLY` 并在前端面板展示只读提示，保证重复点击播种始终 `200 already_seeded`） | 严禁破坏 `SYN-LINEAGE-DEMO` 清单完整性校验与幂等播种语义；严禁引入任何真实患者数据（100% `SYN-*` / `SYNTH_*`） |
 | **血缘写路径与环路防护** | `PR #27` 明确未触碰写路径改造 | `PUT /api/datasets/{dataset_id}/relationship` 增量有向图可达性 DFS/BFS 环路拦截（`HTTP 422` 返回 `LINEAGE_CYCLE_DETECTED`、有序 `cycle_path` 与可读 `cycle_display`）、`#3` 跨项目数据集/脚本绑定拦截、`relationship_type="none"` 一键解绑、以及 `version` / `derived`（支持可选 `script_id`）手动重绑 | 严禁修改受保护沙箱执行文件（`backend/app/services/script_executor.py`、`backend/app/services/_script_runner.py`）；严禁触碰或 `chmod` 松动任何 `RAW` 数据集文件（`0o444` 文件 / `0o555` 目录权限与 SHA-256 字节 100% 不变） |
 | **血缘面板可读跳转与内联管理** | `DatasetMetaPanel.tsx` 仅静态只读展示上游名称 | `DatasetMetaPanel.tsx` 支持：**①** 可读上游数据集徽标（含 `VERSION_OF` / `DERIVED_FROM` 及双父汇聚节点）一键点击在 `LineageGraph` 中聚焦跳转；**②** 可读转换脚本名称（保留 `#18` `Locked Script: vN · sha256:...` 指纹徽标）一键跨模块跳转打开 `ScriptView` 代码标签页（脚本已删除时优雅降级为不可点击状态）；**③** 内联一键 **「解除绑定」** 与 **「绑定/重设上游关系」** 控件及 `HTTP 422` 环路路径可视化错误提示；**④** `(projectId, datasetId, ticket)` 异步竞态防护 | 零回归保留 `#5` `Compare Versions`、`Stale` 黄色告警与 `Re-derive`（含 `Cascade Re-derive`）交互，以及 `#18` 锁定脚本版本徽标与闭集 `manifest.json` 导出 |
 
@@ -79,14 +79,18 @@
      - 无论是否显式传 `project_id`，均强制校验 `upstream_dataset.project_id == effective_project_id` 且（当提供 `script_id` 时）`script.project_id == effective_project_id`；任何跨项目 `source_dataset_id` / `parent_dataset_id` 或跨项目 `script_id` 一律 Fail-Closed 返回 `HTTP 422`（`CROSS_PROJECT_RELATIONSHIP_FORBIDDEN` / `CROSS_PROJECT_LINK_FORBIDDEN`），响应体绝不回显跨项目数据集名或脚本名。
    - `ICDE_TRIAL_MODE=1` 下未携带有效凭证调用 `PUT /api/datasets/{dataset_id}/relationship` 必被 `TrialAuthMiddleware` 拦截返回 `HTTP 401`，SQLite 文件 SHA-256 字节级零变化。
 
-6. **`F22W-6` — `#5` `Stale` 传播、`#18` `ScriptRevision` 版本锁定、`manifest.json` 闭集导出与 `RAW 0o444` 只读不变量协同**：
+6. **`F22W-6` — `#5` 版本家族与纯元数据重绑 `Stale` 传播、`SYN-LINEAGE-DEMO` 只读保护、`#18` `ScriptRevision` 版本锁定、`manifest.json` 闭集导出与 `RAW 0o444` 只读不变量协同**：
+   - `relationship_type="derived"`（纯元数据血缘绑定/重绑，不重算磁盘派生文件字节）时：
+     - **版本家族过期评估与继承**：实时检查 `source_dataset` 在当前项目 `VERSION_OF` 家族中是否已被更新版本取代（存在下游 `VERSION_OF` 后代或多分叉最新叶节点），或 `source_dataset.is_stale == True`；一旦命中，立即将 `target_dataset.is_stale` 置为 `True` 并生成与 `StalePropagationService` 一致的可读 `stale_reason`。
+     - **纯元数据重绑过期态保持**：若 `target_dataset` 在本次请求前已处于 `is_stale == True`，或原先已存在不同的 `DERIVED_FROM` 父节点而在未重新执行脚本重算文件字节的情况下仅变更上游血缘指向，则严格保持/标记 `target_dataset.is_stale = True`（提示需执行 `POST /api/datasets/{id}/re-derive` 重算刷新数据），绝不因仅改血缘指针而误标未重算文件为最新；仅当无既有 `DERIVED_FROM` 父节点且 `was_stale == False` 且 `source_dataset` 为当前未过期版本家族叶节点时置 `is_stale = False`。
+     - **多跳下游传播**：凡 `target_dataset.is_stale == True`，立即沿同项目 `DERIVED_FROM` 有向边执行带 `visited` 的多跳 BFS，将全部下游派生后代同步标记为 `is_stale = True`。
    - `relationship_type="derived"` 且携带同项目 `script_id` 时，通过 `ScriptRevisionService.ensure_initial_revision(db, script)` 解析当前修订号与 64-hex `code_sha256`，并原子冻结到新建 `DatasetLineage(relationship="DERIVED_FROM", script_id=..., script_revision_number=..., script_code_sha256=...)` 行上；未传 `script_id` 时上述脚本字段置为 `None`。
-   - `relationship_type="version"` 绑定新版本时，自动衔接 `propagate_stale_on_new_version` 触发同项目下游派生表 `is_stale=True` 传播；`relationship_type="none"` 解绑或 `derived` 重绑后，调用 `#18` `GET /api/projects/{id}/lineage-manifest` 依然 100% 通过闭集校验、规范 SHA-256 自校验与金丝雀零外泄门禁。
-   - 写路径全程仅更新 SQLite 关系元数据，**绝不调用 `unlock_for_deletion` 或篡改任何既有 `RAW` 磁盘文件权限/内容**：所有 `RAW` 数据集的 `0o444` 文件权限、`0o555` 目录权限与文件 SHA-256 在绑定、重绑、解绑与 `422` 环路拒绝前后 100% 恒等。
+   - `relationship_type="version"` 绑定新版本时，自动衔接 `propagate_stale_on_new_version` 触发同项目下游派生表 `is_stale=True` 传播；`relationship_type="none"` 解绑复位独立表（`is_stale=False, stale_reason=None`）。对官方校验通过的 `SYN-LINEAGE-DEMO` 基线项目，任何非环合法 `PUT /api/datasets/{id}/relationship` 请求均以 `HTTP 409`（`code="DEMO_PROJECT_READ_ONLY"`）拒绝直接篡改，确保后续 `POST /api/projects/seed-lineage-demo` 始终幂等返回 `HTTP 200 already_seeded`。重绑/解绑后调用 `#18` `GET /api/projects/{id}/lineage-manifest` 依然 100% 通过闭集校验、规范 SHA-256 自校验与金丝雀零外泄门禁。
+   - 写路径全程仅更新 SQLite 关系元数据，**绝不调用 `unlock_for_deletion` 或篡改任何既有 `RAW` 磁盘文件权限/内容**：所有 `RAW` 数据集的 `0o444` 文件权限、`0o555` 目录权限与文件 SHA-256 在绑定、重绑、解绑与 `422`/`409` 拒绝前后 100% 恒等。
 
 7. **`F22W-7` — 前端 `(projectId, datasetId, ticket)` 票据化异步竞态防护（`LineageRelationshipOpGuard`）**：
    - 纯函数与防护模块 `frontend/src/utils/lineageWritePath.ts` 实现按 `(projectId, datasetId, ticket)` 三元组绑定的 `LineageRelationshipOpGuard` 并联动 `ProjectEpochCoordinator`。
-   - 当研究者在 Dataset A 解绑/重绑请求在途时快速切换至 Dataset B（或切换至 Project B，或切回 Dataset A 发起新请求），旧票据立即 `abort()` 失效：旧请求的迟到成功响应、迟到 `422` 错误横幅以及迟到 `finally` 回调均被严格丢弃，绝不污染新节点的提示横幅，亦绝不提前熄灭新请求的加载态 Spinner。
+   - 当研究者在 Dataset A 解绑/重绑或拉取脚本请求在途时快速切换至 Dataset B（含 `A -> B -> A` 往返且未在 B 发起新请求、在 B 发起新请求 `T2`、或同节点快速连发 `T1 -> T2`、或切换至 Project B），旧票据立即 `abort()` 失效并同步清理其对应的 React 活跃票据状态（`prev?.ticket === handle.ticket ? null : prev`），同时将业务响应/横幅更新与 `guard.isCurrent()` 严格解耦：既彻底消除 `A -> B -> A` 悬空票据导致按钮永久 Loading 锁死，又确保旧请求迟到响应/迟到 `422` 错误横幅绝不污染新节点、迟到结算绝不误清活跃新票据 `T2` 的加载态 Spinner。
 
 ---
 
@@ -95,7 +99,7 @@
 | 编号 | 维度 | 验收场景（`100% SYN-*` 合成数据） | 预期判定标准 |
 |---|---|---|---|
 | **AC-22W-1** | 环路拦截（负向） | 自环 `SYN_A -> SYN_A` 及跨 `VERSION_OF` + `DERIVED_FROM` 混合边 / 多父 DAG 的 3 跳有向环 `SYN_A -> SYN_B -> SYN_C -> SYN_A` | `PUT /api/datasets/{id}/relationship` 返回 `HTTP 422`，`code == "LINEAGE_CYCLE_DETECTED"`，`cycle_path` 精确列出有序闭环节点，`cycle_display` 可读，SQLite 零脏边写入。 |
-| **AC-22W-2** | 写路径闭环与 `RAW` 只读（正向） | 构建 4 节点 3 跳链 `SYNTH_RAW_V1 -> SYNTH_RAW_V2 -> SYNTH_FAS -> SYNTH_SUBGRP`、手动重绑上游及 `relationship_type="none"` 一键解绑 | 血缘图 `nodes`/`edges` 精确反映每次重绑与解绑结果；解绑后 `parent_dataset_id`、`source_dataset_id`、`script_id`、`is_stale`、`stale_reason` 全部清空且无残留入边；所有 `RAW` 表 `0o444`/`0o555` 权限与 SHA-256 100% 不变。 |
+| **AC-22W-2** | 写路径闭环、`#5` 过期传播与 `SYN-LINEAGE-DEMO` 只读保护 | 构建 4 节点 3 跳链 `SYNTH_RAW_V1 -> SYNTH_RAW_V2 -> SYNTH_FAS -> SYNTH_SUBGRP`、先有 `V2 VERSION_OF V1` 再绑 `D DERIVED_FROM V1`（及下游 `E DERIVED_FROM D`）、纯元数据重绑保持 `is_stale=True` 直至 `re-derive`、`relationship_type="none"` 一键解绑、以及 `seed -> PUT relationship -> seed` 确定性契约 | 血缘图 `nodes`/`edges` 与多跳 `is_stale` 状态精确反映版本家族取代、上游过期继承及纯元数据重绑规则（`re-derive` 重算字节后才清除 `is_stale=False`）；解绑后上游指针与 `is_stale` 全部清空；`SYN-LINEAGE-DEMO` 直接写关系返 `409 DEMO_PROJECT_READ_ONLY` 且重播种保持 `200 already_seeded`；所有 `RAW` 表 `0o444`/`0o555` 权限与 SHA-256 100% 不变。 |
 | **AC-22W-3** | `#18` 版本锁定与闭集清单协同 | 手动 `derived` 绑定传入同项目 `script_id`（随后脚本编辑升级 `v2`），以及重绑/解绑后导出 `GET /api/projects/{id}/lineage-manifest` | 绑定时永久冻结当时 `script_revision_number` 与 `script_code_sha256`；重绑/解绑后 `lineage-manifest` 返回 `200`，`manifest_content_sha256` 校验通过，金丝雀命中数为 `0`。 |
 | **AC-22W-4** | `#3` 跨项目隔离与 `401` 门禁（负向） | 跨项目 `source_dataset_id`、跨项目 `script_id`、query/body `project_id` 冲突、异项目 `project_id`、以及 `ICDE_TRIAL_MODE=1` 未认证 `PUT /relationship` | 跨项目与冲突请求全部 Fail-Closed（`404`/`422`）、零外泄异项目资产名称、零 DB 变更；未认证请求返回 `401` 且 SQLite 文件 SHA-256 字节级不变。 |
 | **AC-22W-5** | 前端可读跳转、解绑/重绑与防竞态 | 4 节点多跳图点击上游数据集聚焦跳转、点击转换脚本跨模块打开 `ScriptView`（同时保留 `#5` `Compare Versions`/`Stale`/`Re-derive` 与 `#18` `Locked Script: vN` 徽标）、一键解绑更新图、`422` 渲染 `SYN_A → SYN_B → SYN_C → SYN_A` 告警、快速切节点/切项目竞态测试 | Node 单测 `lineageWritePath.test.ts` 与 Vitest 组件测试 `f22LineageWritePath.test.tsx` 全绿；既有全量后端 `pytest`、前端 `lint`、`test`、`build` 与同 HEAD GitHub Actions 双 Job 全绿。 |

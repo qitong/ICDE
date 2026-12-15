@@ -40,10 +40,14 @@ from ..services.script_executor import ScriptExecutor
 from ..services.script_revision_service import ScriptRevisionService
 from ..services.stale_propagation import (
     StaleRederiveError,
+    evaluate_and_propagate_stale_on_derived_bind,
     propagate_stale_downstream_of_dataset,
     propagate_stale_on_new_version,
     re_derive_dataset,
     sync_dataset_relationship_lineage,
+)
+from ..services.synthetic_lineage_demo_seeder import (
+    is_verified_official_synthetic_lineage_demo_project,
 )
 
 router = APIRouter(prefix="/api/datasets", tags=["datasets"])
@@ -559,6 +563,7 @@ def _relationship_error_response(
         status_code=status_code,
         content={
             "code": code,
+            "message": detail,
             "detail": detail,
         },
     )
@@ -651,9 +656,42 @@ async def set_dataset_relationship(
     norm_parent_id = (request.parent_dataset_id or "").strip() or None
     norm_script_id = (request.script_id or "").strip() or None
 
+    target_project = db.query(Project).filter(Project.id == effective_pid).first()
+    is_readonly_demo_project = (
+        target_project is not None
+        and is_verified_official_synthetic_lineage_demo_project(
+            db, target_project, upload_dir=UPLOAD_DIR
+        )
+    )
+    readonly_demo_detail = (
+        "DEMO_PROJECT_READ_ONLY: SYN-LINEAGE-DEMO is a canonical verification baseline; "
+        "duplicate or use a custom project to edit relationships"
+    )
+
+    was_stale = bool(dataset.is_stale)
+    prev_stale_reason = dataset.stale_reason
+    existing_incoming_edges = (
+        db.query(DatasetLineage)
+        .filter(DatasetLineage.child_id == dataset.id)
+        .all()
+    )
+    prev_derived_parent_ids = {
+        edge.parent_id
+        for edge in existing_incoming_edges
+        if (edge.relationship or "").strip().upper() == "DERIVED_FROM" and edge.parent_id
+    }
+    if dataset.source_dataset_id:
+        prev_derived_parent_ids.add(dataset.source_dataset_id)
+
     try:
         version_parent_for_stale: Optional[Dataset] = None
         if request.relationship_type == "none":
+            if is_readonly_demo_project:
+                return _relationship_error_response(
+                    409,
+                    "DEMO_PROJECT_READ_ONLY",
+                    readonly_demo_detail,
+                )
             dataset.parent_dataset_id = None
             dataset.source_dataset_id = None
             dataset.script_id = None
@@ -725,6 +763,13 @@ async def set_dataset_relationship(
                         "cycle_path": cycle_path,
                         "cycle_display": cycle_display,
                     },
+                )
+
+            if is_readonly_demo_project:
+                return _relationship_error_response(
+                    409,
+                    "DEMO_PROJECT_READ_ONLY",
+                    readonly_demo_detail,
                 )
 
             dataset.parent_dataset_id = parent.id
@@ -804,6 +849,13 @@ async def set_dataset_relationship(
                     },
                 )
 
+            if is_readonly_demo_project:
+                return _relationship_error_response(
+                    409,
+                    "DEMO_PROJECT_READ_ONLY",
+                    readonly_demo_detail,
+                )
+
             if resolved_script is not None:
                 latest_rev = ScriptRevisionService.ensure_initial_revision(db, resolved_script)
                 locked_rev_num = (
@@ -815,8 +867,6 @@ async def set_dataset_relationship(
             dataset.parent_dataset_id = None
             dataset.script_id = resolved_script.id if resolved_script is not None else None
             dataset.is_manual = bool(request.is_manual) if resolved_script is None else False
-            dataset.is_stale = False
-            dataset.stale_reason = None
             dataset.type = DatasetType.DERIVED
             sync_dataset_relationship_lineage(
                 db,
@@ -826,6 +876,15 @@ async def set_dataset_relationship(
                 script_id=resolved_script.id if resolved_script is not None else None,
                 script_revision_number=locked_rev_num,
                 script_code_sha256=locked_code_sha,
+            )
+            evaluate_and_propagate_stale_on_derived_bind(
+                db,
+                target_dataset=dataset,
+                source_dataset=source,
+                bound_project_id=effective_pid,
+                was_stale=was_stale,
+                prev_stale_reason=prev_stale_reason,
+                prev_derived_parent_ids=prev_derived_parent_ids,
             )
 
         if request.description:
