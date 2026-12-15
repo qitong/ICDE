@@ -55,6 +55,7 @@ export interface PositionedLineageNode {
   row: number;
   isFocused: boolean;
   isStale: boolean;
+  staleReason: string | null;
   scriptId: string | null;
   scriptName: string | null;
   rowCount: number | null;
@@ -126,6 +127,7 @@ function normalizeGraphFromLegacy(
       version: ds?.version_name ?? ds?.crf_version ?? null,
       is_focused: id === effectiveFocusId,
       is_stale: ds?.is_stale ?? false,
+      stale_reason: ds?.stale_reason ?? null,
       script_id: ds?.script_id ?? null,
       script_name: null,
       row_count: ds?.row_count ?? null,
@@ -522,6 +524,7 @@ export function computeLineageLayout(
       const isFocused =
         explicitFocusId !== null ? id === explicitFocusId : Boolean(raw.is_focused);
 
+      const effectiveStale = raw.is_stale ?? ds?.is_stale ?? false;
       const pNode: PositionedLineageNode = {
         id: raw.id,
         name: raw.name,
@@ -534,7 +537,8 @@ export function computeLineageLayout(
         column: denseColIndex,
         row: rowIdx,
         isFocused,
-        isStale: raw.is_stale ?? ds?.is_stale ?? false,
+        isStale: effectiveStale,
+        staleReason: effectiveStale ? (raw.stale_reason ?? ds?.stale_reason ?? null) : null,
         scriptId: raw.script_id ?? ds?.script_id ?? null,
         scriptName: raw.script_name ?? null,
         rowCount: raw.row_count ?? ds?.row_count ?? null,

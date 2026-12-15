@@ -20,6 +20,7 @@
     "src/utils/variablesCodebook.ts",
     "src/utils/cohortConsort.ts",
     "src/utils/lineageLayout.ts",
+    "src/utils/versionDiffStale.ts",
     "src/utils/__tests__/**/*.test.ts"
   ]
 }

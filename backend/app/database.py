@@ -236,11 +236,11 @@ def migrate_sqlite_schema(target_engine: Optional[Engine] = None) -> bool:
                 ("execution_mode", "VARCHAR(64)"),
                 ("degraded_reason", "TEXT"),
             ):
-                    if col_name not in cm_cols:
-                        conn.execute(
-                            text(f"ALTER TABLE chat_messages ADD COLUMN {col_name} {col_ddl}")
-                        )
-                        migrated = True
+                if col_name not in cm_cols:
+                    conn.execute(
+                        text(f"ALTER TABLE chat_messages ADD COLUMN {col_name} {col_ddl}")
+                    )
+                    migrated = True
 
         cd_exists = conn.execute(
             text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cohort_drafts'")
