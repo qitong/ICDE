@@ -181,19 +181,25 @@ def search_project_references_bm25(
             )
         target_docs = [doc]
     elif norm_filename is not None:
-        clean_base = norm_filename.replace("\\", "/").split("/")[-1].strip()
+        candidate_name = norm_filename
+        if candidate_name.lower().startswith("@references/"):
+            candidate_name = candidate_name[len("@references/") :].strip()
+        if not is_valid_reference_basename(candidate_name):
+            raise ReferenceNotFoundInProjectError(
+                "REFERENCE_NOT_FOUND: Invalid reference filename."
+            )
         matched_docs = (
             db.query(ReferenceDocument)
             .filter(
                 ReferenceDocument.project_id == project_id,
-                func.lower(ReferenceDocument.filename) == clean_base.lower(),
+                func.lower(ReferenceDocument.filename) == candidate_name.lower(),
             )
             .order_by(ReferenceDocument.created_at.desc(), ReferenceDocument.id.asc())
             .all()
         )
         if not matched_docs:
             raise ReferenceNotFoundInProjectError(
-                f"REFERENCE_NOT_FOUND: Reference '{clean_base}' not found in active project."
+                f"REFERENCE_NOT_FOUND: Reference '{candidate_name}' not found in active project."
             )
         target_docs = matched_docs
     else:
@@ -304,6 +310,27 @@ def search_project_references_bm25(
     )
 
 
+def is_valid_reference_basename(candidate: str) -> bool:
+    """
+    Return True iff `candidate` is a non-empty, separator-free single filename
+    (no `/`, `\\`, or ASCII control characters, and not `.` or `..` or leading/trailing `..`).
+    Allows valid internal consecutive dots such as `SYN_v1..2.md`.
+    """
+    if not candidate:
+        return False
+    if "/" in candidate or "\\" in candidate:
+        return False
+    if (
+        candidate in {".", ".."}
+        or candidate.startswith("..")
+        or candidate.endswith("..")
+    ):
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in candidate):
+        return False
+    return True
+
+
 def extract_inline_reference_filenames(message: str) -> List[str]:
     """Extract unique `@references/<filename>` mentions from a chat message in appearance order."""
     if not message or "@references/" not in message.lower():
@@ -311,7 +338,16 @@ def extract_inline_reference_filenames(message: str) -> List[str]:
     found: List[str] = []
     seen_lower: set[str] = set()
     for match in _INLINE_REF_MENTION_RE.finditer(message):
-        candidate = match.group(1).strip().rstrip(".,;:!?\"')]>}。，；：！？")
+        raw_token = match.group(1).strip()
+        if not raw_token:
+            continue
+        trimmed_non_dot = raw_token.rstrip(",;:!?\"')]>}。，；：！？")
+        if trimmed_non_dot in {".", ".."} or trimmed_non_dot.endswith(("/.", "/..", "\\.", "\\..")):
+            candidate = trimmed_non_dot
+        else:
+            candidate = trimmed_non_dot.rstrip(".,;:!?\"')]>}。，；：！？")
+        if not candidate:
+            candidate = trimmed_non_dot
         if not candidate:
             continue
         key = candidate.lower()
@@ -362,16 +398,19 @@ def resolve_chat_reference_documents(
                 )
         if doc is None and m_path.lower().startswith("@references/"):
             fname = m_path[len("@references/") :].strip()
-            if fname:
-                doc = (
-                    db.query(ReferenceDocument)
-                    .filter(
-                        ReferenceDocument.project_id == project_id,
-                        func.lower(ReferenceDocument.filename) == fname.lower(),
-                    )
-                    .order_by(ReferenceDocument.created_at.desc())
-                    .first()
+            if not is_valid_reference_basename(fname):
+                raise ReferenceNotFoundInProjectError(
+                    "REFERENCE_NOT_FOUND: Invalid reference path in @references mention."
                 )
+            doc = (
+                db.query(ReferenceDocument)
+                .filter(
+                    ReferenceDocument.project_id == project_id,
+                    func.lower(ReferenceDocument.filename) == fname.lower(),
+                )
+                .order_by(ReferenceDocument.created_at.desc())
+                .first()
+            )
         if doc is None or doc.project_id != project_id:
             raise ReferenceNotFoundInProjectError(
                 "REFERENCE_NOT_FOUND: Referenced document does not exist in active project."
@@ -382,7 +421,7 @@ def resolve_chat_reference_documents(
 
     inline_filenames = extract_inline_reference_filenames(message)
     for fname in inline_filenames:
-        if "/" in fname or "\\" in fname or ".." in fname:
+        if not is_valid_reference_basename(fname):
             raise ReferenceNotFoundInProjectError(
                 "REFERENCE_NOT_FOUND: Invalid reference path in @references mention."
             )

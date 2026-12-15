@@ -10,6 +10,79 @@ import type {
 export const ALLOWED_REFERENCE_EXTENSIONS = ['.md', '.txt', '.pdf', '.docx'] as const;
 export const REFERENCE_FILE_ACCEPT_ATTR = '.md,.txt,.pdf,.docx';
 
+export const FORBIDDEN_REFERENCE_EXECUTABLE_EXTENSIONS = new Set<string>([
+  '.exe',
+  '.dll',
+  '.so',
+  '.dylib',
+  '.bin',
+  '.com',
+  '.msi',
+  '.scr',
+  '.bat',
+  '.cmd',
+  '.ps1',
+  '.psm1',
+  '.vbs',
+  '.vbe',
+  '.js',
+  '.cjs',
+  '.mjs',
+  '.jse',
+  '.wsf',
+  '.wsh',
+  '.sh',
+  '.bash',
+  '.zsh',
+  '.dash',
+  '.ksh',
+  '.csh',
+  '.fish',
+  '.py',
+  '.pyc',
+  '.pyo',
+  '.pyw',
+  '.pl',
+  '.pm',
+  '.rb',
+  '.php',
+  '.lua',
+  '.jar',
+  '.war',
+  '.class',
+  '.apk',
+  '.app',
+  '.dmg',
+  '.pkg',
+  '.deb',
+  '.rpm',
+  '.elf',
+  '.run',
+  '.out',
+  '.html',
+  '.htm',
+  '.xhtml',
+  '.svg',
+  '.hta',
+  '.chm',
+  '.lnk',
+  '.reg',
+  '.inf',
+  '.cpl',
+  '.docm',
+  '.dotm',
+  '.xlsm',
+  '.pptm',
+  '.ts',
+  '.vba',
+  '.ocx',
+]);
+
+export interface MentionInsertionResult {
+  text: string;
+  cursorIndex: number;
+}
+
 export interface ActiveReferenceRequestSlot {
   projectId: string;
   referenceId: string;
@@ -160,12 +233,48 @@ export function isReferenceTabAvailable(
   return state.references.some((r) => r.project_id === state.currentProjectId);
 }
 
+export function isValidReferenceBasename(candidate: string): boolean {
+  if (!candidate) return false;
+  if (candidate.includes('/') || candidate.includes('\\')) return false;
+  if (
+    candidate === '.' ||
+    candidate === '..' ||
+    candidate.startsWith('..') ||
+    candidate.endsWith('..')
+  ) {
+    return false;
+  }
+  for (let i = 0; i < candidate.length; i++) {
+    const code = candidate.charCodeAt(i);
+    if (code < 32 || code === 127) return false;
+  }
+  return true;
+}
+
 export function validateClientReferenceFilename(filename: string): {
   valid: boolean;
   extension: string;
   errorMessage: string | null;
 } {
-  const trimmed = (filename || '').trim();
+  const raw = filename || '';
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code < 32 || code === 127) {
+      return {
+        valid: false,
+        extension: '',
+        errorMessage: 'Reference filename contains invalid control characters.',
+      };
+    }
+  }
+  if (raw.includes('/') || raw.includes('\\')) {
+    return {
+      valid: false,
+      extension: '',
+      errorMessage: 'Reference filename must not contain path separators.',
+    };
+  }
+  const trimmed = raw.trim();
   if (!trimmed) {
     return {
       valid: false,
@@ -173,22 +282,39 @@ export function validateClientReferenceFilename(filename: string): {
       errorMessage: 'Reference filename is empty.',
     };
   }
-  const base = trimmed.replace(/\\/g, '/').split('/').pop() || '';
-  const dotIdx = base.lastIndexOf('.');
+  if (!isValidReferenceBasename(trimmed)) {
+    return {
+      valid: false,
+      extension: '',
+      errorMessage: 'Invalid reference filename.',
+    };
+  }
+  const dotIdx = trimmed.lastIndexOf('.');
   if (dotIdx <= 0) {
     return {
       valid: false,
       extension: '',
-      errorMessage: `Unsupported file "${base}". Allowed formats: .md, .txt, .pdf, .docx.`,
+      errorMessage: `Unsupported file "${trimmed}". Allowed formats: .md, .txt, .pdf, .docx.`,
     };
   }
-  const ext = base.slice(dotIdx).toLowerCase();
+  const ext = trimmed.slice(dotIdx).toLowerCase();
   if (!(ALLOWED_REFERENCE_EXTENSIONS as readonly string[]).includes(ext)) {
     return {
       valid: false,
       extension: ext,
       errorMessage: `Unsupported format "${ext}". Only .md, .txt, .pdf, and .docx reference documents are permitted.`,
     };
+  }
+  const segments = trimmed.split('.');
+  for (let i = 1; i < segments.length - 1; i++) {
+    const seg = segments[i].trim().toLowerCase();
+    if (seg && FORBIDDEN_REFERENCE_EXECUTABLE_EXTENSIONS.has(`.${seg}`)) {
+      return {
+        valid: false,
+        extension: ext,
+        errorMessage: `Disallowed inner executable or script extension ".${seg}" in "${trimmed}".`,
+      };
+    }
   }
   return {
     valid: true,
@@ -301,7 +427,7 @@ export function parseInlineReferenceMentions(message: string): string[] {
   let match: RegExpExecArray | null;
   while ((match = regex.exec(message)) !== null) {
     const cleaned = match[1].trim().replace(/[.,;:!?"')\]>}。，；：！？]+$/g, '');
-    if (!cleaned) continue;
+    if (!cleaned || !isValidReferenceBasename(cleaned)) continue;
     const lower = cleaned.toLowerCase();
     if (!seen.has(lower)) {
       seen.add(lower);
@@ -309,6 +435,40 @@ export function parseInlineReferenceMentions(message: string): string[] {
     }
   }
   return results;
+}
+
+/**
+ * Insert a selected `@` mention path at `[mentionStartIndex, mentionStartIndex + 1 + query.length)`
+ * and compute the exact caret position immediately following the single trailing separator space.
+ */
+export function insertMentionPathWithCursor(
+  currentMessage: string,
+  mentionStartIndex: number,
+  mentionQuery: string,
+  mentionPath: string
+): MentionInsertionResult {
+  if (mentionStartIndex < 0 || mentionStartIndex >= currentMessage.length) {
+    const prefix = currentMessage.trimEnd();
+    const text = prefix ? `${prefix} ${mentionPath} ` : `${mentionPath} `;
+    return {
+      text,
+      cursorIndex: text.length,
+    };
+  }
+  const beforeAt = currentMessage.slice(0, mentionStartIndex);
+  const replaceEnd = Math.min(
+    currentMessage.length,
+    mentionStartIndex + 1 + mentionQuery.length
+  );
+  const afterQuery = currentMessage.slice(replaceEnd);
+  const needsLeadingSpace = beforeAt.length > 0 && !/\s$/.test(beforeAt);
+  const spacer = needsLeadingSpace ? ' ' : '';
+  const prefixWithSeparator = `${beforeAt}${spacer}${mentionPath} `;
+  const normalizedTrailing = afterQuery.startsWith(' ') ? afterQuery.slice(1) : afterQuery;
+  return {
+    text: `${prefixWithSeparator}${normalizedTrailing}`,
+    cursorIndex: prefixWithSeparator.length,
+  };
 }
 
 /**
@@ -320,16 +480,12 @@ export function insertMentionPathIntoMessage(
   mentionQuery: string,
   mentionPath: string
 ): string {
-  if (mentionStartIndex < 0 || mentionStartIndex >= currentMessage.length) {
-    const prefix = currentMessage.trimEnd();
-    return prefix ? `${prefix} ${mentionPath} ` : `${mentionPath} `;
-  }
-  const beforeAt = currentMessage.slice(0, mentionStartIndex);
-  const afterQuery = currentMessage.slice(mentionStartIndex + 1 + mentionQuery.length);
-  const needsLeadingSpace = beforeAt.length > 0 && !/\s$/.test(beforeAt);
-  const spacer = needsLeadingSpace ? ' ' : '';
-  const trailing = afterQuery.startsWith(' ') ? afterQuery : ` ${afterQuery}`;
-  return `${beforeAt}${spacer}${mentionPath}${trailing}`;
+  return insertMentionPathWithCursor(
+    currentMessage,
+    mentionStartIndex,
+    mentionQuery,
+    mentionPath
+  ).text;
 }
 
 export function buildSectionDomId(sectionId: string): string {

@@ -17,6 +17,8 @@ import {
   formatReferencePageBadge,
   formatTocOutlineLabel,
   insertMentionPathIntoMessage,
+  insertMentionPathWithCursor,
+  isValidReferenceBasename,
   mergeProjectReferencesIntoMentionables,
   parseInlineReferenceMentions,
   ReferenceRequestGuard,
@@ -119,21 +121,55 @@ function makeSynScript(id: string, name: string): Script {
 }
 
 describe('referenceLibrary (PIS-F15): @references/ mentions, TOC navigation, ticket race guard & 1,000-node tree benchmark', () => {
-  it('parses inline @references/<filename> mentions and inserts autocomplete selections cleanly', () => {
+  it('parses inline @references/<filename> mentions (including SYN_v1..2.md and trailing periods) and computes exact mid-draft caret offsets', () => {
     const parsed = parseInlineReferenceMentions(
       'Check @references/SYNTH_SAP_v1.md and (@references/SYNTH_PROTOCOL_5P.pdf), plus @references/SYNTH_SAP_v1.md!'
     );
     assert.deepEqual(parsed, ['SYNTH_SAP_v1.md', 'SYNTH_PROTOCOL_5P.pdf']);
 
+    // Double-dot valid basenames (`SYN_v1..2.md`) and trailing sentence period (`@references/SYN_v1..2.md.`)
+    const parsedDoubleDot = parseInlineReferenceMentions(
+      'Check @references/SYN_v1..2.md. Also compare @references/SYNTH_SAP_v1.2.md and ignore @references/../../SYN_ESCAPE.md.'
+    );
+    assert.deepEqual(parsedDoubleDot, ['SYN_v1..2.md', 'SYNTH_SAP_v1.2.md']);
+    assert.equal(isValidReferenceBasename('SYN_v1..2.md'), true);
+    assert.equal(isValidReferenceBasename('../../SYN_ESCAPE.md'), false);
+    assert.equal(isValidReferenceBasename('..\\SYN_ESCAPE.txt'), false);
+    assert.equal(isValidReferenceBasename('..'), false);
+
+    // End-of-draft insertion
     const msg = 'Summarize FAS definition in @ref';
     const atIndex = msg.lastIndexOf('@');
-    const inserted = insertMentionPathIntoMessage(
+    const endInsert = insertMentionPathWithCursor(
       msg,
       atIndex,
       'ref',
       buildReferenceMentionPath('SYNTH_SAP_v1.md')
     );
-    assert.equal(inserted, 'Summarize FAS definition in @references/SYNTH_SAP_v1.md ');
+    assert.equal(endInsert.text, 'Summarize FAS definition in @references/SYNTH_SAP_v1.md ');
+    assert.equal(endInsert.cursorIndex, endInsert.text.length);
+    assert.equal(
+      insertMentionPathIntoMessage(
+        msg,
+        atIndex,
+        'ref',
+        buildReferenceMentionPath('SYNTH_SAP_v1.md')
+      ),
+      endInsert.text
+    );
+
+    // Mid-draft insertion (`"Explain @ref then continue"`, caret at 12 -> length 49, caret 36, no double space)
+    const midDraft = 'Explain @ref then continue';
+    const midInsert = insertMentionPathWithCursor(
+      midDraft,
+      8,
+      'ref',
+      buildReferenceMentionPath('SYNTH_SAP_v1.md')
+    );
+    assert.equal(midInsert.text, 'Explain @references/SYNTH_SAP_v1.md then continue');
+    assert.equal(midInsert.text.length, 49);
+    assert.equal(midInsert.cursorIndex, 36);
+    assert.equal(midInsert.text.slice(0, midInsert.cursorIndex), 'Explain @references/SYNTH_SAP_v1.md ');
   });
 
   it('merges active-project references into @ mentionables without leaking cross-project references', () => {
@@ -190,11 +226,17 @@ describe('referenceLibrary (PIS-F15): @references/ mentions, TOC navigation, tic
 
   it('validates client reference extensions and formats TOC labels, page badges, citations, and query highlights', () => {
     assert.equal(validateClientReferenceFilename('SYNTH_SAP_v1.md').valid, true);
+    assert.equal(validateClientReferenceFilename('SYNTH_SAP_v1.2.md').valid, true);
+    assert.equal(validateClientReferenceFilename('SYN_v1..2.md').valid, true);
     assert.equal(validateClientReferenceFilename('SYNTH_PROTOCOL_5P.PDF').valid, true);
     assert.equal(validateClientReferenceFilename('SYNTH_AMENDMENT.docx').valid, true);
     assert.equal(validateClientReferenceFilename('SYNTH_NOTES.txt').valid, true);
     assert.equal(validateClientReferenceFilename('payload.sh').valid, false);
     assert.equal(validateClientReferenceFilename('payload.exe').valid, false);
+    assert.equal(validateClientReferenceFilename('SYN_script.py.md').valid, false);
+    assert.equal(validateClientReferenceFilename('SYN_macro.docm.docx').valid, false);
+    assert.equal(validateClientReferenceFilename('../../SYN_ESCAPE.md').valid, false);
+    assert.equal(validateClientReferenceFilename('..\\SYN_ESCAPE.txt').valid, false);
 
     assert.equal(formatReferenceFormatBadge('docx'), 'DOCX');
     assert.equal(formatReferencePageBadge(3, 3), 'p.3');

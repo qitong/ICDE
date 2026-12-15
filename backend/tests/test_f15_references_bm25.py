@@ -111,22 +111,27 @@ def _build_programmatic_docx(
     table_rows: Sequence[Sequence[str]] = (),
     extra_entries: Dict[str, bytes] | None = None,
     custom_document_xml: bytes | None = None,
+    custom_content_types_xml: bytes | None = None,
 ) -> bytes:
     """
     Generate a valid OOXML `.docx` archive in memory using Python stdlib `zipfile`.
     `paragraphs` is a sequence of `(style_id_or_None, text)` tuples.
     """
     content_types_xml = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
-        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
-        '<Default Extension="xml" ContentType="application/xml"/>'
-        '<Override PartName="/word/document.xml" '
-        'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
-        '<Override PartName="/word/styles.xml" '
-        'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>'
-        "</Types>"
-    ).encode("utf-8")
+        custom_content_types_xml
+        if custom_content_types_xml is not None
+        else (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/word/document.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+            '<Override PartName="/word/styles.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>'
+            "</Types>"
+        ).encode("utf-8")
+    )
 
     rels_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -1062,3 +1067,205 @@ def test_f15_5_isolation_17_table_cascade_delete_secret_scrubber_manifest_and_tr
         sa_event.remove(engine, "connect", _enable_sqlite_fk)
 
     assert list(upload_dir.iterdir()) == []
+
+
+def test_f15_6_codex_r1_hardening_double_dot_citations_and_filename_boundaries(f15_env):
+    """
+    Regression suite for all Codex Round 1 backend findings (`100% SYN-*`):
+    1. `P1-1`: Inner forbidden script/executable suffixes (`SYN_script.py.md`, `SYN_run.sh.txt`,
+       `SYN_hook.js.md`, `SYN_macro.docm.docx`, `SYN_probe.Lua.pdf`, `SYN_nested.py.bak.md`)
+       and leading-whitespace/BOM `#!` shebangs (`"  #!/bin/sh"`, `"\\n\\t#!/usr/bin/env python3"`,
+       `"\\ufeff  \\r\\n#!/bin/zsh"`) -> `HTTP 400 EXECUTABLE_REFERENCE_FORBIDDEN` + zero residue.
+    2. `P1-2`: Archive-wide `.bin` entries outside `word/` (`customXml/SYN_payload.bin`),
+       OOXML `.rels` relationships with `vbaProject` / external `attachedTemplate` / `file:` / UNC
+       targets (even without `word/vbaProject.bin`), and `[Content_Types].xml` `activeX` / `oleObject`
+       declarations -> `HTTP 400 MACRO_DOCX_FORBIDDEN` + zero residue.
+    3. `P2-1`: Traversal-style / path-separator raw upload filenames (`../../SYN_ESCAPE.md`,
+       `..\\SYN_ESCAPE.txt`, `SYN_DIR/SYN_FILE.md`, `..`) -> `HTTP 400 INVALID_REFERENCE_FILENAME`
+       + zero residue.
+    4. `P2-2`: Benign versioned & double-dot basenames (`SYNTH_SAP_v1.2.md`, `SYN_v1..2.md`) upload
+       with `HTTP 201` and resolve cleanly via `@references/SYN_v1..2.md`, trailing sentence period
+       `"Check @references/SYN_v1..2.md."`, SSE `/api/chat/stream`, and MCP `icde_read_reference`,
+       while `@references/../../SYN_ESCAPE.md` and `@references/..` fail closed with `HTTP 404`.
+    """
+    client: TestClient = f15_env["client"]
+    SessionFactory = f15_env["SessionFactory"]
+    upload_dir: Path = f15_env["upload_dir"]
+    proj = _create_project(client, "SYN-PROJ-F15-R1-HARDENING")
+    pid = proj["id"]
+
+    custom_xml_bin_docx = _build_programmatic_docx(
+        [("Heading1", "1. CustomXML Bin Test")],
+        extra_entries={"customXml/SYN_payload.bin": b"SYN_ARBITRARY_BINARY_STREAM"},
+    )
+
+    vba_rel_only_docx = _build_programmatic_docx(
+        [("Heading1", "1. Relationship Macro Test")],
+        extra_entries={
+            "word/_rels/document.xml.rels": (
+                b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                b'<Relationship Id="rId9" '
+                b'Type="http://schemas.microsoft.com/office/2006/relationships/vbaProject" '
+                b'Target="vbaProject.xml"/>'
+                b"</Relationships>"
+            )
+        },
+    )
+
+    external_template_rel_docx = _build_programmatic_docx(
+        [("Heading1", "1. External Template Test")],
+        extra_entries={
+            "word/_rels/settings.xml.rels": (
+                b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                b'<Relationship Id="rId1" '
+                b'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/attachedTemplate" '
+                b'Target="file:///tmp/SYN_remote_template.dot" TargetMode="External"/>'
+                b"</Relationships>"
+            )
+        },
+    )
+
+    activex_ct_docx = _build_programmatic_docx(
+        [("Heading1", "1. ActiveX ContentType Test")],
+        custom_content_types_xml=(
+            b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            b'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            b'<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            b'<Default Extension="xml" ContentType="application/xml"/>'
+            b'<Override PartName="/word/document.xml" '
+            b'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+            b'<Override PartName="/word/active1.xml" '
+            b'ContentType="application/vnd.ms-office.activeX+xml"/>'
+            b"</Types>"
+        ),
+    )
+
+    rejected_uploads: List[Tuple[str, bytes, str, str]] = [
+        # Finding 1a: inner forbidden script/executable suffixes
+        ("SYN_script.py.md", b"# Synthetic SAP\nValid markdown body.\n", "text/markdown", "EXECUTABLE_REFERENCE_FORBIDDEN"),
+        ("SYN_runner.sh.txt", b"1. Synthetic Protocol\nNormal clause.\n", "text/plain", "EXECUTABLE_REFERENCE_FORBIDDEN"),
+        ("SYN_hook.js.md", b"# Synthetic Hook\nClause text.\n", "text/markdown", "EXECUTABLE_REFERENCE_FORBIDDEN"),
+        ("SYN_macro.docm.docx", _build_programmatic_docx([("Heading1", "1. Benign Body")]), "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "EXECUTABLE_REFERENCE_FORBIDDEN"),
+        ("SYN_probe.Lua.pdf", _build_programmatic_scanned_blank_pdf(1), "application/pdf", "EXECUTABLE_REFERENCE_FORBIDDEN"),
+        ("SYN_nested.py.bak.md", b"# Nested Inner Script\nClause.\n", "text/markdown", "EXECUTABLE_REFERENCE_FORBIDDEN"),
+        # Finding 1b: whitespace-normalized & BOM-prefixed shebangs
+        ("SYN_shebang.md", b"  #!/bin/sh\necho syn\n", "text/markdown", "EXECUTABLE_REFERENCE_FORBIDDEN"),
+        ("SYN_shebang_nl.txt", b"\n\t#!/usr/bin/env python3\nprint('syn')\n", "text/plain", "EXECUTABLE_REFERENCE_FORBIDDEN"),
+        ("SYN_shebang_bom.md", b"\xef\xbb\xbf  \r\n#!/bin/zsh\necho syn\n", "text/markdown", "EXECUTABLE_REFERENCE_FORBIDDEN"),
+        # Finding 2: archive-wide .bin, .rels vbaProject/attachedTemplate/file:, and Content_Types activeX
+        ("SYN_customxml_bin.docx", custom_xml_bin_docx, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "MACRO_DOCX_FORBIDDEN"),
+        ("SYN_rels_vba.docx", vba_rel_only_docx, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "MACRO_DOCX_FORBIDDEN"),
+        ("SYN_rels_ext_tmpl.docx", external_template_rel_docx, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "MACRO_DOCX_FORBIDDEN"),
+        ("SYN_ct_activex.docx", activex_ct_docx, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "MACRO_DOCX_FORBIDDEN"),
+        # Finding 3: raw filename path separators & traversal
+        ("../../SYN_ESCAPE.md", b"# Escape Attempt\nBody.\n", "text/markdown", "INVALID_REFERENCE_FILENAME"),
+        ("..\\SYN_ESCAPE.txt", b"1. Escape Attempt\nBody.\n", "text/plain", "INVALID_REFERENCE_FILENAME"),
+        ("SYN_SUBDIR/SYN_DOC.md", b"# Subdir\nBody.\n", "text/markdown", "INVALID_REFERENCE_FILENAME"),
+        ("..", b"# DotDot\n", "text/markdown", "INVALID_REFERENCE_FILENAME"),
+    ]
+
+    for fname, payload, mime, expected_code in rejected_uploads:
+        resp = client.post(
+            "/api/references/upload",
+            data={"project_id": pid},
+            files={"file": (fname, payload, mime)},
+        )
+        assert resp.status_code == 400, f"Expected 400 for {fname!r}, got {resp.status_code}: {resp.text}"
+        assert resp.json().get("code") == expected_code, (
+            f"Expected code {expected_code} for {fname!r}, got {resp.json()}"
+        )
+
+    # Confirm ZERO SQLite rows and ZERO disk files after all 17 rejected uploads
+    with SessionFactory() as db:
+        assert db.query(ReferenceDocument).filter(ReferenceDocument.project_id == pid).count() == 0
+        assert db.query(ReferenceSection).filter(ReferenceSection.project_id == pid).count() == 0
+    assert [p for p in upload_dir.rglob("*") if p.is_file()] == []
+
+    # Finding 1 + 3 + 4 positive harmony: benign versioned `SYNTH_SAP_v1.2.md` and double-dot `SYN_v1..2.md`
+    v12_resp = client.post(
+        "/api/references/upload",
+        data={"project_id": pid},
+        files={"file": ("SYNTH_SAP_v1.2.md", SYNTH_SAP_MD.encode("utf-8"), "text/markdown")},
+    )
+    assert v12_resp.status_code == 201, v12_resp.text
+    assert v12_resp.json()["filename"] == "SYNTH_SAP_v1.2.md"
+
+    double_dot_md = (
+        "# SYN Protocol Amendment v1..2\n\n"
+        "## 2.1 Primary FAS Window\n"
+        "SYN-DOUBLE-DOT-CLAUSE: Subjects randomized under amendment v1..2 require baseline QTcF <= 450 ms.\n"
+    )
+    dd_resp = client.post(
+        "/api/references/upload",
+        data={"project_id": pid},
+        files={"file": ("SYN_v1..2.md", double_dot_md.encode("utf-8"), "text/markdown")},
+    )
+    assert dd_resp.status_code == 201, dd_resp.text
+    assert dd_resp.json()["filename"] == "SYN_v1..2.md"
+
+    # Inline `@references/SYN_v1..2.md` citation without trailing punctuation
+    chat_exact = client.post(
+        "/api/chat/message",
+        json={
+            "project_id": pid,
+            "message": "Summarize QTcF threshold in @references/SYN_v1..2.md",
+        },
+    )
+    assert chat_exact.status_code == 200, chat_exact.text
+    assert "[Reference: SYN_v1..2.md | Section:" in chat_exact.json()["message"]
+    assert "SYN-DOUBLE-DOT-CLAUSE" in chat_exact.json()["message"]
+
+    # Inline `@references/SYN_v1..2.md.` citation WITH trailing sentence period
+    chat_period = client.post(
+        "/api/chat/message",
+        json={
+            "project_id": pid,
+            "message": "Check @references/SYN_v1..2.md.",
+        },
+    )
+    assert chat_period.status_code == 200, chat_period.text
+    assert "[Reference: SYN_v1..2.md | Section:" in chat_period.json()["message"]
+    assert "SYN-DOUBLE-DOT-CLAUSE" in chat_period.json()["message"]
+
+    # Streaming `/api/chat/stream` with trailing period on `@references/SYN_v1..2.md.`
+    stream_dd = client.post(
+        "/api/chat/stream",
+        json={
+            "project_id": pid,
+            "message": "Check QTcF in @references/SYN_v1..2.md.",
+            "mode": "chat",
+        },
+    )
+    assert stream_dd.status_code == 200
+    dd_frames = _parse_sse_events(stream_dd.text)
+    assert dd_frames[-1]["type"] == "done"
+    dd_stream_text = "".join(f.get("content", "") for f in dd_frames if f.get("type") == "content")
+    assert "[Reference: SYN_v1..2.md | Section:" in dd_stream_text
+    assert "SYN-DOUBLE-DOT-CLAUSE" in dd_stream_text
+
+    # MCP `icde_read_reference` with `filename="SYN_v1..2.md"`
+    with SessionFactory() as db:
+        mcp_tools = ICDEMCPTools(db, upload_dir=upload_dir, project_id=pid)
+        mcp_dd = mcp_tools.icde_read_reference(query="QTcF", filename="SYN_v1..2.md")
+        assert mcp_dd["hit_count"] >= 1
+        assert mcp_dd["hits"][0]["filename"] == "SYN_v1..2.md"
+        assert "SYN-DOUBLE-DOT-CLAUSE" in mcp_dd["hits"][0]["excerpt"]
+
+        with pytest.raises(ValueError):
+            mcp_tools.icde_read_reference(query="QTcF", filename="../../SYN_v1..2.md")
+
+    # Traversal @references/ tokens MUST still fail closed with HTTP 404
+    for bad_chat_msg in (
+        "Check @references/../../SYN_ESCAPE.md",
+        "Check @references/..\\SYN_ESCAPE.txt",
+        "Check @references/..",
+    ):
+        bad_chat_resp = client.post(
+            "/api/chat/message",
+            json={"project_id": pid, "message": bad_chat_msg},
+        )
+        assert bad_chat_resp.status_code == 404, (
+            f"Expected 404 for {bad_chat_msg!r}, got {bad_chat_resp.status_code}: {bad_chat_resp.text}"
+        )

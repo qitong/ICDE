@@ -491,7 +491,64 @@ describe('PIS-F15 ReferenceReaderView, FileTree references/ & ChatInput @referen
     });
     await flushUi();
 
-    expect(textarea.value).toContain('@references/SYNTH_SAP_v1.md');
+    expect(textarea.value).toBe('Explain FAS population in @references/SYNTH_SAP_v1.md ');
+    expect(textarea.selectionStart).toBe(textarea.value.length);
+    expect(textarea.selectionEnd).toBe(textarea.value.length);
     expect(container.textContent).toContain('SYNTH_SAP_v1.md');
+  });
+
+  it('places caret deterministically right after mid-draft @references/ autocomplete insertion (offset 36, not end 49)', async () => {
+    const synDoubleDotSummary: ReferenceDocumentSummary = {
+      ...SYN_SAP_SUMMARY,
+      id: 'syn-ref-dd-2',
+      filename: 'SYN_v1..2.md',
+      title: 'SYN Amendment v1..2',
+    };
+    activeMockReferences = [SYN_SAP_SUMMARY, synDoubleDotSummary];
+
+    await act(async () => {
+      root.render(
+        <AppProvider>
+          <F15HarnessInitializer
+            references={[SYN_SAP_SUMMARY, synDoubleDotSummary]}
+            selectedReferenceId={SYN_SAP_SUMMARY.id}
+          >
+            <ChatInput />
+          </F15HarnessInitializer>
+        </AppProvider>
+      );
+    });
+    await flushUi();
+
+    const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
+    expect(textarea).not.toBeNull();
+
+    // Draft "Explain @ref then continue" with caret immediately after "@ref" (index 12)
+    await act(async () => {
+      setNativeInputValue(textarea, 'Explain @ref then continue');
+      textarea.setSelectionRange(12, 12);
+      textarea.dispatchEvent(new Event('change', { bubbles: true }));
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await flushUi(200);
+
+    expect(container.textContent).toContain('@references/SYNTH_SAP_v1.md');
+    expect(container.textContent).toContain('@references/SYN_v1..2.md');
+
+    const optionButtons = Array.from(container.querySelectorAll('button'));
+    const refOption = optionButtons.find((btn) =>
+      btn.textContent?.includes('@references/SYNTH_SAP_v1.md')
+    );
+    expect(refOption).toBeDefined();
+
+    await act(async () => {
+      refOption?.click();
+    });
+    await flushUi();
+
+    expect(textarea.value).toBe('Explain @references/SYNTH_SAP_v1.md then continue');
+    expect(textarea.value.length).toBe(49);
+    expect(textarea.selectionStart).toBe(36);
+    expect(textarea.selectionEnd).toBe(36);
   });
 });

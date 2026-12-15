@@ -25,24 +25,76 @@ import zipfile
 from pypdf import PdfReader
 
 ALLOWED_REFERENCE_EXTENSIONS = frozenset({".md", ".txt", ".pdf", ".docx"})
-FORBIDDEN_INNER_EXECUTABLE_EXTENSIONS = frozenset(
+FORBIDDEN_EXECUTABLE_EXTENSIONS = frozenset(
     {
         ".exe",
-        ".sh",
-        ".bat",
-        ".cmd",
-        ".ps1",
-        ".msi",
-        ".com",
-        ".scr",
         ".dll",
         ".so",
         ".dylib",
-        ".app",
         ".bin",
+        ".com",
+        ".msi",
+        ".scr",
+        ".bat",
+        ".cmd",
+        ".ps1",
+        ".psm1",
+        ".vbs",
+        ".vbe",
+        ".js",
+        ".cjs",
+        ".mjs",
+        ".jse",
+        ".wsf",
+        ".wsh",
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".dash",
+        ".ksh",
+        ".csh",
+        ".fish",
+        ".py",
+        ".pyc",
+        ".pyo",
+        ".pyw",
+        ".pl",
+        ".pm",
+        ".rb",
+        ".php",
+        ".lua",
+        ".jar",
+        ".war",
+        ".class",
+        ".apk",
+        ".app",
+        ".dmg",
+        ".pkg",
+        ".deb",
+        ".rpm",
         ".elf",
+        ".run",
+        ".out",
+        ".html",
+        ".htm",
+        ".xhtml",
+        ".svg",
+        ".hta",
+        ".chm",
+        ".lnk",
+        ".reg",
+        ".inf",
+        ".cpl",
+        ".docm",
+        ".dotm",
+        ".xlsm",
+        ".pptm",
+        ".ts",
+        ".vba",
+        ".ocx",
     }
 )
+FORBIDDEN_INNER_EXECUTABLE_EXTENSIONS = FORBIDDEN_EXECUTABLE_EXTENSIONS
 
 MAX_REFERENCE_UPLOAD_BYTES: int = 20 * 1024 * 1024  # 20 MB
 MAX_PDF_PAGES: int = 500
@@ -187,20 +239,29 @@ def sanitize_reference_filename(raw_filename: Optional[str]) -> Tuple[str, str]:
     """
     if raw_filename is None:
         raise ReferenceValidationError(
-            "UNSUPPORTED_REFERENCE_EXTENSION: Reference filename is required.",
-            code="UNSUPPORTED_REFERENCE_EXTENSION",
+            "INVALID_REFERENCE_FILENAME: Reference filename is required.",
+            code="INVALID_REFERENCE_FILENAME",
         )
-    if "\x00" in raw_filename:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_filename):
         raise ReferenceValidationError(
-            "INVALID_REFERENCE_FILENAME: NUL byte in filename is forbidden.",
+            "INVALID_REFERENCE_FILENAME: NUL or ASCII control character in filename is forbidden.",
+            code="INVALID_REFERENCE_FILENAME",
+        )
+    if "/" in raw_filename or "\\" in raw_filename:
+        raise ReferenceValidationError(
+            "INVALID_REFERENCE_FILENAME: Path separators or traversal segments in filename are forbidden.",
             code="INVALID_REFERENCE_FILENAME",
         )
 
-    normalized_slashes = raw_filename.strip().replace("\\", "/")
-    basename = normalized_slashes.split("/")[-1].strip()
-    if not basename or basename in (".", ".."):
+    basename = raw_filename.strip()
+    if (
+        not basename
+        or basename in (".", "..")
+        or basename.startswith("..")
+        or basename.endswith("..")
+    ):
         raise ReferenceValidationError(
-            "INVALID_REFERENCE_FILENAME: Empty or directory-only reference filename.",
+            "INVALID_REFERENCE_FILENAME: Empty or directory-traversal reference filename.",
             code="INVALID_REFERENCE_FILENAME",
         )
 
@@ -215,29 +276,7 @@ def sanitize_reference_filename(raw_filename: Optional[str]) -> Tuple[str, str]:
     raw_stem = basename[:dot_idx].strip()
     ext = basename[dot_idx:].lower()
     if ext not in ALLOWED_REFERENCE_EXTENSIONS:
-        if ext in FORBIDDEN_INNER_EXECUTABLE_EXTENSIONS or ext in {
-            ".py",
-            ".js",
-            ".mjs",
-            ".cjs",
-            ".ts",
-            ".rb",
-            ".pl",
-            ".php",
-            ".jar",
-            ".war",
-            ".html",
-            ".htm",
-            ".svg",
-            ".zip",
-            ".tar",
-            ".gz",
-            ".7z",
-            ".rar",
-            ".docm",
-            ".dotm",
-            ".xlsm",
-        }:
+        if ext in FORBIDDEN_EXECUTABLE_EXTENSIONS:
             raise ReferenceValidationError(
                 f"EXECUTABLE_REFERENCE_FORBIDDEN: Disallowed executable, script, or active format '{ext}'.",
                 code="EXECUTABLE_REFERENCE_FORBIDDEN",
@@ -248,12 +287,15 @@ def sanitize_reference_filename(raw_filename: Optional[str]) -> Tuple[str, str]:
             code="UNSUPPORTED_REFERENCE_EXTENSION",
         )
 
-    # Check inner extension for double-extension executable disguises (e.g., payload.exe.pdf)
-    lower_stem = raw_stem.lower()
-    for bad_inner in FORBIDDEN_INNER_EXECUTABLE_EXTENSIONS:
-        if lower_stem.endswith(bad_inner):
+    # Inspect EVERY inner dot-separated suffix segment between first dot and final extension
+    # (blocks e.g. SYN_script.py.md, evil.sh.pdf, macro.exe.docx, archive.docm.docx while
+    # allowing benign versioned names like SYNTH_SAP_v1.2.md and SYN_v1..2.md).
+    dot_segments = basename.split(".")
+    for inner_seg in dot_segments[1:-1]:
+        norm_seg = inner_seg.strip().lower()
+        if norm_seg and f".{norm_seg}" in FORBIDDEN_EXECUTABLE_EXTENSIONS:
             raise ReferenceValidationError(
-                f"EXECUTABLE_REFERENCE_FORBIDDEN: Double-extension executable filename '{basename}' is forbidden.",
+                f"EXECUTABLE_REFERENCE_FORBIDDEN: Double-extension executable/script filename '{basename}' is forbidden.",
                 code="EXECUTABLE_REFERENCE_FORBIDDEN",
             )
 
@@ -286,12 +328,17 @@ def _assert_not_binary_executable_magic(raw_bytes: bytes) -> None:
 
 
 def _assert_no_script_shebang(raw_bytes: bytes) -> None:
-    """Reject `#!` script interpreter shebang payloads disguised as reference documents."""
+    """Reject `#!` script interpreter shebang payloads (including leading BOM/whitespace) disguised as references."""
     probe = raw_bytes[3:] if raw_bytes.startswith(b"\xef\xbb\xbf") else raw_bytes
-    if not probe.startswith(b"#!"):
+    stripped_probe = probe.lstrip(b" \t\r\n\x0b\x0c")
+    if not stripped_probe.startswith(b"#!"):
         return
-    first_line = probe.split(b"\n", 1)[0].split(b"\r", 1)[0].lower()
-    if any(tok in first_line for tok in _SCRIPT_SHEBANG_TOKENS) or b"/" in first_line:
+    first_line = stripped_probe.split(b"\n", 1)[0].split(b"\r", 1)[0].lower()
+    if (
+        any(tok in first_line for tok in _SCRIPT_SHEBANG_TOKENS)
+        or b"/" in first_line
+        or b"\\" in first_line
+    ):
         raise ReferenceValidationError(
             "EXECUTABLE_REFERENCE_FORBIDDEN: Script shebang interpreter header detected.",
             code="EXECUTABLE_REFERENCE_FORBIDDEN",
@@ -305,7 +352,7 @@ def _assert_no_script_shebang(raw_bytes: bytes) -> None:
 def _decode_and_validate_plain_text(raw_bytes: bytes) -> str:
     """
     Validate `.md` / `.txt` raw bytes:
-    - Reject NUL bytes (`\\x00`), binary executables, and `#!` script shebangs.
+    - Reject NUL bytes (`\\x00`), binary executables, and `#!` script shebangs (even after leading whitespace).
     - Require clean UTF-8 (or valid clinical GB18030 text free of binary control bytes).
     """
     if b"\x00" in raw_bytes:
@@ -335,6 +382,12 @@ def _decode_and_validate_plain_text(raw_bytes: bytes) -> str:
                 code="INVALID_REFERENCE_ENCODING",
             )
         decoded = candidate
+
+    if decoded.lstrip().startswith("#!"):
+        raise ReferenceValidationError(
+            "EXECUTABLE_REFERENCE_FORBIDDEN: Executable shebang header '#!' is forbidden.",
+            code="EXECUTABLE_REFERENCE_FORBIDDEN",
+        )
 
     # Reject unexpected C0/C1 binary control characters
     for ch in decoded:
@@ -490,6 +543,192 @@ def _extract_docx_paragraph_text(p_el: ET.Element) -> str:
     return "".join(parts).strip()
 
 
+_FORBIDDEN_DOCX_ENTRY_EXTENSIONS = FORBIDDEN_EXECUTABLE_EXTENSIONS | frozenset(
+    {".bin", ".vba", ".ocx", ".mso", ".xla", ".xlam", ".ppa", ".ppam"}
+)
+_FORBIDDEN_DOCX_ENTRY_SUBSTRINGS = (
+    "vbaproject",
+    "vbadata",
+    "vbadatas",
+    "activex",
+    "macrosheet",
+    "macrosheets",
+    "oleobject",
+    "editdata.mso",
+)
+_FORBIDDEN_DOCX_CONTENT_TYPE_SUBSTRINGS = (
+    "macroenabled",
+    "vbaproject",
+    "vbadata",
+    "vbadatas",
+    "activex",
+    "oleobject",
+    "macrosheet",
+)
+_FORBIDDEN_DOCX_REL_SUBSTRINGS = (
+    "vbaproject",
+    "vbadata",
+    "vbadatas",
+    "macro",
+    "activex",
+    "oleobject",
+    "subdocument",
+    "afchunk",
+)
+_FORBIDDEN_DOCX_URI_PREFIXES = (
+    "file:",
+    "javascript:",
+    "vbscript:",
+    "data:",
+    "mhtml:",
+    "jar:",
+    "smb:",
+    "ms-msdt:",
+    "ms-officecmd:",
+)
+
+
+def _assert_safe_docx_entry_name(raw_entry_name: str) -> str:
+    """
+    Validate a ZIP entry path inside a `.docx` archive:
+    - Reject traversal (`..`, leading `/`, NUL).
+    - Reject archive-wide `.bin`, macro, ActiveX, OLE, or executable/script entries anywhere in the archive.
+    Returns normalized lowercase forward-slash entry path.
+    """
+    entry_name = raw_entry_name.replace("\\", "/")
+    lower_name = entry_name.lower()
+    if "\x00" in entry_name or ".." in Path(entry_name).parts or entry_name.startswith("/"):
+        raise ReferenceValidationError(
+            "INVALID_DOCX_STRUCTURE: Unsafe path traversal entry inside DOCX archive.",
+            code="INVALID_DOCX_STRUCTURE",
+        )
+    if any(tok in lower_name for tok in _FORBIDDEN_DOCX_ENTRY_SUBSTRINGS):
+        raise ReferenceValidationError(
+            f"MACRO_DOCX_FORBIDDEN: Active content or macro archive entry '{raw_entry_name}' is forbidden.",
+            code="MACRO_DOCX_FORBIDDEN",
+        )
+
+    entry_base = lower_name.rstrip("/").split("/")[-1]
+    if "." in entry_base:
+        for seg in entry_base.split(".")[1:]:
+            clean_seg = seg.strip()
+            if clean_seg and f".{clean_seg}" in _FORBIDDEN_DOCX_ENTRY_EXTENSIONS:
+                raise ReferenceValidationError(
+                    f"MACRO_DOCX_FORBIDDEN: Binary or active archive entry '{raw_entry_name}' is forbidden.",
+                    code="MACRO_DOCX_FORBIDDEN",
+                )
+    return lower_name
+
+
+def _assert_safe_docx_content_types(ct_root: ET.Element, ct_bytes: bytes) -> None:
+    """Reject macro-enabled, VBA, ActiveX, or OLE content types and part declarations in `[Content_Types].xml`."""
+    ct_lower = ct_bytes.lower()
+    if any(tok.encode("ascii") in ct_lower for tok in _FORBIDDEN_DOCX_CONTENT_TYPE_SUBSTRINGS):
+        raise ReferenceValidationError(
+            "MACRO_DOCX_FORBIDDEN: Macro-enabled or active OOXML content type is forbidden.",
+            code="MACRO_DOCX_FORBIDDEN",
+        )
+
+    for elem in ct_root.iter():
+        for attr_key, attr_val in elem.attrib.items():
+            key_low = attr_key.split("}", 1)[-1].lower()
+            val_low = (attr_val or "").strip().lower()
+            if key_low == "contenttype" and any(
+                tok in val_low for tok in _FORBIDDEN_DOCX_CONTENT_TYPE_SUBSTRINGS
+            ):
+                raise ReferenceValidationError(
+                    "MACRO_DOCX_FORBIDDEN: Macro-enabled or active OOXML content type is forbidden.",
+                    code="MACRO_DOCX_FORBIDDEN",
+                )
+            if key_low == "partname":
+                norm_part = val_low.replace("\\", "/")
+                if any(tok in norm_part for tok in _FORBIDDEN_DOCX_ENTRY_SUBSTRINGS):
+                    raise ReferenceValidationError(
+                        "MACRO_DOCX_FORBIDDEN: Forbidden macro/active part declared in [Content_Types].xml.",
+                        code="MACRO_DOCX_FORBIDDEN",
+                    )
+                part_base = norm_part.rstrip("/").split("/")[-1]
+                if "." in part_base:
+                    for seg in part_base.split(".")[1:]:
+                        clean_seg = seg.strip()
+                        if clean_seg and f".{clean_seg}" in _FORBIDDEN_DOCX_ENTRY_EXTENSIONS:
+                            raise ReferenceValidationError(
+                                "MACRO_DOCX_FORBIDDEN: Forbidden binary/active part declared in [Content_Types].xml.",
+                                code="MACRO_DOCX_FORBIDDEN",
+                            )
+
+
+def _assert_safe_docx_relationships(
+    rels_root: ET.Element,
+    entry_name: str,
+    archive_names_lower: Sequence[str] | set[str],
+) -> None:
+    """
+    Inspect every `<Relationship>` element in an OOXML `.rels` file and reject VBA macros,
+    ActiveX, OLE objects, subdocuments, external/macro attached templates, `.bin`/executable
+    targets, and dangerous external URI schemes (`file:`, `javascript:`, `vbscript:`, `data:`, UNC).
+    """
+    archive_set = set(archive_names_lower)
+    for elem in rels_root.iter():
+        local_tag = elem.tag.split("}", 1)[-1].lower()
+        if local_tag != "relationship":
+            continue
+        attrs = {
+            k.split("}", 1)[-1].lower(): (v or "").strip()
+            for k, v in elem.attrib.items()
+        }
+        rel_type = attrs.get("type", "").lower()
+        rel_target_raw = attrs.get("target", "").strip()
+        rel_target_lower = rel_target_raw.lower()
+        rel_target_mode = attrs.get("targetmode", "").lower()
+
+        if any(tok in rel_type or tok in rel_target_lower for tok in _FORBIDDEN_DOCX_REL_SUBSTRINGS):
+            raise ReferenceValidationError(
+                f"MACRO_DOCX_FORBIDDEN: Forbidden active/macro relationship in '{entry_name}'.",
+                code="MACRO_DOCX_FORBIDDEN",
+            )
+
+        compact_target = re.sub(r"[\s\x00-\x1f\x7f]+", "", rel_target_lower)
+        if (
+            compact_target.startswith(_FORBIDDEN_DOCX_URI_PREFIXES)
+            or rel_target_raw.startswith("\\\\")
+            or rel_target_raw.startswith("//")
+        ):
+            raise ReferenceValidationError(
+                f"MACRO_DOCX_FORBIDDEN: Dangerous URI scheme or UNC target in '{entry_name}'.",
+                code="MACRO_DOCX_FORBIDDEN",
+            )
+
+        if "attachedtemplate" in rel_type or "attachedtemplate" in rel_target_lower:
+            internal_key = rel_target_lower.replace("\\", "/").lstrip("/")
+            if (
+                rel_target_mode == "external"
+                or "://" in compact_target
+                or compact_target.startswith(("http:", "https:", "ftp:"))
+                or internal_key not in archive_set
+            ):
+                raise ReferenceValidationError(
+                    f"MACRO_DOCX_FORBIDDEN: External or macro attachedTemplate relationship in '{entry_name}' is forbidden.",
+                    code="MACRO_DOCX_FORBIDDEN",
+                )
+
+        target_path = (
+            rel_target_lower.split("?", 1)[0]
+            .split("#", 1)[0]
+            .replace("\\", "/")
+            .rstrip("/")
+        )
+        target_base = target_path.split("/")[-1]
+        if "." in target_base:
+            for seg in target_base.split(".")[1:]:
+                clean_seg = seg.strip()
+                if clean_seg and f".{clean_seg}" in _FORBIDDEN_DOCX_ENTRY_EXTENSIONS:
+                    raise ReferenceValidationError(
+                        f"MACRO_DOCX_FORBIDDEN: Forbidden relationship target '{rel_target_raw}' in '{entry_name}'.",
+                        code="MACRO_DOCX_FORBIDDEN",
+                    )
+
+
 def _parse_docx_blocks(raw_bytes: bytes) -> List[_RawBlock]:
     """Validate and extract ordered heading/paragraph/table blocks from a `.docx` byte buffer."""
     if not raw_bytes:
@@ -523,22 +762,7 @@ def _parse_docx_blocks(raw_bytes: bytes) -> List[_RawBlock]:
         declared_uncompressed = 0
         names_by_lower: Dict[str, zipfile.ZipInfo] = {}
         for info in infos:
-            entry_name = info.filename.replace("\\", "/")
-            lower_name = entry_name.lower()
-            if ".." in Path(entry_name).parts or entry_name.startswith("/"):
-                raise ReferenceValidationError(
-                    "INVALID_DOCX_STRUCTURE: Unsafe path traversal entry inside DOCX archive.",
-                    code="INVALID_DOCX_STRUCTURE",
-                )
-            if (
-                lower_name.endswith("vbaproject.bin")
-                or lower_name.endswith("vbadata.xml")
-                or (lower_name.startswith("word/") and lower_name.endswith(".bin"))
-            ):
-                raise ReferenceValidationError(
-                    "MACRO_DOCX_FORBIDDEN: VBA macro payloads (vbaProject.bin) are forbidden.",
-                    code="MACRO_DOCX_FORBIDDEN",
-                )
+            lower_name = _assert_safe_docx_entry_name(info.filename)
             declared_uncompressed += max(0, int(info.file_size))
             if declared_uncompressed > MAX_DOCX_UNCOMPRESSED_BYTES:
                 raise ReferenceValidationError(
@@ -562,9 +786,12 @@ def _parse_docx_blocks(raw_bytes: bytes) -> List[_RawBlock]:
                 code="INVALID_DOCX_STRUCTURE",
             )
 
-        # Verify actual decompressed byte budget across ALL entries in the archive
+        archive_names_set = set(names_by_lower.keys())
+
+        # Verify actual decompressed byte budget, XXE safety, Content_Types, and .rels across ALL entries
         remaining_budget = MAX_DOCX_UNCOMPRESSED_BYTES
         cached_parts: Dict[str, bytes] = {}
+        parsed_roots: Dict[str, ET.Element] = {}
         for info in infos:
             if info.is_dir():
                 continue
@@ -572,26 +799,25 @@ def _parse_docx_blocks(raw_bytes: bytes) -> List[_RawBlock]:
             entry_bytes, remaining_budget = _read_zip_entry_bounded(zf, info, remaining_budget)
             if lower_name in ("[content_types].xml", "word/document.xml", "word/styles.xml"):
                 cached_parts[lower_name] = entry_bytes
+                parsed_roots[lower_name] = _assert_safe_xml_bytes(entry_bytes, info.filename)
             elif lower_name.endswith(".xml") or lower_name.endswith(".rels"):
-                # Scan every XML/rels part for XXE DTD/ENTITY payloads as well
-                _assert_safe_xml_bytes(entry_bytes, info.filename)
+                xml_root = _assert_safe_xml_bytes(entry_bytes, info.filename)
+                if (
+                    lower_name.endswith(".rels")
+                    or xml_root.tag.split("}", 1)[-1].lower() == "relationships"
+                ):
+                    _assert_safe_docx_relationships(xml_root, info.filename, archive_names_set)
 
         if "[content_types].xml" in cached_parts:
-            ct_bytes = cached_parts["[content_types].xml"]
-            _assert_safe_xml_bytes(ct_bytes, "[Content_Types].xml")
-            ct_lower = ct_bytes.lower()
-            if b"macroenabled" in ct_lower or b"vbaproject" in ct_lower:
-                raise ReferenceValidationError(
-                    "MACRO_DOCX_FORBIDDEN: Macro-enabled OOXML content type is forbidden.",
-                    code="MACRO_DOCX_FORBIDDEN",
-                )
+            _assert_safe_docx_content_types(
+                parsed_roots["[content_types].xml"],
+                cached_parts["[content_types].xml"],
+            )
 
-        styles_root: Optional[ET.Element] = None
-        if "word/styles.xml" in cached_parts:
-            styles_root = _assert_safe_xml_bytes(cached_parts["word/styles.xml"], "word/styles.xml")
+        styles_root: Optional[ET.Element] = parsed_roots.get("word/styles.xml")
         style_levels = _extract_docx_style_heading_levels(styles_root)
 
-        doc_root = _assert_safe_xml_bytes(cached_parts["word/document.xml"], "word/document.xml")
+        doc_root = parsed_roots["word/document.xml"]
 
     body_el = doc_root.find(f"{_WORD_NS}body")
     container = body_el if body_el is not None else doc_root
