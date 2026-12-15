@@ -31,7 +31,10 @@ export function ToolCallBadge({ toolCall }: ToolCallBadgeProps) {
   };
 
   return (
-    <div className="rounded-lg border border-border bg-background/80 text-xs overflow-hidden">
+    <div
+      data-testid={`tool-call-badge-${toolCall.call_id}`}
+      className="rounded-lg border border-border bg-background/80 text-xs overflow-hidden"
+    >
       <button
         type="button"
         onClick={() => hasDetails && setExpanded((prev) => !prev)}
@@ -45,6 +48,11 @@ export function ToolCallBadge({ toolCall }: ToolCallBadgeProps) {
           {toolCall.tool_name}
         </span>
         <span className="text-muted truncate flex-1">{toolCall.summary}</span>
+        {toolCall.truncated && (
+          <span className="text-[10px] px-1 py-0.5 rounded bg-amber-100 text-amber-900 font-medium shrink-0">
+            Truncated (&gt;100KB)
+          </span>
+        )}
         {typeof toolCall.duration_ms === 'number' && (
           <span className="text-[10px] text-muted shrink-0">
             {toolCall.duration_ms}ms

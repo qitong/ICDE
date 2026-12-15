@@ -57,7 +57,7 @@ from sqlalchemy.orm import Session
 import app.config as app_config
 from app.harness.approval_store import HarnessApprovalRecord
 from app.harness.workspace_guard import WorkspaceGuard
-from app.models.chat import ChatMessage, Conversation
+from app.models.chat import ChatMessage, ChatTurnAudit, ChatTurnEvent, Conversation
 from app.models.cohort import CohortDateAdjudication, CohortDraft
 from app.models.dataset import Dataset, DatasetFile, DatasetLineage, DatasetType
 from app.models.dataset_variable import DatasetVariable
@@ -1061,6 +1061,8 @@ class DeletionCoordinator:
 
         # scope == "project"
         assert project is not None
+        bind = self.db.get_bind()
+        inspector = sa_inspect(bind)
         dataset_ids = [ds.id for ds in datasets]
         project_scripts = self.db.query(Script).filter(Script.project_id == target_id).all()
         script_ids = [sc.id for sc in project_scripts]
@@ -1069,54 +1071,8 @@ class DeletionCoordinator:
         )
         conv_ids = [c.id for c in project_convs]
 
-        if dataset_ids:
-            self.db.query(Dataset).filter(Dataset.parent_dataset_id.in_(dataset_ids)).update(
-                {Dataset.parent_dataset_id: None}, synchronize_session="fetch"
-            )
-            self.db.query(Dataset).filter(Dataset.source_dataset_id.in_(dataset_ids)).update(
-                {Dataset.source_dataset_id: None}, synchronize_session="fetch"
-            )
-            self.db.query(DatasetLineage).filter(
-                or_(
-                    DatasetLineage.parent_id.in_(dataset_ids),
-                    DatasetLineage.child_id.in_(dataset_ids),
-                )
-            ).delete(synchronize_session="fetch")
-            if sa_inspect(self.db.get_bind()).has_table(DatasetVariable.__tablename__):
-                self.db.query(DatasetVariable).filter(
-                    DatasetVariable.dataset_id.in_(dataset_ids)
-                ).delete(synchronize_session="fetch")
-            self.db.query(DatasetFile).filter(DatasetFile.dataset_id.in_(dataset_ids)).delete(
-                synchronize_session="fetch"
-            )
-            self.db.query(Dataset).filter(Dataset.project_id == target_id).delete(
-                synchronize_session="fetch"
-            )
-
-        if script_ids:
-            self.db.query(Dataset).filter(Dataset.script_id.in_(script_ids)).update(
-                {Dataset.script_id: None}, synchronize_session="fetch"
-            )
-            self.db.query(DatasetLineage).filter(DatasetLineage.script_id.in_(script_ids)).update(
-                {DatasetLineage.script_id: None}, synchronize_session="fetch"
-            )
-            self.db.query(Script).filter(Script.parent_script_id.in_(script_ids)).update(
-                {Script.parent_script_id: None}, synchronize_session="fetch"
-            )
-            self.db.query(Script).filter(Script.project_id == target_id).delete(
-                synchronize_session="fetch"
-            )
-
-        if conv_ids:
-            self.db.query(ChatMessage).filter(ChatMessage.conversation_id.in_(conv_ids)).delete(
-                synchronize_session="fetch"
-            )
-            self.db.query(Conversation).filter(Conversation.project_id == target_id).delete(
-                synchronize_session="fetch"
-            )
-
-        bind = self.db.get_bind()
-        inspector = sa_inspect(bind)
+        # 1. Dataset / Cohort subtree in strict FK topological order:
+        #    CohortDateAdjudication -> CohortDraft -> DatasetVariable -> DatasetLineage -> DatasetFile -> Dataset / Script
         if inspector.has_table(CohortDateAdjudication.__tablename__):
             adj_filters = [CohortDateAdjudication.project_id == target_id]
             if inspector.has_table(CohortDraft.__tablename__):
@@ -1132,15 +1088,81 @@ class DeletionCoordinator:
             self.db.query(CohortDateAdjudication).filter(or_(*adj_filters)).delete(
                 synchronize_session="fetch"
             )
+
         if inspector.has_table(CohortDraft.__tablename__):
-            draft_del_filters = [CohortDraft.project_id == target_id]
             if dataset_ids:
-                draft_del_filters.append(CohortDraft.dataset_id.in_(dataset_ids))
+                self.db.query(CohortDraft).filter(
+                    CohortDraft.confirmed_dataset_id.in_(dataset_ids)
+                ).update({CohortDraft.confirmed_dataset_id: None}, synchronize_session="fetch")
             if script_ids:
                 self.db.query(CohortDraft).filter(
                     CohortDraft.confirmed_script_id.in_(script_ids)
                 ).update({CohortDraft.confirmed_script_id: None}, synchronize_session="fetch")
+            draft_del_filters = [CohortDraft.project_id == target_id]
+            if dataset_ids:
+                draft_del_filters.append(CohortDraft.dataset_id.in_(dataset_ids))
             self.db.query(CohortDraft).filter(or_(*draft_del_filters)).delete(
+                synchronize_session="fetch"
+            )
+
+        if dataset_ids and inspector.has_table(DatasetVariable.__tablename__):
+            self.db.query(DatasetVariable).filter(
+                DatasetVariable.dataset_id.in_(dataset_ids)
+            ).delete(synchronize_session="fetch")
+
+        if dataset_ids:
+            self.db.query(DatasetLineage).filter(
+                or_(
+                    DatasetLineage.parent_id.in_(dataset_ids),
+                    DatasetLineage.child_id.in_(dataset_ids),
+                )
+            ).delete(synchronize_session="fetch")
+        if script_ids:
+            self.db.query(DatasetLineage).filter(DatasetLineage.script_id.in_(script_ids)).update(
+                {DatasetLineage.script_id: None}, synchronize_session="fetch"
+            )
+
+        if dataset_ids:
+            self.db.query(DatasetFile).filter(DatasetFile.dataset_id.in_(dataset_ids)).delete(
+                synchronize_session="fetch"
+            )
+            self.db.query(Dataset).filter(Dataset.parent_dataset_id.in_(dataset_ids)).update(
+                {Dataset.parent_dataset_id: None}, synchronize_session="fetch"
+            )
+            self.db.query(Dataset).filter(Dataset.source_dataset_id.in_(dataset_ids)).update(
+                {Dataset.source_dataset_id: None}, synchronize_session="fetch"
+            )
+        if script_ids:
+            self.db.query(Dataset).filter(Dataset.script_id.in_(script_ids)).update(
+                {Dataset.script_id: None}, synchronize_session="fetch"
+            )
+        if dataset_ids:
+            self.db.query(Dataset).filter(Dataset.project_id == target_id).delete(
+                synchronize_session="fetch"
+            )
+        if script_ids:
+            self.db.query(Script).filter(Script.parent_script_id.in_(script_ids)).update(
+                {Script.parent_script_id: None}, synchronize_session="fetch"
+            )
+            self.db.query(Script).filter(Script.project_id == target_id).delete(
+                synchronize_session="fetch"
+            )
+
+        # 2. Chat / Audit / Harness subtree in strict FK topological order:
+        #    ChatTurnEvent -> ChatTurnAudit -> HarnessApprovalRecord -> ChatMessage -> Conversation -> Project
+        if inspector.has_table(ChatTurnEvent.__tablename__):
+            event_filters = [ChatTurnEvent.project_id == target_id]
+            if conv_ids:
+                event_filters.append(ChatTurnEvent.conversation_id.in_(conv_ids))
+            self.db.query(ChatTurnEvent).filter(or_(*event_filters)).delete(
+                synchronize_session="fetch"
+            )
+
+        if inspector.has_table(ChatTurnAudit.__tablename__):
+            audit_filters = [ChatTurnAudit.project_id == target_id]
+            if conv_ids:
+                audit_filters.append(ChatTurnAudit.conversation_id.in_(conv_ids))
+            self.db.query(ChatTurnAudit).filter(or_(*audit_filters)).delete(
                 synchronize_session="fetch"
             )
 
@@ -1149,6 +1171,14 @@ class DeletionCoordinator:
             if conv_ids:
                 approval_filters.append(HarnessApprovalRecord.conversation_id.in_(conv_ids))
             self.db.query(HarnessApprovalRecord).filter(or_(*approval_filters)).delete(
+                synchronize_session="fetch"
+            )
+
+        if conv_ids:
+            self.db.query(ChatMessage).filter(ChatMessage.conversation_id.in_(conv_ids)).delete(
+                synchronize_session="fetch"
+            )
+            self.db.query(Conversation).filter(Conversation.project_id == target_id).delete(
                 synchronize_session="fetch"
             )
 

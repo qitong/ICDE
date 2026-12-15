@@ -39,6 +39,8 @@ import type {
   DatasetDiffOptions,
   DatasetDiffResponse,
   ReDeriveDatasetOptions,
+  SessionAuditExportDownload,
+  SessionAuditResponse,
 } from '../types';
 
 const API_BASE_URL = ((import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '').replace(/\/$/, '');
@@ -992,6 +994,41 @@ export const api = {
       { method: 'DELETE' }
     );
     return handleResponse<void>(response);
+  },
+
+  async getConversationAudit(
+    conversationId: string,
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<SessionAuditResponse> {
+    const scopedId = requireClientProjectScope(projectId, 'getConversationAudit');
+    const response = await fetch(
+      `${API_BASE_URL}/api/chat/conversations/${encodeURIComponent(conversationId)}/audit?project_id=${encodeURIComponent(scopedId)}`,
+      { signal }
+    );
+    return handleResponse<SessionAuditResponse>(response);
+  },
+
+  async exportConversationAudit(
+    conversationId: string,
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<SessionAuditExportDownload> {
+    const scopedId = requireClientProjectScope(projectId, 'exportConversationAudit');
+    const response = await fetch(
+      `${API_BASE_URL}/api/chat/conversations/${encodeURIComponent(conversationId)}/audit/export?project_id=${encodeURIComponent(scopedId)}`,
+      { signal }
+    );
+    if (!response.ok) {
+      await handleResponse<never>(response);
+    }
+    const content = await response.text();
+    const disposition = response.headers.get('Content-Disposition') || '';
+    const match = disposition.match(/filename="?([^";]+)"?/i);
+    const safeConvId = conversationId.replace(/[^A-Za-z0-9._-]/g, '_') || 'session';
+    const filename = match?.[1] || `session-audit-${safeConvId}.json`;
+    const contentType = response.headers.get('Content-Type') || 'application/json; charset=utf-8';
+    return { content, filename, contentType };
   },
 
   // ============== LLM Settings ==============

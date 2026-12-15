@@ -21,6 +21,7 @@
     "src/utils/cohortConsort.ts",
     "src/utils/lineageLayout.ts",
     "src/utils/versionDiffStale.ts",
+    "src/utils/sessionAudit.ts",
     "src/utils/__tests__/**/*.test.ts"
   ]
 }

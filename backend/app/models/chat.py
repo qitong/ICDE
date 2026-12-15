@@ -1,7 +1,7 @@
 """Chat models for conversation persistence and LLM settings."""
 
 from datetime import datetime, timezone
-from sqlalchemy import Column, String, Text, DateTime, Boolean, ForeignKey, Integer
+from sqlalchemy import Column, String, Text, DateTime, Boolean, ForeignKey, Integer, Index
 from sqlalchemy.orm import relationship
 from .base import Base
 import uuid
@@ -19,6 +19,8 @@ class Conversation(Base):
 
     # Relationships
     messages = relationship("ChatMessage", back_populates="conversation", cascade="all, delete-orphan")
+    turn_audits = relationship("ChatTurnAudit", back_populates="conversation", cascade="all, delete-orphan")
+    turn_events = relationship("ChatTurnEvent", back_populates="conversation", cascade="all, delete-orphan")
     project = relationship("Project")
 
 
@@ -59,3 +61,113 @@ class LLMSetting(Base):
     enabled = Column(Boolean, default=True)  # Is this provider enabled?
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
     updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+
+
+class ChatTurnAudit(Base):
+    """Per-turn local observability summary (tokens, end-to-end latency, artifacts, and scrubbed error)."""
+    __tablename__ = "chat_turn_audits"
+    __table_args__ = (
+        Index("ix_chat_turn_audits_conv_turn", "conversation_id", "turn_index"),
+    )
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    project_id = Column(
+        String(36),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    conversation_id = Column(
+        String(36),
+        ForeignKey("conversations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    user_message_id = Column(
+        String(36),
+        ForeignKey("chat_messages.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    assistant_message_id = Column(
+        String(36),
+        ForeignKey("chat_messages.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    turn_index = Column(Integer, nullable=False, default=1)
+    model_name = Column(String(120), nullable=False, default="unknown")
+    execution_mode = Column(String(64), nullable=False, default="direct_llm")
+    prompt_tokens = Column(Integer, nullable=False, default=0)
+    completion_tokens = Column(Integer, nullable=False, default=0)
+    total_tokens = Column(Integer, nullable=False, default=0)
+    token_source = Column(String(32), nullable=False, default="estimated")  # "provider" | "estimated"
+    turn_latency_ms = Column(Integer, nullable=False, default=0)
+    status = Column(String(32), nullable=False, default="completed")  # "completed" | "error" | "awaiting_approval"
+    artifact_ids_json = Column(Text, nullable=False, default='{"dataset_ids": [], "script_ids": []}')
+    error_code = Column(String(64), nullable=True)
+    error_summary = Column(Text, nullable=True)
+    payload_truncated = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    completed_at = Column(DateTime, nullable=True)
+
+    # Relationships
+    conversation = relationship("Conversation", back_populates="turn_audits")
+    events = relationship(
+        "ChatTurnEvent",
+        back_populates="turn_audit",
+        cascade="all, delete-orphan",
+        order_by="ChatTurnEvent.sequence_no",
+    )
+
+
+class ChatTurnEvent(Base):
+    """Structured tool-call, clinical approval, and error event trajectory row scoped to project_id."""
+    __tablename__ = "chat_turn_events"
+    __table_args__ = (
+        Index("ix_chat_turn_events_conv_seq", "conversation_id", "sequence_no"),
+    )
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    project_id = Column(
+        String(36),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    conversation_id = Column(
+        String(36),
+        ForeignKey("conversations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    turn_audit_id = Column(
+        String(36),
+        ForeignKey("chat_turn_audits.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    assistant_message_id = Column(
+        String(36),
+        ForeignKey("chat_messages.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    sequence_no = Column(Integer, nullable=False, default=1)
+    event_type = Column(String(32), nullable=False)  # "tool_call" | "approval" | "error"
+    tool_call_id = Column(String(128), nullable=True, index=True)
+    approval_request_id = Column(String(128), nullable=True, index=True)
+    tool_name = Column(String(120), nullable=False)
+    status = Column(String(32), nullable=False)  # "running" | "completed" | "failed" | "pending" | "approved" | "rejected"
+    input_summary_json = Column(Text, nullable=True)
+    output_summary_text = Column(Text, nullable=True)
+    duration_ms = Column(Integer, nullable=True)
+    artifact_id = Column(String(64), nullable=True)
+    artifact_type = Column(String(32), nullable=True)  # "dataset" | "script"
+    truncated = Column(Boolean, nullable=False, default=False)
+    original_bytes = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    resolved_at = Column(DateTime, nullable=True)
+
+    # Relationships
+    conversation = relationship("Conversation", back_populates="turn_events")
+    turn_audit = relationship("ChatTurnAudit", back_populates="events")

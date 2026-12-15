@@ -34,11 +34,48 @@ import {
   runSendMessageStreamFlow,
   runSwitchProjectFlow,
 } from '../utils/workspaceAsyncFlows';
+import { readPersistedProjectConversationMap } from '../utils/sessionAudit';
 
 const STORAGE_KEYS = {
   CURRENT_PROJECT_ID: 'icde_current_project_id',
   SIDEBAR_WIDTH: 'icde_sidebar_width',
+  ACTIVE_CONVERSATIONS_BY_PROJECT: 'icde_active_conversations_by_project',
 };
+
+function getPersistedConversationForProject(projectId: string | null): string | null {
+  if (!projectId) return null;
+  try {
+    const map = readPersistedProjectConversationMap(
+      localStorage.getItem(STORAGE_KEYS.ACTIVE_CONVERSATIONS_BY_PROJECT)
+    );
+    return map[projectId] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function setPersistedConversationForProject(
+  projectId: string | null,
+  conversationId: string | null
+): void {
+  if (!projectId) return;
+  try {
+    const map = readPersistedProjectConversationMap(
+      localStorage.getItem(STORAGE_KEYS.ACTIVE_CONVERSATIONS_BY_PROJECT)
+    );
+    if (conversationId) {
+      map[projectId] = conversationId;
+    } else {
+      delete map[projectId];
+    }
+    localStorage.setItem(
+      STORAGE_KEYS.ACTIVE_CONVERSATIONS_BY_PROJECT,
+      JSON.stringify(map)
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 function getPersistedProjectId(): string | null {
   try {
@@ -93,6 +130,7 @@ interface AppContextValue {
   setProvider: (provider: string) => void;
   setHistoryDrawerOpen: (open: boolean) => void;
   setCapabilitiesDrawerOpen: (open: boolean) => void;
+  setAuditDrawerOpen: (open: boolean) => void;
   seedSyntheticDemoProject: () => Promise<SeedSyntheticDemoResponse>;
   loadConversations: (projectId?: string | null) => Promise<void>;
   restoreConversation: (conversationId: string) => Promise<void>;
@@ -358,6 +396,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       coordinator: projectEpochRef.current,
       dispatch,
       api,
+      preferredConversationId: getPersistedConversationForProject(projectId),
+      persistActiveConversationId: setPersistedConversationForProject,
       persistProjectId: (nextId) => {
         try {
           if (nextId) {
@@ -417,6 +457,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     async (projectId: string) => {
       // Throws ApiError on non-204 (e.g. 409/500/503/quarantined); caller displays error banner without state loss
       await api.deleteProject(projectId);
+      setPersistedConversationForProject(projectId, null);
 
       const deletingActiveProject =
         state.currentProjectId === projectId ||
@@ -473,6 +514,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
     dispatch({ type: 'SET_CAPABILITIES_DRAWER_OPEN', payload: open });
   }, []);
 
+  const setAuditDrawerOpen = useCallback((open: boolean) => {
+    dispatch({ type: 'SET_AUDIT_DRAWER_OPEN', payload: open });
+  }, []);
+
   const seedSyntheticDemoProject = useCallback(async (): Promise<SeedSyntheticDemoResponse> => {
     if (seedDemoInFlightRef.current) {
       return seedDemoInFlightRef.current;
@@ -508,6 +553,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         coordinator: projectEpochRef.current,
         dispatch,
         api,
+        persistActiveConversationId: setPersistedConversationForProject,
       });
     },
     [state.currentProjectId]
@@ -526,6 +572,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
         projectEpochRef.current.currentProjectId !== activeProjectId
       ) {
         return;
+      }
+      if (getPersistedConversationForProject(activeProjectId) === conversationId) {
+        setPersistedConversationForProject(activeProjectId, null);
       }
       if (state.currentConversationId === conversationId) {
         dispatch({ type: 'CLEAR_MESSAGES' });
@@ -629,7 +678,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   const clearChat = () => {
-    projectEpochRef.current.abortKeys(['chatStream', 'restoreConversation']);
+    projectEpochRef.current.abortKeys(['chatStream', 'restoreConversation', 'sessionAudit']);
+    if (state.currentProjectId) {
+      setPersistedConversationForProject(state.currentProjectId, null);
+    }
     dispatch({ type: 'SET_PROCESSING', payload: false });
     dispatch({ type: 'CLEAR_MESSAGES' });
   };
@@ -865,6 +917,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   };
 
+  useEffect(() => {
+    if (state.currentProjectId && state.currentConversationId) {
+      setPersistedConversationForProject(state.currentProjectId, state.currentConversationId);
+    }
+  }, [state.currentProjectId, state.currentConversationId]);
+
   // Bootstrap projects & isolated active project workspace on mount, and abort all on unmount
   useEffect(() => {
     isMountedRef.current = true;
@@ -899,6 +957,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setProvider,
         setHistoryDrawerOpen,
         setCapabilitiesDrawerOpen,
+        setAuditDrawerOpen,
         seedSyntheticDemoProject,
         loadConversations,
         restoreConversation,

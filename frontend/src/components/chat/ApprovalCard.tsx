@@ -32,7 +32,10 @@ export function ApprovalCard({ approval }: ApprovalCardProps) {
   };
 
   return (
-    <div className="rounded-xl border border-warning/40 bg-background p-3 text-xs space-y-2 shadow-xs">
+    <div
+      data-testid={`approval-card-${approval.approval_id}`}
+      className="rounded-xl border border-warning/40 bg-background p-3 text-xs space-y-2 shadow-xs"
+    >
       <div className="flex items-start gap-2">
         <div className="w-6 h-6 rounded-md bg-warning/15 flex items-center justify-center shrink-0 mt-0.5">
           <ShieldAlert size={14} className="text-warning" />
@@ -41,6 +44,7 @@ export function ApprovalCard({ approval }: ApprovalCardProps) {
           <div className="flex items-center justify-between gap-2">
             <span className="font-semibold text-foreground">{approval.title}</span>
             <span
+              data-testid={`approval-status-${approval.approval_id}`}
               className={`text-[10px] px-1.5 py-0.5 rounded font-medium uppercase ${
                 approval.status === 'approved'
                   ? 'bg-success/15 text-success'
@@ -49,7 +53,11 @@ export function ApprovalCard({ approval }: ApprovalCardProps) {
                   : 'bg-warning/15 text-warning'
               }`}
             >
-              {approval.status}
+              {approval.status === 'approved'
+                ? '已批准 · approved'
+                : approval.status === 'rejected'
+                ? '已拒绝 · rejected'
+                : 'pending'}
             </span>
           </div>
           <p className="text-muted mt-1 leading-relaxed whitespace-pre-wrap">
@@ -102,11 +110,16 @@ export function ApprovalCard({ approval }: ApprovalCardProps) {
           </button>
         </div>
       ) : (
-        approval.selected_option && (
-          <div className="text-[11px] text-muted pt-1 border-t border-border">
-            PI Decision: <span className="font-medium text-foreground">{approval.selected_option}</span>
-          </div>
-        )
+        <div
+          data-testid={`approval-resolved-${approval.approval_id}`}
+          className="text-[11px] text-muted pt-1 border-t border-border"
+        >
+          PI Decision:{' '}
+          <span className="font-medium text-foreground">
+            {approval.selected_option ||
+              (approval.status === 'approved' ? '已批准 (Approved)' : '已拒绝 (Rejected)')}
+          </span>
+        </div>
       )}
     </div>
   );

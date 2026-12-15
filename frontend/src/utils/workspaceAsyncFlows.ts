@@ -25,9 +25,9 @@ import type {
 import {
   executeTwoStepDelete,
   isAbortError,
-  mapApiChatMessagesToUiMessages,
   ProjectEpochCoordinator,
 } from './workspaceState';
+import { rehydrateConversationDetail } from './sessionAudit';
 
 export interface ScopedWorkspaceApi {
   listProjects: (signal?: AbortSignal) => Promise<Project[]>;
@@ -231,10 +231,21 @@ export async function runSwitchProjectFlow(params: {
     | 'getProjectTree'
     | 'listConversations'
     | 'listUnassignedAssets'
-  >;
+  > &
+    Partial<Pick<ScopedWorkspaceApi, 'getConversation'>>;
   persistProjectId?: (projectId: string | null) => void;
+  preferredConversationId?: string | null;
+  persistActiveConversationId?: (projectId: string, conversationId: string | null) => void;
 }): Promise<void> {
-  const { projectId, coordinator, dispatch, api, persistProjectId } = params;
+  const {
+    projectId,
+    coordinator,
+    dispatch,
+    api,
+    persistProjectId,
+    preferredConversationId,
+    persistActiveConversationId,
+  } = params;
   const op = coordinator.advanceAndBeginSwitch(projectId);
   dispatch({ type: 'RESET_PROJECT_WORKSPACE', payload: projectId });
   persistProjectId?.(projectId);
@@ -277,6 +288,20 @@ export async function runSwitchProjectFlow(params: {
     }
     if (convsRes.status === 'fulfilled') {
       dispatch({ type: 'SET_CONVERSATIONS', payload: convsRes.value });
+      if (
+        preferredConversationId &&
+        typeof api.getConversation === 'function' &&
+        convsRes.value.some((c) => c.id === preferredConversationId)
+      ) {
+        await runRestoreConversationFlow({
+          conversationId: preferredConversationId,
+          activeProjectId: projectId,
+          coordinator,
+          dispatch,
+          api: { getConversation: api.getConversation },
+          persistActiveConversationId,
+        });
+      }
     }
     if (unassignedRes.status === 'fulfilled') {
       dispatch({
@@ -337,12 +362,22 @@ export async function runRestoreConversationFlow(params: {
   coordinator: ProjectEpochCoordinator;
   dispatch: (action: AppAction) => void;
   api: Pick<ScopedWorkspaceApi, 'getConversation'>;
+  persistActiveConversationId?: (projectId: string, conversationId: string | null) => void;
 }): Promise<void> {
-  const { conversationId, activeProjectId, coordinator, dispatch, api } = params;
+  const {
+    conversationId,
+    activeProjectId,
+    coordinator,
+    dispatch,
+    api,
+    persistActiveConversationId,
+  } = params;
   if (!activeProjectId) {
     throw new Error('请先选择课题项目后再恢复历史会话');
   }
 
+  // Abort any streaming chat or stale audit fetch before restoring another conversation
+  coordinator.abortKeys(['chatStream', 'sessionAudit']);
   const op = coordinator.beginOperation('restoreConversation', activeProjectId);
   if (!op.isCurrent()) {
     op.release();
@@ -356,7 +391,10 @@ export async function runRestoreConversationFlow(params: {
       op.signal
     );
     if (!op.isCurrent()) return;
-    const restoredMessages = mapApiChatMessagesToUiMessages(detail.messages);
+    if (detail.id !== conversationId) return;
+    if (detail.project_id && detail.project_id !== activeProjectId) return;
+
+    const restoredMessages = rehydrateConversationDetail(detail);
     dispatch({
       type: 'RESTORE_CONVERSATION',
       payload: {
@@ -364,6 +402,7 @@ export async function runRestoreConversationFlow(params: {
         messages: restoredMessages,
       },
     });
+    persistActiveConversationId?.(activeProjectId, detail.id);
   } catch (error) {
     if (!op.isCurrent() || isAbortError(error)) {
       return;

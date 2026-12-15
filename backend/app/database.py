@@ -312,6 +312,40 @@ def migrate_sqlite_schema(target_engine: Optional[Engine] = None) -> bool:
                 )
             )
 
+        cta_exists = conn.execute(
+            text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_turn_audits'")
+        ).fetchone()
+        if cta_exists is not None:
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_chat_turn_audits_project_id "
+                    "ON chat_turn_audits (project_id)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_chat_turn_audits_conv_turn "
+                    "ON chat_turn_audits (conversation_id, turn_index)"
+                )
+            )
+
+        cte_exists = conn.execute(
+            text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_turn_events'")
+        ).fetchone()
+        if cte_exists is not None:
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_chat_turn_events_project_id "
+                    "ON chat_turn_events (project_id)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_chat_turn_events_conv_seq "
+                    "ON chat_turn_events (conversation_id, sequence_no)"
+                )
+            )
+
     return migrated
 
 

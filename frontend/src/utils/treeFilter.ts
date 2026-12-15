@@ -521,6 +521,7 @@ export function buildProjectWorkspaceResetState(
     conversations: [],
     conversationsLoading: false,
     historyDrawerOpen: false,
+    auditDrawerOpen: false,
     uploadModalOpen: false,
     analysisStatus: 'idle',
     currentDataSource: '',
