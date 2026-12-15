@@ -1980,4 +1980,3 @@ class TestF05xF06VersionDiffStaleRederiveIntegration:
         ):
             assert stat.S_IMODE(raw_p.stat().st_mode) == 0o444
             assert WorkspaceGuard.compute_sha256(raw_p) == exp_sha
-
