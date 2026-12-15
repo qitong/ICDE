@@ -1,29 +1,41 @@
 """
-API routes for Script management with per-project (`project_id`) workspace isolation.
+API routes for Script management, immutable content-addressed ScriptRevisions,
+Myers line-level diffs, and append-only rollbacks (`qitong/ICDE#18`).
 """
 import json
 from pathlib import Path
 from typing import List, Optional
+import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import or_
+from sqlalchemy import inspect as sa_inspect, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 import app.config as app_config
 from ..database import get_db
+from ..models.cohort import CohortDraft
 from ..models.dataset import Dataset
+from ..models.lineage import DatasetLineage
 from ..models.project import Project
-from ..models.script import Script
+from ..models.script import Script, ScriptRevision, compute_code_sha256
 from ..schemas.dataset import DatasetResponse
 from ..schemas.script import (
     AssignScriptProjectRequest,
     RunScriptRequest,
     ScriptCreate,
     ScriptResponse,
+    ScriptRevisionDetailResponse,
+    ScriptRevisionDiffResponse,
+    ScriptRevisionSummaryResponse,
+    ScriptRollbackResponse,
     ScriptUpdate,
 )
 from ..services.script_executor import ScriptExecutor
+from ..services.script_revision_service import (
+    ScriptRevisionNotFoundError,
+    ScriptRevisionService,
+)
 
 router = APIRouter(prefix="/api/scripts", tags=["scripts"])
 
@@ -81,12 +93,32 @@ def _get_scoped_script(
     return script
 
 
+def _get_scoped_script_fail_closed_404(
+    db: Session,
+    script_id: str,
+    project_id: Optional[str] = None,
+) -> Script:
+    """
+    Fail-closed project scope resolver for `/revisions`, `/diff`, and `/rollback` endpoints:
+    - Missing/blank `project_id` -> `HTTP 422 PROJECT_SCOPE_REQUIRED`
+    - Missing script, `project_id IS NULL`, or cross-project `project_id` -> `HTTP 404`
+    """
+    required_project_id = _require_project_scope(project_id)
+    script = db.query(Script).filter(Script.id == script_id).first()
+    if not script or script.project_id is None or script.project_id != required_project_id:
+        raise HTTPException(
+            status_code=404,
+            detail="CROSS_PROJECT_SCRIPT_ACCESS_DENIED: Script not found in requested project_id",
+        )
+    return script
+
+
 @router.post("", response_model=ScriptResponse, status_code=201)
 async def create_script(
     script_data: ScriptCreate,
     db: Session = Depends(get_db),
 ):
-    """Create a new script requiring explicit `project_id` and per-project name uniqueness."""
+    """Create a new script and its immutable `v1` (`change_kind="initial"`) revision in one transaction."""
     required_project_id = _require_project_scope(script_data.project_id)
     project = db.query(Project).filter(Project.id == required_project_id).first()
     if not project:
@@ -106,12 +138,17 @@ async def create_script(
             detail="Script with this name already exists in this project scope",
         )
 
+    script_id = str(uuid.uuid4())
+    initial_sha = compute_code_sha256(script_data.code)
     script = Script(
+        id=script_id,
         project_id=required_project_id,
         name=script_data.name,
         display_name=script_data.display_name,
         description=script_data.description,
         code=script_data.code,
+        current_revision_number=1,
+        code_sha256=initial_sha,
         keywords=_serialize_json_field(script_data.keywords) if script_data.keywords else None,
         language=script_data.language,
         input_requirements=script_data.input_requirements,
@@ -124,8 +161,17 @@ async def create_script(
         created_by=script_data.created_by,
         created_from_prompt=script_data.created_from_prompt,
     )
+    initial_revision = ScriptRevisionService.build_revision_entity(
+        script_id=script_id,
+        project_id=required_project_id,
+        revision_number=1,
+        code=script_data.code,
+        change_kind="initial",
+        source_revision_number=None,
+    )
 
     db.add(script)
+    db.add(initial_revision)
     try:
         db.commit()
     except IntegrityError as exc:
@@ -207,7 +253,7 @@ async def get_script(
     project_id: Optional[str] = Query(None),
     db: Session = Depends(get_db),
 ):
-    """Get a script by ID with optional `project_id` guard."""
+    """Get a script by ID with mandatory `project_id` guard."""
     script = _get_scoped_script(db, script_id, project_id=project_id)
     return ScriptResponse.from_orm(script)
 
@@ -219,15 +265,16 @@ async def update_script(
     project_id: Optional[str] = Query(None),
     db: Session = Depends(get_db),
 ):
-    """Update a script with optional `project_id` guard."""
+    """
+    Update a script with `project_id` guard.
+    Appends an immutable `v_{N+1}` (`change_kind="edit"`) strictly when `code` changes.
+    """
     script = _get_scoped_script(db, script_id, project_id=project_id)
 
     if script_data.display_name is not None:
         script.display_name = script_data.display_name
     if script_data.description is not None:
         script.description = script_data.description
-    if script_data.code is not None:
-        script.code = script_data.code
     if script_data.keywords is not None:
         script.keywords = _serialize_json_field(script_data.keywords)
     if script_data.input_requirements is not None:
@@ -245,6 +292,8 @@ async def update_script(
     if script_data.example_calls is not None:
         script.example_calls = _serialize_json_field(script_data.example_calls)
 
+    ScriptRevisionService.record_edit_if_changed(db, script, script_data.code)
+
     db.commit()
     db.refresh(script)
 
@@ -257,16 +306,110 @@ async def delete_script(
     project_id: Optional[str] = Query(None),
     db: Session = Depends(get_db),
 ):
-    """Delete a script with optional `project_id` guard."""
+    """Delete a script and cascade-clean all its `ScriptRevision` records."""
     script = _get_scoped_script(db, script_id, project_id=project_id)
 
+    if sa_inspect(db.get_bind()).has_table(CohortDraft.__tablename__):
+        db.query(CohortDraft).filter(CohortDraft.confirmed_script_id == script.id).update(
+            {CohortDraft.confirmed_script_id: None}, synchronize_session="fetch"
+        )
+    db.query(Dataset).filter(Dataset.script_id == script.id).update(
+        {Dataset.script_id: None}, synchronize_session="fetch"
+    )
+    db.query(DatasetLineage).filter(DatasetLineage.script_id == script.id).update(
+        {DatasetLineage.script_id: None}, synchronize_session="fetch"
+    )
+    db.query(Script).filter(Script.parent_script_id == script.id).update(
+        {Script.parent_script_id: None}, synchronize_session="fetch"
+    )
+    db.query(ScriptRevision).filter(ScriptRevision.script_id == script.id).delete(
+        synchronize_session="fetch"
+    )
     db.delete(script)
     db.commit()
 
     return None
 
 
+@router.get(
+    "/{script_id}/revisions",
+    response_model=List[ScriptRevisionSummaryResponse],
+)
+async def list_script_revisions(
+    script_id: str,
+    project_id: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """List immutable revisions (`revision_number DESC`) and locked derived datasets within `project_id`."""
+    script = _get_scoped_script_fail_closed_404(db, script_id, project_id=project_id)
+    return ScriptRevisionService.list_revisions(db, script)
+
+
+@router.get(
+    "/{script_id}/revisions/diff",
+    response_model=ScriptRevisionDiffResponse,
+)
+async def diff_script_revisions(
+    script_id: str,
+    from_revision: int = Query(...),
+    to_revision: int = Query(...),
+    project_id: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """Compute deterministic Myers line-level diff between two revisions of the same script."""
+    script = _get_scoped_script_fail_closed_404(db, script_id, project_id=project_id)
+    try:
+        return ScriptRevisionService.diff_revisions(
+            db,
+            script,
+            from_revision=from_revision,
+            to_revision=to_revision,
+        )
+    except ScriptRevisionNotFoundError as exc:
+        return exc.to_json_response()
+
+
+@router.get(
+    "/{script_id}/revisions/{revision_number}",
+    response_model=ScriptRevisionDetailResponse,
+)
+async def get_script_revision_detail(
+    script_id: str,
+    revision_number: int,
+    project_id: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """Get a single local script revision snapshot by `revision_number` within `project_id`."""
+    script = _get_scoped_script_fail_closed_404(db, script_id, project_id=project_id)
+    try:
+        return ScriptRevisionService.get_revision_detail(db, script, revision_number)
+    except ScriptRevisionNotFoundError as exc:
+        return exc.to_json_response()
+
+
+@router.post(
+    "/{script_id}/revisions/{target_revision}/rollback",
+    response_model=ScriptRollbackResponse,
+)
+async def rollback_script_to_revision(
+    script_id: str,
+    target_revision: int,
+    project_id: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """
+    Append-only rollback: create new revision `v_{max+1}` (`change_kind="rollback"`,
+    `source_revision_number=target_revision`) while preserving `v1..v_{max}` intact.
+    """
+    script = _get_scoped_script_fail_closed_404(db, script_id, project_id=project_id)
+    try:
+        return ScriptRevisionService.rollback_to_revision(db, script, target_revision)
+    except ScriptRevisionNotFoundError as exc:
+        return exc.to_json_response()
+
+
 @router.post("/{script_id}/run", response_model=DatasetResponse, status_code=201)
+@router.post("/{script_id}/execute", response_model=DatasetResponse, status_code=201)
 async def run_script_on_dataset(
     script_id: str,
     run_request: RunScriptRequest,
@@ -274,9 +417,9 @@ async def run_script_on_dataset(
     db: Session = Depends(get_db),
 ):
     """
-    Execute a script against a source dataset, strictly enforcing same-project ownership.
-    Rejects cross-project execution (`HTTP 422`, `CROSS_PROJECT_SCRIPT_ACCESS_DENIED`)
-    with zero derived output created.
+    Execute a script against a source dataset, strictly enforcing same-project ownership
+    and permanently locking `(script.current_revision_number, script.code_sha256)` on the
+    resulting derived `DatasetLineage` edge.
     """
     q_norm = (project_id or "").strip() or None
     b_norm = (run_request.project_id or "").strip() or None
@@ -307,6 +450,7 @@ async def run_script_on_dataset(
             ),
         )
 
+    ScriptRevisionService.ensure_initial_revision(db, script)
     executor = ScriptExecutor()
     result = executor.execute_and_save(
         script=script,
@@ -315,9 +459,16 @@ async def run_script_on_dataset(
         output_dir=_resolve_active_upload_dir(),
         db=db,
     )
-    if not result.success:
+    if not result.success or result.dataset is None:
         raise HTTPException(status_code=400, detail=result.error)
 
+    ScriptRevisionService.lock_dataset_lineage_to_script(
+        db,
+        child_dataset_id=result.dataset.id,
+        script=script,
+        commit=True,
+    )
+    db.refresh(result.dataset)
     return result.dataset
 
 
@@ -364,6 +515,9 @@ async def assign_script_to_project(
         )
 
     script.project_id = target_project.id
+    db.query(ScriptRevision).filter(ScriptRevision.script_id == script.id).update(
+        {ScriptRevision.project_id: target_project.id}, synchronize_session="fetch"
+    )
     try:
         db.commit()
     except IntegrityError as exc:

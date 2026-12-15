@@ -51,9 +51,10 @@ from app.harness.workspace_guard import WorkspaceGuard
 from app.models.dataset import Dataset, DatasetFile, DatasetLineage, DatasetType
 from app.models.dataset_variable import DatasetVariable
 from app.models.project import Project
-from app.models.script import Script
+from app.models.script import Script, ScriptRevision, compute_code_sha256
 from app.services.file_parser import FileParser
 from app.services.script_executor import ScriptExecutor
+from app.services.script_revision_service import ScriptRevisionService
 
 SYN_STUDY_ID = "SYN-ONCO-2026"
 SYN_SEED_KEY = "SYN-ONCO-2026-v1"
@@ -592,7 +593,6 @@ def _upsert_syn_scripts(
             existing.name = spec_name
             existing.display_name = spec["display_name"]
             existing.description = spec["description"]
-            existing.code = spec["code"]
             existing.keywords = json.dumps(spec["keywords"], ensure_ascii=False)
             existing.input_requirements = spec["input_requirements"]
             existing.output_description = spec["output_description"]
@@ -601,8 +601,10 @@ def _upsert_syn_scripts(
             existing.functions = json.dumps(spec["functions"], ensure_ascii=False)
             existing.use_cases = json.dumps(spec["use_cases"], ensure_ascii=False)
             existing.example_calls = json.dumps(spec["example_calls"], ensure_ascii=False)
+            ScriptRevisionService.record_edit_if_changed(db, existing, spec["code"])
             script_obj = existing
         else:
+            initial_sha = compute_code_sha256(spec["code"])
             script_obj = Script(
                 id=target_id,
                 project_id=project_id,
@@ -611,6 +613,8 @@ def _upsert_syn_scripts(
                 description=spec["description"],
                 language="python",
                 code=spec["code"],
+                current_revision_number=1,
+                code_sha256=initial_sha,
                 keywords=json.dumps(spec["keywords"], ensure_ascii=False),
                 input_requirements=spec["input_requirements"],
                 output_description=spec["output_description"],
@@ -623,6 +627,7 @@ def _upsert_syn_scripts(
                 version=1,
             )
             db.add(script_obj)
+            ScriptRevisionService.ensure_initial_revision(db, script_obj)
         db.flush()
         persisted[spec_name] = script_obj
 
@@ -656,6 +661,9 @@ def _purge_existing_syn_project(db: Session, project: Project, upload_dir: Path)
             )
         ).delete(synchronize_session=False)
 
+    db.query(ScriptRevision).filter(ScriptRevision.project_id == project.id).delete(
+        synchronize_session=False
+    )
     db.delete(project)
     db.commit()
     _cleanup_registered_folders(folders_to_clean, upload_dir)
@@ -1192,6 +1200,12 @@ def _seed_or_repair_syn_project_atomic(
                 raise RuntimeError(
                     f"Failed to derive SYN_ADSL_FAS_v2 during {phase}: {derive_result.error}"
                 )
+            ScriptRevisionService.lock_dataset_lineage_to_script(
+                session,
+                child_dataset_id=fas_id,
+                script=scripts_by_name["syn_fas_population_filter"],
+                commit=False,
+            )
             staged_fas_csv = staging_root / fas_id / f"{fas_id}.csv"
             new_sha_map["SYN_ADSL_FAS_v2"] = WorkspaceGuard.compute_sha256(
                 staged_fas_csv

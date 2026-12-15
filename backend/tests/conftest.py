@@ -17,9 +17,16 @@ from app.models.base import Base
 from app.models.dataset import Dataset, DatasetFile, DatasetLineage, DatasetType  # noqa: F401
 from app.models.dataset_variable import DatasetVariable  # noqa: F401
 from app.models.cohort import CohortDateAdjudication, CohortDraft  # noqa: F401
-from app.models.script import Script  # noqa: F401
-from app.models.chat import Conversation, ChatMessage, LLMSetting  # noqa: F401
+from app.models.script import Script, ScriptRevision  # noqa: F401
+from app.models.chat import (  # noqa: F401
+    Conversation,
+    ChatMessage,
+    LLMSetting,
+    ChatTurnAudit,
+    ChatTurnEvent,
+)
 from app.models.project import Project  # noqa: F401
+from app.harness.approval_store import HarnessApprovalRecord  # noqa: F401
 import app.config as app_config
 import app.routers.datasets as datasets_router
 import app.services.llm_service as llm_service_module

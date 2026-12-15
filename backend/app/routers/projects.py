@@ -374,3 +374,49 @@ async def get_project_lineage(
         "nodes": nodes,
         "edges": edges,
     }
+
+
+@router.get("/{project_id}/lineage-manifest")
+async def export_project_lineage_manifest(
+    project_id: str,
+    request: Request,
+    download: bool = False,
+    db: Session = Depends(get_db),
+):
+    """
+    Export the project's closed-set zero-free-text `manifest.json` (`qitong/ICDE#18`, `#19` safe).
+
+    - Fails closed (`HTTP 404`) when `project_id` does not exist or when an explicit query scope
+      (`?project_id=...` / `?scope_project_id=...`) conflicts with `{project_id}`.
+    - Never reads or serializes `.py` source code, prompts, descriptions, host paths, variable
+      sample values, or free-text names.
+    """
+    from ..services.lineage_manifest_service import LineageManifestService
+
+    for qp_key in ("project_id", "scope_project_id"):
+        qp_val = request.query_params.get(qp_key)
+        if qp_val is not None and qp_val != project_id:
+            raise HTTPException(
+                status_code=404,
+                detail="CROSS_PROJECT_MANIFEST_ACCESS_DENIED: Project not found in requested scope",
+            )
+
+    manifest_doc = LineageManifestService.build_project_lineage_manifest(
+        db,
+        project_id=project_id,
+        upload_dir=_resolve_active_upload_dir(),
+    )
+    if manifest_doc is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    serialized = json.dumps(manifest_doc.model_dump(mode="json"), indent=2, ensure_ascii=True)
+    headers = {"Cache-Control": "no-store"}
+    if download:
+        filename = f"icde-lineage-manifest-{manifest_doc.project_id}.json"
+        headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+
+    return Response(
+        content=serialized,
+        media_type="application/json; charset=utf-8",
+        headers=headers,
+    )

@@ -1,11 +1,14 @@
 import { useApp } from '../../contexts/AppContext';
 import { api } from '../../services/api';
-import type { Dataset } from '../../types';
+import type { Dataset, Script } from '../../types';
+import { formatScriptRevisionBadge } from '../../utils/scriptRevisions';
+import { ScriptHistoryDrawer } from './ScriptHistoryDrawer';
 import {
   Database,
   ExternalLink,
   FileCode,
   GitFork,
+  History,
   Loader2,
   Play,
   Save,
@@ -154,6 +157,7 @@ export function ScriptView() {
   const {
     state,
     dispatch,
+    projectEpochCoordinator,
     updateScript,
     refreshDatasets,
     viewFile,
@@ -182,6 +186,18 @@ export function ScriptView() {
   const [outputName, setOutputName] = useState<string>('');
   const [outputNameDirty, setOutputNameDirty] = useState(false);
   const [lastDerivedDataset, setLastDerivedDataset] = useState<Dataset | null>(null);
+  const [historyDrawerOpen, setHistoryDrawerOpen] = useState(false);
+  const [revisionRefreshToken, setRevisionRefreshToken] = useState(0);
+  const saveOpGenRef = useRef(0);
+  const runOpGenRef = useRef(0);
+  const activeScriptScopeRef = useRef<{ projectId: string | null; scriptId: string | null }>({
+    projectId: state.currentProjectId,
+    scriptId: selectedScript?.id ?? null,
+  });
+  activeScriptScopeRef.current = {
+    projectId: state.currentProjectId,
+    scriptId: selectedScript?.id ?? null,
+  };
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const codeDisplayRef = useRef<HTMLDivElement>(null);
@@ -202,6 +218,10 @@ export function ScriptView() {
 
   // Update code and default output name when selected script or source dataset changes
   useEffect(() => {
+    saveOpGenRef.current += 1;
+    runOpGenRef.current += 1;
+    setIsSaving(false);
+    setIsRunning(false);
     if (selectedScript) {
       setCode(selectedScript.code);
       setHasChanges(false);
@@ -210,7 +230,7 @@ export function ScriptView() {
         setOutputName(buildDefaultDerivedName(effectiveSourceDataset.name, selectedScript.name));
       }
     }
-  }, [selectedScript?.id]);
+  }, [selectedScript?.id, state.currentProjectId]);
 
   useEffect(() => {
     if (selectedScript && effectiveSourceDataset && !outputNameDirty) {
@@ -234,17 +254,49 @@ export function ScriptView() {
 
   const handleSave = async () => {
     if (!selectedScript || !hasChanges) return;
+    const targetScriptId = selectedScript.id;
+    const targetProjectId = state.currentProjectId;
+    const capturedSaveGen = ++saveOpGenRef.current;
 
     setIsSaving(true);
     try {
-      await updateScript(selectedScript.id, { code });
-      setHasChanges(false);
+      await updateScript(targetScriptId, { code });
+      if (
+        saveOpGenRef.current === capturedSaveGen &&
+        activeScriptScopeRef.current.scriptId === targetScriptId &&
+        activeScriptScopeRef.current.projectId === targetProjectId
+      ) {
+        setHasChanges(false);
+        setRevisionRefreshToken((prev) => prev + 1);
+      }
     } catch (error) {
-      console.error('Failed to save script:', error);
+      if (saveOpGenRef.current === capturedSaveGen) {
+        console.error('Failed to save script:', error);
+      }
     } finally {
-      setIsSaving(false);
+      if (saveOpGenRef.current === capturedSaveGen) {
+        setIsSaving(false);
+      }
     }
   };
+
+  const handleRollbackSuccess = useCallback(
+    (updatedScript: Script) => {
+      if (
+        activeScriptScopeRef.current.scriptId !== updatedScript.id ||
+        activeScriptScopeRef.current.projectId !== updatedScript.project_id
+      ) {
+        return;
+      }
+      dispatch({
+        type: 'SET_SCRIPTS',
+        payload: state.scripts.map((s) => (s.id === updatedScript.id ? updatedScript : s)),
+      });
+      setCode(updatedScript.code);
+      setHasChanges(false);
+    },
+    [dispatch, state.scripts]
+  );
 
   const handleReset = () => {
     if (selectedScript) {
@@ -284,6 +336,7 @@ export function ScriptView() {
     const targetOutputName =
       outputName.trim() || buildDefaultDerivedName(effectiveSourceDataset.name, selectedScript.name);
 
+    const capturedRunGen = ++runOpGenRef.current;
     setIsRunning(true);
     setOutputIsError(false);
     dispatch({ type: 'SET_ANALYSIS_STATUS', payload: 'running' });
@@ -322,6 +375,7 @@ export function ScriptView() {
           : await api.getDataset(derived.id, activeProjectId);
 
       await refreshDatasets();
+      setRevisionRefreshToken((prev) => prev + 1);
       setLastDerivedDataset(hydratedDerived);
       setOutputName(buildDefaultDerivedName(effectiveSourceDataset.name, selectedScript.name));
       setOutputNameDirty(false);
@@ -346,7 +400,9 @@ export function ScriptView() {
       setOutput(`Execution failed:\n${errMsg}`);
       dispatch({ type: 'SET_ANALYSIS_STATUS', payload: 'error' });
     } finally {
-      setIsRunning(false);
+      if (runOpGenRef.current === capturedRunGen) {
+        setIsRunning(false);
+      }
     }
   };
 
@@ -435,9 +491,33 @@ export function ScriptView() {
             <span className="text-xs text-muted px-2 py-0.5 bg-gray-100 rounded">
               {selectedScript.language || 'Python'}
             </span>
+            <span
+              data-testid="script-current-revision-badge"
+              className="text-xs font-mono text-primary px-2 py-0.5 bg-primary/10 rounded"
+              title="Current immutable script revision and UTF-8 SHA-256 prefix"
+            >
+              {formatScriptRevisionBadge(
+                selectedScript.current_revision_number ?? selectedScript.version,
+                selectedScript.code_sha256
+              )}
+            </span>
           </div>
 
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              data-testid="script-version-history-btn"
+              onClick={() => setHistoryDrawerOpen((prev) => !prev)}
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded transition-colors ${
+                historyDrawerOpen
+                  ? 'bg-primary/15 text-primary font-medium'
+                  : 'text-muted hover:text-foreground hover:bg-gray-100'
+              }`}
+              title="Inspect immutable revision history, line-level diff, and append-only rollback"
+            >
+              <History size={14} />
+              <span>Version History</span>
+            </button>
             <button
               onClick={handleCopy}
               className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-muted hover:text-foreground hover:bg-gray-100 rounded transition-colors"
@@ -456,6 +536,7 @@ export function ScriptView() {
               Reset
             </button>
             <button
+              data-testid="script-save-btn"
               onClick={handleSave}
               disabled={!hasChanges || isSaving || isRunning}
               className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs bg-primary text-white rounded hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
@@ -538,9 +619,10 @@ export function ScriptView() {
         </div>
       </div>
 
-      {/* Code editor area */}
-      <div className="flex-1 overflow-hidden flex flex-col">
-        <div className="flex-1 relative overflow-auto bg-gray-50">
+      {/* Code editor + optional ScriptHistoryDrawer */}
+      <div className="flex-1 overflow-hidden flex">
+        <div className="flex-1 overflow-hidden flex flex-col">
+          <div className="flex-1 relative overflow-auto bg-gray-50">
           {/* Line numbers */}
           <div className="absolute left-0 top-0 bottom-0 w-12 bg-gray-100 border-r border-gray-200 select-none z-10 overflow-hidden">
             <div className="py-4 text-right pr-3">
@@ -643,6 +725,17 @@ export function ScriptView() {
             </pre>
           </div>
         )}
+        </div>
+
+        <ScriptHistoryDrawer
+          isOpen={historyDrawerOpen}
+          onClose={() => setHistoryDrawerOpen(false)}
+          script={selectedScript}
+          projectId={state.currentProjectId}
+          coordinator={projectEpochCoordinator}
+          refreshToken={revisionRefreshToken}
+          onRollbackSuccess={handleRollbackSuccess}
+        />
       </div>
 
       {/* Status bar */}
@@ -654,7 +747,7 @@ export function ScriptView() {
         </div>
         <div className="flex items-center gap-4">
           <span>Python (Subprocess Isolated)</span>
-          <span>v{selectedScript.version}</span>
+          <span>v{selectedScript.current_revision_number ?? selectedScript.version}</span>
           <span>Used {selectedScript.usage_count} times</span>
         </div>
       </div>

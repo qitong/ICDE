@@ -62,7 +62,7 @@ from app.models.cohort import CohortDateAdjudication, CohortDraft
 from app.models.dataset import Dataset, DatasetFile, DatasetLineage, DatasetType
 from app.models.dataset_variable import DatasetVariable
 from app.models.project import Project
-from app.models.script import Script
+from app.models.script import Script, ScriptRevision
 
 logger = logging.getLogger(__name__)
 
@@ -1056,6 +1056,10 @@ class DeletionCoordinator:
             self.db.query(DatasetLineage).filter(
                 or_(DatasetLineage.parent_id == ds_id, DatasetLineage.child_id == ds_id)
             ).delete(synchronize_session="fetch")
+            self.db.query(DatasetFile).filter(DatasetFile.dataset_id == ds_id).delete(
+                synchronize_session="fetch"
+            )
+            self.db.expire(dataset)
             self.db.delete(dataset)
             return
 
@@ -1071,8 +1075,8 @@ class DeletionCoordinator:
         )
         conv_ids = [c.id for c in project_convs]
 
-        # 1. Dataset / Cohort subtree in strict FK topological order:
-        #    CohortDateAdjudication -> CohortDraft -> DatasetVariable -> DatasetLineage -> DatasetFile -> Dataset / Script
+        # 1. Dataset / Cohort / Script subtree in strict FK topological order:
+        #    CohortDateAdjudication -> CohortDraft -> DatasetVariable -> DatasetLineage -> DatasetFile -> Dataset -> ScriptRevision -> Script
         if inspector.has_table(CohortDateAdjudication.__tablename__):
             adj_filters = [CohortDateAdjudication.project_id == target_id]
             if inspector.has_table(CohortDraft.__tablename__):
@@ -1140,6 +1144,15 @@ class DeletionCoordinator:
             self.db.query(Dataset).filter(Dataset.project_id == target_id).delete(
                 synchronize_session="fetch"
             )
+
+        if inspector.has_table(ScriptRevision.__tablename__):
+            rev_filters = [ScriptRevision.project_id == target_id]
+            if script_ids:
+                rev_filters.append(ScriptRevision.script_id.in_(script_ids))
+            self.db.query(ScriptRevision).filter(or_(*rev_filters)).delete(
+                synchronize_session="fetch"
+            )
+
         if script_ids:
             self.db.query(Script).filter(Script.parent_script_id.in_(script_ids)).update(
                 {Script.parent_script_id: None}, synchronize_session="fetch"

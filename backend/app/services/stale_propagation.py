@@ -42,6 +42,7 @@ from ..models.script import Script
 from .codebook_service import CodebookService
 from .file_parser import FileParser
 from .script_executor import ScriptExecutor
+from .script_revision_service import ScriptRevisionService
 
 
 class StaleRederiveError(Exception):
@@ -906,6 +907,10 @@ def re_derive_dataset(
                 )
             )
 
+        latest_rev = ScriptRevisionService.ensure_initial_revision(db, script)
+        executed_rev_num = script.current_revision_number or latest_rev.revision_number
+        executed_code_sha = script.code_sha256 or latest_rev.code_sha256
+
         # Replace superseded DERIVED_FROM lineage edges cleanly so old version ghost edges never linger
         prior_derived_edges = (
             db.query(DatasetLineage)
@@ -919,6 +924,8 @@ def re_derive_dataset(
         for edge in prior_derived_edges:
             if edge.parent_id == target_source.id and kept_target_edge is None:
                 edge.script_id = script.id
+                edge.script_revision_number = executed_rev_num
+                edge.script_code_sha256 = executed_code_sha
                 kept_target_edge = edge
             else:
                 db.delete(edge)
@@ -931,6 +938,8 @@ def re_derive_dataset(
                     child_id=target_dataset.id,
                     relationship="DERIVED_FROM",
                     script_id=script.id,
+                    script_revision_number=executed_rev_num,
+                    script_code_sha256=executed_code_sha,
                 )
             )
 

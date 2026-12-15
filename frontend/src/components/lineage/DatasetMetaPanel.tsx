@@ -20,6 +20,7 @@ import type {
   LineageGraphNode,
   Script,
 } from '../../types';
+import { resolveDatasetLockedScriptLabel } from '../../utils/scriptRevisions';
 import { getScriptExtension } from '../../utils/treeFilter';
 import {
   canCompareDatasetVersions,
@@ -143,6 +144,7 @@ export function DatasetMetaPanel({
     incomingDerivedEdges.find((e) => e.script_id)?.script_id ??
     null;
   const scriptDisplayName = resolveScriptName(effectiveScriptId);
+  const lockedScriptLabel = resolveDatasetLockedScriptLabel(dataset.id, lineageEdges);
   const hasUpstream = Boolean(versionParentName || derivedSourceNames.length > 0);
   const showCompareVersions =
     Boolean(onOpenCompareVersions) &&
@@ -416,15 +418,25 @@ export function DatasetMetaPanel({
               </dd>
             </div>
           )}
-          {scriptDisplayName && (
+          {(scriptDisplayName || lockedScriptLabel) && (
             <div className="flex flex-col gap-1">
               <dt className="text-xs text-muted flex items-center gap-1.5">
                 <FileCode className="w-3.5 h-3.5" />
                 Transformation Script
               </dt>
-              <dd className="text-xs font-medium font-mono bg-surface text-foreground px-2 py-1 rounded break-all">
-                {scriptDisplayName}
-              </dd>
+              {scriptDisplayName && (
+                <dd className="text-xs font-medium font-mono bg-surface text-foreground px-2 py-1 rounded break-all">
+                  {scriptDisplayName}
+                </dd>
+              )}
+              {lockedScriptLabel && (
+                <dd
+                  data-testid="locked-script-revision-badge"
+                  className="text-[11px] font-mono bg-emerald-50 text-emerald-800 border border-emerald-200 px-2 py-0.5 rounded break-all"
+                >
+                  {lockedScriptLabel}
+                </dd>
+              )}
             </div>
           )}
           {!hasUpstream && (

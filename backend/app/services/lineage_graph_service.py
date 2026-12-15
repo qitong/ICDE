@@ -71,6 +71,7 @@ def _collect_scoped_project_assets(
 
     # Key: (source_id, target_id, relationship) -> Optional[script_id]
     edge_map: Dict[Tuple[str, str, str], Optional[str]] = {}
+    edge_lock_map: Dict[Tuple[str, str, str], Tuple[Optional[int], Optional[str]]] = {}
     edge_order: List[Tuple[str, str, str]] = []
 
     def _upsert_edge(
@@ -78,22 +79,35 @@ def _collect_scoped_project_assets(
         target_id: Optional[str],
         relationship: str,
         raw_script_id: Optional[str],
+        locked_rev_num: Optional[int] = None,
+        locked_code_sha: Optional[str] = None,
     ) -> None:
         if not source_id or not target_id:
             return
         if source_id not in datasets_by_id or target_id not in datasets_by_id:
             return
+        is_cross_project_script = bool(raw_script_id and raw_script_id not in scripts_by_id)
         safe_script_id = (
             raw_script_id
             if (raw_script_id and raw_script_id in scripts_by_id)
             else None
         )
+        safe_rev_num = None if is_cross_project_script else locked_rev_num
+        safe_code_sha = None if is_cross_project_script else locked_code_sha
         key = (source_id, target_id, relationship)
         if key not in edge_map:
             edge_map[key] = safe_script_id
+            edge_lock_map[key] = (safe_rev_num, safe_code_sha)
             edge_order.append(key)
-        elif edge_map[key] is None and safe_script_id is not None:
-            edge_map[key] = safe_script_id
+        else:
+            if edge_map[key] is None and safe_script_id is not None:
+                edge_map[key] = safe_script_id
+            prev_rev, prev_sha = edge_lock_map.get(key, (None, None))
+            if prev_rev is None and safe_rev_num is not None:
+                prev_rev = safe_rev_num
+            if not prev_sha and safe_code_sha:
+                prev_sha = safe_code_sha
+            edge_lock_map[key] = (prev_rev, prev_sha)
 
     for ds in scoped_datasets:
         if ds.parent_dataset_id:
@@ -138,11 +152,16 @@ def _collect_scoped_project_assets(
                 target_id=lin.child_id,
                 relationship=rel_norm,
                 raw_script_id=candidate_script_id,
+                locked_rev_num=getattr(lin, "script_revision_number", None),
+                locked_code_sha=getattr(lin, "script_code_sha256", None),
             )
 
     edges: List[Dict[str, Any]] = []
     for source_id, target_id, relationship in edge_order:
         script_id = edge_map[(source_id, target_id, relationship)]
+        locked_rev_num, locked_code_sha = edge_lock_map.get(
+            (source_id, target_id, relationship), (None, None)
+        )
         script_obj = scripts_by_id.get(script_id) if script_id else None
         edges.append(
             {
@@ -156,6 +175,8 @@ def _collect_scoped_project_assets(
                     if script_obj is not None
                     else None
                 ),
+                "script_revision_number": locked_rev_num,
+                "script_code_sha256": locked_code_sha,
             }
         )
 

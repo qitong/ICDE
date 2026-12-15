@@ -1,9 +1,12 @@
 """
-Pydantic schemas for Script API.
+Pydantic schemas for Script API and immutable content-addressed ScriptRevision endpoints (`qitong/ICDE#18`).
 """
 from datetime import datetime
-from typing import Optional, List, Dict, Any
-from pydantic import BaseModel, Field, ConfigDict
+from typing import Any, Dict, List, Literal, Optional
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from ..models.script import compute_code_sha256
 
 
 # ============ Parameter Schema Types ============
@@ -108,6 +111,8 @@ class ScriptResponse(BaseModel):
     usage_count: int
     last_used_at: Optional[datetime] = None
     version: int
+    current_revision_number: int = 1
+    code_sha256: str = ""
     parent_script_id: Optional[str] = None
     created_at: datetime
     updated_at: datetime
@@ -134,6 +139,11 @@ class ScriptResponse(BaseModel):
         use_cases = parse_json_field(script.use_cases)
         example_calls = parse_json_field(script.example_calls)
 
+        raw_rev = getattr(script, "current_revision_number", None)
+        current_rev = int(raw_rev) if raw_rev is not None and int(raw_rev) >= 1 else 1
+        raw_sha = (getattr(script, "code_sha256", None) or "").strip()
+        effective_sha = raw_sha if len(raw_sha) == 64 else compute_code_sha256(script.code)
+
         return cls(
             id=script.id,
             project_id=getattr(script, "project_id", None),
@@ -155,6 +165,8 @@ class ScriptResponse(BaseModel):
             usage_count=script.usage_count,
             last_used_at=script.last_used_at,
             version=script.version,
+            current_revision_number=current_rev,
+            code_sha256=effective_sha,
             parent_script_id=script.parent_script_id,
             created_at=script.created_at,
             updated_at=script.updated_at,
@@ -169,7 +181,7 @@ class DeriveDatasetRequest(BaseModel):
 
 
 class RunScriptRequest(BaseModel):
-    """Schema for executing a script directly via `/api/scripts/{id}/run`."""
+    """Schema for executing a script directly via `/api/scripts/{id}/run` or `/execute`."""
     source_dataset_id: str
     output_name: str = Field(..., min_length=1, max_length=255)
     project_id: Optional[str] = None
@@ -178,3 +190,73 @@ class RunScriptRequest(BaseModel):
 class AssignScriptProjectRequest(BaseModel):
     """Explicit manual assignment of a legacy unassigned (`project_id IS NULL`) script."""
     project_id: str = Field(..., min_length=1, max_length=36)
+
+
+# ============ Immutable Script Revision, Diff & Rollback Schemas (PIS-F18) ============
+
+ScriptRevisionChangeKind = Literal["initial", "edit", "rollback"]
+ScriptDiffLineTag = Literal["equal", "insert", "delete"]
+ScriptDiffLineEnding = Literal["lf", "crlf", "cr", "none"]
+
+
+class LockedDerivedDatasetRef(BaseModel):
+    """Same-project derived dataset pinned to a specific historical script revision."""
+    dataset_id: str
+    dataset_name: str
+    lineage_id: str
+    locked_at: datetime
+
+
+class ScriptRevisionSummaryResponse(BaseModel):
+    """Metadata summary for a single immutable script revision (excludes raw `code`)."""
+    id: str
+    script_id: str
+    project_id: Optional[str] = None
+    revision_number: int = Field(..., ge=1)
+    code_sha256: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    line_count: int = Field(..., ge=0)
+    byte_length: int = Field(..., ge=0)
+    change_kind: ScriptRevisionChangeKind
+    source_revision_number: Optional[int] = Field(default=None, ge=1)
+    is_current: bool = False
+    locked_datasets: List[LockedDerivedDatasetRef] = Field(default_factory=list)
+    created_at: datetime
+
+
+class ScriptRevisionDetailResponse(ScriptRevisionSummaryResponse):
+    """Local same-project revision snapshot including source `code` for editor preview."""
+    code: str
+
+
+class ScriptDiffLineItem(BaseModel):
+    """Single line entry in a deterministic Myers line-level diff."""
+    tag: ScriptDiffLineTag
+    old_line_no: Optional[int] = Field(default=None, ge=1)
+    new_line_no: Optional[int] = Field(default=None, ge=1)
+    content: str
+    line_ending: ScriptDiffLineEnding = "lf"
+
+
+class ScriptRevisionDiffResponse(BaseModel):
+    """Structured line-by-line diff between two immutable revisions of the same script."""
+    script_id: str
+    project_id: str
+    from_revision: int = Field(..., ge=1)
+    to_revision: int = Field(..., ge=1)
+    from_sha256: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    to_sha256: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    added_lines: int = Field(..., ge=0)
+    removed_lines: int = Field(..., ge=0)
+    unchanged_lines: int = Field(..., ge=0)
+    eof_newline_changed: bool = False
+    lines: List[ScriptDiffLineItem]
+
+
+class ScriptRollbackResponse(BaseModel):
+    """Result of append-only rollback creating `v_{max+1}` from `target_revision`."""
+    script: ScriptResponse
+    revision: ScriptRevisionDetailResponse
+    revision_number: int = Field(..., ge=1)
+    code_sha256: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    change_kind: Literal["rollback"] = "rollback"
+    source_revision_number: int = Field(..., ge=1)
