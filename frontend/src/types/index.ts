@@ -19,6 +19,11 @@ export interface ToolCallItem {
   arguments?: Record<string, unknown>;
   output?: unknown;
   duration_ms?: number;
+  sequence_no?: number;
+  artifact_id?: string | null;
+  artifact_type?: 'dataset' | 'script' | null;
+  truncated?: boolean;
+  original_bytes?: number;
 }
 
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected';
@@ -32,6 +37,11 @@ export interface ApprovalItem {
   status: ApprovalStatus;
   selected_option?: string;
   comment?: string;
+  sequence_no?: number;
+  truncated?: boolean;
+  original_bytes?: number;
+  created_at?: string;
+  resolved_at?: string | null;
 }
 
 export type WorkspaceEventName =
@@ -71,6 +81,7 @@ export interface Message {
   status?: 'pending' | 'complete' | 'error';
   toolCalls?: ToolCallItem[];
   approvals?: ApprovalItem[];
+  turnAudit?: ChatTurnAuditSummary;
   executionMode?: ExecutionMode;
   degradedReason?: string | null;
   errorCode?: string;
@@ -79,7 +90,7 @@ export interface Message {
 }
 
 // Tab Types
-export type TabType = 'content' | 'variables' | 'metadata';
+export type TabType = 'content' | 'variables' | 'cohort' | 'metadata';
 
 export interface Tab {
   id: string;
@@ -121,6 +132,7 @@ export interface AppState {
   conversationsLoading: boolean;
   historyDrawerOpen: boolean;
   capabilitiesDrawerOpen: boolean;
+  auditDrawerOpen: boolean;
 
   // Analysis
   analysisStatus: AnalysisStatus;
@@ -201,6 +213,7 @@ export type AppAction =
   | { type: 'SET_CONVERSATIONS_LOADING'; payload: boolean }
   | { type: 'SET_HISTORY_DRAWER_OPEN'; payload: boolean }
   | { type: 'SET_CAPABILITIES_DRAWER_OPEN'; payload: boolean }
+  | { type: 'SET_AUDIT_DRAWER_OPEN'; payload: boolean }
   | { type: 'RESTORE_CONVERSATION'; payload: { conversationId: string; messages: Message[] } }
   | { type: 'SET_ANALYSIS_STATUS'; payload: AnalysisStatus }
   | { type: 'SET_DATA_SOURCE'; payload: string }
@@ -457,6 +470,249 @@ export interface DatasetVariableUpdateItem {
   description?: string | null;
 }
 
+// Structured Cohort Builder, Dual-Track CONSORT & Partial-Date Adjudication Types (PIS-F06 / ICDE#6)
+export type CohortCriterionType = 'inclusion' | 'exclusion';
+export type CohortCompositeLogic = 'AND' | 'OR';
+export type CohortOperator =
+  | 'eq'
+  | 'neq'
+  | 'gt'
+  | 'gte'
+  | 'lt'
+  | 'lte'
+  | 'between'
+  | 'in'
+  | 'not_in'
+  | 'is_null'
+  | 'not_null';
+export type CohortAdjudicationDecision = 'pass_step' | 'exclude_at_step';
+
+export interface CohortAtomicCondition {
+  column_name: string;
+  column_label?: string | null;
+  effective_data_type: string;
+  operator: CohortOperator;
+  value?: unknown;
+}
+
+export interface CompiledCohortStep {
+  step_id: string;
+  step_order: number;
+  criterion_type: CohortCriterionType;
+  label: string;
+  logic: CohortCompositeLogic;
+  conditions: CohortAtomicCondition[];
+  column_name?: string | null;
+  operator?: CohortOperator | null;
+  value?: unknown;
+  step_signature_sha256: string;
+}
+
+export interface CohortCriterionInput {
+  step_id?: string;
+  criterion_type: CohortCriterionType;
+  label?: string;
+  logic?: CohortCompositeLogic;
+  conditions?: Array<{
+    column_name: string;
+    operator: CohortOperator;
+    value?: unknown;
+  }>;
+  column_name?: string;
+  operator?: CohortOperator;
+  value?: unknown;
+}
+
+export interface CohortSubjectDetailItem {
+  subject_id: string;
+  column_name?: string | null;
+  raw_value?: string | null;
+  column_values: Record<string, string | null>;
+  adjudication_decision?: CohortAdjudicationDecision | null;
+  adjudication_note?: string | null;
+}
+
+export interface CohortStepConsortResult {
+  step_id: string;
+  step_order: number;
+  criterion_type: CohortCriterionType;
+  label: string;
+  logic: CohortCompositeLogic;
+  conditions: CohortAtomicCondition[];
+  column_name?: string | null;
+  operator?: CohortOperator | null;
+  value?: unknown;
+  step_signature_sha256: string;
+
+  n_in: number;
+  n_out: number;
+  rule_excluded_count: number;
+  missing_excluded_count: number;
+  partial_date_pending_count: number;
+  partial_date_excluded_count: number;
+  partial_date_passed_count: number;
+  conservation_holds: boolean;
+
+  n0: number;
+  marginal_hit_count: number;
+  marginal_pass_count: number;
+  marginal_rule_excluded_count: number;
+  marginal_missing_count: number;
+  marginal_partial_date_count: number;
+
+  rule_excluded_subjects: CohortSubjectDetailItem[];
+  missing_subjects: CohortSubjectDetailItem[];
+  partial_date_pending_subjects: CohortSubjectDetailItem[];
+  partial_date_excluded_subjects: CohortSubjectDetailItem[];
+  partial_date_passed_subjects: CohortSubjectDetailItem[];
+}
+
+export interface CohortConsortSummary {
+  dataset_id: string;
+  dataset_name: string;
+  project_id: string;
+  file_id: string;
+  filename: string;
+  subject_key: string;
+
+  n0: number;
+  n_final: number;
+  total_rule_excluded_count: number;
+  total_missing_excluded_count: number;
+  total_pending_adjudication_count: number;
+  total_partial_date_excluded_count: number;
+  conservation_holds: boolean;
+  confirm_ready: boolean;
+  confirm_blocked_reason?: string | null;
+
+  final_subject_ids: string[];
+  steps: CohortStepConsortResult[];
+  normalized_criteria: CompiledCohortStep[];
+  governance_notice: string;
+}
+
+export interface CohortNLParseResponse {
+  dataset_id: string;
+  project_id: string;
+  file_id: string;
+  subject_key: string;
+  prompt: string;
+  criteria: CompiledCohortStep[];
+  parser_mode: string;
+  llm_used: boolean;
+  degraded_notice?: string | null;
+}
+
+export interface CohortDateAdjudicationRecord {
+  id: string;
+  draft_id: string;
+  project_id: string;
+  step_id: string;
+  step_signature_sha256: string;
+  subject_id: string;
+  column_name: string;
+  raw_date_value: string;
+  decision: CohortAdjudicationDecision;
+  note?: string | null;
+  is_active: boolean;
+  adjudicated_at: string;
+  updated_at: string;
+}
+
+export interface CohortDraftSummary {
+  id: string;
+  project_id: string;
+  dataset_id: string;
+  file_id: string;
+  name: string;
+  description?: string | null;
+  subject_key: string;
+  step_count: number;
+  status: string;
+  confirmed_dataset_id?: string | null;
+  confirmed_script_id?: string | null;
+  confirmed_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CohortDraftDetail {
+  id: string;
+  project_id: string;
+  dataset_id: string;
+  file_id: string;
+  name: string;
+  description?: string | null;
+  subject_key: string;
+  nl_prompt?: string | null;
+  criteria: CompiledCohortStep[];
+  status: string;
+  confirmed_dataset_id?: string | null;
+  confirmed_script_id?: string | null;
+  confirmed_at?: string | null;
+  created_at: string;
+  updated_at: string;
+  adjudications: CohortDateAdjudicationRecord[];
+  consort: CohortConsortSummary;
+}
+
+export interface CohortDateAdjudicationInput {
+  step_id: string;
+  subject_id: string;
+  raw_date_value?: string;
+  column_name?: string;
+  decision: CohortAdjudicationDecision;
+  note?: string | null;
+}
+
+export interface CohortDraftStepDiffItem {
+  step_index: number;
+  v1_step?: CohortStepConsortResult | null;
+  v2_step?: CohortStepConsortResult | null;
+  delta_n_out?: number | null;
+  delta_rule_excluded?: number | null;
+  delta_missing_excluded?: number | null;
+  delta_partial_pending?: number | null;
+  delta_partial_excluded?: number | null;
+  signature_changed: boolean;
+}
+
+export interface CohortDraftCompareResponse {
+  project_id: string;
+  dataset_id: string;
+  file_id: string;
+  subject_key: string;
+  n0: number;
+  v1_draft: CohortDraftSummary;
+  v2_draft: CohortDraftSummary;
+  v1_consort: CohortConsortSummary;
+  v2_consort: CohortConsortSummary;
+  delta_final_count: number;
+  delta_pending_count: number;
+  delta_rule_excluded_count: number;
+  delta_missing_excluded_count: number;
+  delta_partial_date_excluded_count: number;
+  added_subject_ids: string[];
+  removed_subject_ids: string[];
+  common_subject_ids: string[];
+  step_diffs: CohortDraftStepDiffItem[];
+}
+
+export interface CohortConfirmRequest {
+  output_dataset_name?: string;
+  script_name?: string;
+  script_display_name?: string;
+  description?: string;
+}
+
+export interface CohortConfirmResponse {
+  draft: CohortDraftDetail;
+  derived_dataset: Dataset;
+  script: Script;
+  lineage_relationship: string;
+  reproducible_python_code: string;
+}
+
 // Script Types
 
 // Parameter property for function parameters
@@ -568,6 +824,7 @@ export interface LineageGraphNode {
   version?: string | null;
   is_focused: boolean;
   is_stale?: boolean;
+  stale_reason?: string | null;
   script_id?: string | null;
   script_name?: string | null;
   row_count?: number | null;
@@ -632,6 +889,68 @@ export interface DatasetMetadata {
 // Legacy alias for backward compatibility
 export type DatasetLineage = DatasetMetadata;
 export type LineageNode = RelatedDataset;
+
+// ============== Version Diff & Stale Re-derive Types (PIS-F05 / ICDE#5) ==============
+
+export interface CellChangeItem {
+  subject_id: string;
+  column: string;
+  column_label: string | null;
+  old_value: unknown;
+  new_value: unknown;
+}
+
+export interface DatasetDiffResponse {
+  project_id: string;
+  old_dataset_id: string;
+  old_dataset_name: string;
+  old_version_name: string | null;
+  new_dataset_id: string;
+  new_dataset_name: string;
+  new_version_name: string | null;
+  key_column: string;
+  key_column_label: string | null;
+  old_row_count: number;
+  new_row_count: number;
+  old_column_count: number;
+  new_column_count: number;
+  added_subjects: number;
+  removed_subjects: number;
+  modified_subjects: number;
+  unchanged_subjects: number;
+  added_columns: string[];
+  removed_columns: string[];
+  common_columns: string[];
+  column_labels: Record<string, string | null>;
+  per_column_change_counts: Record<string, number>;
+  added_subject_ids: string[];
+  removed_subject_ids: string[];
+  modified_subject_ids: string[];
+  subject_ids_truncated: boolean;
+  cell_changes: CellChangeItem[];
+  total_cell_changes: number;
+  filtered_cell_changes: number;
+  returned_cell_changes: number;
+  truncated: boolean;
+  offset: number;
+  limit: number;
+  elapsed_ms: number;
+}
+
+export interface DatasetDiffOptions {
+  baseDatasetId?: string;
+  keyColumn?: string;
+  limit?: number;
+  offset?: number;
+  column?: string;
+  columnFilter?: string;
+  search?: string;
+}
+
+export interface ReDeriveDatasetOptions {
+  sourceDatasetId?: string;
+  cascadeUpstream?: boolean;
+}
 
 // ============== Chat Types ==============
 
@@ -775,6 +1094,8 @@ export interface Conversation {
 // Conversation with messages
 export interface ConversationWithMessages extends Conversation {
   messages: ChatMessage[];
+  tool_events?: PersistedToolEventSummary[];
+  approvals?: PersistedApprovalSummary[];
 }
 
 // Individual chat message from API
@@ -793,6 +1114,9 @@ export interface ChatMessage {
   execution_mode?: ExecutionMode | null;
   degraded_reason?: string | null;
   created_at: string;
+  tool_events?: PersistedToolEventSummary[];
+  approvals?: PersistedApprovalSummary[];
+  turn_audit?: ChatTurnAuditSummary | null;
 }
 
 // ============== LLM Settings Types ==============
@@ -911,6 +1235,144 @@ export interface ScriptRollbackResponse {
 }
 
 export interface LineageManifestExportResult {
+  content: string;
+  filename: string;
+  contentType: string;
+}
+
+// ============== Session Persistence & Local Audit Log Types (PIS-F14 / ICDE#14) ==============
+
+export interface AuditArtifactRefs {
+  dataset_ids: string[];
+  script_ids: string[];
+}
+
+export interface PersistedToolEventSummary {
+  sequence_no: number;
+  call_id: string;
+  tool_name: string;
+  status: 'running' | 'completed' | 'failed';
+  summary: string;
+  arguments?: Record<string, unknown> | null;
+  output_summary?: string | null;
+  duration_ms?: number | null;
+  artifact_id?: string | null;
+  artifact_type?: 'dataset' | 'script' | null;
+  truncated: boolean;
+  original_bytes: number;
+  created_at: string;
+  resolved_at?: string | null;
+}
+
+export interface PersistedApprovalSummary {
+  sequence_no: number;
+  approval_id: string;
+  action: string;
+  title: string;
+  summary: string;
+  options: string[];
+  status: ApprovalStatus;
+  selected_option?: string | null;
+  comment?: string | null;
+  truncated: boolean;
+  original_bytes: number;
+  created_at: string;
+  resolved_at?: string | null;
+}
+
+export interface ChatTurnAuditSummary {
+  turn_audit_id: string;
+  turn_index: number;
+  model_name: string;
+  execution_mode: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  token_source: 'provider' | 'estimated';
+  turn_latency_ms: number;
+  status: 'completed' | 'error' | 'awaiting_approval';
+  artifacts: AuditArtifactRefs;
+  payload_truncated: boolean;
+}
+
+export type ChatTurnEventType = 'tool_call' | 'approval' | 'error';
+
+export type ChatTurnEventStatus =
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'pending'
+  | 'approved'
+  | 'rejected';
+
+export interface ChatTurnEventRecord {
+  id: string;
+  turn_audit_id: string;
+  assistant_message_id?: string | null;
+  sequence_no: number;
+  event_type: ChatTurnEventType;
+  tool_call_id?: string | null;
+  approval_request_id?: string | null;
+  tool_name: string;
+  status: ChatTurnEventStatus;
+  input_summary_json?: string | null;
+  output_summary_text?: string | null;
+  duration_ms?: number | null;
+  artifact_id?: string | null;
+  artifact_type?: 'dataset' | 'script' | null;
+  truncated: boolean;
+  original_bytes: number;
+  created_at: string;
+  resolved_at?: string | null;
+}
+
+export interface ChatTurnAuditRecord {
+  id: string;
+  project_id: string;
+  conversation_id: string;
+  user_message_id?: string | null;
+  assistant_message_id?: string | null;
+  turn_index: number;
+  model_name: strOrString;
+  execution_mode: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  token_source: 'provider' | 'estimated';
+  turn_latency_ms: number;
+  status: 'completed' | 'error' | 'awaiting_approval';
+  artifacts: AuditArtifactRefs;
+  error_code?: string | null;
+  error_summary?: string | null;
+  payload_truncated: boolean;
+  created_at: string;
+  completed_at?: string | null;
+  events: ChatTurnEventRecord[];
+}
+
+type strOrString = string;
+
+export interface SessionAuditAggregate {
+  total_turns: number;
+  total_prompt_tokens: number;
+  total_completion_tokens: number;
+  total_tokens: number;
+  total_latency_ms: number;
+  average_latency_ms: number;
+  tool_call_count: number;
+  approval_count: number;
+  truncated_event_count: number;
+}
+
+export interface SessionAuditResponse {
+  conversation_id: string;
+  project_id: string;
+  conversation_title?: string | null;
+  summary: SessionAuditAggregate;
+  turns: ChatTurnAuditRecord[];
+}
+
+export interface SessionAuditExportDownload {
   content: string;
   filename: string;
   contentType: string;

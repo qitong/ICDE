@@ -2,11 +2,17 @@ import {
   Database,
   FunctionSquare,
   AlertTriangle,
+  AlertCircle,
+  CheckCircle2,
   Calendar,
+  GitCompareArrows,
   Hash,
+  Loader2,
+  RefreshCw,
   User,
   FileCode,
   Clock,
+  X,
 } from 'lucide-react';
 import type {
   Dataset,
@@ -16,6 +22,10 @@ import type {
 } from '../../types';
 import { resolveDatasetLockedScriptLabel } from '../../utils/scriptRevisions';
 import { getScriptExtension } from '../../utils/treeFilter';
+import {
+  canCompareDatasetVersions,
+  type StructuredDiffDiagnostic,
+} from '../../utils/versionDiffStale';
 
 interface DatasetMetaPanelProps {
   dataset: Dataset | null;
@@ -24,6 +34,12 @@ interface DatasetMetaPanelProps {
   lineageNodes?: LineageGraphNode[];
   lineageEdges?: LineageGraphEdge[];
   loading?: boolean;
+  onOpenCompareVersions?: () => void;
+  onReDerive?: (options?: { cascadeUpstream?: boolean }) => Promise<void> | void;
+  reDeriveLoading?: boolean;
+  reDeriveError?: StructuredDiffDiagnostic | null;
+  reDeriveSuccessMessage?: string | null;
+  onDismissReDeriveFeedback?: () => void;
 }
 
 export function DatasetMetaPanel({
@@ -33,6 +49,12 @@ export function DatasetMetaPanel({
   lineageNodes = [],
   lineageEdges = [],
   loading,
+  onOpenCompareVersions,
+  onReDerive,
+  reDeriveLoading = false,
+  reDeriveError = null,
+  reDeriveSuccessMessage = null,
+  onDismissReDeriveFeedback,
 }: DatasetMetaPanelProps) {
   if (loading) {
     return (
@@ -117,9 +139,17 @@ export function DatasetMetaPanel({
   }
 
   const versionParentName = resolveDatasetName(dataset.parent_dataset_id);
-  const scriptDisplayName = resolveScriptName(dataset.script_id);
+  const effectiveScriptId =
+    dataset.script_id ??
+    incomingDerivedEdges.find((e) => e.script_id)?.script_id ??
+    null;
+  const scriptDisplayName = resolveScriptName(effectiveScriptId);
   const lockedScriptLabel = resolveDatasetLockedScriptLabel(dataset.id, lineageEdges);
   const hasUpstream = Boolean(versionParentName || derivedSourceNames.length > 0);
+  const showCompareVersions =
+    Boolean(onOpenCompareVersions) &&
+    canCompareDatasetVersions(dataset, datasets, lineageEdges);
+  const canTriggerReDerive = !isRaw && Boolean(onReDerive);
 
   return (
     <div className="h-full bg-white border-l border-border overflow-y-auto">
@@ -137,35 +167,164 @@ export function DatasetMetaPanel({
               <FunctionSquare className="w-5 h-5 text-orange-500" />
             )}
           </div>
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1">
             <h2 className="font-semibold text-primary text-base break-all">
               {dataset.name}
             </h2>
-            <span
-              className={`text-xs font-medium px-2 py-0.5 rounded inline-block mt-0.5 ${
-                isRaw
-                  ? 'bg-blue-100 text-blue-700'
-                  : 'bg-orange-100 text-orange-700'
-              }`}
-            >
-              {dataset.type}
-            </span>
+            <div className="flex flex-wrap items-center gap-1.5 mt-1">
+              <span
+                className={`text-xs font-medium px-2 py-0.5 rounded inline-block ${
+                  isRaw
+                    ? 'bg-blue-100 text-blue-700'
+                    : 'bg-orange-100 text-orange-700'
+                }`}
+              >
+                {dataset.type}
+              </span>
+              {dataset.is_stale && (
+                <span
+                  data-testid="meta-stale-badge"
+                  title={dataset.stale_reason || 'Dataset is stale — upstream version updated'}
+                  className="inline-flex items-center gap-1 text-xs font-semibold px-2 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300"
+                >
+                  <AlertTriangle className="w-3 h-3 text-amber-700" />
+                  Stale
+                </span>
+              )}
+            </div>
           </div>
         </div>
         {dataset.description && (
           <p className="text-sm text-muted mt-3">{dataset.description}</p>
         )}
+
+        {showCompareVersions && (
+          <div className="mt-4">
+            <button
+              type="button"
+              data-testid="compare-versions-btn"
+              onClick={onOpenCompareVersions}
+              className="w-full h-8 px-3 rounded-lg bg-blue-50 hover:bg-blue-100 border border-blue-200 text-blue-800 text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+            >
+              <GitCompareArrows className="w-3.5 h-3.5" />
+              <span>Compare Versions</span>
+            </button>
+          </div>
+        )}
       </div>
 
-      {/* Stale Warning */}
-      {dataset.is_stale && (
-        <div className="mx-6 mt-4 p-3 bg-amber-50 border border-amber-200 rounded-lg">
-          <div className="flex items-center gap-2 text-amber-700">
-            <AlertTriangle className="w-4 h-4" />
-            <span className="text-sm font-medium">Dataset is stale</span>
+      {/* Re-derive Success Banner */}
+      {reDeriveSuccessMessage && (
+        <div
+          role="status"
+          data-testid="rederive-success-banner"
+          className="mx-6 mt-4 p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-emerald-800 text-xs flex items-start justify-between gap-2"
+        >
+          <div className="flex items-start gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0 mt-0.5" />
+            <span>{reDeriveSuccessMessage}</span>
           </div>
-          {dataset.stale_reason && (
-            <p className="text-xs text-amber-600 mt-1 ml-6">{dataset.stale_reason}</p>
+          {onDismissReDeriveFeedback && (
+            <button
+              type="button"
+              onClick={onDismissReDeriveFeedback}
+              aria-label="Dismiss re-derive success message"
+              className="text-emerald-600 hover:text-emerald-800 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Re-derive Error Diagnostic Banner */}
+      {reDeriveError && (
+        <div
+          role="alert"
+          data-testid="rederive-error-banner"
+          className="mx-6 mt-4 p-3 bg-red-50 border border-red-200 rounded-lg text-red-900 text-xs space-y-2"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-start gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 text-red-600 flex-shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                {reDeriveError.code && (
+                  <span className="inline-block px-1.5 py-0.5 rounded bg-red-100 border border-red-300 font-mono text-[10px] font-semibold text-red-800 mb-1">
+                    {reDeriveError.code}
+                  </span>
+                )}
+                <p className="break-words text-red-800">{reDeriveError.message}</p>
+              </div>
+            </div>
+            {onDismissReDeriveFeedback && (
+              <button
+                type="button"
+                onClick={onDismissReDeriveFeedback}
+                aria-label="Dismiss re-derive error"
+                className="text-red-500 hover:text-red-700 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+
+          {reDeriveError.isUpstreamStale && onReDerive && (
+            <button
+              type="button"
+              data-testid="cascade-rederive-btn"
+              disabled={reDeriveLoading}
+              onClick={() => void onReDerive({ cascadeUpstream: true })}
+              className="w-full h-7 px-2.5 rounded bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-[11px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+            >
+              {reDeriveLoading ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : (
+                <RefreshCw className="w-3 h-3" />
+              )}
+              <span>Cascade Re-derive Upstream & This Dataset</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Yellow Stale Warning & One-Click Re-derive */}
+      {dataset.is_stale && (
+        <div
+          data-testid="meta-stale-alert"
+          className="mx-6 mt-4 p-3.5 bg-amber-50 border border-amber-300 rounded-lg space-y-3"
+        >
+          <div>
+            <div className="flex items-center gap-2 text-amber-800">
+              <AlertTriangle className="w-4 h-4 text-amber-600 flex-shrink-0" />
+              <span className="text-sm font-semibold">Dataset is Stale</span>
+            </div>
+            {dataset.stale_reason && (
+              <p className="text-xs text-amber-700 mt-1 ml-6 break-words">
+                {dataset.stale_reason}
+              </p>
+            )}
+          </div>
+
+          {canTriggerReDerive && (
+            <button
+              type="button"
+              data-testid="rederive-dataset-btn"
+              disabled={reDeriveLoading}
+              onClick={() => void onReDerive?.({ cascadeUpstream: false })}
+              className="w-full h-8 px-3 rounded-md bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer shadow-xs"
+            >
+              {reDeriveLoading ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>Re-deriving...</span>
+                </>
+              ) : (
+                <>
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Re-derive from Latest Upstream</span>
+                </>
+              )}
+            </button>
           )}
         </div>
       )}
@@ -259,15 +418,17 @@ export function DatasetMetaPanel({
               </dd>
             </div>
           )}
-          {scriptDisplayName && (
+          {(scriptDisplayName || lockedScriptLabel) && (
             <div className="flex flex-col gap-1">
               <dt className="text-xs text-muted flex items-center gap-1.5">
                 <FileCode className="w-3.5 h-3.5" />
                 Transformation Script
               </dt>
-              <dd className="text-xs font-medium font-mono bg-surface text-foreground px-2 py-1 rounded break-all">
-                {scriptDisplayName}
-              </dd>
+              {scriptDisplayName && (
+                <dd className="text-xs font-medium font-mono bg-surface text-foreground px-2 py-1 rounded break-all">
+                  {scriptDisplayName}
+                </dd>
+              )}
               {lockedScriptLabel && (
                 <dd
                   data-testid="locked-script-revision-badge"
@@ -282,6 +443,30 @@ export function DatasetMetaPanel({
             <p className="text-sm text-muted italic">No upstream lineage</p>
           )}
         </dl>
+
+        {!dataset.is_stale && canTriggerReDerive && Boolean(effectiveScriptId) && (
+          <div className="mt-4 pt-3 border-t border-border/70">
+            <button
+              type="button"
+              data-testid="rederive-dataset-btn"
+              disabled={reDeriveLoading}
+              onClick={() => void onReDerive?.({ cascadeUpstream: false })}
+              className="w-full h-8 px-3 rounded-md bg-surface hover:bg-gray-100 border border-border text-foreground text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+            >
+              {reDeriveLoading ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>Re-deriving...</span>
+                </>
+              ) : (
+                <>
+                  <RefreshCw className="w-3.5 h-3.5 text-muted" />
+                  <span>Re-derive</span>
+                </>
+              )}
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Timestamps Section */}

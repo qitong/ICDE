@@ -1417,3 +1417,510 @@ with Session() as db:
         assert edge.source_dataset_id in exported_ds_ids
         assert edge.target_dataset_id in exported_ds_ids
         assert edge.source_dataset_id != edge.target_dataset_id
+
+
+def test_four_feature_coexistence_rederive_manifest_and_fk_project_deletion(f18_env):
+    """
+    4-Feature (#29 PIS-F05 × #30 PIS-F06 × #31 PIS-F14 × #32 PIS-F18) Cross-Integration Gate:
+    1. #29 × #32: Upload RAW V1, derive D1 with script v1 (locks v1), edit script -> v2, upload
+       RAW V2 (marks D1 stale), re-derive D1 -> fresh & locked to v2, rollback script -> v3 and
+       re-derive D1 in-place on RAW V2 -> locked to v3.
+    2. #30 × #32: Create CohortDraft with partial clinical date, adjudicate via
+       CohortDateAdjudication, and confirm cohort dataset C1 -> cohort script gets v1
+       ScriptRevision and C1 lineage locks v1.
+    3. #31: Persist Conversation, ChatMessage, HarnessApprovalRecord, ChatTurnAudit, and
+       ChatTurnEvent with synthetic secret canary (verified scrubbed).
+    4. #32: Export `/api/projects/{id}/lineage-manifest?download=1` -> HTTP 200, valid
+       manifest_content_sha256, all 4 datasets (RAW V1, RAW V2, D1, C1) & 2 scripts exported
+       with opaque UUIDs, and 0 `SYN-CANARY` / `SYN-` hits in body or Content-Disposition.
+    5. Strict `PRAGMA foreign_keys = ON` `DELETE /api/projects/{id}` -> HTTP 204, 0 remaining
+       rows across all 15 SQLite tables, and 0 leftover upload directories.
+    """
+    import re
+    from sqlalchemy import event as sa_event
+    from app.harness.approval_store import ApprovalStore
+    from app.models.chat import ChatMessage, Conversation
+    from app.services.chat_audit_service import ChatAuditService
+
+    client: TestClient = f18_env["client"]
+    engine = f18_env["engine"]
+    SessionFactory = f18_env["SessionFactory"]
+    upload_dir: Path = f18_env["upload_dir"]
+
+    uuid_re = re.compile(
+        r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    )
+
+    proj = _create_project(
+        client,
+        name="SYN-CANARY-4FEAT-PROJ",
+        description="SYN-CANARY-4FEAT cross-feature integration study",
+    )
+    pid = proj["id"]
+
+    # --- 1. #29 (Version Diff & Stale Re-derive) × #32 (ScriptRevision & Lineage Lock) ---
+    raw_v1_csv = (
+        "SUBJID,AGE,SEX,ARM,RANDFL,PPROTFL,SAFFL,RANDDT\n"
+        "SYN-SUBJ-0001,58,M,SYN-ARM-A,Y,N,Y,2025-03-10\n"
+        "SYN-SUBJ-0002,64,F,SYN-ARM-B,Y,N,Y,2025-06\n"
+        "SYN-SUBJ-0003,71,M,SYN-ARM-A,Y,Y,Y,2025-04-12\n"
+        "SYN-SUBJ-0004,49,F,SYN-ARM-B,Y,N,Y,2025-05-01\n"
+        "SYN-SUBJ-0005,53,M,SYN-ARM-A,N,N,N,2024-11-20\n"
+    )
+    raw_v1 = _upload_raw_dataset(
+        client,
+        project_id=pid,
+        name="SYN-CANARY-RAW-V1",
+        filename="SYN-CANARY-RAW-V1.csv",
+        csv_text=raw_v1_csv,
+    )
+    raw_v1_id = raw_v1["id"]
+
+    # Materialize #17 DatasetVariable rows for RAW V1
+    vars_v1_resp = client.get(f"/api/datasets/{raw_v1_id}/variables?project_id={pid}")
+    assert vars_v1_resp.status_code == 200, vars_v1_resp.text
+
+    sc_resp = client.post(
+        "/api/scripts",
+        json={
+            "project_id": pid,
+            "name": "syn_canary_fas_transform",
+            "display_name": "SYN-CANARY FAS Transform",
+            "description": "SYN-CANARY transform script",
+            "code": SYN_SCRIPT_V1,
+        },
+    )
+    assert sc_resp.status_code == 201, sc_resp.text
+    script_id = sc_resp.json()["id"]
+    v1_sha = compute_code_sha256(SYN_SCRIPT_V1)
+    v2_sha = compute_code_sha256(SYN_SCRIPT_V2)
+
+    d1_resp = client.post(
+        f"/api/datasets/{raw_v1_id}/derive?project_id={pid}",
+        json={"script_id": script_id, "output_name": "SYN-CANARY-DERIVED-D1"},
+    )
+    assert d1_resp.status_code == 201, d1_resp.text
+    d1_id = d1_resp.json()["id"]
+    assert d1_resp.json()["row_count"] == 3  # 0001 (58), 0002 (64), 0004 (49)
+
+    with SessionFactory() as db:
+        d1_edge_v1 = (
+            db.query(DatasetLineage)
+            .filter(
+                DatasetLineage.child_id == d1_id,
+                DatasetLineage.relationship == "DERIVED_FROM",
+            )
+            .one()
+        )
+        assert d1_edge_v1.parent_id == raw_v1_id
+        assert d1_edge_v1.script_revision_number == 1
+        assert d1_edge_v1.script_code_sha256 == v1_sha
+
+    # Edit script to v2 (AGE >= 50)
+    put_v2 = client.put(
+        f"/api/scripts/{script_id}?project_id={pid}",
+        json={"code": SYN_SCRIPT_V2},
+    )
+    assert put_v2.status_code == 200, put_v2.text
+    assert put_v2.json()["current_revision_number"] == 2
+    assert put_v2.json()["code_sha256"] == v2_sha
+
+    # Upload RAW V2 linked to RAW V1 -> marks D1 stale via #29
+    raw_v2_csv = (
+        raw_v1_csv
+        + "SYN-SUBJ-0006,61,F,SYN-ARM-B,Y,N,Y,2025-07-19\n"
+    )
+    create_v2_resp = client.post(
+        "/api/datasets",
+        json={
+            "name": "SYN-CANARY-RAW-V2",
+            "project_id": pid,
+            "parent_dataset_id": raw_v1_id,
+            "study_name": "SYN-F18-STUDY",
+            "version_name": "v2.0",
+        },
+    )
+    assert create_v2_resp.status_code == 201, create_v2_resp.text
+    raw_v2_id = create_v2_resp.json()["id"]
+
+    up_v2_resp = client.post(
+        f"/api/datasets/{raw_v2_id}/files?project_id={pid}",
+        files={
+            "files": (
+                "SYN-CANARY-RAW-V2.csv",
+                io.BytesIO(raw_v2_csv.encode("utf-8")),
+                "text/csv",
+            )
+        },
+    )
+    assert up_v2_resp.status_code == 200, up_v2_resp.text
+
+    # Link relationship to trigger stale propagation on D1 & verify #29 version diff
+    rel_resp = client.put(
+        f"/api/datasets/{raw_v2_id}/relationship?project_id={pid}",
+        json={
+            "relationship_type": "version",
+            "parent_dataset_id": raw_v1_id,
+            "version_name": "v2.0",
+        },
+    )
+    assert rel_resp.status_code == 200, rel_resp.text
+
+    diff_resp = client.get(f"/api/datasets/{raw_v2_id}/diff?project_id={pid}")
+    assert diff_resp.status_code == 200, diff_resp.text
+    assert diff_resp.json()["added_subjects"] == 1
+
+    d1_stale = client.get(f"/api/datasets/{d1_id}?project_id={pid}").json()
+    assert d1_stale["is_stale"] is True
+    assert d1_stale["stale_reason"]
+
+    # Trigger #29 re-derive on D1 -> switches parent RAW V1 -> RAW V2 and locks script v2!
+    rederive_resp = client.post(
+        f"/api/datasets/{d1_id}/re-derive?project_id={pid}",
+        json={"project_id": pid, "cascade_upstream": False},
+    )
+    assert rederive_resp.status_code == 200, rederive_resp.text
+    d1_fresh = rederive_resp.json()
+    assert d1_fresh["is_stale"] is False
+    assert d1_fresh["stale_reason"] is None
+    assert d1_fresh["source_dataset_id"] == raw_v2_id
+    # Under RAW V2 + script v2 (AGE >= 50): 0001 (58), 0002 (64), 0006 (61) -> 3 rows (0004 AGE=49 excluded)
+    assert d1_fresh["row_count"] == 3
+
+    with SessionFactory() as db:
+        d1_edge_v2 = (
+            db.query(DatasetLineage)
+            .filter(
+                DatasetLineage.child_id == d1_id,
+                DatasetLineage.relationship == "DERIVED_FROM",
+            )
+            .one()
+        )
+        assert d1_edge_v2.parent_id == raw_v2_id
+        assert d1_edge_v2.script_revision_number == 2
+        assert d1_edge_v2.script_code_sha256 == v2_sha
+
+    # Also test same-parent in-place re-derive after append-only rollback v2 -> v3 (from v1)
+    rb_v3 = client.post(
+        f"/api/scripts/{script_id}/revisions/1/rollback?project_id={pid}"
+    )
+    assert rb_v3.status_code == 200, rb_v3.text
+    assert rb_v3.json()["revision_number"] == 3
+
+    rederive_v3_resp = client.post(
+        f"/api/datasets/{d1_id}/re-derive?project_id={pid}",
+        json={"project_id": pid, "cascade_upstream": False},
+    )
+    assert rederive_v3_resp.status_code == 200, rederive_v3_resp.text
+    # Under RAW V2 + script v3 (restored v1 logic): 0001, 0002, 0004, 0006 -> 4 rows
+    assert rederive_v3_resp.json()["row_count"] == 4
+
+    with SessionFactory() as db:
+        d1_edge_v3 = (
+            db.query(DatasetLineage)
+            .filter(
+                DatasetLineage.child_id == d1_id,
+                DatasetLineage.relationship == "DERIVED_FROM",
+            )
+            .one()
+        )
+        assert d1_edge_v3.parent_id == raw_v2_id
+        assert d1_edge_v3.script_revision_number == 3
+        assert d1_edge_v3.script_code_sha256 == v1_sha
+
+    # --- 2. #30 (CohortDraft + CohortDateAdjudication + Confirm Cohort) × #32 ---
+    patch_vars = client.patch(
+        f"/api/datasets/{raw_v2_id}/variables?project_id={pid}",
+        json={
+            "variables": [
+                {
+                    "column_name": "RANDFL",
+                    "effective_data_type": "categorical",
+                    "label": "SYN Randomized Flag",
+                },
+                {
+                    "column_name": "PPROTFL",
+                    "effective_data_type": "categorical",
+                    "label": "SYN Per-Protocol Deviation Flag",
+                },
+                {
+                    "column_name": "RANDDT",
+                    "effective_data_type": "date",
+                    "label": "SYN Randomization Date",
+                },
+            ]
+        },
+    )
+    assert patch_vars.status_code == 200, patch_vars.text
+
+    draft_resp = client.post(
+        f"/api/datasets/{raw_v2_id}/cohorts/drafts?project_id={pid}",
+        json={
+            "project_id": pid,
+            "name": "SYN-CANARY-COHORT-DRAFT",
+            "description": "SYN-CANARY CONSORT draft with partial date",
+            "subject_key": "SUBJID",
+            "criteria": [
+                {
+                    "criterion_type": "inclusion",
+                    "label": "Randomized subjects",
+                    "column_name": "RANDFL",
+                    "operator": "eq",
+                    "value": "Y",
+                },
+                {
+                    "criterion_type": "inclusion",
+                    "label": "Randomized in or after 2025",
+                    "column_name": "RANDDT",
+                    "operator": "gte",
+                    "value": "2025-01-01",
+                },
+                {
+                    "criterion_type": "exclusion",
+                    "label": "Major protocol deviation",
+                    "column_name": "PPROTFL",
+                    "operator": "eq",
+                    "value": "Y",
+                },
+            ],
+        },
+    )
+    assert draft_resp.status_code == 201, draft_resp.text
+    draft_body = draft_resp.json()
+    draft_id = draft_body["id"]
+    assert draft_body["consort"]["total_pending_adjudication_count"] == 1
+    date_step_id = draft_body["consort"]["steps"][1]["step_id"]
+
+    adj_resp = client.put(
+        f"/api/cohorts/drafts/{draft_id}/adjudications?project_id={pid}",
+        json={
+            "project_id": pid,
+            "items": [
+                {
+                    "step_id": date_step_id,
+                    "subject_id": "SYN-SUBJ-0002",
+                    "raw_date_value": "2025-06",
+                    "column_name": "RANDDT",
+                    "decision": "pass_step",
+                    "note": "SYN-CANARY partial date confirmed within 2025 window",
+                }
+            ],
+        },
+    )
+    assert adj_resp.status_code == 200, adj_resp.text
+    assert adj_resp.json()["consort"]["total_pending_adjudication_count"] == 0
+
+    confirm_resp = client.post(
+        f"/api/cohorts/drafts/{draft_id}/confirm?project_id={pid}",
+        json={
+            "project_id": pid,
+            "output_dataset_name": "SYN-CANARY-COHORT-C1",
+            "script_name": "syn_canary_cohort_c1",
+            "script_display_name": "SYN-CANARY Cohort C1",
+            "description": "SYN-CANARY confirmed CONSORT cohort",
+        },
+    )
+    assert confirm_resp.status_code == 201, confirm_resp.text
+    confirm_body = confirm_resp.json()
+    c1_id = confirm_body["derived_dataset"]["id"]
+    cohort_script_id = confirm_body["script"]["id"]
+    assert confirm_body["derived_dataset"]["row_count"] == 4
+
+    cohort_revs_resp = client.get(
+        f"/api/scripts/{cohort_script_id}/revisions?project_id={pid}"
+    )
+    assert cohort_revs_resp.status_code == 200, cohort_revs_resp.text
+    cohort_revs = cohort_revs_resp.json()
+    assert len(cohort_revs) == 1
+    assert cohort_revs[0]["revision_number"] == 1
+    assert cohort_revs[0]["change_kind"] == "initial"
+
+    # --- 3. #31 (Chat Conversation + Secret Canary + Tool Call + Approval + Audit/Event) ---
+    syn_secret_canary = "sk-SYN-CANARY-SECRET-KEY-9876543210ABCDEF9876543210"
+    with SessionFactory() as db:
+        conv = Conversation(
+            id=str(uuid.uuid4()),
+            project_id=pid,
+            title="SYN-CANARY-4FEAT Audit Session",
+        )
+        db.add(conv)
+        db.flush()
+
+        user_msg = ChatMessage(
+            id=str(uuid.uuid4()),
+            conversation_id=conv.id,
+            role="user",
+            content="Inspect SYN-CANARY-RAW-V2 and confirm clinical cohort.",
+            status="success",
+        )
+        asst_msg = ChatMessage(
+            id=str(uuid.uuid4()),
+            conversation_id=conv.id,
+            role="assistant",
+            content="Completed cohort inspection and recorded PI approval.",
+            provider="openai",
+            model="gpt-4o-mini",
+            tokens_used=128,
+            status="success",
+            execution_mode="opencode_harness",
+        )
+        db.add_all([user_msg, asst_msg])
+        db.commit()
+
+        approval_store = ApprovalStore(db)
+        checkpoint = approval_store.create(
+            action="confirm_cohort_criteria",
+            title="SYN-CANARY Confirm CONSORT Criteria",
+            summary=f"Verify SYN-CANARY cohort token api_key={syn_secret_canary}",
+            options=["Approve", "Reject"],
+            project_id=pid,
+            conversation_id=conv.id,
+        )
+
+        audit_svc = ChatAuditService(db)
+        turn_audit = audit_svc.start_turn(
+            project_id=pid,
+            conversation_id=conv.id,
+            user_message_id=user_msg.id,
+            assistant_message_id=asst_msg.id,
+            model_name="gpt-4o-mini",
+            execution_mode="opencode_harness",
+        )
+        audit_svc.record_tool_call_event(
+            turn_audit,
+            call_id="call_syn_4feat_1",
+            tool_name="icde_inspect_dataset",
+            raw_status="completed",
+            arguments={"dataset_id": raw_v2_id, "api_key": syn_secret_canary},
+            output={"dataset": {"id": raw_v2_id}, "note": f"Bearer {syn_secret_canary}"},
+            duration_ms=42,
+        )
+        audit_svc.record_approval_event(
+            turn_audit,
+            approval_id=checkpoint.approval_id,
+            action=checkpoint.action,
+            title=checkpoint.title,
+            summary=checkpoint.summary,
+            options=checkpoint.options,
+            status="pending",
+        )
+        resolved_cp = approval_store.resolve(
+            checkpoint.approval_id,
+            decision="approved",
+            selected_option="Approve",
+            comment=f"Approved by synthetic PI (token={syn_secret_canary})",
+            project_id=pid,
+        )
+        audit_svc.resolve_approval_event(resolved_cp)
+        conv_id = conv.id
+
+    audit_resp = client.get(
+        f"/api/chat/conversations/{conv_id}/audit?project_id={pid}"
+    )
+    assert audit_resp.status_code == 200, audit_resp.text
+    assert syn_secret_canary not in audit_resp.text
+    assert audit_resp.json()["summary"]["tool_call_count"] == 1
+    assert audit_resp.json()["summary"]["approval_count"] == 1
+
+    # --- 4. #32 Closed-Set Lineage Manifest Export Across All 4 Features ---
+    manifest_resp = client.get(f"/api/projects/{pid}/lineage-manifest?download=1")
+    assert manifest_resp.status_code == 200, manifest_resp.text
+    manifest_raw = manifest_resp.content.decode("utf-8")
+    manifest_headers = "\n".join(f"{k}: {v}" for k, v in manifest_resp.headers.items())
+
+    for forbidden_canary in ("SYN-CANARY", "SYN-", syn_secret_canary):
+        assert forbidden_canary.lower() not in manifest_raw.lower()
+        assert forbidden_canary.lower() not in manifest_headers.lower()
+
+    manifest_json = manifest_resp.json()
+    manifest_doc = LineageManifestDocument.model_validate(manifest_json)
+    payload_without_hash = {
+        k: v for k, v in manifest_json.items() if k != "manifest_content_sha256"
+    }
+    assert (
+        manifest_doc.manifest_content_sha256
+        == compute_canonical_manifest_sha256(payload_without_hash)
+    )
+
+    assert manifest_doc.dataset_count == 4  # RAW V1, RAW V2, D1, C1
+    assert manifest_doc.script_count == 2  # FAS script (v1..v3) + Cohort script (v1)
+    assert manifest_doc.lineage_edge_count == 3  # RAW V1->V2, V2->D1, V2->C1
+
+    assert uuid_re.fullmatch(manifest_doc.project_id)
+    assert all(uuid_re.fullmatch(d.dataset_id) for d in manifest_doc.datasets)
+    assert all(uuid_re.fullmatch(s.script_id) for s in manifest_doc.scripts)
+    assert sorted(s.total_revisions for s in manifest_doc.scripts) == [1, 3]
+
+    derived_edges = [
+        e for e in manifest_doc.lineage_edges if e.relationship_type == "DERIVED_FROM"
+    ]
+    assert len(derived_edges) == 2
+    assert all(e.is_locked_to_script_revision for e in derived_edges)
+    assert sorted(e.locked_script_revision_number for e in derived_edges) == [1, 3]
+
+    # --- 5. Strict `PRAGMA foreign_keys = ON` Project Deletion Across All 15 Tables ---
+    all_expected_15_tables = {
+        "projects",
+        "datasets",
+        "dataset_files",
+        "dataset_variables",
+        "dataset_lineage",
+        "scripts",
+        "script_revisions",
+        "cohort_drafts",
+        "cohort_date_adjudications",
+        "conversations",
+        "chat_messages",
+        "chat_turn_audits",
+        "chat_turn_events",
+        "harness_approvals",
+        "llm_settings",
+    }
+
+    def _enable_sqlite_fk(dbapi_conn, _connection_record):
+        cursor = dbapi_conn.cursor()
+        cursor.execute("PRAGMA foreign_keys = ON")
+        cursor.close()
+
+    sa_event.listen(engine, "connect", _enable_sqlite_fk)
+    try:
+        with engine.connect() as conn:
+            conn.exec_driver_sql("PRAGMA foreign_keys = ON")
+            assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
+            existing_tables = {
+                row[0]
+                for row in conn.execute(
+                    text(
+                        "SELECT name FROM sqlite_master "
+                        "WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                    )
+                ).fetchall()
+            }
+            assert existing_tables == all_expected_15_tables
+            for populated_tbl in all_expected_15_tables - {"llm_settings"}:
+                cnt_before = conn.execute(
+                    text(f'SELECT COUNT(*) FROM "{populated_tbl}"')
+                ).scalar()
+                assert (
+                    cnt_before and cnt_before >= 1
+                ), f"Expected rows in {populated_tbl} before project delete"
+
+        del_resp = client.delete(f"/api/projects/{pid}")
+        assert del_resp.status_code == 204, del_resp.text
+
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
+            for tbl_name in sorted(all_expected_15_tables):
+                remaining = conn.execute(
+                    text(f'SELECT COUNT(*) FROM "{tbl_name}"')
+                ).scalar()
+                assert (
+                    remaining == 0
+                ), f"Table {tbl_name} still has {remaining} row(s) after DELETE /api/projects/{pid}"
+    finally:
+        sa_event.remove(engine, "connect", _enable_sqlite_fk)
+
+    leftover_upload_entries = [p.name for p in upload_dir.iterdir()]
+    assert (
+        leftover_upload_entries == []
+    ), f"Unexpected leftover upload directories after project deletion: {leftover_upload_entries}"

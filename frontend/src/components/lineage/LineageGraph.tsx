@@ -116,6 +116,7 @@ export function LineageGraph({
             scriptName={node.scriptName}
             isFocused={node.isFocused}
             isStale={node.isStale}
+            staleReason={node.staleReason}
             x={node.x}
             y={node.y}
             onClick={onNodeClick}
@@ -133,6 +134,12 @@ export function LineageGraph({
         <span className="inline-flex items-center gap-1.5">
           <span className="w-3 h-3 rounded-sm bg-orange-50 border border-orange-500 inline-block" />
           <span>DERIVED</span>
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="px-1 py-0.2 rounded bg-amber-100 border border-amber-400 text-[9px] font-semibold text-amber-900 leading-tight">
+            STALE
+          </span>
+          <span>Upstream updated</span>
         </span>
         <span className="inline-flex items-center gap-1.5">
           <span className="w-4 border-t-2 border-dashed border-indigo-500 inline-block" />

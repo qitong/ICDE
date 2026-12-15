@@ -8,12 +8,13 @@ from typing import List, Optional
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import or_
+from sqlalchemy import inspect as sa_inspect, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 import app.config as app_config
 from ..database import get_db
+from ..models.cohort import CohortDraft
 from ..models.dataset import Dataset
 from ..models.lineage import DatasetLineage
 from ..models.project import Project
@@ -308,6 +309,10 @@ async def delete_script(
     """Delete a script and cascade-clean all its `ScriptRevision` records."""
     script = _get_scoped_script(db, script_id, project_id=project_id)
 
+    if sa_inspect(db.get_bind()).has_table(CohortDraft.__tablename__):
+        db.query(CohortDraft).filter(CohortDraft.confirmed_script_id == script.id).update(
+            {CohortDraft.confirmed_script_id: None}, synchronize_session="fetch"
+        )
     db.query(Dataset).filter(Dataset.script_id == script.id).update(
         {Dataset.script_id: None}, synchronize_session="fetch"
     )

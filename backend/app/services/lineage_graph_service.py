@@ -201,6 +201,7 @@ def _serialize_graph_node(
         "version": ds.version_name or ds.crf_version,
         "is_focused": is_focused,
         "is_stale": bool(ds.is_stale),
+        "stale_reason": ds.stale_reason if ds.is_stale else None,
         "script_id": safe_script_id,
         "script_name": (
             format_script_display_filename(script_obj)

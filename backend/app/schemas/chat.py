@@ -1,10 +1,11 @@
-"""Pydantic schemas for chat functionality."""
+"""Pydantic schemas for chat functionality, session recovery, and closed-set audit export."""
 
 from datetime import datetime
 from typing import Optional, List, Dict, Any, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.harness.events import normalize_error_code, sanitize_diagnostic_message
+from app.services.secret_scrubber import SecretScrubber
 
 
 # ============== Mention/Reference Types ==============
@@ -20,6 +21,176 @@ class MentionRef(BaseModel):
     metadata: Optional[Dict[str, Any]] = None
 
 
+# ============== F14 Session Recovery & Closed-Set Audit Schemas ==============
+
+class AuditArtifactRefs(BaseModel):
+    """Closed-set references to workspace artifacts touched or created in a chat turn."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    dataset_ids: List[str] = Field(default_factory=list)
+    script_ids: List[str] = Field(default_factory=list)
+
+
+class PersistedToolEventSummary(BaseModel):
+    """Closed-set persisted tool execution summary restored on GET /api/chat/conversations/{id}."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sequence_no: int = Field(..., ge=1)
+    call_id: str
+    tool_name: str
+    status: Literal["running", "completed", "failed"]
+    summary: str
+    arguments: Optional[Dict[str, Any]] = None
+    output_summary: Optional[str] = None
+    duration_ms: Optional[int] = Field(default=None, ge=0)
+    artifact_id: Optional[str] = None
+    artifact_type: Optional[Literal["dataset", "script"]] = None
+    truncated: bool = False
+    original_bytes: int = Field(default=0, ge=0)
+    created_at: datetime
+    resolved_at: Optional[datetime] = None
+
+
+class PersistedApprovalSummary(BaseModel):
+    """Closed-set persisted PI approval checkpoint summary restored on GET /api/chat/conversations/{id}."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sequence_no: int = Field(..., ge=1)
+    approval_id: str
+    action: str
+    title: str
+    summary: str
+    options: List[str] = Field(default_factory=lambda: ["Approve", "Reject"])
+    status: Literal["pending", "approved", "rejected"] = "pending"
+    selected_option: Optional[str] = None
+    comment: Optional[str] = None
+    truncated: bool = False
+    original_bytes: int = Field(default=0, ge=0)
+    created_at: datetime
+    resolved_at: Optional[datetime] = None
+
+
+class ChatTurnAuditSummary(BaseModel):
+    """Compact per-turn observability summary attached to an assistant message."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    turn_audit_id: str
+    turn_index: int = Field(..., ge=1)
+    model_name: str
+    execution_mode: str
+    prompt_tokens: int = Field(..., ge=0)
+    completion_tokens: int = Field(..., ge=0)
+    total_tokens: int = Field(..., ge=0)
+    token_source: Literal["provider", "estimated"]
+    turn_latency_ms: int = Field(..., ge=0)
+    status: Literal["completed", "error", "awaiting_approval"]
+    artifacts: AuditArtifactRefs = Field(default_factory=AuditArtifactRefs)
+    payload_truncated: bool = False
+
+
+class ChatTurnEventRecord(BaseModel):
+    """Closed-set structured turn event record for /audit and /audit/export."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    turn_audit_id: str
+    assistant_message_id: Optional[str] = None
+    sequence_no: int = Field(..., ge=1)
+    event_type: Literal["tool_call", "approval", "error"]
+    tool_call_id: Optional[str] = None
+    approval_request_id: Optional[str] = None
+    tool_name: str
+    status: Literal["running", "completed", "failed", "pending", "approved", "rejected"]
+    input_summary_json: Optional[str] = None
+    output_summary_text: Optional[str] = None
+    duration_ms: Optional[int] = Field(default=None, ge=0)
+    artifact_id: Optional[str] = None
+    artifact_type: Optional[Literal["dataset", "script"]] = None
+    truncated: bool = False
+    original_bytes: int = Field(default=0, ge=0)
+    created_at: datetime
+    resolved_at: Optional[datetime] = None
+
+
+class ChatTurnAuditRecord(BaseModel):
+    """Closed-set per-turn observability audit record with ordered events."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    project_id: str
+    conversation_id: str
+    user_message_id: Optional[str] = None
+    assistant_message_id: Optional[str] = None
+    turn_index: int = Field(..., ge=1)
+    model_name: str
+    execution_mode: str
+    prompt_tokens: int = Field(..., ge=0)
+    completion_tokens: int = Field(..., ge=0)
+    total_tokens: int = Field(..., ge=0)
+    token_source: Literal["provider", "estimated"]
+    turn_latency_ms: int = Field(..., ge=0)
+    status: Literal["completed", "error", "awaiting_approval"]
+    artifacts: AuditArtifactRefs = Field(default_factory=AuditArtifactRefs)
+    error_code: Optional[str] = None
+    error_summary: Optional[str] = None
+    payload_truncated: bool = False
+    created_at: datetime
+    completed_at: Optional[datetime] = None
+    events: List[ChatTurnEventRecord] = Field(default_factory=list)
+
+
+class SessionAuditAggregate(BaseModel):
+    """Closed-set conversation-level aggregate observability metrics."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    total_turns: int = Field(default=0, ge=0)
+    total_prompt_tokens: int = Field(default=0, ge=0)
+    total_completion_tokens: int = Field(default=0, ge=0)
+    total_tokens: int = Field(default=0, ge=0)
+    total_latency_ms: int = Field(default=0, ge=0)
+    average_latency_ms: int = Field(default=0, ge=0)
+    tool_call_count: int = Field(default=0, ge=0)
+    approval_count: int = Field(default=0, ge=0)
+    truncated_event_count: int = Field(default=0, ge=0)
+
+
+class SessionAuditResponse(BaseModel):
+    """Closed-set response schema for GET /api/chat/conversations/{id}/audit."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    conversation_id: str
+    project_id: str
+    conversation_title: Optional[str] = None
+    summary: SessionAuditAggregate
+    turns: List[ChatTurnAuditRecord] = Field(default_factory=list)
+
+
+class SessionAuditExportPayload(BaseModel):
+    """Closed-set sanitized JSON file schema for GET /api/chat/conversations/{id}/audit/export."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["icde.session_audit.v1"] = "icde.session_audit.v1"
+    exported_at: datetime
+    redaction_policy: Literal["dual_layer_secret_scrubber_100kb_utf8"] = (
+        "dual_layer_secret_scrubber_100kb_utf8"
+    )
+    max_payload_bytes: int = 102400
+    conversation_id: str
+    project_id: str
+    conversation_title: Optional[str] = None
+    summary: SessionAuditAggregate
+    turns: List[ChatTurnAuditRecord] = Field(default_factory=list)
+
+
 # ============== Chat Message Types ==============
 
 class ChatMessageCreate(BaseModel):
@@ -31,6 +202,8 @@ class ChatMessageCreate(BaseModel):
 
 class ChatMessageResponse(BaseModel):
     """Schema for chat message response."""
+    model_config = ConfigDict(from_attributes=True)
+
     id: str
     conversation_id: str
     role: Literal["user", "assistant", "system"]
@@ -45,12 +218,19 @@ class ChatMessageResponse(BaseModel):
     execution_mode: Optional[Literal["opencode_harness", "direct_llm_fallback"]] = None
     degraded_reason: Optional[str] = None
     created_at: datetime
-
-    class Config:
-        from_attributes = True
+    tool_events: List[PersistedToolEventSummary] = Field(default_factory=list)
+    approvals: List[PersistedApprovalSummary] = Field(default_factory=list)
+    turn_audit: Optional[ChatTurnAuditSummary] = None
 
     @classmethod
-    def from_orm(cls, obj):
+    def from_orm(
+        cls,
+        obj,
+        *,
+        tool_events: Optional[List[PersistedToolEventSummary]] = None,
+        approvals: Optional[List[PersistedApprovalSummary]] = None,
+        turn_audit: Optional[ChatTurnAuditSummary] = None,
+    ):
         """Convert ORM object to response, parsing JSON fields and defensively scrubbing diagnostics."""
         import json
         mentions = None
@@ -68,7 +248,7 @@ class ChatMessageResponse(BaseModel):
         )
         raw_degraded = getattr(obj, "degraded_reason", None)
         safe_degraded = (
-            sanitize_diagnostic_message(raw_degraded)
+            SecretScrubber.scrub_text_with_limit(sanitize_diagnostic_message(raw_degraded)).text
             if raw_degraded and exec_mode == "direct_llm_fallback"
             else None
         )
@@ -80,15 +260,17 @@ class ChatMessageResponse(BaseModel):
         )
         raw_err_msg = getattr(obj, "error_message", None)
         safe_err_msg = (
-            sanitize_diagnostic_message(raw_err_msg)
+            SecretScrubber.scrub_text_with_limit(sanitize_diagnostic_message(raw_err_msg)).text
             if raw_err_msg
             else None
         )
-        safe_content = (
-            sanitize_diagnostic_message(obj.content, fallback="")
-            if obj.status == "error" and obj.content
-            else obj.content
-        )
+        raw_content = obj.content or ""
+        if obj.status == "error" and raw_content:
+            safe_content = SecretScrubber.scrub_text_with_limit(
+                sanitize_diagnostic_message(raw_content, fallback="")
+            ).text
+        else:
+            safe_content = SecretScrubber.scrub_text_with_limit(raw_content).text
 
         return cls(
             id=obj.id,
@@ -105,6 +287,9 @@ class ChatMessageResponse(BaseModel):
             execution_mode=exec_mode,
             degraded_reason=safe_degraded,
             created_at=obj.created_at,
+            tool_events=list(tool_events or []),
+            approvals=list(approvals or []),
+            turn_audit=turn_audit,
         )
 
 
@@ -162,6 +347,8 @@ class ConversationCreate(BaseModel):
 
 class ConversationResponse(BaseModel):
     """Schema for conversation response."""
+    model_config = ConfigDict(from_attributes=True)
+
     id: str
     title: Optional[str] = None
     project_id: Optional[str] = None
@@ -169,13 +356,12 @@ class ConversationResponse(BaseModel):
     updated_at: datetime
     message_count: int = 0
 
-    class Config:
-        from_attributes = True
-
 
 class ConversationWithMessages(ConversationResponse):
-    """Conversation response including all messages."""
+    """Conversation response including all messages and ordered session tool/approval trajectory."""
     messages: List[ChatMessageResponse] = Field(default_factory=list)
+    tool_events: List[PersistedToolEventSummary] = Field(default_factory=list)
+    approvals: List[PersistedApprovalSummary] = Field(default_factory=list)
 
 
 # ============== LLM Settings Types ==============

@@ -27,11 +27,25 @@ import type {
   CodebookExportFormat,
   DatasetVariableUpdateItem,
   DatasetVariablesResponse,
+  CohortConfirmRequest,
+  CohortConfirmResponse,
+  CohortConsortSummary,
+  CohortCriterionInput,
+  CohortDateAdjudicationInput,
+  CohortDraftCompareResponse,
+  CohortDraftDetail,
+  CohortDraftSummary,
+  CohortNLParseResponse,
+  DatasetDiffOptions,
+  DatasetDiffResponse,
   LineageManifestExportResult,
+  ReDeriveDatasetOptions,
   ScriptRevisionDetail,
   ScriptRevisionDiffResponse,
   ScriptRevisionSummary,
   ScriptRollbackResponse,
+  SessionAuditExportDownload,
+  SessionAuditResponse,
 } from '../types';
 
 const API_BASE_URL = ((import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '').replace(/\/$/, '');
@@ -41,11 +55,17 @@ class ApiError extends Error {
   code?: string;
   opId?: string;
   reconciliationStatus?: string;
+  details?: Record<string, unknown>;
 
   constructor(
     status: number,
     message: string,
-    extra?: { code?: string; opId?: string; reconciliationStatus?: string }
+    extra?: {
+      code?: string;
+      opId?: string;
+      reconciliationStatus?: string;
+      details?: Record<string, unknown>;
+    }
   ) {
     super(message);
     this.status = status;
@@ -53,6 +73,7 @@ class ApiError extends Error {
     this.code = extra?.code;
     this.opId = extra?.opId;
     this.reconciliationStatus = extra?.reconciliationStatus;
+    this.details = extra?.details;
   }
 }
 
@@ -78,13 +99,24 @@ function formatErrorMessage(status: number, errorData: Record<string, unknown>):
 async function handleResponse<T>(response: Response): Promise<T> {
   if (!response.ok) {
     const errorData = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+    const detailObj =
+      errorData.detail && typeof errorData.detail === 'object' && !Array.isArray(errorData.detail)
+        ? (errorData.detail as Record<string, unknown>)
+        : undefined;
+    const resolvedCode =
+      typeof errorData.code === 'string'
+        ? errorData.code
+        : detailObj && typeof detailObj.code === 'string'
+        ? detailObj.code
+        : undefined;
     throw new ApiError(response.status, formatErrorMessage(response.status, errorData), {
-      code: typeof errorData.code === 'string' ? errorData.code : undefined,
+      code: resolvedCode,
       opId: typeof errorData.op_id === 'string' ? errorData.op_id : undefined,
       reconciliationStatus:
         typeof errorData.reconciliation_status === 'string'
           ? errorData.reconciliation_status
           : undefined,
+      details: detailObj ?? errorData,
     });
   }
 
@@ -322,7 +354,7 @@ export const api = {
     return handleResponse<DatasetFile[]>(response);
   },
 
-  // Dataset Versioning
+  // Dataset Versioning & Single-Column PK Diff (PIS-F05 / ICDE#5)
   async getDatasetVersions(
     datasetId: string,
     projectId: string,
@@ -334,6 +366,68 @@ export const api = {
       { signal }
     );
     return handleResponse<Dataset[]>(response);
+  },
+
+  async getDatasetVersionDiff(
+    targetDatasetId: string,
+    projectId: string,
+    options?: DatasetDiffOptions,
+    signal?: AbortSignal
+  ): Promise<DatasetDiffResponse> {
+    const scopedId = requireClientProjectScope(projectId, 'getDatasetVersionDiff');
+    const params = new URLSearchParams({ project_id: scopedId });
+    if (options?.baseDatasetId && options.baseDatasetId.trim()) {
+      params.set('base_dataset_id', options.baseDatasetId.trim());
+    }
+    if (options?.keyColumn && options.keyColumn.trim()) {
+      params.set('key_column', options.keyColumn.trim());
+    }
+    if (typeof options?.limit === 'number') {
+      params.set('limit', String(options.limit));
+    }
+    if (typeof options?.offset === 'number') {
+      params.set('offset', String(options.offset));
+    }
+    const effectiveCol = (options?.column ?? options?.columnFilter ?? '').trim();
+    if (effectiveCol) {
+      params.set('column', effectiveCol);
+    }
+    if (options?.search && options.search.trim()) {
+      params.set('search', options.search.trim());
+    }
+    const response = await fetch(
+      `${API_BASE_URL}/api/datasets/${encodeURIComponent(targetDatasetId)}/diff?${params.toString()}`,
+      { signal }
+    );
+    return handleResponse<DatasetDiffResponse>(response);
+  },
+
+  async reDeriveDataset(
+    datasetId: string,
+    projectId: string,
+    options?: ReDeriveDatasetOptions,
+    signal?: AbortSignal
+  ): Promise<Dataset> {
+    const scopedId = requireClientProjectScope(projectId, 'reDeriveDataset');
+    const body: Record<string, unknown> = {
+      project_id: scopedId,
+      cascade_upstream: Boolean(options?.cascadeUpstream),
+    };
+    if (options?.sourceDatasetId && options.sourceDatasetId.trim()) {
+      body.source_dataset_id = options.sourceDatasetId.trim();
+    }
+    const response = await fetch(
+      `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/re-derive?project_id=${encodeURIComponent(scopedId)}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+        signal,
+      }
+    );
+    return handleResponse<Dataset>(response);
   },
 
   // Dataset Derivation
@@ -567,6 +661,210 @@ export const api = {
     return { content, filename, contentType };
   },
 
+  // Structured Cohort Builder, CONSORT Waterfall & Partial-Date Adjudication (PIS-F06 / ICDE#6)
+  async parseCohortNaturalLanguage(
+    datasetId: string,
+    payload: { prompt: string; file_id?: string; subject_key?: string },
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<CohortNLParseResponse> {
+    const scopedId = requireClientProjectScope(projectId, 'parseCohortNaturalLanguage');
+    const params = new URLSearchParams({ project_id: scopedId });
+    const response = await fetch(
+      `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/cohorts/nl-parse?${params.toString()}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...payload, project_id: scopedId }),
+        signal,
+      }
+    );
+    return handleResponse<CohortNLParseResponse>(response);
+  },
+
+  async previewDatasetCohort(
+    datasetId: string,
+    payload: {
+      criteria: CohortCriterionInput[];
+      file_id?: string;
+      subject_key?: string;
+      adjudications?: Array<Record<string, unknown>>;
+    },
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<CohortConsortSummary> {
+    const scopedId = requireClientProjectScope(projectId, 'previewDatasetCohort');
+    const params = new URLSearchParams({ project_id: scopedId });
+    const response = await fetch(
+      `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/cohorts/preview?${params.toString()}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...payload, project_id: scopedId }),
+        signal,
+      }
+    );
+    return handleResponse<CohortConsortSummary>(response);
+  },
+
+  async createCohortDraft(
+    datasetId: string,
+    payload: {
+      name: string;
+      description?: string;
+      nl_prompt?: string;
+      file_id?: string;
+      subject_key?: string;
+      criteria: CohortCriterionInput[];
+    },
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<CohortDraftDetail> {
+    const scopedId = requireClientProjectScope(projectId, 'createCohortDraft');
+    const params = new URLSearchParams({ project_id: scopedId });
+    const response = await fetch(
+      `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/cohorts/drafts?${params.toString()}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...payload, project_id: scopedId }),
+        signal,
+      }
+    );
+    return handleResponse<CohortDraftDetail>(response);
+  },
+
+  async listCohortDrafts(
+    datasetId: string,
+    projectId: string,
+    options?: { fileId?: string },
+    signal?: AbortSignal
+  ): Promise<CohortDraftSummary[]> {
+    const scopedId = requireClientProjectScope(projectId, 'listCohortDrafts');
+    const params = new URLSearchParams({ project_id: scopedId });
+    if (options?.fileId) {
+      params.set('file_id', options.fileId);
+    }
+    const response = await fetch(
+      `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/cohorts/drafts?${params.toString()}`,
+      { signal }
+    );
+    return handleResponse<CohortDraftSummary[]>(response);
+  },
+
+  async getCohortDraft(
+    draftId: string,
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<CohortDraftDetail> {
+    const scopedId = requireClientProjectScope(projectId, 'getCohortDraft');
+    const params = new URLSearchParams({ project_id: scopedId });
+    const response = await fetch(
+      `${API_BASE_URL}/api/cohorts/drafts/${encodeURIComponent(draftId)}?${params.toString()}`,
+      { signal }
+    );
+    return handleResponse<CohortDraftDetail>(response);
+  },
+
+  async updateCohortDraft(
+    draftId: string,
+    payload: {
+      name?: string;
+      description?: string;
+      nl_prompt?: string;
+      file_id?: string;
+      subject_key?: string;
+      criteria?: CohortCriterionInput[];
+    },
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<CohortDraftDetail> {
+    const scopedId = requireClientProjectScope(projectId, 'updateCohortDraft');
+    const params = new URLSearchParams({ project_id: scopedId });
+    const response = await fetch(
+      `${API_BASE_URL}/api/cohorts/drafts/${encodeURIComponent(draftId)}?${params.toString()}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...payload, project_id: scopedId }),
+        signal,
+      }
+    );
+    return handleResponse<CohortDraftDetail>(response);
+  },
+
+  async deleteCohortDraft(
+    draftId: string,
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const scopedId = requireClientProjectScope(projectId, 'deleteCohortDraft');
+    const params = new URLSearchParams({ project_id: scopedId });
+    const response = await fetch(
+      `${API_BASE_URL}/api/cohorts/drafts/${encodeURIComponent(draftId)}?${params.toString()}`,
+      {
+        method: 'DELETE',
+        signal,
+      }
+    );
+    return handleResponse<void>(response);
+  },
+
+  async upsertCohortDateAdjudications(
+    draftId: string,
+    items: CohortDateAdjudicationInput[],
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<CohortDraftDetail> {
+    const scopedId = requireClientProjectScope(projectId, 'upsertCohortDateAdjudications');
+    const params = new URLSearchParams({ project_id: scopedId });
+    const response = await fetch(
+      `${API_BASE_URL}/api/cohorts/drafts/${encodeURIComponent(draftId)}/adjudications?${params.toString()}`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ project_id: scopedId, items }),
+        signal,
+      }
+    );
+    return handleResponse<CohortDraftDetail>(response);
+  },
+
+  async compareCohortDrafts(
+    v1DraftId: string,
+    v2DraftId: string,
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<CohortDraftCompareResponse> {
+    const scopedId = requireClientProjectScope(projectId, 'compareCohortDrafts');
+    const params = new URLSearchParams({ project_id: scopedId });
+    const response = await fetch(
+      `${API_BASE_URL}/api/cohorts/drafts/${encodeURIComponent(v1DraftId)}/compare/${encodeURIComponent(v2DraftId)}?${params.toString()}`,
+      { signal }
+    );
+    return handleResponse<CohortDraftCompareResponse>(response);
+  },
+
+  async confirmCohortDraft(
+    draftId: string,
+    payload: CohortConfirmRequest,
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<CohortConfirmResponse> {
+    const scopedId = requireClientProjectScope(projectId, 'confirmCohortDraft');
+    const params = new URLSearchParams({ project_id: scopedId });
+    const response = await fetch(
+      `${API_BASE_URL}/api/cohorts/drafts/${encodeURIComponent(draftId)}/confirm?${params.toString()}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...payload, project_id: scopedId }),
+        signal,
+      }
+    );
+    return handleResponse<CohortConfirmResponse>(response);
+  },
+
   // Scripts
   async createScript(script: ScriptCreate, signal?: AbortSignal): Promise<Script> {
     const scopedId = requireClientProjectScope(script.project_id, 'createScript');
@@ -701,6 +999,41 @@ export const api = {
       { method: 'DELETE' }
     );
     return handleResponse<void>(response);
+  },
+
+  async getConversationAudit(
+    conversationId: string,
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<SessionAuditResponse> {
+    const scopedId = requireClientProjectScope(projectId, 'getConversationAudit');
+    const response = await fetch(
+      `${API_BASE_URL}/api/chat/conversations/${encodeURIComponent(conversationId)}/audit?project_id=${encodeURIComponent(scopedId)}`,
+      { signal }
+    );
+    return handleResponse<SessionAuditResponse>(response);
+  },
+
+  async exportConversationAudit(
+    conversationId: string,
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<SessionAuditExportDownload> {
+    const scopedId = requireClientProjectScope(projectId, 'exportConversationAudit');
+    const response = await fetch(
+      `${API_BASE_URL}/api/chat/conversations/${encodeURIComponent(conversationId)}/audit/export?project_id=${encodeURIComponent(scopedId)}`,
+      { signal }
+    );
+    if (!response.ok) {
+      await handleResponse<never>(response);
+    }
+    const content = await response.text();
+    const disposition = response.headers.get('Content-Disposition') || '';
+    const match = disposition.match(/filename="?([^";]+)"?/i);
+    const safeConvId = conversationId.replace(/[^A-Za-z0-9._-]/g, '_') || 'session';
+    const filename = match?.[1] || `session-audit-${safeConvId}.json`;
+    const contentType = response.headers.get('Content-Type') || 'application/json; charset=utf-8';
+    return { content, filename, contentType };
   },
 
   // ============== LLM Settings ==============

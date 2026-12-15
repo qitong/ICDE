@@ -400,6 +400,110 @@ def migrate_sqlite_schema(target_engine: Optional[Engine] = None) -> bool:
                     )
                     migrated = True
 
+        cd_exists = conn.execute(
+            text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cohort_drafts'")
+        ).fetchone()
+        if cd_exists is not None:
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_cohort_drafts_project_id "
+                    "ON cohort_drafts (project_id)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_cohort_drafts_dataset_id "
+                    "ON cohort_drafts (dataset_id)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_cohort_drafts_file_id "
+                    "ON cohort_drafts (file_id)"
+                )
+            )
+
+        cda_exists = conn.execute(
+            text(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='cohort_date_adjudications'"
+            )
+        ).fetchone()
+        if cda_exists is not None:
+            cda_cols = {
+                row[1]
+                for row in conn.execute(
+                    text("PRAGMA table_info('cohort_date_adjudications')")
+                ).fetchall()
+            }
+            if "adjudicated_at" not in cda_cols:
+                conn.execute(
+                    text(
+                        "ALTER TABLE cohort_date_adjudications "
+                        "ADD COLUMN adjudicated_at DATETIME"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "UPDATE cohort_date_adjudications "
+                        "SET adjudicated_at = COALESCE(updated_at, CURRENT_TIMESTAMP) "
+                        "WHERE adjudicated_at IS NULL"
+                    )
+                )
+                migrated = True
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_cohort_date_adjudications_draft_id "
+                    "ON cohort_date_adjudications (draft_id)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_cohort_date_adjudications_project_id "
+                    "ON cohort_date_adjudications (project_id)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_cohort_draft_step_subject "
+                    "ON cohort_date_adjudications (draft_id, step_id, subject_id)"
+                )
+            )
+
+        cta_exists = conn.execute(
+            text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_turn_audits'")
+        ).fetchone()
+        if cta_exists is not None:
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_chat_turn_audits_project_id "
+                    "ON chat_turn_audits (project_id)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_chat_turn_audits_conv_turn "
+                    "ON chat_turn_audits (conversation_id, turn_index)"
+                )
+            )
+
+        cte_exists = conn.execute(
+            text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_turn_events'")
+        ).fetchone()
+        if cte_exists is not None:
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_chat_turn_events_project_id "
+                    "ON chat_turn_events (project_id)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_chat_turn_events_conv_seq "
+                    "ON chat_turn_events (conversation_id, sequence_no)"
+                )
+            )
+
     return migrated
 
 
@@ -407,7 +511,8 @@ def init_db(target_engine: Optional[Engine] = None) -> None:
     """Initialize database tables and apply idempotent SQLite schema migrations."""
     active_engine = target_engine or engine
     from .models.base import Base
-    from .models import project, dataset, dataset_variable, lineage, script, chat  # noqa: F401
+    from .models import cohort, project, dataset, dataset_variable, lineage, script, chat  # noqa: F401
+    from .harness import approval_store  # noqa: F401
 
     # Migrate legacy pre-S1 `scripts` table BEFORE `create_all` attempts partial index creation
     migrate_sqlite_schema(active_engine)

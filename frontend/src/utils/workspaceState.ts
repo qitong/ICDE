@@ -3,8 +3,10 @@ import type {
   AppState,
   ChatMessage,
   Message,
-  MessageRetryPayload,
+  PersistedApprovalSummary,
+  PersistedToolEventSummary,
 } from '../types';
+import { mapChatMessagesWithPersistedEvents } from './sessionAudit';
 import { buildProjectWorkspaceResetState } from './treeFilter';
 
 export const DEFAULT_SIDEBAR_WIDTH = 256;
@@ -46,6 +48,7 @@ export function createInitialAppState(options?: {
     conversationsLoading: false,
     historyDrawerOpen: false,
     capabilitiesDrawerOpen: false,
+    auditDrawerOpen: false,
     analysisStatus: 'idle',
     currentDataSource: '',
     uploadModalOpen: false,
@@ -66,45 +69,14 @@ export function createInitialAppState(options?: {
   };
 }
 
-export function mapApiChatMessagesToUiMessages(apiMessages: ChatMessage[]): Message[] {
-  return apiMessages.map((msg, idx) => {
-    const isError = msg.status === 'error';
-    const executionMode =
-      msg.execution_mode === 'opencode_harness' ||
-      msg.execution_mode === 'direct_llm_fallback'
-        ? msg.execution_mode
-        : undefined;
-    const degradedReason =
-      executionMode === 'direct_llm_fallback'
-        ? (msg.degraded_reason ?? null)
-        : executionMode === 'opencode_harness'
-        ? null
-        : undefined;
-
-    let retryPayload: MessageRetryPayload | undefined;
-    if (isError && msg.role === 'assistant' && idx > 0) {
-      const prev = apiMessages[idx - 1];
-      if (prev && prev.role === 'user' && prev.content) {
-        retryPayload = {
-          content: prev.content,
-          mentions: prev.mentions ? [...prev.mentions] : [],
-        };
-      }
-    }
-
-    return {
-      id: msg.id,
-      role: msg.role,
-      content: msg.content,
-      timestamp: new Date(msg.created_at),
-      status: isError ? 'error' : 'complete',
-      executionMode,
-      degradedReason,
-      errorCode: msg.error_code || undefined,
-      errorDetail: isError ? msg.error_message || msg.content : undefined,
-      retryPayload,
-    };
-  });
+export function mapApiChatMessagesToUiMessages(
+  apiMessages: ChatMessage[],
+  sessionFallback?: {
+    tool_events?: PersistedToolEventSummary[];
+    approvals?: PersistedApprovalSummary[];
+  }
+): Message[] {
+  return mapChatMessagesWithPersistedEvents(apiMessages, sessionFallback);
 }
 
 export interface TwoStepDeleteOutcome<T> {
@@ -454,6 +426,7 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         ...state,
         messages: createInitialMessages(),
         currentConversationId: null,
+        auditDrawerOpen: false,
       };
     case 'SET_CONVERSATIONS':
       return { ...state, conversations: action.payload };
@@ -464,12 +437,21 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         ...state,
         historyDrawerOpen: action.payload,
         capabilitiesDrawerOpen: action.payload ? false : state.capabilitiesDrawerOpen,
+        auditDrawerOpen: action.payload ? false : state.auditDrawerOpen,
       };
     case 'SET_CAPABILITIES_DRAWER_OPEN':
       return {
         ...state,
         capabilitiesDrawerOpen: action.payload,
         historyDrawerOpen: action.payload ? false : state.historyDrawerOpen,
+        auditDrawerOpen: action.payload ? false : state.auditDrawerOpen,
+      };
+    case 'SET_AUDIT_DRAWER_OPEN':
+      return {
+        ...state,
+        auditDrawerOpen: action.payload,
+        historyDrawerOpen: action.payload ? false : state.historyDrawerOpen,
+        capabilitiesDrawerOpen: action.payload ? false : state.capabilitiesDrawerOpen,
       };
     case 'RESTORE_CONVERSATION':
       return {
