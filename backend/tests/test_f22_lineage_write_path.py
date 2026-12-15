@@ -1210,3 +1210,528 @@ class TestF22VersionFamilyStaleAndDemoGovernance:
         assert body_2["status"] == "already_seeded"
         assert body_2["project_id"] == demo_pid
         assert body_2["edge_count"] == 5
+
+
+SYN_AGE_SOURCE_CSV = """SUBJID,AGE,ARM
+SYN-AGE-0001,28,SYN-ARM-CTRL
+SYN-AGE-0002,45,SYN-ARM-EXP
+SYN-AGE-0003,62,SYN-ARM-CTRL
+SYN-AGE-0004,71,SYN-ARM-EXP
+"""
+
+SYN_SCRIPT_AGE_40 = """import pandas as pd
+
+
+def transform(df: pd.DataFrame) -> pd.DataFrame:
+    return df[df["AGE"] >= 40].copy()
+"""
+
+SYN_SCRIPT_AGE_60_V1 = """import pandas as pd
+
+
+def transform(df: pd.DataFrame) -> pd.DataFrame:
+    return df[df["AGE"] >= 60].copy()
+"""
+
+SYN_SCRIPT_AGE_65_V2 = """import pandas as pd
+
+
+def transform(df: pd.DataFrame) -> pd.DataFrame:
+    return df[df["AGE"] >= 65].copy()
+"""
+
+SYN_SCRIPT_GRANDCHILD_IDENTITY = """import pandas as pd
+
+
+def transform(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    out["COHORT_FLAG"] = "SYN_GC"
+    return out
+"""
+
+
+def _read_dataset_primary_csv_bytes(session_factory, dataset_id: str) -> bytes:
+    with session_factory() as db:
+        f_row = db.query(DatasetFile).filter(DatasetFile.dataset_id == dataset_id).one()
+        return Path(f_row.file_path).read_bytes()
+
+
+class TestF22SameSourceTransformProvenanceRebindStaleness:
+    """
+    Codex Round-2 P1 regressions (`100% SYN-*`):
+    Full `(parent_id, script_id, script_revision_number, script_code_sha256)` provenance tuple
+    staleness evaluation & multi-hop BFS propagation on metadata-only `PUT /relationship` (`derived`).
+    """
+
+    def test_same_source_script_switch_marks_derived_and_grandchild_stale_until_rederive(
+        self,
+        f22w_env,
+    ):
+        """
+        Test 1 (Codex R2 exact repro + multi-hop descendant + re-derive recovery + None/multi-parent):
+        - Bind `SYN_SCRIPT_DERIVED` to `(SYN_SCRIPT_SOURCE, SYN_SCRIPT_A [AGE >= 40])` and `POST /re-derive`
+          to a fresh 3-row file (`is_stale == False`), then re-derive `SYN_SCRIPT_GRANDCHILD` (`is_stale == False`).
+        - `PUT /api/datasets/{SYN_SCRIPT_DERIVED}/relationship` keeping `source_dataset_id=SYN_SCRIPT_SOURCE`
+          while switching to `SYN_SCRIPT_B` (`AGE >= 60`):
+          -> HTTP 200, `SYN_SCRIPT_DERIVED.is_stale == True`, `SYN_SCRIPT_GRANDCHILD.is_stale == True`,
+             locked provenance points to `SYN_SCRIPT_B` `v1`, and disk CSV bytes remain the 3-row file
+             until `POST /api/datasets/{SYN_SCRIPT_DERIVED}/re-derive` runs `SYN_SCRIPT_B` (2 rows, `is_stale == False`).
+        - Also verifies `script_id <-> None` toggles and multi-parent `DERIVED_FROM` collapse mark `is_stale == True`.
+        """
+        client: TestClient = f22w_env["client"]
+        SessionFactory = f22w_env["SessionFactory"]
+
+        proj = _create_project(client, "SYN-F22W-R2-SCRIPT-SWITCH")
+        pid = proj["id"]
+
+        src = _upload_syn_dataset(
+            client,
+            project_id=pid,
+            name="SYN_SCRIPT_SOURCE",
+            csv_text=SYN_AGE_SOURCE_CSV,
+        )
+        src_extra = _upload_syn_dataset(
+            client,
+            project_id=pid,
+            name="SYN_SCRIPT_SOURCE_EXTRA",
+            csv_text=SYN_AGE_SOURCE_CSV,
+        )
+        derived = _upload_syn_dataset(
+            client,
+            project_id=pid,
+            name="SYN_SCRIPT_DERIVED",
+            csv_text=SYN_AGE_SOURCE_CSV,
+        )
+        grandchild = _upload_syn_dataset(
+            client,
+            project_id=pid,
+            name="SYN_SCRIPT_GRANDCHILD",
+            csv_text=SYN_AGE_SOURCE_CSV,
+        )
+        raw_snap_before = _snapshot_raw_disk_state(
+            SessionFactory, [src["id"], src_extra["id"]]
+        )
+
+        script_a = _create_syn_script(
+            client,
+            project_id=pid,
+            name="SYN_SCRIPT_A",
+            display_name="SYN Filter AGE >= 40",
+            code=SYN_SCRIPT_AGE_40,
+        )
+        script_b = _create_syn_script(
+            client,
+            project_id=pid,
+            name="SYN_SCRIPT_B",
+            display_name="SYN Filter AGE >= 60",
+            code=SYN_SCRIPT_AGE_60_V1,
+        )
+        script_gc = _create_syn_script(
+            client,
+            project_id=pid,
+            name="SYN_SCRIPT_GC",
+            display_name="SYN Grandchild Cohort Flag",
+            code=SYN_SCRIPT_GRANDCHILD_IDENTITY,
+        )
+        sha_b_v1 = compute_code_sha256(SYN_SCRIPT_AGE_60_V1)
+
+        # 1. Initial manual bind SYN_SCRIPT_DERIVED -> (SYN_SCRIPT_SOURCE, SYN_SCRIPT_A) starts fresh,
+        #    then POST /re-derive materializes the 3-row filtered CSV (`AGE >= 40`: 45, 62, 71).
+        init_bind = client.put(
+            f"/api/datasets/{derived['id']}/relationship?project_id={pid}",
+            json={
+                "project_id": pid,
+                "relationship_type": "derived",
+                "source_dataset_id": src["id"],
+                "script_id": script_a["id"],
+            },
+        )
+        assert init_bind.status_code == 200, init_bind.text
+        assert init_bind.json()["is_stale"] is False
+
+        rederive_a = client.post(
+            f"/api/datasets/{derived['id']}/re-derive?project_id={pid}",
+            json={"project_id": pid},
+        )
+        assert rederive_a.status_code == 200, rederive_a.text
+        assert rederive_a.json()["is_stale"] is False
+        assert rederive_a.json()["row_count"] == 3
+        bytes_after_script_a = _read_dataset_primary_csv_bytes(SessionFactory, derived["id"])
+        assert len(bytes_after_script_a.decode("utf-8").strip().splitlines()) == 4  # header + 3 rows
+
+        # Bind & re-derive SYN_SCRIPT_GRANDCHILD -> DERIVED_FROM SYN_SCRIPT_DERIVED (fresh, 3 rows)
+        bind_gc = client.put(
+            f"/api/datasets/{grandchild['id']}/relationship?project_id={pid}",
+            json={
+                "project_id": pid,
+                "relationship_type": "derived",
+                "source_dataset_id": derived["id"],
+                "script_id": script_gc["id"],
+            },
+        )
+        assert bind_gc.status_code == 200, bind_gc.text
+        rederive_gc_1 = client.post(
+            f"/api/datasets/{grandchild['id']}/re-derive?project_id={pid}",
+            json={"project_id": pid},
+        )
+        assert rederive_gc_1.status_code == 200, rederive_gc_1.text
+        assert rederive_gc_1.json()["is_stale"] is False
+        assert rederive_gc_1.json()["row_count"] == 3
+
+        # 2. Metadata-only PUT keeping source_dataset_id=SYN_SCRIPT_SOURCE while switching to SYN_SCRIPT_B
+        switch_to_b = client.put(
+            f"/api/datasets/{derived['id']}/relationship?project_id={pid}",
+            json={
+                "project_id": pid,
+                "relationship_type": "derived",
+                "source_dataset_id": src["id"],
+                "script_id": script_b["id"],
+            },
+        )
+        assert switch_to_b.status_code == 200, switch_to_b.text
+        switched_body = switch_to_b.json()
+        assert switched_body["script_id"] == script_b["id"]
+        assert switched_body["is_stale"] is True
+        assert "Transform script provenance changed" in (switched_body["stale_reason"] or "")
+        assert "Re-derive" in (switched_body["stale_reason"] or "")
+        assert switched_body["row_count"] == 3
+
+        # Disk CSV bytes were NOT recomputed by PUT /relationship (still exact 3-row file from SYN_SCRIPT_A)
+        assert _read_dataset_primary_csv_bytes(SessionFactory, derived["id"]) == bytes_after_script_a
+
+        # Locked script provenance on DatasetLineage now points to SYN_SCRIPT_B v1
+        lin_switched = client.get(
+            f"/api/datasets/{derived['id']}/lineage?project_id={pid}"
+        ).json()
+        der_edges = [
+            e
+            for e in lin_switched["edges"]
+            if e["source_id"] == src["id"] and e["target_id"] == derived["id"]
+        ]
+        assert len(der_edges) == 1
+        assert der_edges[0]["script_id"] == script_b["id"]
+        assert der_edges[0]["script_revision_number"] == 1
+        assert der_edges[0]["script_code_sha256"] == sha_b_v1
+
+        # Downstream grandchild MUST also be marked stale via multi-hop BFS!
+        gc_after_switch = client.get(
+            f"/api/datasets/{grandchild['id']}?project_id={pid}"
+        ).json()
+        assert gc_after_switch["is_stale"] is True
+        assert "SYN_SCRIPT_DERIVED" in (gc_after_switch["stale_reason"] or "")
+
+        # 3. POST /re-derive executes SYN_SCRIPT_B (`AGE >= 60` -> 2 rows: 62, 71) and clears is_stale!
+        rederive_b = client.post(
+            f"/api/datasets/{derived['id']}/re-derive?project_id={pid}",
+            json={"project_id": pid},
+        )
+        assert rederive_b.status_code == 200, rederive_b.text
+        assert rederive_b.json()["is_stale"] is False
+        assert rederive_b.json()["stale_reason"] is None
+        assert rederive_b.json()["row_count"] == 2
+        bytes_after_script_b = _read_dataset_primary_csv_bytes(SessionFactory, derived["id"])
+        assert bytes_after_script_b != bytes_after_script_a
+        assert len(bytes_after_script_b.decode("utf-8").strip().splitlines()) == 3  # header + 2 rows
+
+        # Refresh grandchild so both nodes are fresh again
+        rederive_gc_2 = client.post(
+            f"/api/datasets/{grandchild['id']}/re-derive?project_id={pid}",
+            json={"project_id": pid},
+        )
+        assert rederive_gc_2.status_code == 200, rederive_gc_2.text
+        assert rederive_gc_2.json()["is_stale"] is False
+        assert rederive_gc_2.json()["row_count"] == 2
+
+        # 4. Same-source `script_id -> None` toggle and `None -> script_id` toggle both mark stale!
+        drop_script = client.put(
+            f"/api/datasets/{derived['id']}/relationship?project_id={pid}",
+            json={
+                "project_id": pid,
+                "relationship_type": "derived",
+                "source_dataset_id": src["id"],
+                "script_id": None,
+                "is_manual": True,
+            },
+        )
+        assert drop_script.status_code == 200, drop_script.text
+        assert drop_script.json()["is_stale"] is True
+        assert (
+            client.get(f"/api/datasets/{grandchild['id']}?project_id={pid}").json()["is_stale"]
+            is True
+        )
+
+        # Reset via none -> fresh manual derived without script, then toggle `None -> script_b`
+        assert (
+            client.put(
+                f"/api/datasets/{derived['id']}/relationship?project_id={pid}",
+                json={"project_id": pid, "relationship_type": "none"},
+            ).status_code
+            == 200
+        )
+        manual_no_script = client.put(
+            f"/api/datasets/{derived['id']}/relationship?project_id={pid}",
+            json={
+                "project_id": pid,
+                "relationship_type": "derived",
+                "source_dataset_id": src["id"],
+                "script_id": None,
+                "is_manual": True,
+            },
+        )
+        assert manual_no_script.status_code == 200, manual_no_script.text
+        assert manual_no_script.json()["is_stale"] is False
+
+        attach_script = client.put(
+            f"/api/datasets/{derived['id']}/relationship?project_id={pid}",
+            json={
+                "project_id": pid,
+                "relationship_type": "derived",
+                "source_dataset_id": src["id"],
+                "script_id": script_b["id"],
+            },
+        )
+        assert attach_script.status_code == 200, attach_script.text
+        assert attach_script.json()["is_stale"] is True
+
+        # Re-derive back to fresh, then inject a second DERIVED_FROM parent edge to test multi-parent collapse
+        assert (
+            client.post(
+                f"/api/datasets/{derived['id']}/re-derive?project_id={pid}",
+                json={"project_id": pid},
+            ).status_code
+            == 200
+        )
+        with SessionFactory() as db:
+            db.add(
+                DatasetLineage(
+                    parent_id=src_extra["id"],
+                    child_id=derived["id"],
+                    relationship="DERIVED_FROM",
+                    script_id=script_b["id"],
+                    script_revision_number=1,
+                    script_code_sha256=sha_b_v1,
+                )
+            )
+            db.commit()
+
+        collapse_multiparent = client.put(
+            f"/api/datasets/{derived['id']}/relationship?project_id={pid}",
+            json={
+                "project_id": pid,
+                "relationship_type": "derived",
+                "source_dataset_id": src["id"],
+                "script_id": script_b["id"],
+            },
+        )
+        assert collapse_multiparent.status_code == 200, collapse_multiparent.text
+        assert collapse_multiparent.json()["is_stale"] is True
+
+        assert (
+            _snapshot_raw_disk_state(SessionFactory, [src["id"], src_extra["id"]])
+            == raw_snap_before
+        )
+
+    def test_idempotent_reput_stays_fresh_and_edited_script_v2_reput_marks_stale_until_rederive(
+        self,
+        f22w_env,
+    ):
+        """
+        Test 2 (Idempotent no-op re-PUT + same `SYN_SCRIPT_B` edited `v1 -> v2` then re-PUT):
+        - When `SYN_SCRIPT_DERIVED` is fresh on `(SYN_SCRIPT_SOURCE, SYN_SCRIPT_B, v1)`, idempotent `PUT`
+          with unchanged `(SYN_SCRIPT_SOURCE, SYN_SCRIPT_B)` keeps `is_stale == False`.
+        - Edit `SYN_SCRIPT_B` code `v1 -> v2` (`AGE >= 65` -> 1 row), then `PUT` with
+          `(SYN_SCRIPT_SOURCE, SYN_SCRIPT_B)` -> locks `v2` without executing `v2`, marking
+          `SYN_SCRIPT_DERIVED.is_stale == True` (and downstream grandchild `is_stale == True`)
+          until `POST /re-derive` executes `v2` (updating disk CSV to 1 row and clearing `is_stale == False`),
+          after which idempotent `PUT` on `(SYN_SCRIPT_SOURCE, SYN_SCRIPT_B, v2)` also keeps `is_stale == False`.
+        """
+        client: TestClient = f22w_env["client"]
+        SessionFactory = f22w_env["SessionFactory"]
+
+        proj = _create_project(client, "SYN-F22W-R2-REV-REPUT")
+        pid = proj["id"]
+
+        src = _upload_syn_dataset(
+            client,
+            project_id=pid,
+            name="SYN_SCRIPT_SOURCE",
+            csv_text=SYN_AGE_SOURCE_CSV,
+        )
+        derived = _upload_syn_dataset(
+            client,
+            project_id=pid,
+            name="SYN_SCRIPT_DERIVED",
+            csv_text=SYN_AGE_SOURCE_CSV,
+        )
+        grandchild = _upload_syn_dataset(
+            client,
+            project_id=pid,
+            name="SYN_SCRIPT_GRANDCHILD",
+            csv_text=SYN_AGE_SOURCE_CSV,
+        )
+
+        script_b = _create_syn_script(
+            client,
+            project_id=pid,
+            name="SYN_SCRIPT_B",
+            display_name="SYN Filter AGE >= 60 (v1)",
+            code=SYN_SCRIPT_AGE_60_V1,
+        )
+        script_gc = _create_syn_script(
+            client,
+            project_id=pid,
+            name="SYN_SCRIPT_GC",
+            display_name="SYN Grandchild Pass",
+            code=SYN_SCRIPT_GRANDCHILD_IDENTITY,
+        )
+        sha_b_v1 = compute_code_sha256(SYN_SCRIPT_AGE_60_V1)
+        sha_b_v2 = compute_code_sha256(SYN_SCRIPT_AGE_65_V2)
+
+        # Bind & re-derive SYN_SCRIPT_DERIVED on (SYN_SCRIPT_SOURCE, SYN_SCRIPT_B, v1) -> 2 rows, fresh
+        assert (
+            client.put(
+                f"/api/datasets/{derived['id']}/relationship?project_id={pid}",
+                json={
+                    "project_id": pid,
+                    "relationship_type": "derived",
+                    "source_dataset_id": src["id"],
+                    "script_id": script_b["id"],
+                },
+            ).status_code
+            == 200
+        )
+        r_v1 = client.post(
+            f"/api/datasets/{derived['id']}/re-derive?project_id={pid}",
+            json={"project_id": pid},
+        )
+        assert r_v1.status_code == 200, r_v1.text
+        assert r_v1.json()["is_stale"] is False
+        assert r_v1.json()["row_count"] == 2
+        bytes_v1 = _read_dataset_primary_csv_bytes(SessionFactory, derived["id"])
+
+        assert (
+            client.put(
+                f"/api/datasets/{grandchild['id']}/relationship?project_id={pid}",
+                json={
+                    "project_id": pid,
+                    "relationship_type": "derived",
+                    "source_dataset_id": derived["id"],
+                    "script_id": script_gc["id"],
+                },
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                f"/api/datasets/{grandchild['id']}/re-derive?project_id={pid}",
+                json={"project_id": pid},
+            ).json()["is_stale"]
+            is False
+        )
+
+        # 1. Idempotent no-op re-PUT of identical (SYN_SCRIPT_SOURCE, SYN_SCRIPT_B, v1, sha_b_v1)
+        noop_v1 = client.put(
+            f"/api/datasets/{derived['id']}/relationship?project_id={pid}",
+            json={
+                "project_id": pid,
+                "relationship_type": "derived",
+                "source_dataset_id": src["id"],
+                "script_id": script_b["id"],
+            },
+        )
+        assert noop_v1.status_code == 200, noop_v1.text
+        assert noop_v1.json()["is_stale"] is False
+        assert noop_v1.json()["stale_reason"] is None
+        assert (
+            client.get(f"/api/datasets/{grandchild['id']}?project_id={pid}").json()["is_stale"]
+            is False
+        )
+
+        # 2. Edit SYN_SCRIPT_B code v1 -> v2 (`AGE >= 65`), then re-PUT (SYN_SCRIPT_SOURCE, SYN_SCRIPT_B)
+        edit_b = client.put(
+            f"/api/scripts/{script_b['id']}?project_id={pid}",
+            json={"code": SYN_SCRIPT_AGE_65_V2},
+        )
+        assert edit_b.status_code == 200, edit_b.text
+        assert edit_b.json()["current_revision_number"] == 2
+        assert edit_b.json()["code_sha256"] == sha_b_v2
+
+        # Before re-PUT, existing edge is still locked to v1 (`sha_b_v1`)
+        with SessionFactory() as db:
+            pre_edge = (
+                db.query(DatasetLineage)
+                .filter(DatasetLineage.child_id == derived["id"])
+                .one()
+            )
+            assert pre_edge.script_revision_number == 1
+            assert pre_edge.script_code_sha256 == sha_b_v1
+
+        reput_v2 = client.put(
+            f"/api/datasets/{derived['id']}/relationship?project_id={pid}",
+            json={
+                "project_id": pid,
+                "relationship_type": "derived",
+                "source_dataset_id": src["id"],
+                "script_id": script_b["id"],
+            },
+        )
+        assert reput_v2.status_code == 200, reput_v2.text
+        assert reput_v2.json()["is_stale"] is True
+        assert "Transform script provenance changed" in (reput_v2.json()["stale_reason"] or "")
+        assert "Re-derive" in (reput_v2.json()["stale_reason"] or "")
+        assert reput_v2.json()["row_count"] == 2
+        assert _read_dataset_primary_csv_bytes(SessionFactory, derived["id"]) == bytes_v1
+
+        with SessionFactory() as db:
+            v2_edge = (
+                db.query(DatasetLineage)
+                .filter(DatasetLineage.child_id == derived["id"])
+                .one()
+            )
+            assert v2_edge.script_revision_number == 2
+            assert v2_edge.script_code_sha256 == sha_b_v2
+
+        assert (
+            client.get(f"/api/datasets/{grandchild['id']}?project_id={pid}").json()["is_stale"]
+            is True
+        )
+
+        # Calling PUT again while already stale (`was_stale == True`) MUST NOT clear staleness without re-derive!
+        repeat_while_stale = client.put(
+            f"/api/datasets/{derived['id']}/relationship?project_id={pid}",
+            json={
+                "project_id": pid,
+                "relationship_type": "derived",
+                "source_dataset_id": src["id"],
+                "script_id": script_b["id"],
+            },
+        )
+        assert repeat_while_stale.status_code == 200, repeat_while_stale.text
+        assert repeat_while_stale.json()["is_stale"] is True
+
+        # 3. POST /re-derive executes SYN_SCRIPT_B v2 (`AGE >= 65` -> 1 row: 71) and clears is_stale!
+        rederive_v2 = client.post(
+            f"/api/datasets/{derived['id']}/re-derive?project_id={pid}",
+            json={"project_id": pid},
+        )
+        assert rederive_v2.status_code == 200, rederive_v2.text
+        assert rederive_v2.json()["is_stale"] is False
+        assert rederive_v2.json()["stale_reason"] is None
+        assert rederive_v2.json()["row_count"] == 1
+        bytes_v2 = _read_dataset_primary_csv_bytes(SessionFactory, derived["id"])
+        assert bytes_v2 != bytes_v1
+        assert len(bytes_v2.decode("utf-8").strip().splitlines()) == 2  # header + 1 row
+
+        # 4. Idempotent no-op re-PUT on fresh (SYN_SCRIPT_SOURCE, SYN_SCRIPT_B, v2, sha_b_v2) stays fresh!
+        noop_v2 = client.put(
+            f"/api/datasets/{derived['id']}/relationship?project_id={pid}",
+            json={
+                "project_id": pid,
+                "relationship_type": "derived",
+                "source_dataset_id": src["id"],
+                "script_id": script_b["id"],
+            },
+        )
+        assert noop_v2.status_code == 200, noop_v2.text
+        assert noop_v2.json()["is_stale"] is False
+        assert noop_v2.json()["stale_reason"] is None

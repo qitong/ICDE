@@ -675,13 +675,29 @@ async def set_dataset_relationship(
         .filter(DatasetLineage.child_id == dataset.id)
         .all()
     )
-    prev_derived_parent_ids = {
-        edge.parent_id
+    prev_derived_provenance: set[
+        tuple[str, Optional[str], Optional[int], Optional[str]]
+    ] = {
+        (
+            edge.parent_id,
+            edge.script_id,
+            edge.script_revision_number,
+            edge.script_code_sha256,
+        )
         for edge in existing_incoming_edges
         if (edge.relationship or "").strip().upper() == "DERIVED_FROM" and edge.parent_id
     }
-    if dataset.source_dataset_id:
+    prev_derived_parent_ids = {prov[0] for prov in prev_derived_provenance}
+    if dataset.source_dataset_id and dataset.source_dataset_id not in prev_derived_parent_ids:
         prev_derived_parent_ids.add(dataset.source_dataset_id)
+        prev_derived_provenance.add(
+            (
+                dataset.source_dataset_id,
+                dataset.script_id,
+                None,
+                None,
+            )
+        )
 
     try:
         version_parent_for_stale: Optional[Dataset] = None
@@ -856,6 +872,7 @@ async def set_dataset_relationship(
                     readonly_demo_detail,
                 )
 
+            resolved_script_id = resolved_script.id if resolved_script is not None else None
             if resolved_script is not None:
                 latest_rev = ScriptRevisionService.ensure_initial_revision(db, resolved_script)
                 locked_rev_num = (
@@ -863,9 +880,20 @@ async def set_dataset_relationship(
                 )
                 locked_code_sha = resolved_script.code_sha256 or latest_rev.code_sha256
 
+            new_derived_provenance: set[
+                tuple[str, Optional[str], Optional[int], Optional[str]]
+            ] = {
+                (
+                    source.id,
+                    resolved_script_id,
+                    locked_rev_num if resolved_script_id else None,
+                    locked_code_sha if resolved_script_id else None,
+                )
+            }
+
             dataset.source_dataset_id = source.id
             dataset.parent_dataset_id = None
-            dataset.script_id = resolved_script.id if resolved_script is not None else None
+            dataset.script_id = resolved_script_id
             dataset.is_manual = bool(request.is_manual) if resolved_script is None else False
             dataset.type = DatasetType.DERIVED
             sync_dataset_relationship_lineage(
@@ -873,7 +901,7 @@ async def set_dataset_relationship(
                 dataset_id=dataset.id,
                 relationship_type="derived",
                 parent_id=source.id,
-                script_id=resolved_script.id if resolved_script is not None else None,
+                script_id=resolved_script_id,
                 script_revision_number=locked_rev_num,
                 script_code_sha256=locked_code_sha,
             )
@@ -885,6 +913,8 @@ async def set_dataset_relationship(
                 was_stale=was_stale,
                 prev_stale_reason=prev_stale_reason,
                 prev_derived_parent_ids=prev_derived_parent_ids,
+                prev_derived_provenance=prev_derived_provenance,
+                new_derived_provenance=new_derived_provenance,
             )
 
         if request.description:

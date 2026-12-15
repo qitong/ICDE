@@ -409,6 +409,9 @@ def propagate_stale_on_new_version(
     return stale_marked
 
 
+DerivedProvenanceTuple = Tuple[str, Optional[str], Optional[int], Optional[str]]
+
+
 def evaluate_and_propagate_stale_on_derived_bind(
     db: Session,
     *,
@@ -418,6 +421,8 @@ def evaluate_and_propagate_stale_on_derived_bind(
     was_stale: bool,
     prev_stale_reason: Optional[str],
     prev_derived_parent_ids: Set[str],
+    prev_derived_provenance: Optional[Set[DerivedProvenanceTuple]] = None,
+    new_derived_provenance: Optional[Set[DerivedProvenanceTuple]] = None,
 ) -> List[Dataset]:
     """
     Evaluate and propagate `#5` staleness after a metadata-only `PUT /api/datasets/{id}/relationship`
@@ -428,10 +433,13 @@ def evaluate_and_propagate_stale_on_derived_bind(
        `target_dataset` is immediately marked `is_stale = True` naming the newer lock version(s).
     2. Upstream staleness inheritance: if `source_dataset.is_stale` is `True`, `target_dataset`
        inherits `is_stale = True`.
-    3. Provenance-only rebind staleness preservation: if `target_dataset` was already stale
-       (`was_stale == True`) OR already had prior `DERIVED_FROM` parent(s) different from
-       `{source_dataset.id}`, metadata-only rebinding preserves/marks `is_stale = True` until
-       `POST /api/datasets/{id}/re-derive` recomputes bytes on disk.
+    3. Full provenance tuple rebind staleness (`(parent_id, script_id, script_revision_number,
+       script_code_sha256)`): if `target_dataset` was already stale (`was_stale == True`) OR already
+       had prior `DERIVED_FROM` provenance differing from `new_derived_provenance` (including
+       parent switch, multi-parent collapse, `script_id` switch, `None <-> script_id` toggle, or
+       edited/rolled-back script revision/SHA lock change on the same source), metadata-only
+       rebinding marks/preserves `is_stale = True` until `POST /api/datasets/{id}/re-derive`
+       recomputes bytes on disk.
     4. Multi-hop downstream propagation: whenever `target_dataset.is_stale` is `True`, propagates
        `is_stale = True` via cycle-safe same-project BFS across all downstream `DERIVED` descendants.
     """
@@ -449,11 +457,19 @@ def evaluate_and_propagate_stale_on_derived_bind(
     repointed_existing_derived = (
         bool(prev_derived_parent_ids) and prev_derived_parent_ids != {source_dataset.id}
     )
+    provenance_mutated = (
+        prev_derived_provenance is not None
+        and new_derived_provenance is not None
+        and bool(prev_derived_provenance)
+        and prev_derived_provenance != new_derived_provenance
+    )
+    transform_provenance_mutated = provenance_mutated and not repointed_existing_derived
 
     target_is_stale = (
         source_is_superseded
         or source_itself_stale
         or repointed_existing_derived
+        or provenance_mutated
         or bool(was_stale)
     )
     if not target_is_stale:
@@ -490,6 +506,11 @@ def evaluate_and_propagate_stale_on_derived_bind(
         target_reason = (
             f"Upstream lineage rebound to '{source_label}' without recomputing derived data; "
             f"run Re-derive to refresh."
+        )
+    elif transform_provenance_mutated:
+        target_reason = (
+            f"Transform script provenance changed on '{target_dataset.name}' without recomputing "
+            f"derived data; run Re-derive to refresh."
         )
     else:
         target_reason = (
