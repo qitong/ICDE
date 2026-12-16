@@ -36,7 +36,11 @@ from app.schemas.dataset_variable import (
     VALID_CLINICAL_ROLES,
     VALID_DATA_TYPES,
 )
-from app.services.file_parser import FileParser
+from app.services.file_parser import (
+    FileParser,
+    _detect_csv_file_encoding,
+    _detect_csv_leading_zero_columns,
+)
 
 STANDARD_NA_STRINGS = ["", "NaN", "nan", "NAN", "null", "NULL"]
 NON_NUMERIC_STRING_LITERALS = {
@@ -232,39 +236,35 @@ class CodebookService:
         suffix = file_path.suffix.lower()
         if suffix == ".csv":
             try:
-                raw_bytes = file_path.read_bytes()
-            except OSError as exc:
-                raise CodebookValidationError(
-                    code="MALFORMED_TABULAR_FILE",
-                    message="MALFORMED_TABULAR_FILE: Tabular CSV file is malformed or unreadable.",
-                ) from exc
-
-            try:
-                decoded_text = raw_bytes.decode("utf-8-sig")
+                enc = _detect_csv_file_encoding(file_path)
             except UnicodeDecodeError as exc:
                 raise CodebookValidationError(
                     code="INVALID_CSV_ENCODING",
-                    message="INVALID_CSV_ENCODING: Tabular CSV file is not valid UTF-8.",
+                    message="INVALID_CSV_ENCODING: Tabular CSV file encoding is invalid or unsupported.",
+                ) from exc
+            except (ValueError, OSError) as exc:
+                raise CodebookValidationError(
+                    code="MALFORMED_TABULAR_FILE",
+                    message="MALFORMED_TABULAR_FILE: Tabular CSV file is malformed or unreadable.",
                 ) from exc
 
-            if "\x00" in decoded_text:
-                raise CodebookValidationError(
-                    code="MALFORMED_TABULAR_FILE",
-                    message="MALFORMED_TABULAR_FILE: Tabular CSV file is malformed or unreadable.",
-                )
-
-            if not decoded_text.strip():
-                raise CodebookValidationError(
-                    code="MALFORMED_TABULAR_FILE",
-                    message="MALFORMED_TABULAR_FILE: Tabular CSV file is malformed or unreadable.",
-                )
-
             try:
+                dtype_map = _detect_csv_leading_zero_columns(
+                    file_path,
+                    encoding=enc,
+                )
                 return pd.read_csv(
-                    io.StringIO(decoded_text),
+                    file_path,
+                    encoding=enc,
+                    dtype=dtype_map,
                     keep_default_na=False,
                     na_values=STANDARD_NA_STRINGS,
                 )
+            except UnicodeDecodeError as exc:
+                raise CodebookValidationError(
+                    code="INVALID_CSV_ENCODING",
+                    message="INVALID_CSV_ENCODING: Tabular CSV file encoding is invalid or unsupported.",
+                ) from exc
             except (pd.errors.ParserError, pd.errors.EmptyDataError, csv.Error, ValueError, OSError) as exc:
                 raise CodebookValidationError(
                     code="MALFORMED_TABULAR_FILE",

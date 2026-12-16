@@ -96,34 +96,33 @@ class CohortEngine:
 
         suffix = file_path.suffix.lower()
         if suffix == ".csv":
-            try:
-                raw_bytes = file_path.read_bytes()
-            except OSError as exc:
-                raise CohortValidationError(
-                    code="MALFORMED_TABULAR_FILE",
-                    message="MALFORMED_TABULAR_FILE: 数据文件无法读取或已损坏",
-                ) from exc
+            from app.services.file_parser import _detect_csv_file_encoding
 
             try:
-                decoded_text = raw_bytes.decode("utf-8-sig")
+                enc = _detect_csv_file_encoding(file_path)
             except UnicodeDecodeError as exc:
                 raise CohortValidationError(
                     code="INVALID_CSV_ENCODING",
-                    message="INVALID_CSV_ENCODING: CSV 数据文件不是合法的 UTF-8 编码",
+                    message="INVALID_CSV_ENCODING: CSV 数据文件字符编码无效或不受支持",
                 ) from exc
-
-            if "\x00" in decoded_text or not decoded_text.strip():
+            except (ValueError, OSError) as exc:
                 raise CohortValidationError(
                     code="MALFORMED_TABULAR_FILE",
-                    message="MALFORMED_TABULAR_FILE: CSV 数据文件为空或包含非法空字节",
-                )
+                    message="MALFORMED_TABULAR_FILE: CSV 数据文件为空、损坏或包含非法二进制字节",
+                ) from exc
 
             try:
                 return pd.read_csv(
-                    io.StringIO(decoded_text),
+                    file_path,
+                    encoding=enc,
                     dtype=str,
                     keep_default_na=False,
                 )
+            except UnicodeDecodeError as exc:
+                raise CohortValidationError(
+                    code="INVALID_CSV_ENCODING",
+                    message="INVALID_CSV_ENCODING: CSV 数据文件字符编码无效或不受支持",
+                ) from exc
             except (pd.errors.ParserError, pd.errors.EmptyDataError, csv.Error, ValueError, OSError) as exc:
                 raise CohortValidationError(
                     code="MALFORMED_TABULAR_FILE",

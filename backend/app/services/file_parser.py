@@ -1,3 +1,4 @@
+import codecs
 import csv
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -5,7 +6,8 @@ import io
 import itertools
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+import re
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 import warnings
 
 import numpy as np
@@ -44,20 +46,297 @@ def _normalize_label_text(raw_val: Any) -> Optional[str]:
     return text[:255]
 
 
+CSV_STREAM_CHUNK_BYTES = 65536
+CSV_ENCODING_FALLBACK_ORDER: Tuple[str, ...] = ("utf-8-sig", "gb18030", "latin-1")
+
+_FORBIDDEN_CSV_CONTROL_BYTES = bytes(
+    [0x00, *range(0x01, 0x09), 0x0B, 0x0C, *range(0x0E, 0x20), 0x7F]
+)
+_ALLOWED_CSV_RAW_BYTES = bytes(
+    b for b in range(256) if b not in _FORBIDDEN_CSV_CONTROL_BYTES
+)
+_CSV_BINARY_MAGIC_PREFIXES: Tuple[bytes, ...] = (
+    b"PK\x03\x04",
+    b"PK\x05\x06",
+    b"PK\x07\x08",
+    b"%PDF-",
+    b"\x7fELF",
+    b"\x89PNG",
+    b"\xd0\xcf\x11\xe0",
+)
+_MZ_ALLOWED_THIRD_BYTES = (
+    b",;\t\r\n_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz -\"'"
+)
+_C1_CONTROL_RE = re.compile(r"[\x80-\x9f]")
+_LEADING_ZERO_TOKEN_RE = re.compile(r"^0[0-9]+$")
+_FLOAT_TOKEN_RE = re.compile(
+    r"^[+-]?(?:[0-9]+\.[0-9]*|\.[0-9]+|[0-9]+(?:\.[0-9]*)?[eE][+-]?[0-9]+)$"
+)
+
+
+def _validate_csv_binary_chunk(chunk: bytes, *, is_first_chunk: bool = False) -> None:
+    """
+    Fail-closed binary & control-byte guard executed BEFORE any `gb18030` / `latin-1` decoding:
+    - Rejects empty 0-byte payloads;
+    - Rejects binary archive / document / executable / image magic headers (`PK\\x03\\x04`,
+      `%PDF-`, `MZ`, `\\x7fELF`, `\\x89PNG`, OLE2 `\\xd0\\xcf\\x11\\xe0`);
+    - Rejects NUL bytes (`0x00`) and ASCII control bytes outside `\\t` (`0x09`), `\\n` (`0x0A`),
+      `\\r` (`0x0D`) — i.e., `0x01..0x08`, `0x0B..0x0C`, `0x0E..0x1F`, and `0x7F` (DEL).
+    """
+    if is_first_chunk:
+        if not chunk:
+            raise ValueError("Uploaded CSV file is empty (0 bytes).")
+        for magic in _CSV_BINARY_MAGIC_PREFIXES:
+            if chunk.startswith(magic):
+                raise ValueError("Malformed CSV file: binary file signature detected.")
+        if chunk.startswith(b"MZ"):
+            if (
+                len(chunk) < 4
+                or chunk[2] >= 0x80
+                or bytes([chunk[2]]) not in _MZ_ALLOWED_THIRD_BYTES
+            ):
+                raise ValueError("Malformed CSV file: binary MZ executable signature detected.")
+
+    bad = chunk.translate(None, _ALLOWED_CSV_RAW_BYTES)
+    if bad:
+        if 0x00 in bad:
+            raise ValueError("Malformed CSV file: binary NUL bytes detected.")
+        raise ValueError(
+            f"Malformed CSV file: binary control byte 0x{bad[0]:02x} detected."
+        )
+
+
+def _detect_csv_file_encoding(file_path: Path) -> str:
+    """
+    Stream `file_path` in 64 KB chunks to enforce `_validate_csv_binary_chunk` across the full
+    file and deterministically detect the first valid encoding in `("utf-8-sig", "gb18030", "latin-1")`.
+    Never calls `Path.read_bytes()`; rejects C1 control codepoints (`\\u0080..\\u009f`) and
+    UTF-16 BOM markers so binary/CP1252/UTF-16 garbage never masquerades as Latin-1 clinical text.
+    """
+    if not file_path.exists() or not file_path.is_file():
+        raise FileNotFoundError(f"Dataset file not found on disk: {file_path.name}")
+    if file_path.stat().st_size <= 0:
+        raise ValueError(f"Uploaded dataset file '{file_path.name}' is empty (0 bytes).")
+
+    utf8_dec = codecs.getincrementaldecoder("utf-8-sig")("strict")
+    gb_dec = codecs.getincrementaldecoder("gb18030")("strict")
+    latin1_dec = codecs.getincrementaldecoder("latin-1")("strict")
+
+    utf8_ok = True
+    gb_ok = True
+    latin1_ok = True
+
+    utf8_non_ws = False
+    gb_non_ws = False
+    latin1_non_ws = False
+
+    first_decode_err: Optional[UnicodeDecodeError] = None
+    prev_tail = b""
+    chunk_index = 0
+    total_bytes = 0
+
+    with open(file_path, "rb") as bf:
+        while True:
+            chunk = bf.read(CSV_STREAM_CHUNK_BYTES)
+            if not chunk:
+                break
+            _validate_csv_binary_chunk(chunk, is_first_chunk=(chunk_index == 0))
+            total_bytes += len(chunk)
+            chunk_index += 1
+
+            if utf8_ok:
+                try:
+                    u_txt = utf8_dec.decode(chunk, final=False)
+                    if not utf8_non_ws and u_txt.strip():
+                        utf8_non_ws = True
+                except UnicodeDecodeError as exc:
+                    utf8_ok = False
+                    if first_decode_err is None:
+                        first_decode_err = exc
+
+            if gb_ok:
+                try:
+                    g_txt = gb_dec.decode(chunk, final=False)
+                    if _C1_CONTROL_RE.search(g_txt):
+                        gb_ok = False
+                    elif not gb_non_ws and g_txt.strip():
+                        gb_non_ws = True
+                except UnicodeDecodeError as exc:
+                    gb_ok = False
+                    if first_decode_err is None:
+                        first_decode_err = exc
+
+            if latin1_ok:
+                boundary = prev_tail + chunk
+                if b"\xff\xfe" in boundary or b"\xfe\xff" in boundary:
+                    latin1_ok = False
+                else:
+                    l_txt = latin1_dec.decode(chunk, final=False)
+                    if _C1_CONTROL_RE.search(l_txt):
+                        latin1_ok = False
+                    elif not latin1_non_ws and l_txt.strip():
+                        latin1_non_ws = True
+
+            prev_tail = chunk[-1:]
+
+    if total_bytes <= 0:
+        raise ValueError("Uploaded CSV file is empty (0 bytes).")
+
+    if utf8_ok:
+        try:
+            u_tail = utf8_dec.decode(b"", final=True)
+            if not utf8_non_ws and u_tail.strip():
+                utf8_non_ws = True
+        except UnicodeDecodeError as exc:
+            utf8_ok = False
+            if first_decode_err is None:
+                first_decode_err = exc
+
+    if gb_ok:
+        try:
+            g_tail = gb_dec.decode(b"", final=True)
+            if _C1_CONTROL_RE.search(g_tail):
+                gb_ok = False
+            elif not gb_non_ws and g_tail.strip():
+                gb_non_ws = True
+        except UnicodeDecodeError as exc:
+            gb_ok = False
+            if first_decode_err is None:
+                first_decode_err = exc
+
+    if latin1_ok:
+        l_tail = latin1_dec.decode(b"", final=True)
+        if _C1_CONTROL_RE.search(l_tail):
+            latin1_ok = False
+        elif not latin1_non_ws and l_tail.strip():
+            latin1_non_ws = True
+
+    if utf8_ok:
+        if not utf8_non_ws:
+            raise ValueError("Uploaded CSV file contains no tabular header or data.")
+        return "utf-8-sig"
+
+    if gb_ok:
+        if not gb_non_ws:
+            raise ValueError("Uploaded CSV file contains no tabular header or data.")
+        return "gb18030"
+
+    if latin1_ok:
+        if not latin1_non_ws:
+            raise ValueError("Uploaded CSV file contains no tabular header or data.")
+        return "latin-1"
+
+    if first_decode_err is not None:
+        raise first_decode_err
+    raise UnicodeDecodeError(
+        "latin-1",
+        b"\x80",
+        0,
+        1,
+        "CSV file contains invalid character encoding or C1 control bytes",
+    )
+
+
 def _decode_csv_bytes(raw_bytes: bytes) -> str:
     """
-    Validate non-empty, NUL-free UTF-8 / UTF-8-SIG CSV bytes (consistent with `#17` CodebookService).
-    Rejects binary payloads containing NUL bytes (`\\x00`) or invalid UTF-8 byte sequences.
+    Validate non-empty CSV bytes against `_validate_csv_binary_chunk` and decode using
+    the unified `("utf-8-sig", "gb18030", "latin-1")` fallback chain.
     """
     if not raw_bytes:
         raise ValueError("Uploaded CSV file is empty (0 bytes).")
-    if b"\x00" in raw_bytes:
-        raise ValueError("Malformed CSV file: binary NUL bytes detected.")
+    _validate_csv_binary_chunk(raw_bytes, is_first_chunk=True)
 
-    decoded = raw_bytes.decode("utf-8-sig")
-    if not decoded.strip():
-        raise ValueError("Uploaded CSV file contains no tabular header or data.")
-    return decoded
+    first_err: Optional[UnicodeDecodeError] = None
+
+    try:
+        decoded = raw_bytes.decode("utf-8-sig")
+        if not decoded.strip():
+            raise ValueError("Uploaded CSV file contains no tabular header or data.")
+        return decoded
+    except UnicodeDecodeError as exc:
+        first_err = exc
+
+    try:
+        decoded = raw_bytes.decode("gb18030")
+        if not _C1_CONTROL_RE.search(decoded):
+            if not decoded.strip():
+                raise ValueError("Uploaded CSV file contains no tabular header or data.")
+            return decoded
+    except UnicodeDecodeError as exc:
+        if first_err is None:
+            first_err = exc
+
+    if b"\xff\xfe" not in raw_bytes and b"\xfe\xff" not in raw_bytes:
+        decoded = raw_bytes.decode("latin-1")
+        if not _C1_CONTROL_RE.search(decoded):
+            if not decoded.strip():
+                raise ValueError("Uploaded CSV file contains no tabular header or data.")
+            return decoded
+
+    if first_err is not None:
+        raise first_err
+    raise UnicodeDecodeError(
+        "latin-1",
+        raw_bytes,
+        0,
+        min(len(raw_bytes), 1),
+        "CSV payload contains invalid character encoding or C1 control bytes",
+    )
+
+
+class _ValidatedBinaryFileReader(io.RawIOBase):
+    """Streaming binary reader wrapper enforcing `_validate_csv_binary_chunk` on every read."""
+
+    def __init__(self, raw_fh: Any):
+        self._fh = raw_fh
+        self._first_chunk = True
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> int:
+        data = self._fh.read(len(b))
+        if not data:
+            if self._first_chunk:
+                raise ValueError("Uploaded CSV file is empty (0 bytes).")
+            return 0
+        _validate_csv_binary_chunk(data, is_first_chunk=self._first_chunk)
+        self._first_chunk = False
+        n = len(data)
+        b[:n] = data
+        return n
+
+
+def _detect_csv_leading_zero_columns(
+    file_path: Path,
+    *,
+    encoding: str,
+    wanted_string_columns: Optional[Set[str]] = None,
+    sample_nrows: int = 2000,
+) -> Optional[Dict[Any, Any]]:
+    """
+    Build `dtype` map for `pd.read_csv` preserving explicit `wanted_string_columns` as well as
+    columns containing zero-padded lexical identifiers (e.g., `'001'`, `'0002'`).
+    """
+    wanted = wanted_string_columns or set()
+    sample_df = pd.read_csv(
+        file_path,
+        encoding=encoding,
+        nrows=sample_nrows,
+        dtype=str,
+        keep_default_na=False,
+    )
+    matched: Dict[Any, Any] = {}
+    for raw_c in sample_df.columns:
+        col_str = str(raw_c)
+        if col_str in wanted:
+            matched[raw_c] = str
+            continue
+        non_empty = [v.strip() for v in sample_df[raw_c].tolist() if isinstance(v, str) and v.strip()]
+        if non_empty and any(_LEADING_ZERO_TOKEN_RE.match(v) for v in non_empty):
+            if not any(_FLOAT_TOKEN_RE.match(v) for v in non_empty):
+                matched[raw_c] = str
+    return matched or None
 
 
 def _apply_string_columns_cast(
@@ -274,9 +553,10 @@ class FileParser:
         suffix = file_path.suffix.lower()
 
         if suffix == ".csv":
-            decoded = _decode_csv_bytes(file_path.read_bytes())
+            enc = _detect_csv_file_encoding(file_path)
             df_head = pd.read_csv(
-                io.StringIO(decoded),
+                file_path,
+                encoding=enc,
                 nrows=0,
                 keep_default_na=False,
             )
@@ -355,13 +635,13 @@ class FileParser:
         )
 
         if suffix == ".csv":
-            decoded = _decode_csv_bytes(file_path.read_bytes())
-            if wanted:
-                raw_cols = pd.read_csv(io.StringIO(decoded), nrows=0).columns
-                matched = {raw_c: str for raw_c in raw_cols if str(raw_c) in wanted}
-                if matched:
-                    dtype_map = matched
-            df = pd.read_csv(io.StringIO(decoded), dtype=dtype_map)
+            enc = _detect_csv_file_encoding(file_path)
+            dtype_map = _detect_csv_leading_zero_columns(
+                file_path,
+                encoding=enc,
+                wanted_string_columns=wanted,
+            )
+            df = pd.read_csv(file_path, encoding=enc, dtype=dtype_map)
             return df, {str(c): None for c in df.columns}
 
         if suffix == ".xlsx":
@@ -430,24 +710,16 @@ class FileParser:
             return df
 
         if suffix == ".csv":
-            raw_bytes = file_path.read_bytes()
-            decoded_text = raw_bytes.decode("utf-8-sig")
-            if "\x00" in decoded_text or not decoded_text.strip():
-                raise ValueError("Tabular CSV file is malformed or empty.")
-
-            dtype_map = None
-            if wanted:
-                raw_cols = pd.read_csv(
-                    io.StringIO(decoded_text),
-                    nrows=0,
-                    keep_default_na=False,
-                ).columns
-                matched = {raw_c: str for raw_c in raw_cols if str(raw_c) in wanted}
-                if matched:
-                    dtype_map = matched
+            enc = _detect_csv_file_encoding(file_path)
+            dtype_map = _detect_csv_leading_zero_columns(
+                file_path,
+                encoding=enc,
+                wanted_string_columns=wanted,
+            )
 
             return pd.read_csv(
-                io.StringIO(decoded_text),
+                file_path,
+                encoding=enc,
                 dtype=dtype_map,
                 keep_default_na=False,
                 na_values=DIFF_EMPTY_CELL_NA_VALUES,
@@ -680,6 +952,147 @@ class FileParser:
             raise ValueError(f"Failed to read Parquet slice: {exc}") from exc
 
     @classmethod
+    def _read_csv_window_with_encoding(
+        cls,
+        file_path: Path,
+        *,
+        encoding: str,
+        offset: int,
+        limit: int,
+        known_total_rows: Optional[int] = None,
+        stored_text_columns: Optional[Set[str]] = None,
+        reject_c1_controls: bool = False,
+    ) -> Tuple[pd.DataFrame, int, List[str], Dict[str, Optional[str]]]:
+        """Stream `[offset : offset + limit)` in `encoding` while validating raw chunks."""
+        with (
+            open(file_path, "rb") as raw_fh,
+            io.BufferedReader(
+                _ValidatedBinaryFileReader(raw_fh),
+                buffer_size=CSV_STREAM_CHUNK_BYTES,
+            ) as buffered_raw,
+            io.TextIOWrapper(
+                buffered_raw,
+                encoding=encoding,
+                errors="strict",
+                newline="",
+            ) as text_stream,
+        ):
+            raw_reader = csv.reader(text_stream)
+            non_empty_records = (row for row in raw_reader if len(row) > 0)
+
+            header = next(non_empty_records, None)
+            if header is None or (all(cell.strip() == "" for cell in header) and len(header) <= 1):
+                raise ValueError("Uploaded CSV file contains no tabular header or data.")
+            if reject_c1_controls and any(_C1_CONTROL_RE.search(cell) for cell in header):
+                raise UnicodeDecodeError(
+                    encoding,
+                    b"\x80",
+                    0,
+                    1,
+                    "CSV header contains C1 control characters",
+                )
+
+            head_buf = io.StringIO()
+            csv.writer(head_buf, lineterminator="\n").writerow(header)
+            head_buf.seek(0)
+            head_df = pd.read_csv(head_buf, nrows=0)
+            col_names = [str(c) for c in head_df.columns]
+            labels: Dict[str, Optional[str]] = {c: None for c in col_names}
+
+            if known_total_rows is not None:
+                total_rows = int(known_total_rows)
+                if total_rows <= 0 or offset >= total_rows or limit <= 0:
+                    return pd.DataFrame(columns=col_names), total_rows, col_names, labels
+                # Stream and skip `offset` data records, stop reading immediately at `offset + limit`
+                for skipped_row in itertools.islice(non_empty_records, offset):
+                    if reject_c1_controls and any(_C1_CONTROL_RE.search(c) for c in skipped_row):
+                        raise UnicodeDecodeError(
+                            encoding,
+                            b"\x80",
+                            0,
+                            1,
+                            "CSV record contains C1 control characters",
+                        )
+                window_records = list(itertools.islice(non_empty_records, limit))
+            else:
+                skipped = 0
+                for skipped_row in itertools.islice(non_empty_records, offset):
+                    if reject_c1_controls and any(_C1_CONTROL_RE.search(c) for c in skipped_row):
+                        raise UnicodeDecodeError(
+                            encoding,
+                            b"\x80",
+                            0,
+                            1,
+                            "CSV record contains C1 control characters",
+                        )
+                    skipped += 1
+                if skipped < offset or limit <= 0:
+                    remaining = 0
+                    if skipped == offset:
+                        for tail_row in non_empty_records:
+                            if reject_c1_controls and any(_C1_CONTROL_RE.search(c) for c in tail_row):
+                                raise UnicodeDecodeError(
+                                    encoding,
+                                    b"\x80",
+                                    0,
+                                    1,
+                                    "CSV record contains C1 control characters",
+                                )
+                            remaining += 1
+                    total_rows = skipped + remaining
+                    return pd.DataFrame(columns=col_names), total_rows, col_names, labels
+                window_records = list(itertools.islice(non_empty_records, limit))
+                remaining = 0
+                for tail_row in non_empty_records:
+                    if reject_c1_controls and any(_C1_CONTROL_RE.search(c) for c in tail_row):
+                        raise UnicodeDecodeError(
+                            encoding,
+                            b"\x80",
+                            0,
+                            1,
+                            "CSV record contains C1 control characters",
+                        )
+                    remaining += 1
+                total_rows = skipped + len(window_records) + remaining
+
+            if reject_c1_controls:
+                for rec in window_records:
+                    if any(_C1_CONTROL_RE.search(cell) for cell in rec):
+                        raise UnicodeDecodeError(
+                            encoding,
+                            b"\x80",
+                            0,
+                            1,
+                            "CSV window record contains C1 control characters",
+                        )
+
+            if not window_records:
+                return pd.DataFrame(columns=col_names), total_rows, col_names, labels
+
+            text_cols = set(stored_text_columns or set())
+            slice_dtype_map: Dict[str, Any] = {}
+            for col_idx, c_name in enumerate(col_names):
+                if c_name in text_cols:
+                    slice_dtype_map[c_name] = str
+                    continue
+                col_vals = [
+                    rec[col_idx].strip()
+                    for rec in window_records
+                    if col_idx < len(rec) and isinstance(rec[col_idx], str) and rec[col_idx].strip()
+                ]
+                if col_vals and any(_LEADING_ZERO_TOKEN_RE.match(v) for v in col_vals):
+                    if not any(_FLOAT_TOKEN_RE.match(v) for v in col_vals):
+                        slice_dtype_map[c_name] = str
+
+            slice_buf = io.StringIO()
+            writer = csv.writer(slice_buf, lineterminator="\n")
+            writer.writerow(header)
+            writer.writerows(window_records)
+            slice_buf.seek(0)
+            slice_df = pd.read_csv(slice_buf, dtype=slice_dtype_map or None)
+            return slice_df, total_rows, col_names, labels
+
+    @classmethod
     def _read_csv_window(
         cls,
         file_path: Path,
@@ -687,80 +1100,40 @@ class FileParser:
         offset: int,
         limit: int,
         known_total_rows: Optional[int] = None,
+        stored_text_columns: Optional[Set[str]] = None,
     ) -> Tuple[pd.DataFrame, int, List[str], Dict[str, Optional[str]]]:
         """
         Stream `[offset : offset + limit)` from a CSV file without calling `Path.read_bytes()`
-        or materializing/decoding the full file into memory.
+        or materializing/decoding the full file into memory:
+        - Fast path (`utf-8-sig`): reads ONLY up to row `offset + limit` while validating read chunks
+          for binary magic headers, NUL bytes, and forbidden ASCII control bytes;
+        - Fallback path (`gb18030` -> `latin-1`): triggered only on `UnicodeDecodeError`, using
+          64 KB chunked `_detect_csv_file_encoding(file_path)` so file-wide encoding resolution
+          matches `parse_file` 100% with `O(1)` memory and zero `Path.read_bytes()`.
         """
         cls._ensure_non_empty_file(file_path)
 
-        with open(file_path, "rb") as bf:
-            prefix_sample = bf.read(65536)
-        if not prefix_sample:
-            raise ValueError("Uploaded CSV file is empty (0 bytes).")
-        if b"\x00" in prefix_sample:
-            raise ValueError("Malformed CSV file: binary NUL bytes detected.")
-
-        for enc in ("utf-8-sig", "gb18030", "latin-1"):
-            try:
-                with open(file_path, "r", encoding=enc, newline="") as text_stream:
-                    raw_reader = csv.reader(text_stream)
-                    non_empty_records = (row for row in raw_reader if len(row) > 0)
-
-                    header = next(non_empty_records, None)
-                    if header is None or all(cell.strip() == "" for cell in header) and len(header) <= 1:
-                        raise ValueError("Uploaded CSV file contains no tabular header or data.")
-                    if any("\x00" in cell for cell in header):
-                        raise ValueError("Malformed CSV file: binary NUL bytes detected.")
-
-                    head_buf = io.StringIO()
-                    csv.writer(head_buf, lineterminator="\n").writerow(header)
-                    head_buf.seek(0)
-                    head_df = pd.read_csv(head_buf, nrows=0)
-                    col_names = [str(c) for c in head_df.columns]
-                    labels: Dict[str, Optional[str]] = {c: None for c in col_names}
-
-                    if known_total_rows is not None:
-                        total_rows = int(known_total_rows)
-                        if total_rows <= 0 or offset >= total_rows or limit <= 0:
-                            return pd.DataFrame(columns=col_names), total_rows, col_names, labels
-                        # Stream and skip `offset` data records, stop reading immediately at `offset + limit`
-                        for skipped_row in itertools.islice(non_empty_records, offset):
-                            if any("\x00" in cell for cell in skipped_row):
-                                raise ValueError("Malformed CSV file: binary NUL bytes detected.")
-                        window_records = list(itertools.islice(non_empty_records, limit))
-                    else:
-                        skipped = 0
-                        for skipped_row in itertools.islice(non_empty_records, offset):
-                            if any("\x00" in cell for cell in skipped_row):
-                                raise ValueError("Malformed CSV file: binary NUL bytes detected.")
-                            skipped += 1
-                        if skipped < offset or limit <= 0:
-                            remaining = sum(1 for _ in non_empty_records) if skipped == offset else 0
-                            total_rows = skipped + remaining
-                            return pd.DataFrame(columns=col_names), total_rows, col_names, labels
-                        window_records = list(itertools.islice(non_empty_records, limit))
-                        remaining = sum(1 for _ in non_empty_records)
-                        total_rows = skipped + len(window_records) + remaining
-
-                    for rec in window_records:
-                        if any("\x00" in cell for cell in rec):
-                            raise ValueError("Malformed CSV file: binary NUL bytes detected.")
-
-                    if not window_records:
-                        return pd.DataFrame(columns=col_names), total_rows, col_names, labels
-
-                    slice_buf = io.StringIO()
-                    writer = csv.writer(slice_buf, lineterminator="\n")
-                    writer.writerow(header)
-                    writer.writerows(window_records)
-                    slice_buf.seek(0)
-                    slice_df = pd.read_csv(slice_buf)
-                    return slice_df, total_rows, col_names, labels
-            except UnicodeDecodeError:
-                continue
-
-        raise ValueError("Failed to decode character encoding in CSV file.")
+        try:
+            return cls._read_csv_window_with_encoding(
+                file_path,
+                encoding="utf-8-sig",
+                offset=offset,
+                limit=limit,
+                known_total_rows=known_total_rows,
+                stored_text_columns=stored_text_columns,
+                reject_c1_controls=False,
+            )
+        except UnicodeDecodeError:
+            resolved_enc = _detect_csv_file_encoding(file_path)
+            return cls._read_csv_window_with_encoding(
+                file_path,
+                encoding=resolved_enc,
+                offset=offset,
+                limit=limit,
+                known_total_rows=known_total_rows,
+                stored_text_columns=stored_text_columns,
+                reject_c1_controls=(resolved_enc != "utf-8-sig"),
+            )
 
     @classmethod
     def _read_window_dataframe(
@@ -770,6 +1143,7 @@ class FileParser:
         offset: int,
         limit: int,
         known_total_rows: Optional[int] = None,
+        stored_text_columns: Optional[Set[str]] = None,
     ) -> Tuple[pd.DataFrame, int, List[str], Dict[str, Optional[str]]]:
         """
         Format-aware windowed reader returning `(slice_df, total_rows, all_col_names, intrinsic_labels)`.
@@ -831,6 +1205,7 @@ class FileParser:
                 offset=offset,
                 limit=limit,
                 known_total_rows=known_total_rows,
+                stored_text_columns=stored_text_columns,
             )
 
         if suffix in (".xlsx", ".xls"):
@@ -882,13 +1257,6 @@ class FileParser:
         Read a bounded `[offset : offset + limit]` page of a tabular file along with merged
         CDISC / `#17` variable labels and pagination metadata.
         """
-        slice_df, total_rows, all_col_names, intrinsic_labels = cls._read_window_dataframe(
-            file_path,
-            offset=offset,
-            limit=limit,
-            known_total_rows=known_total_rows,
-        )
-
         stored_by_name: Dict[str, Dict[str, Any]] = {}
         if stored_column_info_json:
             try:
@@ -899,6 +1267,20 @@ class FileParser:
                             stored_by_name[str(item["name"])] = item
             except json.JSONDecodeError:
                 stored_by_name = {}
+
+        stored_text_columns: Set[str] = {
+            col_name
+            for col_name, col_meta in stored_by_name.items()
+            if str(col_meta.get("data_type") or "").strip().lower() == "text"
+        }
+
+        slice_df, total_rows, all_col_names, intrinsic_labels = cls._read_window_dataframe(
+            file_path,
+            offset=offset,
+            limit=limit,
+            known_total_rows=known_total_rows,
+            stored_text_columns=stored_text_columns,
+        )
 
         merged_labels: Dict[str, Optional[str]] = {}
         all_columns_meta: List[ColumnInfo] = []

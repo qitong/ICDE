@@ -1401,3 +1401,338 @@ def test_f13_10_streamed_csv_window_preview_forbids_full_file_read_bytes(
     assert body["rows"][4]["AVAL"] is None
     assert body["rows"][-1]["SUBJID"] == "SYN-STREAM-0150"
     assert body["rows"][-1]["VISIT_CJK"] == "合成访视第150周_队列评估"
+
+
+def test_f13_11_gb18030_250_row_csv_upload_streamed_preview_and_variables(
+    f13_env,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """
+    Verify unified `GB18030` CSV policy across upload parsing, bounded streamed window preview,
+    `#17` variables codebook, `#5` version diff, and `#6` cohort evaluation (`R2 P2`):
+    - 250-row `SYN-R2-GB18030.csv` (> 150 KB, > 64 KB boundary) with CJK clinical notes `'合成访视'`,
+      quoted multiline cell `'第1行\\n第2行,备注'`, empty cells, lexical `'001'` subject IDs, and
+      non-ASCII `GB18030` bytes both on row 1 and after `64 KB` (row 121+);
+    - Also verifies a 250-row `SYN-R2-GB18030-LATE.csv` whose first `64 KB` is pure ASCII and
+      first `GB18030` CJK bytes occur only after `64 KB` (row 125).
+    """
+    client: TestClient = f13_env["client"]
+    project = _create_project(client, "SYN-PROJ-F13-GB18030")
+    pid = project["id"]
+
+    # Exact Codex Round 2 minimal reproduction payload (`SYN-R2-GB.csv`)
+    min_repro_bytes = b"SUBJID,NOTE\nSYN-0001," + "合成访视".encode("gb18030") + b"\n"
+    ds_min, meta_min = _create_and_upload_dataset(
+        client,
+        project_id=pid,
+        dataset_name="SYN_F13_R2_GB_MIN_REPRO",
+        filename="SYN-R2-GB.csv",
+        raw_bytes=min_repro_bytes,
+        content_type="text/csv",
+    )
+    assert meta_min["parse_status"] == "parsed", meta_min
+    assert meta_min["row_count"] == 1
+    prev_min = client.get(f"/api/datasets/{ds_min['id']}/preview?project_id={pid}")
+    assert prev_min.status_code == 200, prev_min.text
+    assert prev_min.json()["parse_status"] == "parsed"
+    assert prev_min.json()["rows"] == [{"SUBJID": "SYN-0001", "NOTE": "合成访视"}]
+
+    gb_rows: List[Dict[str, Any]] = []
+    ascii_pad = "SYN_PAD_" + ("A" * 600)
+    for idx in range(1, 251):
+        if idx == 1:
+            note_val: Optional[str] = "合成访视"
+        elif idx in (2, 105):
+            note_val = None
+        elif idx >= 121:
+            note_val = f"合成访视_跨64KB_第{idx:03d}行"
+        else:
+            note_val = f"SYN_ASCII_VISIT_{idx:03d}"
+
+        multiline_val = (
+            "第1行\n第2行,备注"
+            if idx in (1, 101, 130)
+            else f"SYN_REMARK_{idx:03d}"
+        )
+        aval_val = None if idx == 102 else round(15.0 + idx * 0.25, 2)
+        gb_rows.append(
+            {
+                "SUBJID": f"{idx:03d}",
+                "NOTE": note_val,
+                "MULTILINE_REMARK": multiline_val,
+                "AVAL": aval_val,
+                "SYN_PAD": ascii_pad,
+            }
+        )
+
+    gb_csv_bytes = pd.DataFrame(gb_rows).to_csv(index=False).encode("gb18030")
+    assert len(gb_csv_bytes) > 130_000
+    assert gb_csv_bytes.find("合成访视_跨64KB_第121行".encode("gb18030")) > 65536
+    with pytest.raises(UnicodeDecodeError):
+        gb_csv_bytes.decode("utf-8-sig")
+
+    ds, file_meta = _create_and_upload_dataset(
+        client,
+        project_id=pid,
+        dataset_name="SYN_F13_R2_GB18030",
+        filename="SYN-R2-GB18030.csv",
+        raw_bytes=gb_csv_bytes,
+        content_type="text/csv",
+    )
+    ds_id = ds["id"]
+    fid = file_meta["id"]
+    assert file_meta["parse_status"] == "parsed", file_meta
+    assert file_meta["parse_error"] is None
+    assert file_meta["row_count"] == 250
+    assert ds["parse_status"] == "parsed"
+    assert ds["row_count"] == 250
+
+    # `#17` Variables codebook endpoint succeeds with HTTP 200 and preserves lexical SUBJID text type
+    vars_resp = client.get(f"/api/datasets/{ds_id}/variables?project_id={pid}")
+    assert vars_resp.status_code == 200, vars_resp.text
+    vars_by_col = {v["column_name"]: v for v in vars_resp.json()["variables"]}
+    assert vars_by_col["SUBJID"]["inferred_data_type"] == "text"
+    assert vars_by_col["AVAL"]["inferred_data_type"] == "numeric"
+
+    # `#6` Cohort draft evaluation succeeds on GB18030 CSV while preserving lexical '001' subject ID
+    cohort_resp = client.post(
+        f"/api/datasets/{ds_id}/cohorts/drafts?project_id={pid}",
+        json={
+            "project_id": pid,
+            "name": "SYN-R2-GB18030-COHORT",
+            "criteria": [
+                {
+                    "step_id": "inc_aval",
+                    "criterion_type": "inclusion",
+                    "column_name": "AVAL",
+                    "operator": "lte",
+                    "value": 16.0,
+                }
+            ],
+        },
+    )
+    assert cohort_resp.status_code == 201, cohort_resp.text
+
+    # `#5` Version diff succeeds on GB18030 v1 -> GB18030 v2 while preserving lexical '001' key
+    gb_rows_v2 = [dict(r) for r in gb_rows]
+    gb_rows_v2[0]["NOTE"] = "合成访视_修订版"
+    gb_v2_bytes = pd.DataFrame(gb_rows_v2).to_csv(index=False).encode("gb18030")
+    ds_v2 = client.post(
+        "/api/datasets",
+        json={
+            "name": "SYN_F13_R2_GB18030_V2",
+            "project_id": pid,
+            "parent_dataset_id": ds_id,
+            "version_name": "v2.0",
+        },
+    ).json()
+    up_v2 = client.post(
+        f"/api/datasets/{ds_v2['id']}/files?project_id={pid}",
+        files=[("files", ("SYN-R2-GB18030-V2.csv", io.BytesIO(gb_v2_bytes), "text/csv"))],
+    )
+    assert up_v2.status_code == 200, up_v2.text
+    diff_resp = client.get(f"/api/datasets/{ds_v2['id']}/diff?project_id={pid}")
+    assert diff_resp.status_code == 200, diff_resp.text
+    assert diff_resp.json()["modified_subject_ids"] == ["001"]
+
+    # Also test late-CJK GB18030 file where the first 64 KB is 100% pure ASCII and CJK starts at row 125
+    late_rows: List[Dict[str, Any]] = []
+    for idx in range(1, 251):
+        late_rows.append(
+            {
+                "SUBJID": f"{idx:03d}",
+                "NOTE": "合成访视_后段" if idx >= 125 else f"SYN_PURE_ASCII_{idx:03d}",
+                "SYN_PAD": ascii_pad,
+            }
+        )
+    late_gb_bytes = pd.DataFrame(late_rows).to_csv(index=False).encode("gb18030")
+    first_cjk_offset = late_gb_bytes.find("合成访视_后段".encode("gb18030"))
+    assert first_cjk_offset > 65536
+    late_gb_bytes[:65536].decode("ascii")  # Prove first 64 KB is strictly pure ASCII
+
+    ds_late, meta_late = _create_and_upload_dataset(
+        client,
+        project_id=pid,
+        dataset_name="SYN_F13_R2_GB18030_LATE",
+        filename="SYN-R2-GB18030-LATE.csv",
+        raw_bytes=late_gb_bytes,
+        content_type="text/csv",
+    )
+    assert meta_late["parse_status"] == "parsed"
+    assert meta_late["row_count"] == 250
+
+    # Monkeypatch `Path.read_bytes` to fail during streamed preview on Page 1 & Page 3
+    def _forbid_read_bytes(_self: Path) -> bytes:
+        raise AssertionError("Path.read_bytes() is forbidden during streamed CSV preview")
+
+    monkeypatch.setattr(Path, "read_bytes", _forbid_read_bytes)
+
+    p1 = client.get(f"/api/datasets/{ds_id}/preview?project_id={pid}&offset=0&limit=50")
+    assert p1.status_code == 200, p1.text
+    p1_body = p1.json()
+    assert p1_body["parse_status"] == "parsed"
+    assert p1_body["total_rows"] == 250
+    assert len(p1_body["rows"]) == 50
+    assert p1_body["rows"][0]["SUBJID"] == "001"
+    assert p1_body["rows"][0]["NOTE"] == "合成访视"
+    assert p1_body["rows"][0]["MULTILINE_REMARK"] == "第1行\n第2行,备注"
+    assert p1_body["rows"][1]["SUBJID"] == "002"
+    assert p1_body["rows"][1]["NOTE"] is None
+
+    p3 = client.get(
+        f"/api/datasets/{ds_id}/files/{fid}/preview?project_id={pid}&offset=100&limit=50"
+    )
+    assert p3.status_code == 200, p3.text
+    p3_body = p3.json()
+    assert p3_body["parse_status"] == "parsed"
+    assert len(p3_body["rows"]) == 50
+    assert p3_body["rows"][0]["SUBJID"] == "101"
+    assert p3_body["rows"][0]["MULTILINE_REMARK"] == "第1行\n第2行,备注"
+    assert p3_body["rows"][1]["AVAL"] is None
+    assert p3_body["rows"][4]["NOTE"] is None
+    assert p3_body["rows"][20]["SUBJID"] == "121"
+    assert p3_body["rows"][20]["NOTE"] == "合成访视_跨64KB_第121行"
+    assert p3_body["rows"][29]["MULTILINE_REMARK"] == "第1行\n第2行,备注"
+
+    p3_late = client.get(
+        f"/api/datasets/{ds_late['id']}/preview?project_id={pid}&offset=100&limit=50"
+    )
+    assert p3_late.status_code == 200, p3_late.text
+    assert p3_late.json()["rows"][24]["NOTE"] == "合成访视_后段"
+
+
+def test_f13_12_latin1_iso8859_1_250_row_csv_upload_and_streamed_preview(
+    f13_env,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """
+    Verify `Latin-1` (`ISO-8859-1`) 250-row CSV fallback (`SYN-R2-LATIN1.csv`) when payload is
+    neither valid `UTF-8` nor valid `GB18030`:
+    - Includes `'Montréal'` (`0xe9`) on early rows and `'10 µg/mL ± 2'` (`0xb5`, `0xb1 0x20` which
+      fails both UTF-8 and GB18030 multibyte validation) both on row 1 and after `64 KB` (row 125),
+      plus verifies file-wide disambiguation when row 1 has `'Montréal'` and `'10 µg/mL ± 2'`
+      appears only after `64 KB`.
+    """
+    client: TestClient = f13_env["client"]
+    project = _create_project(client, "SYN-PROJ-F13-LATIN1")
+    pid = project["id"]
+
+    ascii_pad = "SYN_LATIN_PAD_" + ("L" * 600)
+    latin_rows: List[Dict[str, Any]] = []
+    for idx in range(1, 251):
+        # Row 1..119 use 'Montréal' (0xe9 + 'a' looks like GB18030 2-byte unless full-file checked!),
+        # while rows 120..250 (after 64 KB!) include '10 µg/mL ± 2' (0xb1 + ' ' fails GB18030!).
+        dose_text = (
+            "10 µg/mL ± 2"
+            if idx >= 120
+            else "25 mg/mL"
+        )
+        latin_rows.append(
+            {
+                "SUBJID": f"SYN-LAT-{idx:04d}",
+                "SITE_CITY": "Montréal" if idx % 2 == 1 else "Zürich",
+                "DOSE_NOTE": dose_text,
+                "AVAL": None if idx == 110 else round(5.0 + idx * 0.5, 2),
+                "SYN_PAD": ascii_pad,
+            }
+        )
+
+    latin_bytes = pd.DataFrame(latin_rows).to_csv(index=False).encode("latin-1")
+    assert len(latin_bytes) > 130_000
+    assert latin_bytes.find("10 µg/mL ± 2".encode("latin-1")) > 65536
+    with pytest.raises(UnicodeDecodeError):
+        latin_bytes.decode("utf-8-sig")
+    with pytest.raises(UnicodeDecodeError):
+        latin_bytes.decode("gb18030")
+
+    ds, file_meta = _create_and_upload_dataset(
+        client,
+        project_id=pid,
+        dataset_name="SYN_F13_R2_LATIN1",
+        filename="SYN-R2-LATIN1.csv",
+        raw_bytes=latin_bytes,
+        content_type="text/csv",
+    )
+    ds_id = ds["id"]
+    assert file_meta["parse_status"] == "parsed", file_meta
+    assert file_meta["row_count"] == 250
+
+    vars_resp = client.get(f"/api/datasets/{ds_id}/variables?project_id={pid}")
+    assert vars_resp.status_code == 200, vars_resp.text
+
+    def _forbid_read_bytes(_self: Path) -> bytes:
+        raise AssertionError("Path.read_bytes() is forbidden during streamed Latin-1 CSV preview")
+
+    monkeypatch.setattr(Path, "read_bytes", _forbid_read_bytes)
+
+    # Page 1 (`0..50`): 'Montréal' MUST decode as 'Montréal' (not GB18030 mojibake 'Montr閍l')!
+    p1 = client.get(f"/api/datasets/{ds_id}/preview?project_id={pid}&offset=0&limit=50")
+    assert p1.status_code == 200, p1.text
+    p1_rows = p1.json()["rows"]
+    assert len(p1_rows) == 50
+    assert p1_rows[0]["SUBJID"] == "SYN-LAT-0001"
+    assert p1_rows[0]["SITE_CITY"] == "Montréal"
+    assert p1_rows[1]["SITE_CITY"] == "Zürich"
+
+    # Page 3 (`100..150`): exact decoded 'Montréal' and '10 µg/mL ± 2' without Path.read_bytes()
+    p3 = client.get(f"/api/datasets/{ds_id}/preview?project_id={pid}&offset=100&limit=50")
+    assert p3.status_code == 200, p3.text
+    p3_rows = p3.json()["rows"]
+    assert len(p3_rows) == 50
+    assert p3_rows[0]["SUBJID"] == "SYN-LAT-0101"
+    assert p3_rows[0]["SITE_CITY"] == "Montréal"
+    assert p3_rows[9]["AVAL"] is None
+    assert p3_rows[20]["SUBJID"] == "SYN-LAT-0121"
+    assert p3_rows[20]["SITE_CITY"] == "Montréal"
+    assert p3_rows[20]["DOSE_NOTE"] == "10 µg/mL ± 2"
+
+
+def test_f13_13_corrupted_binary_and_control_bytes_disguised_as_csv_rejected(f13_env):
+    """
+    Verify binary & control-byte guard rejects corrupted binaries disguised as `.csv` BEFORE
+    `gb18030` / `latin-1` fallback (`parse_status == "error"`):
+    - NUL bytes (both early and after `64 KB` of valid ASCII CSV);
+    - Non-NUL ASCII control + C1 binary bytes (`\\x01\\x02\\x7f\\x81\\x8d`);
+    - Pure C1 control bytes (`\\x81,\\x8d,\\x90`) outside valid UTF-8 and GB18030;
+    - Binary archive/document/executable/image magic headers (`PK\\x03\\x04`, `%PDF-`, `MZ`,
+      `\\x7fELF`, `\\x89PNG`, OLE2 `\\xd0\\xcf\\x11\\xe0`).
+    """
+    client: TestClient = f13_env["client"]
+    project = _create_project(client, "SYN-PROJ-F13-CSV-BINARY-GUARD")
+    pid = project["id"]
+
+    ascii_70kb_prefix = b"SUBJID,NOTE\n" + (b"SYN-0001," + (b"A" * 500) + b"\n") * 140
+    assert len(ascii_70kb_prefix) > 65536
+
+    disguised_binary_cases: List[Tuple[str, bytes]] = [
+        ("SYN_BIN_NUL_EARLY.csv", b"SUBJID,NOTE\nSYN-0001,\x00binary\n"),
+        ("SYN_BIN_NUL_AFTER_64KB.csv", ascii_70kb_prefix + b"SYN-9999,bad\x00tail\n"),
+        ("SYN_BIN_CTRL_AND_C1.csv", b"SUBJID,NOTE\nSYN-0001,\x01\x02\x7f\x81\x8d\n"),
+        ("SYN_BIN_CTRL_AFTER_64KB.csv", ascii_70kb_prefix + b"SYN-9999,\x1b[31m\x7f\n"),
+        ("SYN_BIN_PURE_C1.csv", b"SUBJID,C1A,C1B\nSYN-0001,\x81,\x8d\n"),
+        ("SYN_BIN_ZIP_MAGIC.csv", b"PK\x03\x04\x14\x00\x00\x00SYN_FAKE_ZIP_PAYLOAD"),
+        ("SYN_BIN_PDF_MAGIC.csv", b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n"),
+        ("SYN_BIN_PE_MZ_MAGIC.csv", b"MZ\x90\x00\x03\x00\x00\x00SYN_PE_BINARY"),
+        ("SYN_BIN_ELF_MAGIC.csv", b"\x7fELF\x02\x01\x01\x00SYN_ELF_BINARY"),
+        ("SYN_BIN_PNG_MAGIC.csv", b"\x89PNG\r\n\x1a\nSYN_PNG_HEADER"),
+        ("SYN_BIN_OLE2_MAGIC.csv", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1SYN_OLE2_XLS"),
+    ]
+
+    for fname, bad_payload in disguised_binary_cases:
+        ds_bad, f_bad = _create_and_upload_dataset(
+            client,
+            project_id=pid,
+            dataset_name=f"SYN_GUARD_{fname}",
+            filename=fname,
+            raw_bytes=bad_payload,
+            content_type="text/csv",
+        )
+        assert f_bad["parse_status"] == "error", f"Expected parse_status='error' for {fname}, got {f_bad}"
+        assert f_bad["parse_error"] and len(f_bad["parse_error"]) > 0
+        assert ds_bad["parse_status"] == "error"
+
+        prev = client.get(f"/api/datasets/{ds_bad['id']}/preview?project_id={pid}")
+        assert prev.status_code == 200, prev.text
+        prev_body = prev.json()
+        assert prev_body["parse_status"] == "error"
+        assert prev_body["rows"] == []
