@@ -27,6 +27,8 @@ import {
   validateClientReferenceFilename,
 } from '../referenceLibrary';
 import { filterProjectAssetTree } from '../treeFilter';
+import { LineageRelationshipOpGuard } from '../lineageWritePath';
+import { ProjectEpochCoordinator } from '../workspaceState';
 
 function makeSynReference(
   overrides: Partial<ReferenceDocumentSummary> & { id: string; filename: string }
@@ -361,5 +363,136 @@ describe('referenceLibrary (PIS-F15): @references/ mentions, TOC navigation, tic
       elapsedMs < 16,
       `Expected 1,050-node tree filter with references < 16ms, got ${elapsedMs.toFixed(2)}ms`
     );
+  });
+
+  it('joint #22 x #15 async race guard: discards stale Project A reference detail/search and #22 relationship/script-jump promises on ProjectEpochCoordinator switch to Project B', async () => {
+    const coordinator = new ProjectEpochCoordinator('syn-proj-alpha');
+    const refDetailGuard = new ReferenceRequestGuard();
+    const refSearchGuard = new ReferenceSearchGuard();
+    const relGuard = new LineageRelationshipOpGuard('lineageRelationshipWrite');
+    const scriptJumpGuard = new LineageRelationshipOpGuard('lineageScriptJump');
+
+    let activeProjectId = 'syn-proj-alpha';
+    let activeReferenceId = 'ref-alpha-sap';
+    let activeDatasetId = 'ds-alpha-derived';
+
+    let committedRefTitle = 'SYNTH_ALPHA_INITIAL';
+    let committedSearchExcerpt = 'ALPHA_INITIAL_EXCERPT';
+    let committedLineageDatasetId = 'ds-alpha-derived';
+    let committedLineageError: string | null = null;
+    let committedOpenedScriptId: string | null = null;
+
+    // Deferred promises for Project A in-flight operations
+    let resolveAlphaRefDetail!: (title: string) => void;
+    let resolveAlphaRefSearch!: (excerpt: string) => void;
+    let rejectAlphaRelCycle!: (err: unknown) => void;
+    let resolveAlphaScriptJump!: (scriptId: string) => void;
+
+    const alphaRefDetailPromise = new Promise<string>((resolve) => {
+      resolveAlphaRefDetail = resolve;
+    });
+    const alphaRefSearchPromise = new Promise<string>((resolve) => {
+      resolveAlphaRefSearch = resolve;
+    });
+
+    // 1. Start Project A in-flight reference detail & BM25 search (#15)
+    const alphaDetailReq = refDetailGuard.begin('syn-proj-alpha', 'ref-alpha-sap');
+    const alphaSearchReq = refSearchGuard.begin('syn-proj-alpha', 'ref-alpha-sap', 'FAS');
+
+    const alphaDetailFlow = (async () => {
+      const title = await alphaRefDetailPromise;
+      if (alphaDetailReq.isCurrent(activeProjectId, activeReferenceId)) {
+        committedRefTitle = title;
+      }
+    })();
+
+    const alphaSearchFlow = (async () => {
+      const excerpt = await alphaRefSearchPromise;
+      if (alphaSearchReq.isCurrent(activeProjectId, activeReferenceId)) {
+        committedSearchExcerpt = excerpt;
+      }
+    })();
+
+    // 2. Start Project A in-flight #22 PUT /relationship & upstream script jump bound to ProjectEpochCoordinator
+    const alphaRelFlow = relGuard.run({
+      projectId: 'syn-proj-alpha',
+      datasetId: 'ds-alpha-derived',
+      coordinator,
+      getCurrentScope: () => ({ projectId: activeProjectId, datasetId: activeDatasetId }),
+      task: () =>
+        new Promise<Dataset>((_, reject) => {
+          rejectAlphaRelCycle = reject;
+        }),
+      onSuccess: (ds) => {
+        committedLineageDatasetId = ds.id;
+      },
+      onError: (diag) => {
+        committedLineageError = diag.message;
+      },
+    });
+
+    const alphaScriptJumpFlow = scriptJumpGuard.run({
+      projectId: 'syn-proj-alpha',
+      datasetId: 'ds-alpha-derived',
+      coordinator,
+      getCurrentScope: () => ({ projectId: activeProjectId, datasetId: activeDatasetId }),
+      task: () =>
+        new Promise<string>((resolve) => {
+          resolveAlphaScriptJump = resolve;
+        }),
+      onSuccess: (scriptId) => {
+        committedOpenedScriptId = scriptId;
+      },
+    });
+
+    // 3. Switch active workspace to Project B BEFORE any Project A promise settles!
+    activeProjectId = 'syn-proj-beta';
+    activeReferenceId = 'ref-beta-protocol';
+    activeDatasetId = 'ds-beta-raw';
+    coordinator.advanceEpoch('syn-proj-beta');
+    refDetailGuard.abort();
+    refSearchGuard.abort();
+    relGuard.setActiveScope('syn-proj-beta', 'ds-beta-raw');
+    scriptJumpGuard.setActiveScope('syn-proj-beta', 'ds-beta-raw');
+
+    // Commit Project B's fresh reference & lineage workspace state
+    committedRefTitle = 'SYNTH_BETA_PROTOCOL_V1';
+    committedSearchExcerpt = 'SYN_BETA_EXCLUSION_CLAUSE';
+    committedLineageDatasetId = 'ds-beta-raw';
+    committedLineageError = null;
+    committedOpenedScriptId = null;
+
+    assert.equal(alphaDetailReq.signal.aborted, true);
+    assert.equal(alphaSearchReq.signal.aborted, true);
+
+    // 4. Settle all delayed Project A promises (including a stale 422 LINEAGE_CYCLE_DETECTED)
+    resolveAlphaRefDetail('STALE_ALPHA_SAP_TITLE');
+    resolveAlphaRefSearch('STALE_ALPHA_FAS_EXCERPT');
+    rejectAlphaRelCycle({
+      status: 422,
+      code: 'LINEAGE_CYCLE_DETECTED',
+      details: {
+        code: 'LINEAGE_CYCLE_DETECTED',
+        cycle_display: 'SYN_ALPHA_A -> SYN_ALPHA_B -> SYN_ALPHA_A',
+      },
+    });
+    resolveAlphaScriptJump('stale-alpha-script-id');
+
+    const [relRes, jumpRes] = await Promise.all([
+      alphaRelFlow,
+      alphaScriptJumpFlow,
+      alphaDetailFlow,
+      alphaSearchFlow,
+    ]);
+
+    assert.equal(relRes, null);
+    assert.equal(jumpRes, null);
+
+    // 5. Project B's reference and lineage workspace state MUST remain 100% intact!
+    assert.equal(committedRefTitle, 'SYNTH_BETA_PROTOCOL_V1');
+    assert.equal(committedSearchExcerpt, 'SYN_BETA_EXCLUSION_CLAUSE');
+    assert.equal(committedLineageDatasetId, 'ds-beta-raw');
+    assert.equal(committedLineageError, null);
+    assert.equal(committedOpenedScriptId, null);
   });
 });

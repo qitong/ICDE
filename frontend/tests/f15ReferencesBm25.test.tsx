@@ -3,13 +3,19 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ChatInput } from '../src/components/chat/ChatInput';
+import { MetadataView } from '../src/components/lineage/LineageView';
 import { FileTree } from '../src/components/sidebar/FileTree';
 import { ReferenceReaderView } from '../src/components/workspace/ReferenceReaderView';
 import { AppProvider, useApp } from '../src/contexts/AppContext';
+import { api, ApiError } from '../src/services/api';
 import type {
+  Dataset,
+  DatasetMetadata,
+  Project,
   ReferenceDocumentDetail,
   ReferenceDocumentSummary,
   ReferenceSearchResponse,
+  Script,
 } from '../src/types';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
@@ -550,5 +556,328 @@ describe('PIS-F15 ReferenceReaderView, FileTree references/ & ChatInput @referen
     expect(textarea.value.length).toBe(49);
     expect(textarea.selectionStart).toBe(36);
     expect(textarea.selectionEnd).toBe(36);
+  });
+
+  it('joint #22 x #15 project-switch race: discards stale Project A reference detail/BM25 search and #22 relationship/script-jump responses after switching to Project B', async () => {
+    const projA: Project = {
+      id: SYN_PROJECT_ID,
+      name: 'SYN-JOINT-PROJ-A',
+      description: 'Synthetic Project A',
+      dataset_count: 2,
+      script_count: 1,
+      conversation_count: 0,
+      created_at: '2026-12-15T00:00:00Z',
+      updated_at: '2026-12-15T00:00:00Z',
+    };
+    const projB: Project = {
+      id: 'syn-proj-f15-beta',
+      name: 'SYN-JOINT-PROJ-B',
+      description: 'Synthetic Project B',
+      dataset_count: 1,
+      script_count: 0,
+      conversation_count: 0,
+      created_at: '2026-12-15T00:00:00Z',
+      updated_at: '2026-12-15T00:00:00Z',
+    };
+
+    const betaRefSummary: ReferenceDocumentSummary = {
+      id: 'syn-ref-beta-1',
+      project_id: projB.id,
+      filename: 'SYNTH_BETA_PROTOCOL.md',
+      title: 'SYNTH-BETA Protocol v1',
+      file_type: 'md',
+      file_size: 2048,
+      sha256: 'c'.repeat(64),
+      page_count: 2,
+      section_count: 1,
+      char_count: 320,
+      has_text_layer: true,
+      parse_status: 'parsed',
+      parse_warning: null,
+      created_at: '2026-12-15T02:00:00Z',
+      updated_at: '2026-12-15T02:00:00Z',
+    };
+    const betaRefDetail: ReferenceDocumentDetail = {
+      ...betaRefSummary,
+      toc: [
+        {
+          section_id: 'beta-sec-1',
+          section_index: 0,
+          heading_level: 1,
+          section_number: '1',
+          heading_title: 'Beta Primary Endpoint',
+          section_path: '1. Beta Primary Endpoint',
+          page_start: 1,
+          page_end: 1,
+          char_count: 120,
+        },
+      ],
+      sections: [
+        {
+          id: 'beta-sec-1',
+          reference_id: betaRefSummary.id,
+          project_id: projB.id,
+          section_index: 0,
+          heading_level: 1,
+          section_number: '1',
+          heading_title: 'Beta Primary Endpoint',
+          section_path: '1. Beta Primary Endpoint',
+          page_start: 1,
+          page_end: 1,
+          content: 'SYN-BETA-EXCLUSIVE-CLAUSE: Evaluate Week 12 synthetic biomarker response.',
+          char_count: 73,
+        },
+      ],
+    };
+
+    const alphaRaw: Dataset = {
+      id: 'syn-alpha-raw',
+      name: 'SYN_ALPHA_RAW',
+      description: null,
+      type: 'RAW',
+      file_count: 1,
+      total_size: 1024,
+      row_count: 20,
+      column_count: 4,
+      parent_dataset_id: null,
+      crf_version: null,
+      source_dataset_id: null,
+      script_id: null,
+      patient_id_column: 'SUBJID',
+      is_stale: false,
+      stale_reason: null,
+      is_manual: false,
+      project_id: projA.id,
+      study_name: 'SYN-A',
+      version_name: 'v1.0',
+      created_at: '2026-12-15T01:00:00Z',
+      updated_at: '2026-12-15T01:00:00Z',
+    };
+    const alphaDerived: Dataset = {
+      ...alphaRaw,
+      id: 'syn-alpha-derived',
+      name: 'SYN_ALPHA_DERIVED',
+      type: 'DERIVED',
+      source_dataset_id: alphaRaw.id,
+      script_id: 'syn-alpha-uncached-script',
+    };
+    const betaRaw: Dataset = {
+      ...alphaRaw,
+      id: 'syn-beta-raw',
+      name: 'SYN_BETA_RAW',
+      project_id: projB.id,
+      study_name: 'SYN-B',
+    };
+
+    const alphaMeta: DatasetMetadata = {
+      dataset: { id: alphaDerived.id, name: alphaDerived.name, type: 'DERIVED' },
+      ancestors: [],
+      descendants: [],
+      nodes: [
+        { id: alphaRaw.id, name: alphaRaw.name, type: 'RAW', is_focused: false },
+        { id: alphaDerived.id, name: alphaDerived.name, type: 'DERIVED', is_focused: true },
+      ],
+      edges: [
+        {
+          id: 'e-alpha-raw-der',
+          source_id: alphaRaw.id,
+          target_id: alphaDerived.id,
+          parent_name: alphaRaw.name,
+          child_name: alphaDerived.name,
+          relationship: 'derived_from',
+          script_id: 'syn-alpha-uncached-script',
+          script_name: 'syn_alpha_step.py',
+          script_display_name: 'Alpha Uncached Script',
+        },
+      ],
+    };
+    const betaMeta: DatasetMetadata = {
+      dataset: { id: betaRaw.id, name: betaRaw.name, type: 'RAW' },
+      ancestors: [],
+      descendants: [],
+      nodes: [{ id: betaRaw.id, name: betaRaw.name, type: 'RAW', is_focused: true }],
+      edges: [],
+    };
+
+    let resolveAlphaRefDetail!: (detail: ReferenceDocumentDetail) => void;
+    let resolveAlphaSearch!: (res: ReferenceSearchResponse) => void;
+    let rejectAlphaRelUpdate!: (err: unknown) => void;
+    let resolveAlphaScript!: (sc: Script) => void;
+
+    vi.spyOn(api, 'listProjects').mockRejectedValueOnce(new Error('skip auto-boot'));
+    vi.spyOn(api, 'getReference').mockImplementation(async (refId: string) => {
+      if (refId === SYN_SAP_SUMMARY.id) {
+        return new Promise<ReferenceDocumentDetail>((resolve) => {
+          resolveAlphaRefDetail = resolve;
+        });
+      }
+      return betaRefDetail;
+    });
+    vi.spyOn(api, 'searchReferences').mockImplementationOnce(
+      () =>
+        new Promise<ReferenceSearchResponse>((resolve) => {
+          resolveAlphaSearch = resolve;
+        })
+    );
+    vi.spyOn(api, 'updateDatasetRelationship').mockImplementationOnce(
+      () =>
+        new Promise<Dataset>((_, reject) => {
+          rejectAlphaRelUpdate = reject;
+        })
+    );
+    vi.spyOn(api, 'getScript').mockImplementationOnce(
+      () =>
+        new Promise<Script>((resolve) => {
+          resolveAlphaScript = resolve;
+        })
+    );
+
+    function JointSwitchHarness() {
+      const { dispatch, projectEpochCoordinator } = useApp();
+      React.useEffect(() => {
+        projectEpochCoordinator.syncProjectId(projA.id);
+        dispatch({ type: 'SET_PROJECTS', payload: [projA, projB] });
+        dispatch({ type: 'SET_CURRENT_PROJECT', payload: projA.id });
+        dispatch({ type: 'SET_REFERENCES', payload: [SYN_SAP_SUMMARY] });
+        dispatch({ type: 'SET_SELECTED_REFERENCE', payload: SYN_SAP_SUMMARY.id });
+        dispatch({ type: 'SET_DATASETS', payload: [alphaRaw, alphaDerived] });
+        dispatch({ type: 'SET_SCRIPTS', payload: [] });
+        dispatch({ type: 'SET_SELECTED_DATASET', payload: alphaDerived.id });
+        dispatch({ type: 'SET_METADATA_DATA', payload: alphaMeta });
+      }, [dispatch, projectEpochCoordinator]);
+
+      const handleSwitchToProjectB = () => {
+        projectEpochCoordinator.advanceEpoch(projB.id);
+        dispatch({ type: 'RESET_PROJECT_WORKSPACE', payload: projB.id });
+        dispatch({ type: 'SET_REFERENCES', payload: [betaRefSummary] });
+        dispatch({ type: 'SET_SELECTED_REFERENCE', payload: betaRefSummary.id });
+        dispatch({ type: 'SET_DATASETS', payload: [betaRaw] });
+        dispatch({ type: 'SET_SCRIPTS', payload: [] });
+        dispatch({ type: 'SET_SELECTED_DATASET', payload: betaRaw.id });
+        dispatch({ type: 'SET_METADATA_DATA', payload: betaMeta });
+      };
+
+      return (
+        <div>
+          <button
+            type="button"
+            data-testid="test-switch-to-proj-b"
+            onClick={handleSwitchToProjectB}
+          >
+            Switch Project B
+          </button>
+          <ReferenceReaderView />
+          <MetadataView />
+        </div>
+      );
+    }
+
+    await act(async () => {
+      root.render(
+        <AppProvider>
+          <JointSwitchHarness />
+        </AppProvider>
+      );
+    });
+    await flushUi();
+
+    // Trigger in-flight Project A BM25 search (#15) + Unbind & Script Jump (#22)
+    const searchInput = container.querySelector(
+      '[data-testid="reference-bm25-search-input"]'
+    ) as HTMLInputElement;
+    await act(async () => {
+      setNativeInputValue(searchInput, 'Exclusion Criteria');
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+      searchInput.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="reference-bm25-search-btn"]') as HTMLButtonElement).click();
+      (container.querySelector('[data-testid="unbind-relationship-btn"]') as HTMLButtonElement).click();
+      (container.querySelector('[data-testid="jump-upstream-script-btn"]') as HTMLButtonElement).click();
+    });
+
+    // Switch workspace to Project B BEFORE Project A's promises resolve
+    await act(async () => {
+      (container.querySelector('[data-testid="test-switch-to-proj-b"]') as HTMLButtonElement).click();
+    });
+    await flushUi();
+
+    // Now settle all delayed Project A promises (detail, BM25 search, 422 cycle error, script jump)
+    await act(async () => {
+      resolveAlphaRefDetail(SYN_SAP_DETAIL);
+      resolveAlphaSearch({
+        project_id: projA.id,
+        query: 'Exclusion Criteria',
+        reference_id: SYN_SAP_SUMMARY.id,
+        top_k: 5,
+        max_total_chars: 4000,
+        total_chars_returned: 92,
+        hit_count: 1,
+        hits: [
+          {
+            section_id: 'sec-3',
+            reference_id: SYN_SAP_SUMMARY.id,
+            filename: SYN_SAP_SUMMARY.filename,
+            document_title: SYN_SAP_SUMMARY.title,
+            section_index: 2,
+            heading_level: 2,
+            section_number: '4.2',
+            heading_title: 'Exclusion Criteria',
+            section_path: '4. Eligibility > 4.2 Exclusion Criteria',
+            page_start: 4,
+            page_end: 5,
+            score: 4.82,
+            excerpt: 'STALE_PROJECT_A_BM25_EXCERPT',
+            char_count: 92,
+          },
+        ],
+        degraded_references: [],
+        warning: null,
+      });
+      rejectAlphaRelUpdate(
+        new ApiError(422, 'LINEAGE_CYCLE_DETECTED: SYN_ALPHA_RAW -> SYN_ALPHA_RAW', {
+          code: 'LINEAGE_CYCLE_DETECTED',
+          details: { cycle_display: 'SYN_ALPHA_RAW -> SYN_ALPHA_RAW' },
+        })
+      );
+      resolveAlphaScript({
+        id: 'syn-alpha-uncached-script',
+        project_id: projA.id,
+        name: 'syn_alpha_step',
+        display_name: 'STALE_ALPHA_SCRIPT_VIEW',
+        description: 'Stale script',
+        code: 'def transform(df): return df',
+        keywords: null,
+        language: 'python',
+        input_requirements: null,
+        output_description: null,
+        parameters_schema: null,
+        returns_schema: null,
+        functions: null,
+        use_cases: null,
+        example_calls: null,
+        created_by: 'user',
+        created_from_prompt: null,
+        usage_count: 0,
+        last_used_at: null,
+        version: 1,
+        parent_script_id: null,
+        created_at: '2026-12-15T00:00:00Z',
+        updated_at: '2026-12-15T00:00:00Z',
+      });
+    });
+    await flushUi();
+
+    // Project B's ReferenceReaderView and MetadataView remain 100% intact with zero Project A contamination!
+    expect(container.textContent).toContain('SYNTH_BETA_PROTOCOL.md');
+    expect(container.textContent).toContain('SYN-BETA-EXCLUSIVE-CLAUSE');
+    expect(container.textContent).not.toContain('SYNTH-ONCO-15 Statistical Analysis Plan v1');
+    expect(container.textContent).not.toContain('STALE_PROJECT_A_BM25_EXCERPT');
+    expect(container.querySelector('[data-testid="reference-bm25-results"]')).toBeNull();
+
+    expect(container.textContent).toContain('SYN_BETA_RAW');
+    expect(container.querySelector('[data-testid="relationship-error-banner"]')).toBeNull();
+    expect(container.textContent).not.toContain('SYN_ALPHA_DERIVED');
+    expect(container.textContent).not.toContain('STALE_ALPHA_SCRIPT_VIEW');
   });
 });

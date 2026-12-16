@@ -44,7 +44,10 @@ from app.mcp.tools import CrossProjectToolAccessError, ICDEMCPTools
 from app.models.base import Base
 from app.models.reference import ReferenceDocument, ReferenceSection
 from app.services.chat_audit_service import ChatAuditService
-from app.services.lineage_manifest_service import LineageManifestDocument
+from app.services.lineage_manifest_service import (
+    LineageManifestDocument,
+    compute_canonical_manifest_sha256,
+)
 
 
 # ============== Programmatic In-Memory Synthetic Document Builders ==============
@@ -1269,3 +1272,625 @@ def test_f15_6_codex_r1_hardening_double_dot_citations_and_filename_boundaries(f
         assert bad_chat_resp.status_code == 404, (
             f"Expected 404 for {bad_chat_msg!r}, got {bad_chat_resp.status_code}: {bad_chat_resp.text}"
         )
+
+
+def test_f15_7_joint_f22_lineage_write_path_references_bm25_and_17_table_cascade_delete(f15_env):
+    """
+    Joint `#22 × #15 × #18 × #5 × #3` (`PR #33 × PR #34`) 100% `SYN-*` integration suite:
+    1. Positive joint workflow in `SYN-JOINT-F22-F15`:
+       - Upload `SYNTH_SAP_v1.md` (`references/`), retrieve FAS clause via `/api/references/search`
+         and `@references/SYNTH_SAP_v1.md` chat citation.
+       - Upload `SYN_RAW_V1.csv` + `SYN_DERIVED.csv` + two scripts (`SYN_SCRIPT_A`, `SYN_SCRIPT_B`).
+       - Bind/unbind/rebind `SYN_DERIVED` via `#22` `PUT /api/datasets/{id}/relationship`:
+         * Cycle rejection (`422 LINEAGE_CYCLE_DETECTED` with `cycle_path` & `cycle_display`) on self-loop
+           and 2-hop cycle `SYN_RAW_V1 -> SYN_DERIVED -> SYN_RAW_V1` with zero dirty edges.
+         * Unbind (`relationship_type="none"`), rebind to `SYN_SCRIPT_A`, and re-derive (`3` rows, `is_stale=False`).
+         * Script switch `SYN_SCRIPT_A -> SYN_SCRIPT_B` via `PUT /relationship` marks `is_stale=True`,
+           and `POST /api/datasets/{id}/re-derive` recomputes `2` rows, clears `is_stale=False`, and locks
+           `ScriptRevision` v1 of `SYN_SCRIPT_B`.
+       - Confirm `GET /api/references/{ref_id}`, BM25 search, `@references/SYNTH_SAP_v1.md` chat citation,
+         and `#18` closed-set `GET /api/projects/{id}/lineage-manifest` (`0` free-text/canary leak) all
+         operate together cleanly.
+    2. Negative isolation & 17-table cascade deletion (`PRAGMA foreign_keys = ON`):
+       - Create `SYN-JOINT-OTHER` with its own reference, dataset, and script; verify fail-closed
+         cross-project `404` / `422 CROSS_PROJECT_RELATIONSHIP_FORBIDDEN` across `#15` and `#22`.
+       - Delete `SYN-JOINT-F22-F15` (populated across references, sections, datasets, files, variables,
+         derived lineage, scripts, script revisions, cohort drafts/adjudications, chat messages/audits/events,
+         and approvals) under `PRAGMA foreign_keys = ON` -> `204`, `0` rows for `SYN-JOINT-F22-F15` across
+         all 17 SQLite tables and `0` disk files for `SYN-JOINT-F22-F15`, while `SYN-JOINT-OTHER` references
+         and datasets remain 100% intact.
+    """
+    client: TestClient = f15_env["client"]
+    engine = f15_env["engine"]
+    SessionFactory = f15_env["SessionFactory"]
+    upload_dir: Path = f15_env["upload_dir"]
+
+    proj_joint = _create_project(client, "SYN-JOINT-F22-F15")
+    pid_joint = proj_joint["id"]
+
+    # 1. Upload synthetic SAP reference (`SYNTH_SAP_v1.md`) and verify BM25 search + @references chat
+    joint_sap_md = (
+        SYNTH_SAP_MD
+        + "\n\n## 5. Joint Lineage & Cohort Derivation Clause\n"
+        "SYN-JOINT-FAS-CLAUSE-2026: Primary derived FAS cohort filters randomized subjects "
+        "with AGE >= 60 under locked transformation script provenance.\n"
+    )
+    ref_up = client.post(
+        "/api/references/upload",
+        data={"project_id": pid_joint},
+        files={"file": ("SYNTH_SAP_v1.md", joint_sap_md.encode("utf-8"), "text/markdown")},
+    )
+    assert ref_up.status_code == 201, ref_up.text
+    ref_doc = ref_up.json()
+    ref_id = ref_doc["id"]
+    ref_disk_dir = upload_dir / "references" / pid_joint / ref_id
+    assert ref_disk_dir.is_dir()
+
+    bm25_pre = client.post(
+        "/api/references/search",
+        json={"project_id": pid_joint, "query": "SYN-JOINT-FAS-CLAUSE-2026 AGE 60"},
+    )
+    assert bm25_pre.status_code == 200, bm25_pre.text
+    assert bm25_pre.json()["hit_count"] >= 1
+    assert bm25_pre.json()["hits"][0]["filename"] == "SYNTH_SAP_v1.md"
+    assert "SYN-JOINT-FAS-CLAUSE-2026" in bm25_pre.json()["hits"][0]["excerpt"]
+
+    chat_pre = client.post(
+        "/api/chat/message",
+        json={
+            "project_id": pid_joint,
+            "message": "Check derivation age rule in @references/SYNTH_SAP_v1.md",
+        },
+    )
+    assert chat_pre.status_code == 200, chat_pre.text
+    assert "[Reference: SYNTH_SAP_v1.md | Section:" in chat_pre.json()["message"]
+    assert "SYN-JOINT-FAS-CLAUSE-2026" in chat_pre.json()["message"]
+    conv_id = chat_pre.json()["conversation_id"]
+
+    # 2. Upload SYN_RAW_V1.csv + SYN_DERIVED.csv + SYN_SCRIPT_A & SYN_SCRIPT_B
+    syn_raw_csv = (
+        "SUBJID,AGE,RANDFL,RANDDT\n"
+        "SYN-SUBJ-0001,45,Y,2025-02-10\n"
+        "SYN-SUBJ-0002,55,Y,2025-06\n"
+        "SYN-SUBJ-0003,62,Y,2025-03-18\n"
+        "SYN-SUBJ-0004,71,Y,2025-04-22\n"
+    )
+    ds_raw_resp = client.post(
+        "/api/datasets",
+        json={
+            "name": "SYN_RAW_V1",
+            "project_id": pid_joint,
+            "study_name": "SYN-JOINT-STUDY",
+            "version_name": "v1.0",
+        },
+    )
+    assert ds_raw_resp.status_code == 201, ds_raw_resp.text
+    raw_v1_id = ds_raw_resp.json()["id"]
+    up_raw = client.post(
+        f"/api/datasets/{raw_v1_id}/files?project_id={pid_joint}",
+        files={"files": ("SYN_RAW_V1.csv", syn_raw_csv.encode("utf-8"), "text/csv")},
+    )
+    assert up_raw.status_code == 200, up_raw.text
+    raw_file_id = up_raw.json()[0]["id"]
+
+    ds_der_resp = client.post(
+        "/api/datasets",
+        json={
+            "name": "SYN_DERIVED",
+            "project_id": pid_joint,
+            "study_name": "SYN-JOINT-STUDY",
+            "version_name": "v1.0",
+        },
+    )
+    assert ds_der_resp.status_code == 201, ds_der_resp.text
+    derived_id = ds_der_resp.json()["id"]
+    up_der = client.post(
+        f"/api/datasets/{derived_id}/files?project_id={pid_joint}",
+        files={"files": ("SYN_DERIVED.csv", syn_raw_csv.encode("utf-8"), "text/csv")},
+    )
+    assert up_der.status_code == 200, up_der.text
+
+    script_a_code = (
+        "def transform(df):\n"
+        "    out = df[df['AGE'] >= 50].copy()\n"
+        "    out['COHORT_TAG'] = 'SYN_A_50'\n"
+        "    return out\n"
+    )
+    script_b_code = (
+        "def transform(df):\n"
+        "    out = df[df['AGE'] >= 60].copy()\n"
+        "    out['COHORT_TAG'] = 'SYN_B_60'\n"
+        "    return out\n"
+    )
+    sc_a_resp = client.post(
+        "/api/scripts",
+        json={
+            "project_id": pid_joint,
+            "name": "SYN_SCRIPT_A",
+            "display_name": "SYN Filter AGE >= 50",
+            "description": "Synthetic derivation script A",
+            "code": script_a_code,
+        },
+    )
+    assert sc_a_resp.status_code == 201, sc_a_resp.text
+    script_a = sc_a_resp.json()
+
+    sc_b_resp = client.post(
+        "/api/scripts",
+        json={
+            "project_id": pid_joint,
+            "name": "SYN_SCRIPT_B",
+            "display_name": "SYN Filter AGE >= 60",
+            "description": "Synthetic derivation script B aligned with SYNTH_SAP_v1.md",
+            "code": script_b_code,
+        },
+    )
+    assert sc_b_resp.status_code == 201, sc_b_resp.text
+    script_b = sc_b_resp.json()
+
+    # 3. #22 Bind SYN_DERIVED -> DERIVED_FROM SYN_RAW_V1 via SYN_SCRIPT_A
+    bind_a = client.put(
+        f"/api/datasets/{derived_id}/relationship?project_id={pid_joint}",
+        json={
+            "project_id": pid_joint,
+            "relationship_type": "derived",
+            "source_dataset_id": raw_v1_id,
+            "script_id": script_a["id"],
+        },
+    )
+    assert bind_a.status_code == 200, bind_a.text
+    assert bind_a.json()["type"] == "DERIVED"
+    assert bind_a.json()["is_stale"] is False
+
+    # Cycle negative checks (`422 LINEAGE_CYCLE_DETECTED`): self-loop & 2-hop cycle
+    self_cycle = client.put(
+        f"/api/datasets/{derived_id}/relationship?project_id={pid_joint}",
+        json={
+            "project_id": pid_joint,
+            "relationship_type": "derived",
+            "source_dataset_id": derived_id,
+            "script_id": script_a["id"],
+        },
+    )
+    assert self_cycle.status_code == 422, self_cycle.text
+    assert self_cycle.json()["code"] == "LINEAGE_CYCLE_DETECTED"
+    assert self_cycle.json()["cycle_display"] == "SYN_DERIVED -> SYN_DERIVED"
+
+    two_hop_cycle = client.put(
+        f"/api/datasets/{raw_v1_id}/relationship?project_id={pid_joint}",
+        json={
+            "project_id": pid_joint,
+            "relationship_type": "version",
+            "source_dataset_id": derived_id,
+        },
+    )
+    assert two_hop_cycle.status_code == 422, two_hop_cycle.text
+    assert two_hop_cycle.json()["code"] == "LINEAGE_CYCLE_DETECTED"
+    assert two_hop_cycle.json()["cycle_display"] == "SYN_DERIVED -> SYN_RAW_V1 -> SYN_DERIVED"
+    assert [step["dataset_name"] for step in two_hop_cycle.json()["cycle_path"]] == [
+        "SYN_DERIVED",
+        "SYN_RAW_V1",
+        "SYN_DERIVED",
+    ]
+
+    # Unbind (`relationship_type="none"`), rebind to SYN_SCRIPT_A, and re-derive (3 rows)
+    unbind_resp = client.put(
+        f"/api/datasets/{derived_id}/relationship?project_id={pid_joint}",
+        json={"project_id": pid_joint, "relationship_type": "none"},
+    )
+    assert unbind_resp.status_code == 200, unbind_resp.text
+    assert unbind_resp.json()["type"] == "RAW"
+    assert unbind_resp.json()["source_dataset_id"] is None
+    assert unbind_resp.json()["script_id"] is None
+
+    rebind_a = client.put(
+        f"/api/datasets/{derived_id}/relationship?project_id={pid_joint}",
+        json={
+            "project_id": pid_joint,
+            "relationship_type": "derived",
+            "source_dataset_id": raw_v1_id,
+            "script_id": script_a["id"],
+        },
+    )
+    assert rebind_a.status_code == 200, rebind_a.text
+    assert rebind_a.json()["is_stale"] is False
+
+    rederive_a = client.post(
+        f"/api/datasets/{derived_id}/re-derive?project_id={pid_joint}",
+        json={"project_id": pid_joint},
+    )
+    assert rederive_a.status_code == 200, rederive_a.text
+    assert rederive_a.json()["row_count"] == 3
+    assert rederive_a.json()["is_stale"] is False
+
+    # Switch script SYN_SCRIPT_A -> SYN_SCRIPT_B via #22 PUT /relationship -> marks is_stale=True
+    switch_b = client.put(
+        f"/api/datasets/{derived_id}/relationship?project_id={pid_joint}",
+        json={
+            "project_id": pid_joint,
+            "relationship_type": "derived",
+            "source_dataset_id": raw_v1_id,
+            "script_id": script_b["id"],
+        },
+    )
+    assert switch_b.status_code == 200, switch_b.text
+    assert switch_b.json()["script_id"] == script_b["id"]
+    assert switch_b.json()["is_stale"] is True
+    assert "Transform script provenance changed" in (switch_b.json()["stale_reason"] or "")
+
+    # POST /re-derive executes SYN_SCRIPT_B (2 rows), clears is_stale, and locks ScriptRevision v1
+    rederive_b = client.post(
+        f"/api/datasets/{derived_id}/re-derive?project_id={pid_joint}",
+        json={"project_id": pid_joint},
+    )
+    assert rederive_b.status_code == 200, rederive_b.text
+    assert rederive_b.json()["row_count"] == 2
+    assert rederive_b.json()["is_stale"] is False
+    assert rederive_b.json()["stale_reason"] is None
+
+    lin_after = client.get(
+        f"/api/datasets/{derived_id}/lineage?project_id={pid_joint}"
+    ).json()
+    assert len(lin_after["edges"]) == 1
+    locked_edge = lin_after["edges"][0]
+    assert locked_edge["source_id"] == raw_v1_id
+    assert locked_edge["target_id"] == derived_id
+    assert locked_edge["script_id"] == script_b["id"]
+    assert locked_edge["script_revision_number"] == 1
+    assert locked_edge["script_code_sha256"] == script_b["code_sha256"]
+
+    # 4. Verify #15 reference detail, BM25 search, @references chat, and #18 closed-set lineage-manifest together
+    ref_detail = client.get(f"/api/references/{ref_id}?project_id={pid_joint}")
+    assert ref_detail.status_code == 200, ref_detail.text
+    assert ref_detail.json()["filename"] == "SYNTH_SAP_v1.md"
+    assert len(ref_detail.json()["sections"]) >= 5
+
+    bm25_post = client.post(
+        "/api/references/search",
+        json={"project_id": pid_joint, "query": "全分析集 FAS"},
+    )
+    assert bm25_post.status_code == 200, bm25_post.text
+    assert bm25_post.json()["hit_count"] >= 1
+
+    chat_post = client.post(
+        "/api/chat/message",
+        json={
+            "project_id": pid_joint,
+            "conversation_id": conv_id,
+            "message": "Confirm FAS rule in @references/SYNTH_SAP_v1.md after re-derive",
+        },
+    )
+    assert chat_post.status_code == 200, chat_post.text
+    assert "[Reference: SYNTH_SAP_v1.md | Section:" in chat_post.json()["message"]
+
+    manifest_resp = client.get(f"/api/projects/{pid_joint}/lineage-manifest?download=1")
+    assert manifest_resp.status_code == 200, manifest_resp.text
+    manifest_raw = manifest_resp.text
+    manifest_doc = LineageManifestDocument.model_validate_json(manifest_raw)
+    assert manifest_doc.lineage_edge_count == 1
+    assert manifest_doc.lineage_edges[0].is_locked_to_script_revision is True
+    assert manifest_doc.lineage_edges[0].locked_script_revision_number == 1
+    assert manifest_doc.lineage_edges[0].locked_script_code_sha256 == script_b["code_sha256"]
+    manifest_payload = manifest_doc.model_dump(mode="json")
+    recorded_manifest_sha = manifest_payload.pop("manifest_content_sha256")
+    assert recorded_manifest_sha == compute_canonical_manifest_sha256(manifest_payload)
+    for forbidden_free_text in (
+        "SYNTH_SAP_v1",
+        "SYN-JOINT-FAS-CLAUSE-2026",
+        "SYN_RAW_V1",
+        "SYN_DERIVED",
+        "SYN_SCRIPT_B",
+    ):
+        assert forbidden_free_text not in manifest_raw
+
+    # Populate remaining project-scoped tables in SYN-JOINT-F22-F15 (variables, cohort draft/adjudication, audit/approval)
+    var_resp = client.patch(
+        f"/api/datasets/{raw_v1_id}/variables?project_id={pid_joint}",
+        json={"variables": [{"column_name": "RANDDT", "effective_data_type": "date"}]},
+    )
+    assert var_resp.status_code == 200, var_resp.text
+
+    draft_resp = client.post(
+        f"/api/datasets/{raw_v1_id}/cohorts/drafts?project_id={pid_joint}",
+        json={
+            "project_id": pid_joint,
+            "name": "SYN Joint Cohort",
+            "file_id": raw_file_id,
+            "subject_key": "SUBJID",
+            "criteria": [
+                {
+                    "criterion_type": "inclusion",
+                    "label": "Randomized in or after 2025",
+                    "column_name": "RANDDT",
+                    "operator": "gte",
+                    "value": "2025-01-01",
+                }
+            ],
+        },
+    )
+    assert draft_resp.status_code == 201, draft_resp.text
+    draft_id = draft_resp.json()["id"]
+    step_id = draft_resp.json()["consort"]["steps"][0]["step_id"]
+    adj_resp = client.put(
+        f"/api/cohorts/drafts/{draft_id}/adjudications?project_id={pid_joint}",
+        json={
+            "project_id": pid_joint,
+            "items": [
+                {
+                    "step_id": step_id,
+                    "subject_id": "SYN-SUBJ-0002",
+                    "raw_date_value": "2025-06",
+                    "column_name": "RANDDT",
+                    "decision": "pass_step",
+                    "note": "SYN joint date adjudication",
+                }
+            ],
+        },
+    )
+    assert adj_resp.status_code == 200, adj_resp.text
+
+    with SessionFactory() as db:
+        cp = ApprovalStore(db).create(
+            action="confirm_joint_lineage",
+            title="Confirm SYN Joint Lineage & SAP",
+            summary="Verify joint #22 x #15 provenance",
+            project_id=pid_joint,
+            conversation_id=conv_id,
+        )
+        audit_svc = ChatAuditService(db)
+        turn = audit_svc.start_turn(
+            project_id=pid_joint,
+            conversation_id=conv_id,
+            user_message_id=None,
+            assistant_message_id=chat_post.json()["message_id"],
+            model_name="okapi-bm25-local",
+            execution_mode="direct_llm",
+        )
+        audit_svc.record_approval_event(
+            turn,
+            approval_id=cp.approval_id,
+            action=cp.action,
+            title=cp.title,
+            summary=cp.summary,
+        )
+
+    # 5. Create second project `SYN-JOINT-OTHER` with its own reference, dataset & script
+    proj_other = _create_project(client, "SYN-JOINT-OTHER")
+    pid_other = proj_other["id"]
+
+    other_ref_up = client.post(
+        "/api/references/upload",
+        data={"project_id": pid_other},
+        files={
+            "file": (
+                "SYNTH_OTHER_PROTOCOL.md",
+                (
+                    "# SYNTH-OTHER Protocol v1\n\n"
+                    "## 1. Independent Study Endpoint\n"
+                    "SYN-OTHER-ONLY-CLAUSE: Independent synthetic biomarker endpoint.\n"
+                ).encode("utf-8"),
+                "text/markdown",
+            )
+        },
+    )
+    assert other_ref_up.status_code == 201, other_ref_up.text
+    other_ref_id = other_ref_up.json()["id"]
+    other_ref_disk_dir = upload_dir / "references" / pid_other / other_ref_id
+    assert other_ref_disk_dir.is_dir()
+
+    other_ds_resp = client.post(
+        "/api/datasets",
+        json={
+            "name": "SYN_OTHER_RAW",
+            "project_id": pid_other,
+            "study_name": "SYN-OTHER-STUDY",
+            "version_name": "v1.0",
+        },
+    )
+    assert other_ds_resp.status_code == 201, other_ds_resp.text
+    other_ds_id = other_ds_resp.json()["id"]
+    up_other_ds = client.post(
+        f"/api/datasets/{other_ds_id}/files?project_id={pid_other}",
+        files={"files": ("SYN_OTHER_RAW.csv", syn_raw_csv.encode("utf-8"), "text/csv")},
+    )
+    assert up_other_ds.status_code == 200, up_other_ds.text
+
+    other_sc_resp = client.post(
+        "/api/scripts",
+        json={
+            "project_id": pid_other,
+            "name": "SYN_OTHER_SCRIPT",
+            "display_name": "SYN Other Script",
+            "description": "Synthetic script in SYN-JOINT-OTHER",
+            "code": script_a_code,
+        },
+    )
+    assert other_sc_resp.status_code == 201, other_sc_resp.text
+    other_script_id = other_sc_resp.json()["id"]
+
+    # Cross-project negative checks across #22 and #15
+    assert (
+        client.put(
+            f"/api/datasets/{derived_id}/relationship?project_id={pid_joint}",
+            json={
+                "project_id": pid_joint,
+                "relationship_type": "derived",
+                "source_dataset_id": other_ds_id,
+            },
+        ).status_code
+        == 422
+    )
+    assert (
+        client.put(
+            f"/api/datasets/{derived_id}/relationship?project_id={pid_joint}",
+            json={
+                "project_id": pid_joint,
+                "relationship_type": "derived",
+                "source_dataset_id": raw_v1_id,
+                "script_id": other_script_id,
+            },
+        ).status_code
+        == 422
+    )
+    assert client.get(f"/api/references/{ref_id}?project_id={pid_other}").status_code == 404
+    assert client.get(f"/api/references/{other_ref_id}?project_id={pid_joint}").status_code == 404
+
+    # 6. Delete `SYN-JOINT-F22-F15` under `PRAGMA foreign_keys = ON` -> verify 0 rows across all 17 tables
+    #    for `SYN-JOINT-F22-F15` & 0 disk files, while `SYN-JOINT-OTHER` remains 100% intact!
+    expected_17_tables = {
+        "projects",
+        "datasets",
+        "dataset_files",
+        "dataset_variables",
+        "dataset_lineage",
+        "scripts",
+        "script_revisions",
+        "cohort_drafts",
+        "cohort_date_adjudications",
+        "conversations",
+        "chat_messages",
+        "chat_turn_audits",
+        "chat_turn_events",
+        "harness_approvals",
+        "llm_settings",
+        "reference_documents",
+        "reference_sections",
+    }
+
+    def _enable_sqlite_fk(dbapi_conn, _record):
+        cur = dbapi_conn.cursor()
+        cur.execute("PRAGMA foreign_keys = ON")
+        cur.close()
+
+    joint_ds_dirs = [
+        upload_dir / raw_v1_id,
+        upload_dir / derived_id,
+        upload_dir / "references" / pid_joint,
+    ]
+    for p in joint_ds_dirs:
+        assert p.exists(), f"Expected disk directory {p} before project delete"
+
+    engine.dispose()
+    sa_event.listen(engine, "connect", _enable_sqlite_fk)
+    try:
+        with engine.connect() as conn:
+            conn.exec_driver_sql("PRAGMA foreign_keys = ON")
+            assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
+            actual_tables = {
+                row[0]
+                for row in conn.execute(
+                    text(
+                        "SELECT name FROM sqlite_master "
+                        "WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                    )
+                ).fetchall()
+            }
+            assert actual_tables == expected_17_tables
+
+        del_joint = client.delete(f"/api/projects/{pid_joint}")
+        assert del_joint.status_code == 204, del_joint.text
+
+        # Verify 0 rows remain for `SYN-JOINT-F22-F15` across ALL 17 SQLite tables
+        project_scoped_queries: Dict[str, Tuple[str, Dict[str, str]]] = {
+            "projects": ('SELECT COUNT(*) FROM "projects" WHERE id = :pid', {"pid": pid_joint}),
+            "datasets": ('SELECT COUNT(*) FROM "datasets" WHERE project_id = :pid', {"pid": pid_joint}),
+            "dataset_files": (
+                'SELECT COUNT(*) FROM "dataset_files" WHERE dataset_id IN (:d1, :d2)',
+                {"d1": raw_v1_id, "d2": derived_id},
+            ),
+            "dataset_variables": (
+                'SELECT COUNT(*) FROM "dataset_variables" WHERE dataset_id IN (:d1, :d2)',
+                {"d1": raw_v1_id, "d2": derived_id},
+            ),
+            "dataset_lineage": (
+                'SELECT COUNT(*) FROM "dataset_lineage" WHERE parent_id IN (:d1, :d2) OR child_id IN (:d1, :d2)',
+                {"d1": raw_v1_id, "d2": derived_id},
+            ),
+            "scripts": ('SELECT COUNT(*) FROM "scripts" WHERE project_id = :pid', {"pid": pid_joint}),
+            "script_revisions": (
+                'SELECT COUNT(*) FROM "script_revisions" WHERE project_id = :pid OR script_id IN (:s1, :s2)',
+                {"pid": pid_joint, "s1": script_a["id"], "s2": script_b["id"]},
+            ),
+            "cohort_drafts": (
+                'SELECT COUNT(*) FROM "cohort_drafts" WHERE project_id = :pid',
+                {"pid": pid_joint},
+            ),
+            "cohort_date_adjudications": (
+                'SELECT COUNT(*) FROM "cohort_date_adjudications" WHERE project_id = :pid OR draft_id = :dr',
+                {"pid": pid_joint, "dr": draft_id},
+            ),
+            "conversations": (
+                'SELECT COUNT(*) FROM "conversations" WHERE project_id = :pid',
+                {"pid": pid_joint},
+            ),
+            "chat_messages": (
+                'SELECT COUNT(*) FROM "chat_messages" WHERE conversation_id = :cid',
+                {"cid": conv_id},
+            ),
+            "chat_turn_audits": (
+                'SELECT COUNT(*) FROM "chat_turn_audits" WHERE project_id = :pid',
+                {"pid": pid_joint},
+            ),
+            "chat_turn_events": (
+                'SELECT COUNT(*) FROM "chat_turn_events" WHERE turn_audit_id NOT IN (SELECT id FROM "chat_turn_audits") '
+                'OR turn_audit_id IN (SELECT id FROM "chat_turn_audits" WHERE project_id = :pid)',
+                {"pid": pid_joint},
+            ),
+            "harness_approvals": (
+                'SELECT COUNT(*) FROM "harness_approvals" WHERE project_id = :pid',
+                {"pid": pid_joint},
+            ),
+            "llm_settings": ('SELECT COUNT(*) FROM "llm_settings"', {}),
+            "reference_documents": (
+                'SELECT COUNT(*) FROM "reference_documents" WHERE project_id = :pid',
+                {"pid": pid_joint},
+            ),
+            "reference_sections": (
+                'SELECT COUNT(*) FROM "reference_sections" WHERE project_id = :pid OR reference_id = :rid',
+                {"pid": pid_joint, "rid": ref_id},
+            ),
+        }
+        assert set(project_scoped_queries.keys()) == expected_17_tables
+
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
+            fk_violations = conn.exec_driver_sql("PRAGMA foreign_key_check").fetchall()
+            assert fk_violations == [], f"SQLite foreign_key_check violations: {fk_violations}"
+            for tbl_name, (sql_q, params) in sorted(project_scoped_queries.items()):
+                rem = conn.execute(text(sql_q), params).scalar()
+                assert rem == 0, f"Table {tbl_name} still has {rem} row(s) for SYN-JOINT-F22-F15"
+
+        for p in joint_ds_dirs:
+            assert not p.exists(), f"Disk path {p} still exists after deleting SYN-JOINT-F22-F15"
+        assert not (upload_dir / ".deleting").exists()
+
+        # Verify SYN-JOINT-OTHER references, BM25 search, dataset, script & disk files remain 100% intact!
+        other_ref_get = client.get(f"/api/references/{other_ref_id}?project_id={pid_other}")
+        assert other_ref_get.status_code == 200, other_ref_get.text
+        assert other_ref_get.json()["filename"] == "SYNTH_OTHER_PROTOCOL.md"
+
+        other_bm25 = client.post(
+            "/api/references/search",
+            json={"project_id": pid_other, "query": "SYN-OTHER-ONLY-CLAUSE"},
+        )
+        assert other_bm25.status_code == 200, other_bm25.text
+        assert other_bm25.json()["hit_count"] >= 1
+        assert all(h["reference_id"] == other_ref_id for h in other_bm25.json()["hits"])
+        assert "SYN-OTHER-ONLY-CLAUSE" in other_bm25.json()["hits"][0]["excerpt"]
+
+        other_ds_get = client.get(f"/api/datasets/{other_ds_id}?project_id={pid_other}")
+        assert other_ds_get.status_code == 200, other_ds_get.text
+        assert other_ds_get.json()["name"] == "SYN_OTHER_RAW"
+        assert other_ref_disk_dir.is_dir()
+        assert (upload_dir / other_ds_id).is_dir()
+
+        # Delete SYN-JOINT-OTHER too and confirm global 0 rows across all 17 tables & empty upload_dir
+        del_other = client.delete(f"/api/projects/{pid_other}")
+        assert del_other.status_code == 204, del_other.text
+        with engine.connect() as conn:
+            for tbl_name in sorted(expected_17_tables):
+                total_rem = conn.execute(text(f'SELECT COUNT(*) FROM "{tbl_name}"')).scalar()
+                assert total_rem == 0, f"Table {tbl_name} still has {total_rem} row(s)"
+        assert [p for p in upload_dir.rglob("*") if p.is_file()] == []
+    finally:
+        sa_event.remove(engine, "connect", _enable_sqlite_fk)
