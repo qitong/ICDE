@@ -1959,3 +1959,53 @@ def test_f13_14_cold_cache_gb18030_latin1_preview_reads_are_window_bounded(
             offset=0,
             limit=50,
         )
+
+
+def test_f13_15_utf8_and_gb18030_c1_controls_rejected_on_preview_and_upload(f13_env):
+    """
+    C1 controls (`U+0081`) are rejected for every CSV candidate, including UTF-8.
+
+    `SYN-R4-C1-UTF8.csv` is `"SUBJID,NOTE\\nSYN-1,\\u0081\\n".encode("utf-8")` (`C2 81`).
+    `SYN-R4-C1-GB18030.csv` is the same text encoded as GB18030 (`81 30 81 31`).
+    Both `FileParser.read_preview_slice` and `POST /api/datasets/{id}/files` fail closed,
+    and `GET /api/datasets/{id}/preview` stays `parse_status == "error"` with `rows == []`.
+    """
+    client: TestClient = f13_env["client"]
+    gen_dir: Path = f13_env["gen_dir"]
+    project = _create_project(client, "SYN-PROJ-F13-R4-C1")
+    pid = project["id"]
+    text = "SUBJID,NOTE\nSYN-1,\u0081\n"
+    payloads = (
+        ("SYN-R4-C1-UTF8.csv", text.encode("utf-8"), "syn-r4-c1-utf8"),
+        ("SYN-R4-C1-GB18030.csv", text.encode("gb18030"), "syn-r4-c1-gb18030"),
+    )
+
+    for filename, raw_bytes, file_id in payloads:
+        path = gen_dir / filename
+        path.write_bytes(raw_bytes)
+        with pytest.raises(ValueError):
+            FileParser.read_preview_slice(
+                path,
+                file_id=file_id,
+                file_name=path.name,
+                offset=0,
+                limit=50,
+            )
+
+        ds, file_meta = _create_and_upload_dataset(
+            client,
+            project_id=pid,
+            dataset_name=f"SYN_F13_{file_id}",
+            filename=filename,
+            raw_bytes=raw_bytes,
+            content_type="text/csv",
+        )
+        assert file_meta["parse_status"] == "error", file_meta
+        assert file_meta["parse_error"]
+        assert ds["parse_status"] == "error"
+
+        prev = client.get(f"/api/datasets/{ds['id']}/preview?project_id={pid}")
+        assert prev.status_code == 200, prev.text
+        body = prev.json()
+        assert body["parse_status"] == "error"
+        assert body["rows"] == []

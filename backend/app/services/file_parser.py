@@ -74,6 +74,12 @@ _MZ_ALLOWED_THIRD_BYTES = (
     b",;\t\r\n_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz -\"'"
 )
 _C1_CONTROL_RE = re.compile(r"[\x80-\x9f]")
+# C0 controls and DEL are the same single byte in UTF-8, GB18030, and Latin-1, so
+# `_validate_csv_binary_chunk` rejects them before decode. C1 (`U+0080..U+009F`) is
+# multi-byte in UTF-8 and 4-byte in GB18030, so every decoded candidate is checked.
+# A UTF-8 document that fully decodes and still contains C1 is terminal: those bytes
+# must not be re-read as GB18030 (for example `C2 81` is both U+0081 and U+805B).
+_CSV_UTF8_C1_HARD_FAIL = "CSV file contains C1 control characters"
 _LEADING_ZERO_TOKEN_RE = re.compile(r"^0[0-9]+$")
 _FLOAT_TOKEN_RE = re.compile(
     r"^[+-]?(?:[0-9]+\.[0-9]*|\.[0-9]+|[0-9]+(?:\.[0-9]*)?[eE][+-]?[0-9]+)$"
@@ -166,8 +172,10 @@ def _detect_csv_file_encoding(file_path: Path) -> str:
     """
     Stream `file_path` in 64 KB chunks to enforce `_validate_csv_binary_chunk` across the full
     file and deterministically detect the first valid encoding in `("utf-8-sig", "gb18030", "latin-1")`.
-    Never calls `Path.read_bytes()`; rejects C1 control codepoints (`\\u0080..\\u009f`) and
-    UTF-16 BOM markers so binary/CP1252/UTF-16 garbage never masquerades as Latin-1 clinical text.
+    Never calls `Path.read_bytes()`; rejects C1 control codepoints (`\\u0080..\\u009f`) in
+    every candidate, including `utf-8-sig`. A fully valid UTF-8 payload that still contains
+    C1 is rejected instead of reinterpreted as GB18030. UTF-16 BOM markers are rejected so
+    binary/CP1252/UTF-16 garbage never masquerades as Latin-1 clinical text.
     """
     if not file_path.exists() or not file_path.is_file():
         raise FileNotFoundError(f"Dataset file not found on disk: {file_path.name}")
@@ -183,6 +191,7 @@ def _detect_csv_file_encoding(file_path: Path) -> str:
     latin1_ok = True
 
     utf8_non_ws = False
+    utf8_has_c1 = False
     gb_non_ws = False
     latin1_non_ws = False
 
@@ -203,6 +212,8 @@ def _detect_csv_file_encoding(file_path: Path) -> str:
             if utf8_ok:
                 try:
                     u_txt = utf8_dec.decode(chunk, final=False)
+                    if _C1_CONTROL_RE.search(u_txt):
+                        utf8_has_c1 = True
                     if not utf8_non_ws and u_txt.strip():
                         utf8_non_ws = True
                 except UnicodeDecodeError as exc:
@@ -241,6 +252,8 @@ def _detect_csv_file_encoding(file_path: Path) -> str:
     if utf8_ok:
         try:
             u_tail = utf8_dec.decode(b"", final=True)
+            if _C1_CONTROL_RE.search(u_tail):
+                utf8_has_c1 = True
             if not utf8_non_ws and u_tail.strip():
                 utf8_non_ws = True
         except UnicodeDecodeError as exc:
@@ -266,6 +279,15 @@ def _detect_csv_file_encoding(file_path: Path) -> str:
             latin1_ok = False
         elif not latin1_non_ws and l_tail.strip():
             latin1_non_ws = True
+
+    if utf8_ok and utf8_has_c1:
+        raise UnicodeDecodeError(
+            "utf-8",
+            b"\xc2\x81",
+            0,
+            1,
+            _CSV_UTF8_C1_HARD_FAIL,
+        )
 
     if utf8_ok:
         if not utf8_non_ws:
@@ -299,7 +321,8 @@ def _detect_csv_file_encoding(file_path: Path) -> str:
 def _decode_csv_bytes(raw_bytes: bytes) -> str:
     """
     Validate non-empty CSV bytes against `_validate_csv_binary_chunk` and decode using
-    the unified `("utf-8-sig", "gb18030", "latin-1")` fallback chain.
+    the unified `("utf-8-sig", "gb18030", "latin-1")` fallback chain. C1 controls are
+    rejected for every candidate. Valid UTF-8 that still contains C1 does not fall through.
     """
     if not raw_bytes:
         raise ValueError("Uploaded CSV file is empty (0 bytes).")
@@ -309,11 +332,20 @@ def _decode_csv_bytes(raw_bytes: bytes) -> str:
 
     try:
         decoded = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        first_err = exc
+    else:
+        if _C1_CONTROL_RE.search(decoded):
+            raise UnicodeDecodeError(
+                "utf-8",
+                raw_bytes,
+                0,
+                min(len(raw_bytes), 1),
+                _CSV_UTF8_C1_HARD_FAIL,
+            )
         if not decoded.strip():
             raise ValueError("Uploaded CSV file contains no tabular header or data.")
         return decoded
-    except UnicodeDecodeError as exc:
-        first_err = exc
 
     try:
         decoded = raw_bytes.decode("gb18030")
@@ -1048,18 +1080,50 @@ class FileParser:
         ):
             raw_reader = csv.reader(text_stream)
             non_empty_records = (row for row in raw_reader if len(row) > 0)
+            utf8_c1_deferred = False
+
+            def _reject_c1(cells: Sequence[str], reason: str) -> None:
+                nonlocal utf8_c1_deferred
+                if not reject_c1_controls:
+                    return
+                if not any(_C1_CONTROL_RE.search(cell) for cell in cells):
+                    return
+                # UTF-8 C1 is deferred until the decoder finishes. A later invalid
+                # byte means this candidate is not UTF-8 (GB18030 aliases such as
+                # U+805B share the `C2 81` bytes) and the caller must try the next
+                # encoding. EOF plus C1 means the file really is UTF-8 with C1.
+                if encoding == "utf-8-sig":
+                    utf8_c1_deferred = True
+                    return
+                raise UnicodeDecodeError(encoding, b"\x80", 0, 1, reason)
+
+            def _flush_deferred_c1() -> None:
+                if not utf8_c1_deferred:
+                    return
+                try:
+                    extra = next(non_empty_records, None)
+                except UnicodeDecodeError:
+                    raise
+                if extra is None:
+                    raise UnicodeDecodeError(
+                        encoding,
+                        b"\xc2\x81",
+                        0,
+                        1,
+                        _CSV_UTF8_C1_HARD_FAIL,
+                    )
+                raise UnicodeDecodeError(
+                    encoding,
+                    b"\xc2\x81",
+                    0,
+                    1,
+                    "CSV record contains C1 control characters",
+                )
 
             header = next(non_empty_records, None)
             if header is None or (all(cell.strip() == "" for cell in header) and len(header) <= 1):
                 raise ValueError("Uploaded CSV file contains no tabular header or data.")
-            if reject_c1_controls and any(_C1_CONTROL_RE.search(cell) for cell in header):
-                raise UnicodeDecodeError(
-                    encoding,
-                    b"\x80",
-                    0,
-                    1,
-                    "CSV header contains C1 control characters",
-                )
+            _reject_c1(header, "CSV header contains C1 control characters")
 
             head_buf = io.StringIO()
             csv.writer(head_buf, lineterminator="\n").writerow(header)
@@ -1071,71 +1135,38 @@ class FileParser:
             if known_total_rows is not None:
                 total_rows = int(known_total_rows)
                 if total_rows <= 0 or offset >= total_rows or limit <= 0:
+                    _flush_deferred_c1()
                     return pd.DataFrame(columns=col_names), total_rows, col_names, labels
                 # Stream and skip `offset` data records, stop reading immediately at `offset + limit`
                 for skipped_row in itertools.islice(non_empty_records, offset):
-                    if reject_c1_controls and any(_C1_CONTROL_RE.search(c) for c in skipped_row):
-                        raise UnicodeDecodeError(
-                            encoding,
-                            b"\x80",
-                            0,
-                            1,
-                            "CSV record contains C1 control characters",
-                        )
+                    _reject_c1(skipped_row, "CSV record contains C1 control characters")
                 window_records = list(itertools.islice(non_empty_records, limit))
             else:
                 skipped = 0
                 for skipped_row in itertools.islice(non_empty_records, offset):
-                    if reject_c1_controls and any(_C1_CONTROL_RE.search(c) for c in skipped_row):
-                        raise UnicodeDecodeError(
-                            encoding,
-                            b"\x80",
-                            0,
-                            1,
-                            "CSV record contains C1 control characters",
-                        )
+                    _reject_c1(skipped_row, "CSV record contains C1 control characters")
                     skipped += 1
                 if skipped < offset or limit <= 0:
                     remaining = 0
                     if skipped == offset:
                         for tail_row in non_empty_records:
-                            if reject_c1_controls and any(_C1_CONTROL_RE.search(c) for c in tail_row):
-                                raise UnicodeDecodeError(
-                                    encoding,
-                                    b"\x80",
-                                    0,
-                                    1,
-                                    "CSV record contains C1 control characters",
-                                )
+                            _reject_c1(tail_row, "CSV record contains C1 control characters")
                             remaining += 1
                     total_rows = skipped + remaining
+                    _flush_deferred_c1()
                     return pd.DataFrame(columns=col_names), total_rows, col_names, labels
                 window_records = list(itertools.islice(non_empty_records, limit))
                 remaining = 0
                 for tail_row in non_empty_records:
-                    if reject_c1_controls and any(_C1_CONTROL_RE.search(c) for c in tail_row):
-                        raise UnicodeDecodeError(
-                            encoding,
-                            b"\x80",
-                            0,
-                            1,
-                            "CSV record contains C1 control characters",
-                        )
+                    _reject_c1(tail_row, "CSV record contains C1 control characters")
                     remaining += 1
                 total_rows = skipped + len(window_records) + remaining
 
-            if reject_c1_controls:
-                for rec in window_records:
-                    if any(_C1_CONTROL_RE.search(cell) for cell in rec):
-                        raise UnicodeDecodeError(
-                            encoding,
-                            b"\x80",
-                            0,
-                            1,
-                            "CSV window record contains C1 control characters",
-                        )
+            for rec in window_records:
+                _reject_c1(rec, "CSV window record contains C1 control characters")
 
             if not window_records:
+                _flush_deferred_c1()
                 return pd.DataFrame(columns=col_names), total_rows, col_names, labels
 
             text_cols = set(stored_text_columns or set())
@@ -1159,6 +1190,7 @@ class FileParser:
             writer.writerows(window_records)
             slice_buf.seek(0)
             slice_df = pd.read_csv(slice_buf, dtype=slice_dtype_map or None)
+            _flush_deferred_c1()
             return slice_df, total_rows, col_names, labels
 
     @classmethod
@@ -1180,8 +1212,10 @@ class FileParser:
         it) followed by `("utf-8-sig", "gb18030", "latin-1")`. Each attempt opens the file
         unbuffered, validates only the bytes consumed while reading rows `0 .. offset + limit`,
         and stops at that window. `UnicodeDecodeError` inside the window closes the attempt
-        and tries the next encoding. It never reads the remainder of the file to EOF to
-        guess an encoding.
+        and tries the next encoding. C1 controls are rejected for every candidate, including
+        `utf-8-sig`. When that UTF-8 decode reaches EOF and still contains C1, the failure
+        is terminal and is not reinterpreted as GB18030. It never reads the remainder of
+        the file to EOF to guess an encoding.
         """
         cls._ensure_non_empty_file(file_path)
 
@@ -1195,9 +1229,11 @@ class FileParser:
                     limit=limit,
                     known_total_rows=known_total_rows,
                     stored_text_columns=stored_text_columns,
-                    reject_c1_controls=(encoding != "utf-8-sig"),
+                    reject_c1_controls=True,
                 )
             except UnicodeDecodeError as exc:
+                if encoding == "utf-8-sig" and exc.reason == _CSV_UTF8_C1_HARD_FAIL:
+                    raise
                 last_decode_err = exc
         if last_decode_err is not None:
             raise last_decode_err
