@@ -163,15 +163,23 @@ def _collect_scoped_project_assets(
             (source_id, target_id, relationship), (None, None)
         )
         script_obj = scripts_by_id.get(script_id) if script_id else None
+        script_filename = (
+            format_script_display_filename(script_obj)
+            if script_obj is not None
+            else None
+        )
         edges.append(
             {
                 "id": f"edge:{source_id}:{target_id}:{relationship}",
                 "source_id": source_id,
                 "target_id": target_id,
+                "parent_name": datasets_by_id[source_id].name,
+                "child_name": datasets_by_id[target_id].name,
                 "relationship": relationship,
                 "script_id": script_id,
-                "script_name": (
-                    format_script_display_filename(script_obj)
+                "script_name": script_filename,
+                "script_display_name": (
+                    (script_obj.display_name or script_filename)
                     if script_obj is not None
                     else None
                 ),
@@ -194,6 +202,11 @@ def _serialize_graph_node(
         ds.script_id if (ds.script_id and ds.script_id in scripts_by_id) else None
     )
     script_obj = scripts_by_id.get(safe_script_id) if safe_script_id else None
+    script_filename = (
+        format_script_display_filename(script_obj)
+        if script_obj is not None
+        else None
+    )
     return {
         "id": ds.id,
         "name": ds.name,
@@ -203,8 +216,9 @@ def _serialize_graph_node(
         "is_stale": bool(ds.is_stale),
         "stale_reason": ds.stale_reason if ds.is_stale else None,
         "script_id": safe_script_id,
-        "script_name": (
-            format_script_display_filename(script_obj)
+        "script_name": script_filename,
+        "script_display_name": (
+            (script_obj.display_name or script_filename)
             if script_obj is not None
             else None
         ),
@@ -318,3 +332,143 @@ def build_full_project_lineage_graph(
     ]
 
     return nodes, all_project_edges
+
+
+def find_rebind_lineage_cycle(
+    db: Session,
+    *,
+    bound_project_id: str,
+    target_dataset: Dataset,
+    upstream_dataset: Dataset,
+) -> Optional[Tuple[List[Dict[str, str]], str, bool]]:
+    """
+    Incremental DAG reachability cycle guard for `PUT /api/datasets/{id}/relationship`.
+
+    Collects all active directed edges `parent_id -> child_id` within `bound_project_id` across
+    both `DatasetLineage` (`VERSION_OF` and `DERIVED_FROM`) and `Dataset` FK columns
+    (`parent_dataset_id`, `source_dataset_id`), excluding ONLY the existing incoming edges into
+    `target_dataset.id` that the pending `PUT` request is replacing.
+
+    If `upstream_dataset.id == target_dataset.id` (self-loop) or `upstream_dataset.id` is
+    reachable from `target_dataset.id` along outgoing directed edges (`target -> ... -> upstream`),
+    adding `upstream -> target` closes cycle `[upstream, target, ..., upstream]`.
+
+    Returns `(cycle_path, cycle_display, has_derived_edge_on_path)` if a cycle would be formed,
+    or `None` if the resulting project lineage remains acyclic.
+    """
+    if upstream_dataset.id == target_dataset.id:
+        self_step = {
+            "dataset_id": target_dataset.id,
+            "dataset_name": target_dataset.name,
+        }
+        cycle_path = [self_step, dict(self_step)]
+        cycle_display = f"{target_dataset.name} -> {target_dataset.name}"
+        return cycle_path, cycle_display, False
+
+    scoped_datasets = (
+        db.query(Dataset)
+        .filter(Dataset.project_id == bound_project_id)
+        .order_by(Dataset.created_at.asc(), Dataset.name.asc(), Dataset.id.asc())
+        .all()
+    )
+    datasets_by_id: Dict[str, Dataset] = {ds.id: ds for ds in scoped_datasets}
+    datasets_by_id.setdefault(target_dataset.id, target_dataset)
+    datasets_by_id.setdefault(upstream_dataset.id, upstream_dataset)
+
+    # Track directed outgoing edges (parent_id -> ordered neighbor child_ids) and whether any
+    # parallel edge between (parent_id, child_id) is a DERIVED_FROM relationship.
+    outgoing_order: Dict[str, List[str]] = defaultdict(list)
+    pair_seen: Set[Tuple[str, str]] = set()
+    pair_has_derived: Dict[Tuple[str, str], bool] = {}
+
+    def _record_active_edge(
+        parent_id: Optional[str],
+        child_id: Optional[str],
+        is_derived: bool,
+    ) -> None:
+        if not parent_id or not child_id:
+            return
+        if parent_id not in datasets_by_id or child_id not in datasets_by_id:
+            return
+        # Exclude ONLY existing incoming edges into `target_dataset.id` being replaced by this PUT
+        if child_id == target_dataset.id:
+            return
+        if parent_id == child_id:
+            return
+        pair = (parent_id, child_id)
+        if pair not in pair_seen:
+            pair_seen.add(pair)
+            outgoing_order[parent_id].append(child_id)
+            pair_has_derived[pair] = is_derived
+        elif is_derived:
+            pair_has_derived[pair] = True
+
+    for ds in scoped_datasets:
+        if ds.parent_dataset_id:
+            _record_active_edge(ds.parent_dataset_id, ds.id, is_derived=False)
+        if ds.source_dataset_id:
+            _record_active_edge(ds.source_dataset_id, ds.id, is_derived=True)
+
+    dataset_ids = list(datasets_by_id.keys())
+    if dataset_ids:
+        lineage_rows = (
+            db.query(DatasetLineage)
+            .filter(
+                DatasetLineage.parent_id.in_(dataset_ids),
+                DatasetLineage.child_id.in_(dataset_ids),
+            )
+            .order_by(DatasetLineage.created_at.asc(), DatasetLineage.id.asc())
+            .all()
+        )
+        for lin in lineage_rows:
+            is_derived = (lin.relationship or "").strip().upper() != "VERSION_OF"
+            _record_active_edge(lin.parent_id, lin.child_id, is_derived=is_derived)
+
+    visited: Set[str] = {target_dataset.id}
+    parent_trace: Dict[str, Tuple[str, bool]] = {}
+    bfs_queue: deque[str] = deque([target_dataset.id])
+
+    found = False
+    while bfs_queue:
+        curr_id = bfs_queue.popleft()
+        for child_id in outgoing_order.get(curr_id, ()):
+            if child_id in visited:
+                continue
+            visited.add(child_id)
+            parent_trace[child_id] = (
+                curr_id,
+                bool(pair_has_derived.get((curr_id, child_id), False)),
+            )
+            if child_id == upstream_dataset.id:
+                found = True
+                break
+            bfs_queue.append(child_id)
+        if found:
+            break
+
+    if not found:
+        return None
+
+    # Reconstruct path `[target_dataset.id, ..., upstream_dataset.id]`
+    rev_path: List[str] = [upstream_dataset.id]
+    has_derived_on_path = False
+    cursor = upstream_dataset.id
+    while cursor != target_dataset.id:
+        prev_id, edge_derived = parent_trace[cursor]
+        if edge_derived:
+            has_derived_on_path = True
+        rev_path.append(prev_id)
+        cursor = prev_id
+    rev_path.reverse()
+
+    # Closing edge `upstream_dataset -> target_dataset` yields `[upstream, target, ..., upstream]`
+    cycle_ids: List[str] = [upstream_dataset.id, *rev_path]
+    cycle_path: List[Dict[str, str]] = [
+        {
+            "dataset_id": did,
+            "dataset_name": datasets_by_id[did].name,
+        }
+        for did in cycle_ids
+    ]
+    cycle_display = " -> ".join(item["dataset_name"] for item in cycle_path)
+    return cycle_path, cycle_display, has_derived_on_path
