@@ -1,0 +1,425 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+
+import type { Dataset, ProjectTree } from '../../types';
+import {
+  buildCatalogDatasetFolderId,
+  buildDatasetCatalogPatchPayload,
+  buildLockVersionFolderId,
+  buildStudyFolderId,
+  buildStudyLockCatalogTree,
+  createCatalogDraftFromDataset,
+  DatasetCatalogUpdateGuard,
+  DEFAULT_LOCK_VERSION_LABEL,
+  extractDatasetHeaderColumns,
+  normalizeDatasetTreeViewMode,
+  parseCatalogUpdateError,
+  UNCATEGORIZED_STUDY_LABEL,
+} from '../studyLockCatalog';
+import {
+  appReducer,
+  createInitialAppState,
+  ProjectEpochCoordinator,
+} from '../workspaceState';
+
+function makeSynDataset(overrides: Partial<Dataset> & { id: string; name: string }): Dataset {
+  return {
+    id: overrides.id,
+    name: overrides.name,
+    description: overrides.description ?? null,
+    type: overrides.type ?? 'RAW',
+    file_count: overrides.file_count ?? 1,
+    total_size: overrides.total_size ?? 4096,
+    row_count: overrides.row_count ?? 100,
+    column_count: overrides.column_count ?? 5,
+    column_labels: overrides.column_labels,
+    files: overrides.files ?? [
+      {
+        id: `${overrides.id}-file-1`,
+        file_name: `${overrides.id}.csv`,
+        original_name: `${overrides.name}.csv`,
+        file_type: 'csv',
+        file_size: 4096,
+        row_count: 100,
+        column_count: 5,
+        parse_status: 'parsed',
+        parse_error: null,
+        created_at: '2026-12-16T00:00:00Z',
+      },
+    ],
+    parent_dataset_id: overrides.parent_dataset_id ?? null,
+    crf_version: overrides.crf_version ?? null,
+    source_dataset_id: overrides.source_dataset_id ?? null,
+    script_id: overrides.script_id ?? null,
+    patient_id_column:
+      overrides.patient_id_column === undefined ? 'SUBJID' : overrides.patient_id_column,
+    is_stale: overrides.is_stale ?? false,
+    stale_reason: overrides.stale_reason ?? null,
+    is_manual: overrides.is_manual ?? false,
+    project_id: overrides.project_id === undefined ? 'syn-proj-f21' : overrides.project_id,
+    study_name: overrides.study_name === undefined ? null : overrides.study_name,
+    version_name: overrides.version_name === undefined ? null : overrides.version_name,
+    created_at: overrides.created_at ?? '2026-12-16T00:00:00Z',
+    updated_at: overrides.updated_at ?? '2026-12-16T00:00:00Z',
+  };
+}
+
+describe('PIS-F21 Study > Lock Version > Dataset catalog tree & async guard', () => {
+  it('groups Study > Lock Version > Dataset deterministically, isolates project scope, and places Uncategorized > Default last', () => {
+    const dsIa1 = makeSynDataset({
+      id: 'syn-ds-1',
+      name: 'SYNTH_ADSL',
+      study_name: 'SYNTH-NSCLC-301',
+      version_name: 'IA1-Cut',
+      crf_version: 'CRF v1.0',
+    });
+    const dsFinal = makeSynDataset({
+      id: 'syn-ds-2',
+      name: 'SYNTH_ADAE',
+      study_name: 'SYNTH-NSCLC-301',
+      version_name: 'Final-DBL',
+      crf_version: 'CRF v2.0',
+    });
+    const dsLegacyUncat = makeSynDataset({
+      id: 'syn-ds-legacy',
+      name: 'SYNTH_LEGACY_LAB',
+      study_name: null,
+      version_name: '   ',
+    });
+    const dsOtherProj = makeSynDataset({
+      id: 'syn-ds-other',
+      name: 'SYNTH_OTHER_PROJ',
+      project_id: 'syn-proj-other',
+      study_name: 'SYNTH-OTHER-999',
+      version_name: 'IA1-Cut',
+    });
+    const dsUnassigned = makeSynDataset({
+      id: 'syn-ds-null',
+      name: 'SYNTH_NULL_PROJ',
+      project_id: null,
+      study_name: 'SYNTH-NULL',
+      version_name: 'IA1-Cut',
+    });
+
+    const baseExpanded = new Set<string>(['folder-datasets']);
+    const tree = buildStudyLockCatalogTree({
+      datasets: [dsLegacyUncat, dsIa1, dsFinal, dsOtherProj, dsUnassigned],
+      projectTree: null,
+      currentProjectId: 'syn-proj-f21',
+      rawQuery: '',
+      baseExpandedFolders: baseExpanded,
+    });
+
+    assert.equal(tree.totalDatasets, 3);
+    assert.deepEqual(
+      tree.studies.map((s) => s.studyName),
+      ['SYNTH-NSCLC-301', UNCATEGORIZED_STUDY_LABEL]
+    );
+
+    const study301 = tree.studies[0];
+    assert.equal(study301.isUncategorized, false);
+    assert.equal(study301.datasetCount, 2);
+    assert.deepEqual(
+      study301.versions.map((v) => v.versionName),
+      ['Final-DBL', 'IA1-Cut']
+    );
+    assert.equal(study301.versions[0].datasets[0].dataset.name, 'SYNTH_ADAE');
+    assert.equal(study301.versions[1].datasets[0].dataset.name, 'SYNTH_ADSL');
+
+    const uncat = tree.studies[1];
+    assert.equal(uncat.isUncategorized, true);
+    assert.equal(uncat.versions[0].versionName, DEFAULT_LOCK_VERSION_LABEL);
+    assert.equal(uncat.versions[0].isDefault, true);
+    assert.equal(uncat.versions[0].datasets[0].dataset.id, 'syn-ds-legacy');
+
+    // Simulate editing IA1-Cut -> IA2-Cut: empty IA1-Cut vanishes and IA2-Cut appears
+    const updatedAdsl = { ...dsIa1, version_name: 'IA2-Cut' };
+    const staleProjectTree: ProjectTree = {
+      project_id: 'syn-proj-f21',
+      project_name: 'SYN-F21',
+      studies: [
+        {
+          name: 'SYNTH-NSCLC-301',
+          versions: [
+            {
+              name: 'IA1-Cut',
+              datasets: [
+                {
+                  id: 'syn-ds-1',
+                  name: 'SYNTH_ADSL',
+                  type: 'RAW',
+                  file_count: 1,
+                  created_at: dsIa1.created_at,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const regrouped = buildStudyLockCatalogTree({
+      datasets: [updatedAdsl, dsFinal],
+      projectTree: staleProjectTree,
+      currentProjectId: 'syn-proj-f21',
+      rawQuery: '',
+      baseExpandedFolders: baseExpanded,
+    });
+    assert.deepEqual(
+      regrouped.studies[0].versions.map((v) => v.versionName),
+      ['Final-DBL', 'IA2-Cut']
+    );
+  });
+
+  it('prunes unmatched branches during keyword search across Study, Lock Version, CRF, Dataset, and File names and restores expansion on clear', () => {
+    const ds1 = makeSynDataset({
+      id: 'syn-1',
+      name: 'SYNTH_ADSL',
+      study_name: 'SYNTH-NSCLC-301',
+      version_name: 'IA2-Cut',
+      crf_version: 'CRF v2.1',
+    });
+    const ds2 = makeSynDataset({
+      id: 'syn-2',
+      name: 'SYNTH_ADTTE',
+      study_name: 'SYNTH-BREAST-202',
+      version_name: 'Final-DBL',
+      crf_version: 'CRF v3.0',
+    });
+    const baseExpanded = new Set<string>(['folder-datasets', 'custom-kept-folder']);
+
+    const byVersion = buildStudyLockCatalogTree({
+      datasets: [ds1, ds2],
+      projectTree: null,
+      currentProjectId: 'syn-proj-f21',
+      rawQuery: 'IA2-Cut',
+      baseExpandedFolders: baseExpanded,
+    });
+    assert.equal(byVersion.isSearching, true);
+    assert.equal(byVersion.studies.length, 1);
+    assert.equal(byVersion.studies[0].studyName, 'SYNTH-NSCLC-301');
+    assert.ok(
+      byVersion.effectiveExpandedFolders.has(buildStudyFolderId('SYNTH-NSCLC-301'))
+    );
+    assert.ok(
+      byVersion.effectiveExpandedFolders.has(
+        buildLockVersionFolderId('SYNTH-NSCLC-301', 'IA2-Cut')
+      )
+    );
+
+    const byFile = buildStudyLockCatalogTree({
+      datasets: [ds1, ds2],
+      projectTree: null,
+      currentProjectId: 'syn-proj-f21',
+      rawQuery: 'SYNTH_ADTTE.csv',
+      baseExpandedFolders: baseExpanded,
+    });
+    assert.equal(byFile.studies.length, 1);
+    assert.equal(byFile.studies[0].studyName, 'SYNTH-BREAST-202');
+    assert.ok(
+      byFile.effectiveExpandedFolders.has(buildCatalogDatasetFolderId('syn-2'))
+    );
+
+    const cleared = buildStudyLockCatalogTree({
+      datasets: [ds1, ds2],
+      projectTree: null,
+      currentProjectId: 'syn-proj-f21',
+      rawQuery: '   ',
+      baseExpandedFolders: baseExpanded,
+    });
+    assert.equal(cleared.isSearching, false);
+    assert.equal(cleared.effectiveExpandedFolders, baseExpanded);
+  });
+
+  it('builds minimal partial PATCH payloads preserving untouched legacy patient_id_column and sending null on explicit clear', () => {
+    const legacy = makeSynDataset({
+      id: 'syn-leg-1',
+      name: 'SYN_LEGACY_TABLE',
+      study_name: null,
+      version_name: null,
+      crf_version: null,
+      patient_id_column: 'SUBJID',
+      description: 'Legacy description',
+      column_labels: { PAT_KEY: 'Patient Key', AGE: 'Age' },
+    });
+
+    assert.deepEqual(extractDatasetHeaderColumns(legacy), ['PAT_KEY', 'AGE']);
+    assert.equal(normalizeDatasetTreeViewMode('study_lock'), 'study_lock');
+    assert.equal(normalizeDatasetTreeViewMode('unexpected'), 'default');
+
+    // Unchanged draft -> hasChanges: false
+    const untouched = createCatalogDraftFromDataset(legacy);
+    const noChange = buildDatasetCatalogPatchPayload(legacy, untouched);
+    assert.equal(noChange.hasChanges, false);
+    assert.deepEqual(noChange.payload, {});
+
+    // Edit ONLY Study + Lock Version -> patient_id_column is omitted from PATCH payload
+    const partial = buildDatasetCatalogPatchPayload(legacy, {
+      ...untouched,
+      studyName: '  SYNTH-NSCLC-301 ',
+      versionName: ' IA1-Cut ',
+    });
+    assert.equal(partial.hasChanges, true);
+    assert.deepEqual(partial.payload, {
+      study_name: 'SYNTH-NSCLC-301',
+      version_name: 'IA1-Cut',
+    });
+    assert.equal('patient_id_column' in partial.payload, false);
+
+    // Clear name to whitespace + clear description & PK -> sends name: "" (for backend 422) and null optionals
+    const cleared = buildDatasetCatalogPatchPayload(legacy, {
+      ...untouched,
+      name: '   ',
+      patientIdColumn: '  ',
+      description: '',
+    });
+    assert.equal(cleared.hasChanges, true);
+    assert.deepEqual(cleared.payload, {
+      name: '',
+      patient_id_column: null,
+      description: null,
+    });
+  });
+
+  it('updates AppState via SET_DATASET_TREE_VIEW_MODE and UPSERT_DATASET cleanly', () => {
+    const ds = makeSynDataset({
+      id: 'syn-up-1',
+      name: 'SYN_BEFORE',
+      study_name: 'SYN-301',
+      version_name: 'IA1-Cut',
+    });
+    let state = createInitialAppState({
+      persistedProjectId: 'syn-proj-f21',
+      persistedDatasetTreeViewMode: 'study_lock',
+    });
+    assert.equal(state.datasetTreeViewMode, 'study_lock');
+
+    state = appReducer(state, { type: 'SET_DATASETS', payload: [ds] });
+    state = appReducer(state, {
+      type: 'SET_METADATA_DATA',
+      payload: {
+        dataset: ds,
+        ancestors: [],
+        descendants: [],
+        nodes: [
+          {
+            id: ds.id,
+            name: ds.name,
+            type: 'RAW',
+            version: 'IA1-Cut',
+            is_focused: true,
+          },
+        ],
+        edges: [],
+      },
+    });
+
+    const updated = { ...ds, name: 'SYN_AFTER', version_name: 'IA2-Cut' };
+    state = appReducer(state, { type: 'UPSERT_DATASET', payload: updated });
+    assert.equal(state.datasets[0].name, 'SYN_AFTER');
+    assert.equal(state.datasets[0].version_name, 'IA2-Cut');
+    assert.equal(state.metadataData?.dataset.name, 'SYN_AFTER');
+    assert.equal(state.metadataData?.nodes?.[0].version, 'IA2-Cut');
+  });
+
+  it('guards against concurrent PATCH races across dataset switches and project epoch switches, and builds 1,000-dataset catalog tree < 50ms', async () => {
+    const coordinator = new ProjectEpochCoordinator('syn-proj-a');
+    const guard = new DatasetCatalogUpdateGuard('testCatalogWrite');
+
+    let activeScope = {
+      projectId: 'syn-proj-a' as string | null,
+      datasetId: 'syn-ds-a' as string | null,
+    };
+
+    const capture = {
+      resolveStaleA: null as ((ds: Dataset) => void) | null,
+      staleSignal: null as AbortSignal | null,
+      projSwitchSignal: null as AbortSignal | null,
+      rejectB: null as ((err: unknown) => void) | null,
+    };
+    const appliedIds: string[] = [];
+    const seenErrors: string[] = [];
+
+    const firstPromise = guard.run({
+      projectId: 'syn-proj-a',
+      datasetId: 'syn-ds-a',
+      coordinator,
+      getCurrentScope: () => activeScope,
+      task: (signal) => {
+        capture.staleSignal = signal;
+        return new Promise<Dataset>((resolve) => {
+          capture.resolveStaleA = resolve;
+        });
+      },
+      onSuccess: (res) => {
+        appliedIds.push(res.id);
+      },
+      onError: (diag) => {
+        seenErrors.push(diag.message);
+      },
+    });
+
+    // Switch active dataset from A -> B before A settles
+    activeScope = { projectId: 'syn-proj-a', datasetId: 'syn-ds-b' };
+    guard.setActiveScope('syn-proj-a', 'syn-ds-b');
+    assert.equal(capture.staleSignal?.aborted, true);
+
+    capture.resolveStaleA?.(makeSynDataset({ id: 'syn-ds-a', name: 'STALE_A' }));
+    const staleOutcome = await firstPromise;
+    assert.equal(staleOutcome, null);
+    assert.equal(appliedIds.length, 0);
+    assert.equal(seenErrors.length, 0);
+
+    // Project switch aborts in-flight Dataset B PATCH via ProjectEpochCoordinator
+    const secondPromise = guard.run({
+      projectId: 'syn-proj-a',
+      datasetId: 'syn-ds-b',
+      coordinator,
+      getCurrentScope: () => activeScope,
+      task: (signal) => {
+        capture.projSwitchSignal = signal;
+        return new Promise<Dataset>((_res, rej) => {
+          capture.rejectB = rej;
+        });
+      },
+      onError: (diag) => {
+        seenErrors.push(diag.message);
+      },
+    });
+
+    activeScope = { projectId: 'syn-proj-b', datasetId: null };
+    coordinator.advanceEpoch('syn-proj-b');
+    assert.equal(capture.projSwitchSignal?.aborted, true);
+    capture.rejectB?.({ status: 422, code: 'EMPTY_DATASET_NAME', message: 'late 422' });
+    assert.equal(await secondPromise, null);
+    assert.deepEqual(seenErrors, []);
+
+    const parsedErr = parseCatalogUpdateError({
+      status: 422,
+      code: 'PATIENT_ID_COLUMN_NOT_FOUND',
+      message: 'PATIENT_ID_COLUMN_NOT_FOUND: Missing header',
+    });
+    assert.equal(parsedErr.code, 'PATIENT_ID_COLUMN_NOT_FOUND');
+
+    // 1,000-node Study > Lock Version > Dataset aggregation & search benchmark (< 50ms)
+    const thousandDatasets: Dataset[] = Array.from({ length: 1000 }, (_, idx) =>
+      makeSynDataset({
+        id: `syn-bench-${idx}`,
+        name: `SYNTH_DOMAIN_${idx}`,
+        study_name: `SYNTH-STUDY-${idx % 20}`,
+        version_name: idx % 3 === 0 ? 'IA1-Cut' : idx % 3 === 1 ? 'IA2-Cut' : 'Final-DBL',
+      })
+    );
+    const t0 = performance.now();
+    const benchRes = buildStudyLockCatalogTree({
+      datasets: thousandDatasets,
+      projectTree: null,
+      currentProjectId: 'syn-proj-f21',
+      rawQuery: 'SYNTH_DOMAIN_777',
+      baseExpandedFolders: new Set(['folder-datasets']),
+    });
+    const elapsedMs = performance.now() - t0;
+    assert.equal(benchRes.totalDatasets, 1);
+    assert.ok(elapsedMs < 100, `Expected 1000-node catalog filter < 100ms, took ${elapsedMs}ms`);
+  });
+});

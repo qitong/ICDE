@@ -9,13 +9,20 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext';
 import { api, projectsApi } from '../../services/api';
-import type { ProjectLineageGraph } from '../../types';
+import type {
+  DatasetCatalogUpdateRequest,
+  ProjectLineageGraph,
+} from '../../types';
 import { isSyntheticLineageDemoProject } from '../../utils/lineageLayout';
 import {
   buildRelationshipUpdatePayload,
   LineageRelationshipOpGuard,
   type LineageRelationshipErrorDiagnostic,
 } from '../../utils/lineageWritePath';
+import {
+  DatasetCatalogUpdateGuard,
+  type CatalogUpdateErrorDiagnostic,
+} from '../../utils/studyLockCatalog';
 import {
   ScopedDatasetRequestGuard,
   type StructuredDiffDiagnostic,
@@ -48,6 +55,7 @@ export function MetadataView() {
     metadataLoading,
     selectedDatasetId,
     selectedFilePreview,
+    filePreviewData,
     datasets,
     scripts,
     projects,
@@ -99,6 +107,9 @@ export function MetadataView() {
   const relationshipGuardRef = useRef(
     new LineageRelationshipOpGuard('lineageRelationshipWrite')
   );
+  const catalogGuardRef = useRef(
+    new DatasetCatalogUpdateGuard('datasetCatalogWrite')
+  );
   const scriptJumpGuardRef = useRef(
     new LineageRelationshipOpGuard('lineageScriptJump')
   );
@@ -127,6 +138,18 @@ export function MetadataView() {
     scopeKey: string;
     message: string;
   } | null>(null);
+  const [catalogActiveTicket, setCatalogActiveTicket] = useState<{
+    scopeKey: string;
+    ticket: number;
+  } | null>(null);
+  const [catalogErrorState, setCatalogErrorState] = useState<{
+    scopeKey: string;
+    diag: CatalogUpdateErrorDiagnostic;
+  } | null>(null);
+  const [catalogSuccessState, setCatalogSuccessState] = useState<{
+    scopeKey: string;
+    message: string;
+  } | null>(null);
   const [scriptJumpActiveTicket, setScriptJumpActiveTicket] = useState<{
     scopeKey: string;
     ticket: number;
@@ -145,6 +168,22 @@ export function MetadataView() {
     relationshipSuccessState?.scopeKey === currentScopeKey
       ? relationshipSuccessState.message
       : null;
+  const catalogUpdateLoading =
+    catalogActiveTicket?.scopeKey === currentScopeKey;
+  const catalogUpdateError =
+    catalogErrorState?.scopeKey === currentScopeKey
+      ? catalogErrorState.diag
+      : null;
+  const catalogUpdateSuccessMessage =
+    catalogSuccessState?.scopeKey === currentScopeKey
+      ? catalogSuccessState.message
+      : null;
+  const activePreviewColumns =
+    selectedDataset &&
+    filePreviewData &&
+    filePreviewData.dataset_id === selectedDataset.id
+      ? filePreviewData.columns
+      : null;
   const scriptJumpLoading =
     scriptJumpActiveTicket?.scopeKey === currentScopeKey;
   const activeDeletedScriptIds = new Set(
@@ -160,6 +199,7 @@ export function MetadataView() {
     };
     reDeriveGuardRef.current.invalidate();
     relationshipGuardRef.current.setActiveScope(currentProjectId, effectiveDatasetId);
+    catalogGuardRef.current.setActiveScope(currentProjectId, effectiveDatasetId);
     scriptJumpGuardRef.current.setActiveScope(currentProjectId, effectiveDatasetId);
   }, [currentProjectId, currentScopeKey, effectiveDatasetId]);
 
@@ -172,11 +212,13 @@ export function MetadataView() {
   useEffect(() => {
     const guard = reDeriveGuardRef.current;
     const relGuard = relationshipGuardRef.current;
+    const catGuard = catalogGuardRef.current;
     const jumpGuard = scriptJumpGuardRef.current;
     return () => {
       activeProjectGraphOpRef.current?.abort();
       guard.invalidate();
       relGuard.invalidateAll();
+      catGuard.invalidateAll();
       jumpGuard.invalidateAll();
     };
   }, []);
@@ -436,6 +478,93 @@ export function MetadataView() {
   const handleDismissRelationshipFeedback = useCallback(() => {
     setRelationshipErrorState(null);
     setRelationshipSuccessState(null);
+  }, []);
+
+  const handleUpdateCatalog = useCallback(
+    async (payload: DatasetCatalogUpdateRequest): Promise<boolean> => {
+      if (!currentProjectId || !selectedDataset) {
+        return false;
+      }
+      const targetProjectId = currentProjectId;
+      const targetDatasetId = selectedDataset.id;
+
+      const updatedDataset = await catalogGuardRef.current.run({
+        projectId: targetProjectId,
+        datasetId: targetDatasetId,
+        coordinator: projectEpochCoordinator,
+        getCurrentScope: () => latestScopePartsRef.current,
+        onStart: (handle) => {
+          setCatalogActiveTicket({
+            scopeKey: handle.scopeKey,
+            ticket: handle.ticket,
+          });
+          setCatalogErrorState(null);
+          setCatalogSuccessState(null);
+        },
+        task: (signal) =>
+          api.updateDatasetCatalog(
+            targetDatasetId,
+            payload,
+            targetProjectId,
+            signal
+          ),
+        onSuccess: (refreshed, handle) => {
+          dispatch({ type: 'UPSERT_DATASET', payload: refreshed });
+          setCatalogErrorState(null);
+          setCatalogSuccessState({
+            scopeKey: handle.scopeKey,
+            message: `已更新「${refreshed.name}」的临床编目信息。`,
+          });
+        },
+        onError: (diag, handle) => {
+          setCatalogErrorState({
+            scopeKey: handle.scopeKey,
+            diag,
+          });
+        },
+        onSettled: (handle) => {
+          setCatalogActiveTicket((prev) =>
+            prev?.ticket === handle.ticket ? null : prev
+          );
+        },
+      });
+
+      if (!updatedDataset) {
+        return false;
+      }
+
+      if (
+        latestScopePartsRef.current.projectId === targetProjectId &&
+        latestScopePartsRef.current.datasetId === targetDatasetId
+      ) {
+        await Promise.all([
+          refreshDatasets(),
+          viewDatasetMetadata(targetDatasetId, targetProjectId),
+        ]);
+        if (
+          scopeMode === 'project' &&
+          latestScopePartsRef.current.projectId === targetProjectId
+        ) {
+          fetchFullProjectGraph(targetProjectId, targetDatasetId);
+        }
+      }
+      return true;
+    },
+    [
+      currentProjectId,
+      dispatch,
+      fetchFullProjectGraph,
+      projectEpochCoordinator,
+      refreshDatasets,
+      scopeMode,
+      selectedDataset,
+      viewDatasetMetadata,
+    ]
+  );
+
+  const handleDismissCatalogFeedback = useCallback(() => {
+    setCatalogErrorState(null);
+    setCatalogSuccessState(null);
   }, []);
 
   const handleSeedDemoClick = () => {
@@ -744,6 +873,12 @@ export function MetadataView() {
               reDeriveError={reDeriveError}
               reDeriveSuccessMessage={reDeriveSuccessMessage}
               onDismissReDeriveFeedback={handleDismissReDeriveFeedback}
+              previewColumns={activePreviewColumns}
+              onUpdateCatalog={handleUpdateCatalog}
+              catalogUpdateLoading={catalogUpdateLoading}
+              catalogUpdateError={catalogUpdateError}
+              catalogUpdateSuccessMessage={catalogUpdateSuccessMessage}
+              onDismissCatalogFeedback={handleDismissCatalogFeedback}
             />
           </div>
         </div>
@@ -809,6 +944,12 @@ export function MetadataView() {
             reDeriveError={reDeriveError}
             reDeriveSuccessMessage={reDeriveSuccessMessage}
             onDismissReDeriveFeedback={handleDismissReDeriveFeedback}
+            previewColumns={activePreviewColumns}
+            onUpdateCatalog={handleUpdateCatalog}
+            catalogUpdateLoading={catalogUpdateLoading}
+            catalogUpdateError={catalogUpdateError}
+            catalogUpdateSuccessMessage={catalogUpdateSuccessMessage}
+            onDismissCatalogFeedback={handleDismissCatalogFeedback}
           />
         </div>
       </div>

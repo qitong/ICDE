@@ -1,0 +1,936 @@
+"""
+100% Synthetic (`SYN-*` / `SYNTH_*`) Positive, Negative, Legacy-Compatibility, Security,
+and `#21 x #13 x #17 x #22 x #18 x #5` Cross-Card Acceptance Suite for `PIS-F21` (`qitong/ICDE#21`):
+- Study > Lock Version > Dataset (`GET /api/projects/{id}/tree`) deterministic grouping & refresh persistence
+- Upload-time (`POST /api/datasets`) & in-place (`PATCH /api/datasets/{id}`) catalog metadata management
+  (`name`, `study_name`, `version_name`, `crf_version`, single-column `patient_id_column`, `description`)
+- Strict `HTTP 422` validation on blank `name`, blank/composite `patient_id_column`, non-existent header PK,
+  and forbidden non-catalog fields (`extra="forbid"`) with `#17` Q2 zero-cell-value-leak discipline
+- Legacy uncataloged dataset (`Uncategorized > Default`) compatibility & partial `PATCH` safety
+- `RAW 0o444` permission & byte-for-byte `SHA-256` invariance, dataset `id` preservation, `#13/#17` CDISC
+  variable labels / paginated preview / download SHA-256, `#22` lineage edges & `#18` locked script revision
+  provenance, and `#5` lock-version diff accuracy.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import stat
+from typing import Any, Dict, List, Optional, Tuple
+
+from fastapi.testclient import TestClient
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pyreadstat
+import pytest
+from sqlalchemy import create_engine, event, text
+from sqlalchemy.orm import sessionmaker
+
+import app.config as app_config
+from app.database import get_db, init_db, migrate_sqlite_schema
+from app.main import create_app
+from app.models.dataset import Dataset, DatasetFile, DatasetType
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    return _sha256_bytes(path.read_bytes())
+
+
+def _build_syn_cdisc_df(
+    *,
+    subject_count: int = 120,
+    aval_overrides: Optional[Dict[int, float]] = None,
+) -> pd.DataFrame:
+    overrides = aval_overrides or {}
+    rows: List[Dict[str, Any]] = []
+    for idx in range(1, subject_count + 1):
+        rows.append(
+            {
+                "STUDYID": "SYNTH-NSCLC-301",
+                "USUBJID": f"SYN-301-{idx:04d}",
+                "SUBJID": f"{idx:04d}",
+                "AGE": float(35 + (idx % 40)),
+                "ARM": "SYN-ARM-EXP" if idx % 2 == 0 else "SYN-ARM-CTRL",
+                "AVAL": float(overrides.get(idx, round(12.5 + idx * 0.5, 2))),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+SYN_CDISC_VAR_LABELS: Dict[str, str] = {
+    "STUDYID": "Study Identifier",
+    "USUBJID": "Unique Subject Identifier",
+    "SUBJID": "Subject Identifier for the Study",
+    "AGE": "Age (Years)",
+    "ARM": "Description of Planned Arm",
+    "AVAL": "Primary Analysis Value",
+}
+
+
+def _generate_syn_xpt_bytes(
+    gen_dir: Path,
+    df: pd.DataFrame,
+    labels: Dict[str, str],
+    filename: str = "syn_adsl.xpt",
+) -> bytes:
+    out_path = gen_dir / filename
+    pyreadstat.write_xport(
+        df,
+        str(out_path),
+        column_labels=labels,
+        table_name="SYNADSL",
+    )
+    raw = out_path.read_bytes()
+    out_path.unlink(missing_ok=True)
+    return raw
+
+
+def _generate_syn_parquet_bytes(
+    df: pd.DataFrame,
+    labels: Dict[str, str],
+    *,
+    row_group_size: int = 40,
+) -> bytes:
+    base_table = pa.Table.from_pandas(df, preserve_index=False)
+    fields: List[pa.Field] = []
+    for field in base_table.schema:
+        col = str(field.name)
+        if col in labels:
+            fields.append(field.with_metadata({b"label": labels[col].encode("utf-8")}))
+        else:
+            fields.append(field.remove_metadata())
+    labeled_table = base_table.cast(pa.schema(fields))
+    buf = io.BytesIO()
+    pq.write_table(labeled_table, buf, row_group_size=row_group_size)
+    return buf.getvalue()
+
+
+@pytest.fixture
+def f21_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Isolated FastAPI + SQLite (`PRAGMA foreign_keys=ON`) + tmp_path upload & secret dirs."""
+    import app.routers.datasets as datasets_router
+    import app.routers.projects as projects_router
+
+    db_file = tmp_path / "syn_f21.sqlite"
+    upload_dir = tmp_path / "syn_f21_uploads"
+    gen_dir = tmp_path / "syn_f21_gen"
+    secret_file = tmp_path / ".syn_f21_secret_key"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    gen_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(app_config, "UPLOAD_DIR", upload_dir)
+    monkeypatch.setattr(datasets_router, "UPLOAD_DIR", upload_dir)
+    if hasattr(projects_router, "UPLOAD_DIR"):
+        monkeypatch.setattr(projects_router, "UPLOAD_DIR", upload_dir)
+    monkeypatch.setenv("ICDE_UPLOAD_DIR", str(upload_dir))
+    monkeypatch.setenv("LLM_SECRET_KEY_FILE", str(secret_file))
+
+    engine = create_engine(
+        f"sqlite:///{db_file}",
+        connect_args={"check_same_thread": False},
+    )
+
+    @event.listens_for(engine, "connect")
+    def _enable_sqlite_fk(dbapi_conn, _conn_record):
+        cur = dbapi_conn.cursor()
+        cur.execute("PRAGMA foreign_keys = ON")
+        cur.close()
+
+    init_db(engine)
+    SessionFactory = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+    application = create_app(static_dir=tmp_path / "no_static")
+
+    def override_get_db():
+        db = SessionFactory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    application.dependency_overrides[get_db] = override_get_db
+
+    with TestClient(application) as client:
+        yield {
+            "app": application,
+            "client": client,
+            "engine": engine,
+            "SessionFactory": SessionFactory,
+            "db_file": db_file,
+            "upload_dir": upload_dir,
+            "gen_dir": gen_dir,
+        }
+
+    application.dependency_overrides.clear()
+    for child in upload_dir.rglob("*"):
+        try:
+            if not child.is_symlink():
+                os.chmod(child, 0o755 if child.is_dir() else 0o644)
+        except OSError:
+            pass
+    engine.dispose()
+
+
+def _create_project(client: TestClient, name: str) -> Dict[str, Any]:
+    resp = client.post(
+        "/api/projects",
+        json={"name": name, "description": f"[SYNTHETIC F21] {name}"},
+    )
+    assert resp.status_code == 201, resp.text
+    return resp.json()
+
+
+def _create_and_upload_dataset(
+    client: TestClient,
+    *,
+    project_id: str,
+    name: str,
+    filename: str,
+    payload_bytes: bytes,
+    study_name: Optional[str] = None,
+    version_name: Optional[str] = None,
+    crf_version: Optional[str] = None,
+    patient_id_column: Optional[str] = None,
+    description: Optional[str] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    create_body: Dict[str, Any] = {
+        "name": name,
+        "project_id": project_id,
+    }
+    if study_name is not None:
+        create_body["study_name"] = study_name
+    if version_name is not None:
+        create_body["version_name"] = version_name
+    if crf_version is not None:
+        create_body["crf_version"] = crf_version
+    if patient_id_column is not None:
+        create_body["patient_id_column"] = patient_id_column
+    if description is not None:
+        create_body["description"] = description
+
+    ds_resp = client.post("/api/datasets", json=create_body)
+    assert ds_resp.status_code == 201, ds_resp.text
+    ds_id = ds_resp.json()["id"]
+
+    up_resp = client.post(
+        f"/api/datasets/{ds_id}/files?project_id={project_id}",
+        files=[("files", (filename, payload_bytes, "application/octet-stream"))],
+    )
+    assert up_resp.status_code == 200, up_resp.text
+    uploaded_file = up_resp.json()[0]
+
+    refreshed = client.get(f"/api/datasets/{ds_id}?project_id={project_id}")
+    assert refreshed.status_code == 200, refreshed.text
+    return refreshed.json(), uploaded_file
+
+
+def test_f21_1_upload_catalog_tree_grouping_and_inplace_lock_version_move(f21_env):
+    """
+    [F21-1 / F21-2 / F21-3] Upload synthetic `SYNTH_ADSL.csv` (`SYNTH-NSCLC-301 / IA1-Cut`)
+    and `SYNTH_ADAE.csv` (`SYNTH-NSCLC-301 / Final-DBL`), verify `Study > Lock Version > Dataset`
+    tree grouping, then PATCH `IA1-Cut -> IA2-Cut` in place and verify regrouping & persistence.
+    """
+    client: TestClient = f21_env["client"]
+    proj = _create_project(client, "SYN-F21-CATALOG-TREE")
+    pid = proj["id"]
+
+    adsl_csv = (
+        "SUBJID,USUBJID,AGE,ARM\n"
+        "0001,SYN-301-0001,58,SYN-ARM-A\n"
+        "0002,SYN-301-0002,63,SYN-ARM-B\n"
+    ).encode("utf-8")
+    adae_csv = (
+        "SUBJID,AESEQ,AEDECOD,AESEV\n"
+        "0001,1,SYN-NAUSEA,MILD\n"
+        "0002,1,SYN-FATIGUE,MODERATE\n"
+    ).encode("utf-8")
+
+    adsl_ds, _ = _create_and_upload_dataset(
+        client,
+        project_id=pid,
+        name="SYNTH_ADSL",
+        filename="SYNTH_ADSL.csv",
+        payload_bytes=adsl_csv,
+        study_name="  SYNTH-NSCLC-301  ",
+        version_name="  IA1-Cut  ",
+        crf_version="  CRF v1.0  ",
+        patient_id_column="SUBJID",
+        description="Synthetic ADSL interim cut 1",
+    )
+    adae_ds, _ = _create_and_upload_dataset(
+        client,
+        project_id=pid,
+        name="SYNTH_ADAE",
+        filename="SYNTH_ADAE.csv",
+        payload_bytes=adae_csv,
+        study_name="SYNTH-NSCLC-301",
+        version_name="Final-DBL",
+        crf_version="CRF v2.0",
+        patient_id_column="SUBJID",
+        description="Synthetic ADAE final lock",
+    )
+
+    assert adsl_ds["study_name"] == "SYNTH-NSCLC-301"
+    assert adsl_ds["version_name"] == "IA1-Cut"
+    assert adsl_ds["crf_version"] == "CRF v1.0"
+    assert adsl_ds["patient_id_column"] == "SUBJID"
+
+    tree_before = client.get(f"/api/projects/{pid}/tree")
+    assert tree_before.status_code == 200, tree_before.text
+    studies_before = tree_before.json()["studies"]
+    assert [s["name"] for s in studies_before] == ["SYNTH-NSCLC-301"]
+    versions_before = {v["name"]: [d["name"] for d in v["datasets"]] for v in studies_before[0]["versions"]}
+    assert versions_before == {
+        "Final-DBL": ["SYNTH_ADAE"],
+        "IA1-Cut": ["SYNTH_ADSL"],
+    }
+
+    # PATCH in place: move IA1-Cut -> IA2-Cut, update CRF version, single-column PK -> USUBJID, and description
+    original_adsl_id = adsl_ds["id"]
+    patch_resp = client.patch(
+        f"/api/datasets/{original_adsl_id}?project_id={pid}",
+        json={
+            "version_name": "IA2-Cut",
+            "crf_version": "CRF v1.2",
+            "patient_id_column": "USUBJID",
+            "description": "Updated to interim cut 2",
+        },
+    )
+    assert patch_resp.status_code == 200, patch_resp.text
+    patched = patch_resp.json()
+    assert patched["id"] == original_adsl_id
+    assert patched["study_name"] == "SYNTH-NSCLC-301"
+    assert patched["version_name"] == "IA2-Cut"
+    assert patched["crf_version"] == "CRF v1.2"
+    assert patched["patient_id_column"] == "USUBJID"
+    assert patched["description"] == "Updated to interim cut 2"
+
+    # Re-fetch tree & dataset (simulating page reload): IA1-Cut is gone, IA2-Cut & Final-DBL remain, zero Uncategorized
+    tree_after = client.get(f"/api/projects/{pid}/tree")
+    assert tree_after.status_code == 200
+    studies_after = tree_after.json()["studies"]
+    assert [s["name"] for s in studies_after] == ["SYNTH-NSCLC-301"]
+    versions_after = {v["name"]: [d["name"] for d in v["datasets"]] for v in studies_after[0]["versions"]}
+    assert versions_after == {
+        "Final-DBL": ["SYNTH_ADAE"],
+        "IA2-Cut": ["SYNTH_ADSL"],
+    }
+
+    ia2_summary = next(v for v in studies_after[0]["versions"] if v["name"] == "IA2-Cut")["datasets"][0]
+    assert ia2_summary["id"] == original_adsl_id
+    assert ia2_summary["crf_version"] == "CRF v1.2"
+    assert ia2_summary["patient_id_column"] == "USUBJID"
+    assert adae_ds["id"] != original_adsl_id
+
+
+def test_f21_2_patch_422_validation_extra_fields_forbidden_and_raw_invariance(f21_env):
+    """
+    [F21-5 / F21-6] Negative 422 validation on blank `name`, non-existent `patient_id_column`,
+    blank/composite `patient_id_column`, and non-catalog fields (`extra="forbid"`), plus strict
+    `RAW 0o444` permission & `SHA-256` invariance and `#17` Q2 no-cell-value-leak discipline.
+    """
+    client: TestClient = f21_env["client"]
+    SessionFactory = f21_env["SessionFactory"]
+    proj = _create_project(client, "SYN-F21-422-GUARD")
+    pid = proj["id"]
+
+    secret_cell_token = "SYN-SENSITIVE-CELL-MARKER-9981"
+    csv_bytes = (
+        "SUBJID,USUBJID,SECRET_NOTE\n"
+        f"0001,SYN-422-0001,{secret_cell_token}\n"
+        "0002,SYN-422-0002,SYN-NORMAL-NOTE\n"
+    ).encode("utf-8")
+    expected_sha = _sha256_bytes(csv_bytes)
+
+    ds, uploaded_file = _create_and_upload_dataset(
+        client,
+        project_id=pid,
+        name="SYNTH_GUARD_RAW",
+        filename="SYNTH_GUARD_RAW.csv",
+        payload_bytes=csv_bytes,
+        study_name="SYNTH-GUARD-01",
+        version_name="IA1-Cut",
+        crf_version="CRF v1.0",
+        patient_id_column="SUBJID",
+        description="Initial catalog state",
+    )
+    ds_id = ds["id"]
+
+    with SessionFactory() as db:
+        file_row = db.query(DatasetFile).filter(DatasetFile.id == uploaded_file["id"]).first()
+        assert file_row is not None
+        disk_file = Path(file_row.file_path)
+        disk_folder = disk_file.parent
+
+    assert stat.S_IMODE(disk_file.stat().st_mode) == 0o444
+    assert stat.S_IMODE(disk_folder.stat().st_mode) == 0o555
+    assert _sha256_file(disk_file) == expected_sha
+
+    # 1. Create-time 422 checks: whitespace name & composite PK
+    bad_create_blank = client.post(
+        "/api/datasets",
+        json={"name": "   ", "project_id": pid},
+    )
+    assert bad_create_blank.status_code == 422
+
+    bad_create_composite = client.post(
+        "/api/datasets",
+        json={"name": "SYN_COMP", "project_id": pid, "patient_id_column": "SUBJID,USUBJID"},
+    )
+    assert bad_create_composite.status_code == 422
+
+    # 2. PATCH 422 checks: blank name, null name, non-existent PK, blank PK, composite PK, non-catalog extra fields
+    invalid_patch_cases: List[Tuple[Dict[str, Any], Optional[str]]] = [
+        ({"name": ""}, "EMPTY_DATASET_NAME"),
+        ({"name": "   \t  "}, "EMPTY_DATASET_NAME"),
+        ({"name": None}, "EMPTY_DATASET_NAME"),
+        ({"name": "S" * 256}, "DATASET_NAME_TOO_LONG"),
+        ({"patient_id_column": "NON_EXISTENT_ID"}, "PATIENT_ID_COLUMN_NOT_FOUND"),
+        ({"patient_id_column": ""}, "EMPTY_PATIENT_ID_COLUMN"),
+        ({"patient_id_column": "   "}, "EMPTY_PATIENT_ID_COLUMN"),
+        ({"patient_id_column": "SUBJID,USUBJID"}, "COMPOSITE_PRIMARY_KEY_UNSUPPORTED"),
+        ({"patient_id_column": "SUBJID+USUBJID"}, "COMPOSITE_PRIMARY_KEY_UNSUPPORTED"),
+        ({"patient_id_column": "SUBJID;USUBJID"}, "COMPOSITE_PRIMARY_KEY_UNSUPPORTED"),
+        ({"type": "DERIVED"}, None),
+        ({"parent_dataset_id": ds_id}, None),
+        ({"source_dataset_id": ds_id}, None),
+        ({"folder_path": "/tmp/hijack"}, None),
+        ({"is_stale": True}, None),
+    ]
+
+    for bad_payload, expected_code in invalid_patch_cases:
+        resp = client.patch(
+            f"/api/datasets/{ds_id}?project_id={pid}",
+            json=bad_payload,
+        )
+        assert resp.status_code == 422, f"Expected 422 for {bad_payload}, got {resp.status_code}: {resp.text}"
+        assert secret_cell_token not in resp.text, "422 payload must never leak cell values (Q2)"
+        if expected_code is not None:
+            assert resp.json().get("code") == expected_code
+
+    # Confirm original SQLite metadata is 100% untouched after all rejected 422 attempts
+    after_failures = client.get(f"/api/datasets/{ds_id}?project_id={pid}").json()
+    assert after_failures["name"] == "SYNTH_GUARD_RAW"
+    assert after_failures["study_name"] == "SYNTH-GUARD-01"
+    assert after_failures["version_name"] == "IA1-Cut"
+    assert after_failures["crf_version"] == "CRF v1.0"
+    assert after_failures["patient_id_column"] == "SUBJID"
+    assert after_failures["description"] == "Initial catalog state"
+    assert after_failures["type"] == "RAW"
+
+    # 3. Valid PATCH updating all 6 catalog fields -> HTTP 200 + RAW 0o444 & SHA-256 unchanged
+    ok_resp = client.patch(
+        f"/api/datasets/{ds_id}?project_id={pid}",
+        json={
+            "name": "SYNTH_GUARD_RAW_RENAMED",
+            "study_name": "SYNTH-GUARD-02",
+            "version_name": "Final-DBL",
+            "crf_version": "CRF v2.0",
+            "patient_id_column": "USUBJID",
+            "description": "Cataloged final lock",
+        },
+    )
+    assert ok_resp.status_code == 200, ok_resp.text
+    updated = ok_resp.json()
+    assert updated["id"] == ds_id
+    assert updated["name"] == "SYNTH_GUARD_RAW_RENAMED"
+    assert updated["study_name"] == "SYNTH-GUARD-02"
+    assert updated["version_name"] == "Final-DBL"
+    assert updated["crf_version"] == "CRF v2.0"
+    assert updated["patient_id_column"] == "USUBJID"
+    assert updated["description"] == "Cataloged final lock"
+
+    assert stat.S_IMODE(disk_file.stat().st_mode) == 0o444
+    assert stat.S_IMODE(disk_folder.stat().st_mode) == 0o555
+    assert _sha256_file(disk_file) == expected_sha
+
+
+def test_f21_3_legacy_uncategorized_compatibility_and_partial_patch(f21_env, tmp_path: Path):
+    """
+    [F21-4] Verify legacy uncataloged datasets (`study_name=NULL/""`, `version_name=NULL/""`,
+    non-SUBJID table header with legacy default `patient_id_column="SUBJID"`) group safely under
+    `Uncategorized > Default`, allow partial `PATCH` of Study/Lock Version without tripping PK
+    errors, and verify `migrate_sqlite_schema` upgrades pre-catalog SQLite `datasets` tables.
+    """
+    client: TestClient = f21_env["client"]
+    proj = _create_project(client, "SYN-F21-LEGACY-COMPAT")
+    pid = proj["id"]
+
+    # Legacy table WITHOUT a SUBJID column (columns: PAT_KEY, BIOMARKER), created without study/version
+    legacy_csv = (
+        "PAT_KEY,BIOMARKER\n"
+        "SYN-PAT-01,PDL1_HIGH\n"
+        "SYN-PAT-02,PDL1_LOW\n"
+    ).encode("utf-8")
+
+    legacy_ds, _ = _create_and_upload_dataset(
+        client,
+        project_id=pid,
+        name="SYN_LEGACY_BIOMARKER",
+        filename="syn_legacy_biomarker.csv",
+        payload_bytes=legacy_csv,
+    )
+    cataloged_ds, _ = _create_and_upload_dataset(
+        client,
+        project_id=pid,
+        name="SYN_CATALOGED_ADSL",
+        filename="syn_cataloged_adsl.csv",
+        payload_bytes=b"SUBJID,AGE\n001,52\n",
+        study_name="SYNTH-ALPHA-101",
+        version_name="IA1-Cut",
+    )
+
+    assert legacy_ds["study_name"] is None
+    assert legacy_ds["version_name"] is None
+    assert legacy_ds["patient_id_column"] == "SUBJID"
+
+    # Named studies sort before Uncategorized; legacy dataset sits cleanly in Uncategorized > Default
+    tree_initial = client.get(f"/api/projects/{pid}/tree").json()
+    assert [s["name"] for s in tree_initial["studies"]] == ["SYNTH-ALPHA-101", "Uncategorized"]
+    uncat_study = tree_initial["studies"][1]
+    assert len(uncat_study["versions"]) == 1
+    assert uncat_study["versions"][0]["name"] == "Default"
+    assert [d["id"] for d in uncat_study["versions"][0]["datasets"]] == [legacy_ds["id"]]
+
+    # Partial PATCH of study_name + version_name ONLY (omitting patient_id_column) MUST succeed (200)
+    partial_patch = client.patch(
+        f"/api/datasets/{legacy_ds['id']}?project_id={pid}",
+        json={
+            "study_name": "SYNTH-ALPHA-101",
+            "version_name": "IA1-Cut",
+            "crf_version": "CRF Legacy v1",
+        },
+    )
+    assert partial_patch.status_code == 200, partial_patch.text
+    assert partial_patch.json()["study_name"] == "SYNTH-ALPHA-101"
+    assert partial_patch.json()["version_name"] == "IA1-Cut"
+
+    tree_after_catalog = client.get(f"/api/projects/{pid}/tree").json()
+    assert [s["name"] for s in tree_after_catalog["studies"]] == ["SYNTH-ALPHA-101"]
+    assert sorted(d["id"] for d in tree_after_catalog["studies"][0]["versions"][0]["datasets"]) == sorted(
+        [legacy_ds["id"], cataloged_ds["id"]]
+    )
+
+    # Now fix patient_id_column to PAT_KEY, then test explicit null/empty clearing back to Uncategorized > Default
+    fix_pk = client.patch(
+        f"/api/datasets/{legacy_ds['id']}?project_id={pid}",
+        json={"patient_id_column": "PAT_KEY"},
+    )
+    assert fix_pk.status_code == 200
+    assert fix_pk.json()["patient_id_column"] == "PAT_KEY"
+
+    clear_catalog = client.patch(
+        f"/api/datasets/{legacy_ds['id']}?project_id={pid}",
+        json={"study_name": "   ", "version_name": None, "crf_version": "", "patient_id_column": None},
+    )
+    assert clear_catalog.status_code == 200
+    cleared = clear_catalog.json()
+    assert cleared["study_name"] is None
+    assert cleared["version_name"] is None
+    assert cleared["crf_version"] is None
+    assert cleared["patient_id_column"] is None
+
+    # Also verify SQLite schema migration adds missing catalog columns on an ancient `datasets` table
+    ancient_db = tmp_path / "ancient_pre_catalog.sqlite"
+    ancient_engine = create_engine(f"sqlite:///{ancient_db}")
+    try:
+        with ancient_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE TABLE datasets ("
+                    "id VARCHAR(36) NOT NULL PRIMARY KEY, "
+                    "name VARCHAR(255) NOT NULL, "
+                    "project_id VARCHAR(36)"
+                    ")"
+                )
+            )
+            conn.execute(
+                text("INSERT INTO datasets (id, name, project_id) VALUES ('syn-old-1', 'SYN_OLD', NULL)")
+            )
+        migrated = migrate_sqlite_schema(ancient_engine)
+        assert migrated is True
+        with ancient_engine.connect() as conn:
+            cols = {row[1] for row in conn.execute(text("PRAGMA table_info('datasets')")).fetchall()}
+            assert {"study_name", "version_name", "crf_version", "patient_id_column"}.issubset(cols)
+    finally:
+        ancient_engine.dispose()
+
+
+def test_f21_4_project_isolation_demo_readonly_and_trial_mode_401(
+    f21_env,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """
+    [F21-6] Verify `#3` project scope guards (`422` missing/conflicting `project_id`, `404`
+    cross-project or unassigned dataset), `#22` `SYN-LINEAGE-DEMO` `409 DEMO_PROJECT_READ_ONLY`
+    protection, and `ICDE_TRIAL_MODE=1` `401` SQLite SHA-256 invariance on `PATCH /api/datasets/{id}`.
+    """
+    client: TestClient = f21_env["client"]
+    SessionFactory = f21_env["SessionFactory"]
+    db_file: Path = f21_env["db_file"]
+
+    proj_a = _create_project(client, "SYN-F21-PROJ-A")
+    proj_b = _create_project(client, "SYN-F21-PROJ-B")
+
+    ds_a, _ = _create_and_upload_dataset(
+        client,
+        project_id=proj_a["id"],
+        name="SYN_PROJ_A_ADSL",
+        filename="syn_a.csv",
+        payload_bytes=b"SUBJID,AGE\n001,45\n",
+        study_name="SYN-STUDY-A",
+        version_name="IA1-Cut",
+    )
+
+    # Seed a legacy unassigned (`project_id IS NULL`) dataset directly in SQLite
+    with SessionFactory() as db:
+        unassigned = Dataset(
+            id="syn-unassigned-f21",
+            name="SYN_UNASSIGNED_LEGACY",
+            type=DatasetType.RAW,
+            project_id=None,
+            folder_path="",
+            file_count=0,
+            total_size=0,
+        )
+        db.add(unassigned)
+        db.commit()
+
+    # 1. Scope guards
+    no_scope = client.patch(f"/api/datasets/{ds_a['id']}", json={"study_name": "X"})
+    assert no_scope.status_code == 422
+    assert "PROJECT_SCOPE_REQUIRED" in no_scope.text
+
+    conflict_scope = client.patch(
+        f"/api/datasets/{ds_a['id']}?project_id={proj_a['id']}",
+        json={"study_name": "X", "project_id": proj_b["id"]},
+    )
+    assert conflict_scope.status_code == 422
+    assert "CROSS_PROJECT_CATALOG_FORBIDDEN" in conflict_scope.text
+
+    cross_proj = client.patch(
+        f"/api/datasets/{ds_a['id']}?project_id={proj_b['id']}",
+        json={"study_name": "HIJACK"},
+    )
+    assert cross_proj.status_code == 404
+
+    unassigned_patch = client.patch(
+        f"/api/datasets/syn-unassigned-f21?project_id={proj_a['id']}",
+        json={"study_name": "HIJACK"},
+    )
+    assert unassigned_patch.status_code == 404
+
+    cross_tree = client.get(f"/api/projects/{proj_a['id']}/tree?project_id={proj_b['id']}")
+    assert cross_tree.status_code == 404
+
+    # 2. Official SYN-LINEAGE-DEMO canonical baseline returns 409 DEMO_PROJECT_READ_ONLY
+    demo_resp = client.post("/api/projects/seed-lineage-demo")
+    assert demo_resp.status_code == 200, demo_resp.text
+    demo_pid = demo_resp.json()["project_id"]
+    demo_datasets = client.get(f"/api/datasets?project_id={demo_pid}").json()
+    demo_ds_id = demo_datasets[0]["id"]
+
+    demo_patch = client.patch(
+        f"/api/datasets/{demo_ds_id}?project_id={demo_pid}",
+        json={"version_name": "TAMPER-CUT"},
+    )
+    assert demo_patch.status_code == 409
+    assert demo_patch.json()["code"] == "DEMO_PROJECT_READ_ONLY"
+    assert client.get(f"/api/projects/{demo_pid}").json()["is_verified_synthetic_lineage_demo"] is True
+
+    # 3. ICDE_TRIAL_MODE=1 unauthenticated PATCH -> 401 with zero SQLite byte mutation
+    syn_token = "syn-f21-trial-bearer-token-9901"
+    monkeypatch.setenv("ICDE_TRIAL_MODE", "1")
+    monkeypatch.setenv("ICDE_AUTH_TOKEN", syn_token)
+
+    sqlite_sha_before = _sha256_file(db_file)
+    unauth_patch = client.patch(
+        f"/api/datasets/{ds_a['id']}?project_id={proj_a['id']}",
+        json={"version_name": "UNAUTH-CUT"},
+    )
+    assert unauth_patch.status_code == 401
+    assert _sha256_file(db_file) == sqlite_sha_before
+
+    auth_patch = client.patch(
+        f"/api/datasets/{ds_a['id']}?project_id={proj_a['id']}",
+        headers={"Authorization": f"Bearer {syn_token}"},
+        json={"version_name": "IA2-Cut"},
+    )
+    assert auth_patch.status_code == 200
+    assert auth_patch.json()["version_name"] == "IA2-Cut"
+
+
+def test_f21_5_cross_card_cdisc_preview_download_lineage_script_rev_and_version_diff(f21_env):
+    """
+    [F21-7] Full Cross-Card Acceptance (`#21 x #13 x #17 x #22 x #18 x #5`):
+    - Import synthetic CDISC `.xpt` (IA1) & `.parquet` (Final) with embedded CDISC variable labels,
+      keyed uniquely on `USUBJID` (while `SUBJID` intentionally repeats across centers to prove
+      cataloging `patient_id_column="USUBJID"` drives `#5` Version Diff!).
+    - Bind `#22` `VERSION_OF` and `DERIVED_FROM` with `#18` locked `ScriptRevision` (rev 1), then
+      evolve script to rev 2.
+    - Execute `PATCH /api/datasets/{id}` across the datasets (`IA1-Cut -> IA2-Cut`, `Final-DBL`,
+      `CRF v2.1`, `patient_id_column="USUBJID"`, `study_name="SYNTH-NSCLC-301"`, `description`).
+    - Verify ALL invariants hold simultaneously:
+      1. Dataset IDs, `RAW 0o444`/`0o555` modes, and disk `SHA-256` digests are 100% unchanged;
+      2. `#13/#17` CDISC labels, paginated `/preview?offset=50&limit=40`, and `/download` SHA-256 match;
+      3. `#22` lineage edges & `#18` locked script revision (`rev 1` SHA-256) + closed-set zero-free-text
+         `lineage-manifest` remain 100% intact;
+      4. `#5` `GET & POST /api/datasets/{final_id}/diff` uses cataloged `USUBJID`, displays updated
+         `IA2-Cut` -> `Final-DBL` lock version labels and CDISC key column label, and computes exact
+         added/modified subject & cell diffs.
+    """
+    client: TestClient = f21_env["client"]
+    SessionFactory = f21_env["SessionFactory"]
+    gen_dir: Path = f21_env["gen_dir"]
+
+    proj = _create_project(client, "SYN-F21-CROSS-CARD-301")
+    pid = proj["id"]
+
+    # Build synthetic IA1 (120 rows) and Final (122 rows: 2 added subjects + 1 modified AVAL on idx=5).
+    # Make SUBJID intentionally non-unique across sites (`0001` duplicated) while USUBJID is 100% unique,
+    # proving `#5` Version Diff resolves the newly PATCHed `patient_id_column="USUBJID"`!
+    df_ia1 = _build_syn_cdisc_df(subject_count=120)
+    df_ia1.loc[1, "SUBJID"] = "0001"  # duplicate site-local SUBJID; USUBJID remains unique SYN-301-0002
+
+    df_final = _build_syn_cdisc_df(subject_count=122, aval_overrides={5: 999.75})
+    df_final.loc[1, "SUBJID"] = "0001"
+
+    ia1_xpt_bytes = _generate_syn_xpt_bytes(gen_dir, df_ia1, SYN_CDISC_VAR_LABELS, "syn_ia1.xpt")
+    final_pq_bytes = _generate_syn_parquet_bytes(df_final, SYN_CDISC_VAR_LABELS, row_group_size=40)
+    derived_csv_bytes = df_final[df_final["ARM"] == "SYN-ARM-EXP"].to_csv(index=False).encode("utf-8")
+
+    ia1_sha = _sha256_bytes(ia1_xpt_bytes)
+    final_sha = _sha256_bytes(final_pq_bytes)
+
+    ia1_ds, ia1_file = _create_and_upload_dataset(
+        client,
+        project_id=pid,
+        name="SYNTH_ADSL_CUT1",
+        filename="SYNTH_ADSL_IA1.xpt",
+        payload_bytes=ia1_xpt_bytes,
+        study_name="SYNTH-NSCLC-301",
+        version_name="IA1-Cut",
+    )
+    final_ds, final_file = _create_and_upload_dataset(
+        client,
+        project_id=pid,
+        name="SYNTH_ADSL_FINAL",
+        filename="SYNTH_ADSL_FINAL.parquet",
+        payload_bytes=final_pq_bytes,
+    )
+    derived_ds, _ = _create_and_upload_dataset(
+        client,
+        project_id=pid,
+        name="SYNTH_ADSL_EXP_SUBSET",
+        filename="SYNTH_ADSL_EXP.csv",
+        payload_bytes=derived_csv_bytes,
+    )
+
+    ia1_id = ia1_ds["id"]
+    final_id = final_ds["id"]
+    derived_id = derived_ds["id"]
+
+    # Create transformation script at rev 1, bind lineage, then edit script to rev 2
+    code_rev1 = "def transform(df):\n    return df[df['ARM'] == 'SYN-ARM-EXP']\n"
+    code_rev1_sha = _sha256_bytes(code_rev1.encode("utf-8"))
+    sc_resp = client.post(
+        "/api/scripts",
+        json={
+            "project_id": pid,
+            "name": "syn_filter_exp_arm",
+            "display_name": "Filter Experimental Arm (SYN)",
+            "description": "Synthetic FAS experimental arm filter",
+            "language": "python",
+            "code": code_rev1,
+        },
+    )
+    assert sc_resp.status_code == 201, sc_resp.text
+    script_id = sc_resp.json()["id"]
+
+    rel_ver = client.put(
+        f"/api/datasets/{final_id}/relationship?project_id={pid}",
+        json={
+            "relationship_type": "version",
+            "source_dataset_id": ia1_id,
+            "project_id": pid,
+        },
+    )
+    assert rel_ver.status_code == 200, rel_ver.text
+
+    rel_der = client.put(
+        f"/api/datasets/{derived_id}/relationship?project_id={pid}",
+        json={
+            "relationship_type": "derived",
+            "source_dataset_id": final_id,
+            "script_id": script_id,
+            "project_id": pid,
+        },
+    )
+    assert rel_der.status_code == 200, rel_der.text
+
+    # Evolve script to revision 2 so locked revision 1 provenance on `derived_id` is actively tested
+    code_rev2 = "def transform(df):\n    return df[(df['ARM'] == 'SYN-ARM-EXP') & (df['AGE'] >= 40)]\n"
+    sc_upd = client.put(
+        f"/api/scripts/{script_id}?project_id={pid}",
+        json={"code": code_rev2},
+    )
+    assert sc_upd.status_code == 200, sc_upd.text
+    assert sc_upd.json()["current_revision_number"] == 2
+
+    # Before PATCHing patient_id_column to USUBJID, default SUBJID has a duplicate ("0001") -> diff returns 422
+    diff_before_pk_fix = client.get(f"/api/datasets/{final_id}/diff?project_id={pid}")
+    assert diff_before_pk_fix.status_code == 422
+    assert diff_before_pk_fix.json()["code"] == "DUPLICATE_PRIMARY_KEY_VALUES"
+
+    # Now PATCH catalog metadata across IA1, Final, and Derived datasets
+    p_ia1 = client.patch(
+        f"/api/datasets/{ia1_id}?project_id={pid}",
+        json={
+            "version_name": "IA2-Cut",
+            "crf_version": "CRF v1.1",
+            "patient_id_column": "USUBJID",
+            "description": "SYN-SECRET-DESC-IA2",
+        },
+    )
+    assert p_ia1.status_code == 200, p_ia1.text
+
+    p_final = client.patch(
+        f"/api/datasets/{final_id}?project_id={pid}",
+        json={
+            "study_name": "SYNTH-NSCLC-301",
+            "version_name": "Final-DBL",
+            "crf_version": "CRF v2.1",
+            "patient_id_column": "USUBJID",
+            "description": "SYN-SECRET-DESC-FINAL",
+        },
+    )
+    assert p_final.status_code == 200, p_final.text
+
+    p_derived = client.patch(
+        f"/api/datasets/{derived_id}?project_id={pid}",
+        json={
+            "study_name": "SYNTH-NSCLC-301",
+            "version_name": "Final-DBL",
+            "crf_version": "CRF v2.1",
+            "patient_id_column": "USUBJID",
+        },
+    )
+    assert p_derived.status_code == 200, p_derived.text
+
+    # 1. Verify Study > Lock Version > Dataset tree grouping
+    tree = client.get(f"/api/projects/{pid}/tree").json()
+    assert [s["name"] for s in tree["studies"]] == ["SYNTH-NSCLC-301"]
+    ver_groups = {v["name"]: [d["id"] for d in v["datasets"]] for v in tree["studies"][0]["versions"]}
+    assert ver_groups["IA2-Cut"] == [ia1_id]
+    assert sorted(ver_groups["Final-DBL"]) == sorted([final_id, derived_id])
+
+    # 2. Verify Dataset IDs, RAW 0o444 permissions & disk SHA-256 digests unchanged
+    with SessionFactory() as db:
+        ia1_f_row = db.query(DatasetFile).filter(DatasetFile.id == ia1_file["id"]).first()
+        final_f_row = db.query(DatasetFile).filter(DatasetFile.id == final_file["id"]).first()
+        assert ia1_f_row is not None and final_f_row is not None
+        ia1_disk = Path(ia1_f_row.file_path)
+        final_disk = Path(final_f_row.file_path)
+
+    assert p_ia1.json()["id"] == ia1_id
+    assert p_final.json()["id"] == final_id
+    assert p_derived.json()["id"] == derived_id
+    assert stat.S_IMODE(ia1_disk.stat().st_mode) == 0o444
+    assert stat.S_IMODE(ia1_disk.parent.stat().st_mode) == 0o555
+    assert stat.S_IMODE(final_disk.stat().st_mode) == 0o444
+    assert stat.S_IMODE(final_disk.parent.stat().st_mode) == 0o555
+    assert _sha256_file(ia1_disk) == ia1_sha
+    assert _sha256_file(final_disk) == final_sha
+
+    # 3. Verify `#13 / #17` CDISC labels, paginated preview (`offset=50, limit=40`), and download SHA-256
+    prev_ia1 = client.get(f"/api/datasets/{ia1_id}/preview?project_id={pid}&offset=50&limit=40")
+    assert prev_ia1.status_code == 200, prev_ia1.text
+    prev_ia1_body = prev_ia1.json()
+    assert prev_ia1_body["total_rows"] == 120
+    assert prev_ia1_body["offset"] == 50
+    assert prev_ia1_body["limit"] == 40
+    assert prev_ia1_body["has_more"] is True
+    assert len(prev_ia1_body["rows"]) == 40
+    assert prev_ia1_body["rows"][0]["USUBJID"] == "SYN-301-0051"
+    assert prev_ia1_body["column_labels"]["USUBJID"] == "Unique Subject Identifier"
+    assert prev_ia1_body["column_labels"]["AVAL"] == "Primary Analysis Value"
+
+    vars_final = client.get(f"/api/datasets/{final_id}/variables?project_id={pid}")
+    assert vars_final.status_code == 200
+    assert vars_final.json()["patient_id_column"] == "USUBJID"
+    var_labels_map = {v["column_name"]: v["label"] for v in vars_final.json()["variables"]}
+    assert var_labels_map["USUBJID"] == "Unique Subject Identifier"
+
+    dl_ia1 = client.get(f"/api/datasets/{ia1_id}/download?project_id={pid}")
+    assert dl_ia1.status_code == 200
+    assert _sha256_bytes(dl_ia1.content) == ia1_sha
+
+    dl_final = client.get(f"/api/datasets/{final_id}/download?project_id={pid}")
+    assert dl_final.status_code == 200
+    assert _sha256_bytes(dl_final.content) == final_sha
+
+    # 4. Verify `#22` lineage edges & `#18` locked script revision (rev 1) + zero-free-text manifest
+    lin_resp = client.get(f"/api/projects/{pid}/lineage")
+    assert lin_resp.status_code == 200
+    edges = lin_resp.json()["edges"]
+    ver_edge = next(e for e in edges if e["relationship"] == "version_of")
+    der_edge = next(e for e in edges if e["relationship"] == "derived_from")
+    assert ver_edge["source_id"] == ia1_id and ver_edge["target_id"] == final_id
+    assert der_edge["source_id"] == final_id and der_edge["target_id"] == derived_id
+    assert der_edge["script_id"] == script_id
+    assert der_edge["script_revision_number"] == 1
+    assert der_edge["script_code_sha256"] == code_rev1_sha
+
+    manifest_resp = client.get(f"/api/projects/{pid}/lineage-manifest")
+    assert manifest_resp.status_code == 200
+    manifest_text = manifest_resp.text
+    assert "SYN-SECRET-DESC-IA2" not in manifest_text
+    assert "SYN-SECRET-DESC-FINAL" not in manifest_text
+    assert "SYNTH-NSCLC-301" not in manifest_text
+    manifest_json = json.loads(manifest_text)
+    ds_files_by_id = {d["dataset_id"]: d["files"][0] for d in manifest_json["datasets"]}
+    assert ds_files_by_id[ia1_id]["file_format"] == "xpt"
+    assert ds_files_by_id[ia1_id]["file_sha256"] == ia1_sha
+    assert ds_files_by_id[final_id]["file_format"] == "parquet"
+    assert ds_files_by_id[final_id]["file_sha256"] == final_sha
+    assert ds_files_by_id[derived_id]["file_format"] == "csv"
+
+    # 5. Verify `#5` Lock Version Diff uses newly PATCHed `USUBJID` & updated lock version names
+    diff_resp = client.get(f"/api/datasets/{final_id}/diff?project_id={pid}")
+    assert diff_resp.status_code == 200, diff_resp.text
+    diff_body = diff_resp.json()
+    assert diff_body["old_dataset_id"] == ia1_id
+    assert diff_body["new_dataset_id"] == final_id
+    assert diff_body["old_version_name"] == "IA2-Cut"
+    assert diff_body["new_version_name"] == "Final-DBL"
+    assert diff_body["key_column"] == "USUBJID"
+    assert diff_body["key_column_label"] == "Unique Subject Identifier"
+    assert diff_body["added_subjects"] == 2
+    assert diff_body["removed_subjects"] == 0
+    assert diff_body["modified_subjects"] == 1
+    assert diff_body["unchanged_subjects"] == 119
+    assert diff_body["added_subject_ids"] == ["SYN-301-0121", "SYN-301-0122"]
+    assert diff_body["modified_subject_ids"] == ["SYN-301-0005"]
+    assert len(diff_body["cell_changes"]) == 1
+    change = diff_body["cell_changes"][0]
+    assert change["subject_id"] == "SYN-301-0005"
+    assert change["column"] == "AVAL"
+    assert change["column_label"] == "Primary Analysis Value"
+    assert change["old_value"] == 15.0
+    assert change["new_value"] == 999.75
+
+    # POST /diff also agrees and RAW hashes remain unchanged
+    post_diff = client.post(f"/api/datasets/{final_id}/diff?project_id={pid}", json={})
+    assert post_diff.status_code == 200
+    assert post_diff.json()["key_column"] == "USUBJID"
+    assert _sha256_file(ia1_disk) == ia1_sha
+    assert _sha256_file(final_disk) == final_sha

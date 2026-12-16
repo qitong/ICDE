@@ -109,9 +109,12 @@ export interface CanvasContent {
 export type AnalysisStatus = 'idle' | 'running' | 'complete' | 'error';
 
 // App State
+export type DatasetTreeViewMode = 'default' | 'study_lock';
+
 export interface AppState {
   // File navigation
   selectedFileId: string | null;
+  datasetTreeViewMode: DatasetTreeViewMode;
   expandedFolders: Set<string>;
   preSearchExpandedFolders: Set<string> | null;
   sidebarSearchQuery: string;
@@ -176,6 +179,7 @@ export interface AppState {
 // Action Types
 export type AppAction =
   | { type: 'SELECT_FILE'; payload: string }
+  | { type: 'SET_DATASET_TREE_VIEW_MODE'; payload: DatasetTreeViewMode }
   | { type: 'TOGGLE_FOLDER'; payload: string }
   | { type: 'SET_EXPANDED_FOLDERS'; payload: Set<string> }
   | { type: 'SET_SIDEBAR_SEARCH_QUERY'; payload: string }
@@ -224,6 +228,7 @@ export type AppAction =
   | { type: 'SET_UPLOAD_MODAL_OPEN'; payload: boolean }
   | { type: 'SET_DATASETS'; payload: Dataset[] }
   | { type: 'ADD_DATASET'; payload: Dataset }
+  | { type: 'UPSERT_DATASET'; payload: Dataset }
   | { type: 'SET_CURRENT_PROJECT'; payload: string | null }
   | { type: 'RESET_PROJECT_WORKSPACE'; payload: string | null }
   | { type: 'SET_PROJECTS'; payload: Project[] }
@@ -286,6 +291,13 @@ export interface DatasetSummary {
   type: string;
   file_count: number;
   created_at: string;
+  study_name?: string | null;
+  version_name?: string | null;
+  crf_version?: string | null;
+  patient_id_column?: string | null;
+  is_stale?: boolean;
+  stale_reason?: string | null;
+  is_manual?: boolean;
 }
 
 export interface StudyVersion {
@@ -347,6 +359,16 @@ export type RelationshipType = 'none' | 'version' | 'derived';
 export interface LineageCycleStep {
   dataset_id: string;
   dataset_name: string;
+}
+
+export interface DatasetCatalogUpdateRequest {
+  name?: string;
+  description?: string | null;
+  study_name?: string | null;
+  version_name?: string | null;
+  crf_version?: string | null;
+  patient_id_column?: string | null;
+  project_id?: string | null;
 }
 
 export interface SetRelationshipRequest {

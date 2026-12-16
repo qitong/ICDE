@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from datetime import datetime
 import hashlib
 import os
 from pathlib import Path
@@ -36,6 +37,7 @@ from ..schemas.dataset import (
     DatasetDiffResponse,
     DatasetFileResponse,
     DatasetResponse,
+    DatasetUpdate,
     FilePreview,
     ReDeriveDatasetRequest,
     SetRelationshipRequest,
@@ -47,6 +49,7 @@ from ..services.diff_calculator import (
     DEFAULT_CELL_DIFF_LIMIT,
     DiffValidationError,
     compare_project_datasets,
+    validate_single_column_pk_input,
 )
 from ..services.file_parser import FileParser
 from ..services.lineage_graph_service import (
@@ -721,6 +724,234 @@ async def get_dataset(
 ):
     """Get dataset details including file list."""
     return _get_scoped_dataset(db, dataset_id, project_id=project_id)
+
+
+def _catalog_error_response(
+    status_code: int,
+    code: str,
+    detail: str,
+) -> JSONResponse:
+    prefixed = detail if detail.startswith(f"{code}:") else f"{code}: {detail}"
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "code": code,
+            "message": prefixed,
+            "detail": prefixed,
+        },
+    )
+
+
+def _read_primary_parsed_header_columns_or_error(
+    db: Session,
+    dataset: Dataset,
+) -> Tuple[Optional[List[str]], Optional[JSONResponse]]:
+    """
+    Read live column headers from the dataset's primary parsed tabular file on disk.
+    Never leaks cell values (`#17` Q2); fails closed (`HTTP 422`) when no parsed tabular header exists.
+    """
+    parsed_tabular_files = [
+        f
+        for f in CodebookService.canonical_tabular_files(db, dataset)
+        if f.parse_status == "parsed"
+    ]
+    if not parsed_tabular_files:
+        return None, _catalog_error_response(
+            422,
+            "PATIENT_ID_COLUMN_UNVERIFIABLE",
+            "Dataset has no parsed tabular file header to validate patient_id_column.",
+        )
+
+    primary_file = parsed_tabular_files[0]
+    try:
+        resolved_path = _verify_confined_disk_file_or_404(primary_file.file_path)
+    except HTTPException:
+        return None, _catalog_error_response(
+            422,
+            "PATIENT_ID_COLUMN_UNVERIFIABLE",
+            "Primary dataset tabular file is unavailable on disk to validate patient_id_column.",
+        )
+
+    try:
+        header_cols = FileParser.read_header_columns(resolved_path)
+    except Exception:
+        return None, _catalog_error_response(
+            422,
+            "PATIENT_ID_COLUMN_UNVERIFIABLE",
+            "Failed to read parsed tabular file header while validating patient_id_column.",
+        )
+
+    if not header_cols:
+        return None, _catalog_error_response(
+            422,
+            "PATIENT_ID_COLUMN_UNVERIFIABLE",
+            "Parsed tabular file header contains zero columns.",
+        )
+    return header_cols, None
+
+
+@router.patch("/{dataset_id}", response_model=DatasetResponse)
+async def update_dataset_catalog(
+    dataset_id: str,
+    payload: DatasetUpdate,
+    project_id: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """
+    Partially update clinical catalog metadata (`name`, `study_name`, `version_name`,
+    `crf_version`, `patient_id_column`, `description`) strictly within `project_id` scope.
+
+    - Mutates ONLY SQLite `datasets` catalog columns (`extra="forbid"` rejects structural/lineage keys).
+    - Rejects blank `name`, blank/composite `patient_id_column`, or `patient_id_column` absent from
+      the parsed tabular header with structured `HTTP 422` and zero SQLite mutation.
+    - Guarantees `RAW 0o444` permissions and physical file `SHA-256` digests remain 100% unchanged.
+    """
+    from ..harness.workspace_guard import WorkspaceGuard
+
+    required_pid = _resolve_dual_project_scope(
+        project_id,
+        payload.project_id,
+        "CROSS_PROJECT_CATALOG_FORBIDDEN",
+    )
+    dataset = _get_scoped_dataset(db, dataset_id, project_id=required_pid)
+
+    fields_set = set(payload.model_fields_set) - {"project_id"}
+
+    validated_name: str = dataset.name
+    if "name" in fields_set:
+        if payload.name is None or not payload.name.strip():
+            return _catalog_error_response(
+                422,
+                "EMPTY_DATASET_NAME",
+                "Dataset name must not be empty or whitespace-only.",
+            )
+        validated_name = payload.name.strip()
+        if len(validated_name) > 255:
+            return _catalog_error_response(
+                422,
+                "DATASET_NAME_TOO_LONG",
+                "Dataset name must not exceed 255 characters.",
+            )
+
+    validated_study: Optional[str] = dataset.study_name
+    if "study_name" in fields_set:
+        validated_study = (payload.study_name or "").strip() or None
+        if validated_study is not None and len(validated_study) > 255:
+            return _catalog_error_response(
+                422,
+                "CATALOG_FIELD_TOO_LONG",
+                "study_name must not exceed 255 characters.",
+            )
+
+    validated_version: Optional[str] = dataset.version_name
+    if "version_name" in fields_set:
+        validated_version = (payload.version_name or "").strip() or None
+        if validated_version is not None and len(validated_version) > 100:
+            return _catalog_error_response(
+                422,
+                "CATALOG_FIELD_TOO_LONG",
+                "version_name must not exceed 100 characters.",
+            )
+
+    validated_crf: Optional[str] = dataset.crf_version
+    if "crf_version" in fields_set:
+        validated_crf = (payload.crf_version or "").strip() or None
+        if validated_crf is not None and len(validated_crf) > 50:
+            return _catalog_error_response(
+                422,
+                "CATALOG_FIELD_TOO_LONG",
+                "crf_version must not exceed 50 characters.",
+            )
+
+    validated_desc: Optional[str] = dataset.description
+    if "description" in fields_set:
+        validated_desc = (payload.description or "").strip() or None
+
+    validated_pk: Optional[str] = dataset.patient_id_column
+    if "patient_id_column" in fields_set:
+        if payload.patient_id_column is None:
+            validated_pk = None
+        else:
+            cand_pk = payload.patient_id_column.strip()
+            if not cand_pk:
+                return _catalog_error_response(
+                    422,
+                    "EMPTY_PATIENT_ID_COLUMN",
+                    "patient_id_column must not be empty or whitespace-only; pass null to clear.",
+                )
+            if len(cand_pk) > 100:
+                return _catalog_error_response(
+                    422,
+                    "CATALOG_FIELD_TOO_LONG",
+                    "patient_id_column must not exceed 100 characters.",
+                )
+
+            header_cols, err_resp = _read_primary_parsed_header_columns_or_error(db, dataset)
+            if err_resp is not None:
+                try:
+                    validate_single_column_pk_input(raw_key_column=cand_pk, known_columns=None)
+                except DiffValidationError as exc:
+                    return _catalog_error_response(422, exc.code, exc.message)
+                return err_resp
+
+            header_cols_set = set(header_cols or [])
+            try:
+                validate_single_column_pk_input(
+                    raw_key_column=cand_pk,
+                    known_columns=header_cols_set,
+                )
+            except DiffValidationError as exc:
+                return _catalog_error_response(422, exc.code, exc.message)
+
+            if cand_pk not in header_cols_set:
+                return _catalog_error_response(
+                    422,
+                    "PATIENT_ID_COLUMN_NOT_FOUND",
+                    f"Specified patient_id_column '{cand_pk}' does not exist in parsed dataset header.",
+                )
+            validated_pk = cand_pk
+
+    target_project = db.query(Project).filter(Project.id == required_pid).first()
+    if target_project is not None and is_verified_official_synthetic_lineage_demo_project(
+        db, target_project, upload_dir=UPLOAD_DIR
+    ):
+        return _catalog_error_response(
+            409,
+            "DEMO_PROJECT_READ_ONLY",
+            (
+                "SYN-LINEAGE-DEMO is a canonical verification baseline; "
+                "duplicate or use a custom project to edit catalog metadata."
+            ),
+        )
+
+    guard = WorkspaceGuard(db, workspace_root=UPLOAD_DIR)
+    raw_snapshot = (
+        guard.snapshot_raw_files([dataset.id])
+        if dataset.type == DatasetType.RAW
+        else None
+    )
+
+    if fields_set:
+        if "name" in fields_set:
+            dataset.name = validated_name
+        if "description" in fields_set:
+            dataset.description = validated_desc
+        if "study_name" in fields_set:
+            dataset.study_name = validated_study
+        if "version_name" in fields_set:
+            dataset.version_name = validated_version
+        if "crf_version" in fields_set:
+            dataset.crf_version = validated_crf
+        if "patient_id_column" in fields_set:
+            dataset.patient_id_column = validated_pk
+        dataset.updated_at = datetime.utcnow()
+        db.commit()
+        db.refresh(dataset)
+
+    if raw_snapshot is not None:
+        guard.verify_raw_files_unchanged(raw_snapshot)
+
+    return dataset
 
 
 @router.post("/{dataset_id}/assign-project", response_model=DatasetResponse)

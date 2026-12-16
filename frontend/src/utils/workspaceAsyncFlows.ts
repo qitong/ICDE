@@ -5,6 +5,7 @@ import type {
   Conversation,
   ConversationWithMessages,
   Dataset,
+  DatasetCatalogUpdateRequest,
   DatasetFile,
   DatasetLineage,
   FilePreview,
@@ -892,6 +893,10 @@ export interface DatasetUploadApi<TFile = unknown> {
     options: {
       name: string;
       description?: string;
+      study_name?: string;
+      version_name?: string;
+      crf_version?: string;
+      patient_id_column?: string;
       project_id: string;
     },
     signal?: AbortSignal
@@ -913,6 +918,13 @@ export interface DatasetUploadApi<TFile = unknown> {
     projectId: string,
     signal?: AbortSignal
   ) => Promise<Dataset>;
+  updateDatasetCatalog?: (
+    datasetId: string,
+    payload: DatasetCatalogUpdateRequest,
+    projectId: string,
+    signal?: AbortSignal
+  ) => Promise<Dataset>;
+  deleteDataset?: (id: string, projectId: string) => Promise<void>;
 }
 
 /**
@@ -925,6 +937,10 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
   activeProjectId: string | null;
   datasetName: string;
   description: string;
+  studyName?: string;
+  versionName?: string;
+  crfVersion?: string;
+  patientIdColumn?: string;
   files: UploadFileDraft<TFile>[];
   coordinator: ProjectEpochCoordinator;
   api: DatasetUploadApi<TFile>;
@@ -940,6 +956,10 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
     activeProjectId,
     datasetName,
     description,
+    studyName,
+    versionName,
+    crfVersion,
+    patientIdColumn,
     files,
     coordinator,
     api,
@@ -969,15 +989,27 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
   onError(null);
   onProgress(0);
 
+  const trimmedStudy = (studyName ?? '').trim() || undefined;
+  const trimmedVersion = (versionName ?? '').trim() || undefined;
+  const trimmedCrf = (crfVersion ?? '').trim() || undefined;
+  const trimmedPk = (patientIdColumn ?? '').trim() || undefined;
+
+  let createdDatasetId: string | null = null;
+  let shouldCleanupOnValidationFailure = false;
+
   try {
     const dataset = await api.createDataset(
       {
         name: trimmedName,
         description: description.trim() || undefined,
+        ...(trimmedStudy ? { study_name: trimmedStudy } : {}),
+        ...(trimmedVersion ? { version_name: trimmedVersion } : {}),
+        ...(trimmedCrf ? { crf_version: trimmedCrf } : {}),
         project_id: activeProjectId,
       },
       op.signal
     );
+    createdDatasetId = dataset.id;
     if (!op.isCurrent()) {
       return { committed: false };
     }
@@ -991,6 +1023,28 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
     );
     if (!op.isCurrent()) {
       return { committed: false };
+    }
+    onProgress(60);
+
+    // When the researcher explicitly entered a subject primary-key column during upload,
+    // verify it against the parsed tabular header via PATCH /api/datasets/{id} (`422` guard).
+    if (trimmedPk && typeof api.updateDatasetCatalog === 'function') {
+      try {
+        await api.updateDatasetCatalog(
+          dataset.id,
+          { patient_id_column: trimmedPk },
+          activeProjectId,
+          op.signal
+        );
+      } catch (pkErr) {
+        if (op.isCurrent() && !isAbortError(pkErr)) {
+          shouldCleanupOnValidationFailure = true;
+        }
+        throw pkErr;
+      }
+      if (!op.isCurrent()) {
+        return { committed: false };
+      }
     }
     onProgress(70);
 
@@ -1050,6 +1104,17 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
     onStep('preview');
     return { committed: true };
   } catch (err) {
+    if (
+      shouldCleanupOnValidationFailure &&
+      createdDatasetId &&
+      typeof api.deleteDataset === 'function'
+    ) {
+      try {
+        await api.deleteDataset(createdDatasetId, activeProjectId);
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
     if (!op.isCurrent() || isAbortError(err)) {
       return { committed: false };
     }

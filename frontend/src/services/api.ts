@@ -1,6 +1,7 @@
 import type { ApprovalItem, HarnessStatus } from '../types';
 import type {
   Dataset,
+  DatasetCatalogUpdateRequest,
   DatasetFile,
   DatasetPreviewQueryOptions,
   DatasetRawDownloadResult,
@@ -272,6 +273,30 @@ export const api = {
     const response = await authenticatedFetch(
       `${API_BASE_URL}/api/datasets/${id}?project_id=${encodeURIComponent(scopedId)}`,
       { signal }
+    );
+    return handleResponse<Dataset>(response);
+  },
+
+  async updateDatasetCatalog(
+    datasetId: string,
+    payload: DatasetCatalogUpdateRequest,
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<Dataset> {
+    const scopedId = requireClientProjectScope(projectId, 'updateDatasetCatalog');
+    const response = await authenticatedFetch(
+      `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}?project_id=${encodeURIComponent(scopedId)}`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          ...payload,
+          project_id: scopedId,
+        }),
+        signal,
+      }
     );
     return handleResponse<Dataset>(response);
   },

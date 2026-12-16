@@ -84,12 +84,19 @@ class UnassignedAssetsResponse(BaseModel):
 
 
 class DatasetSummary(BaseModel):
-    """Summary of a dataset for the tree view."""
+    """Summary of a dataset for the Study > Lock Version > Dataset tree view."""
     id: str
     name: str
     type: str
     file_count: int
     created_at: datetime
+    study_name: Optional[str] = None
+    version_name: Optional[str] = None
+    crf_version: Optional[str] = None
+    patient_id_column: Optional[str] = None
+    is_stale: bool = False
+    stale_reason: Optional[str] = None
+    is_manual: bool = False
 
     model_config = ConfigDict(from_attributes=True)
 

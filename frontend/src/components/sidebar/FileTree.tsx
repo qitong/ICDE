@@ -8,14 +8,17 @@ import {
   FileText,
   Folder,
   FolderOpen,
+  FolderTree,
   FileCode,
   GitFork,
   History,
   Clock,
+  Layers,
   Plus,
   ArchiveRestore,
   AlertCircle,
   AlertTriangle,
+  Table,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -26,6 +29,12 @@ import {
   REFERENCE_FILE_ACCEPT_ATTR,
   validateClientReferenceFilename,
 } from '../../utils/referenceLibrary';
+import {
+  buildStudyLockCatalogTree,
+  type CatalogDatasetEntry,
+  type CatalogLockVersionGroup,
+  type CatalogStudyGroup,
+} from '../../utils/studyLockCatalog';
 import {
   filterProjectAssetTree,
   getScriptExtension,
@@ -579,6 +588,312 @@ function DerivedDatasetItem({
   );
 }
 
+// ============ Study > Lock Version > Dataset Catalog Components (PIS-F21) ============
+
+interface CatalogDatasetItemProps {
+  entry: CatalogDatasetEntry;
+  depth: number;
+  effectiveExpandedFolders: Set<string>;
+  isSearching: boolean;
+}
+
+function CatalogDatasetItem({
+  entry,
+  depth,
+  effectiveExpandedFolders,
+  isSearching,
+}: CatalogDatasetItemProps) {
+  const { state, toggleFolder, viewDatasetMetadata, viewFile } = useApp();
+  const { dataset, visibleFiles, folderId } = entry;
+  const isExpanded = effectiveExpandedFolders.has(folderId);
+  const isSelected = state.selectedDatasetId === dataset.id;
+  const isDerived = dataset.type === 'DERIVED';
+  const hasChildren = visibleFiles.length > 0;
+  const paddingLeft = 8 + depth * INDENT_SIZE;
+
+  const handleToggle = () => {
+    if (!isSearching && hasChildren) {
+      toggleFolder(folderId);
+    }
+  };
+
+  const handleQuickPreview = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const primaryFile =
+      visibleFiles.find((f) => f.parse_status === 'parsed') ?? visibleFiles[0];
+    if (primaryFile) {
+      void viewFile(
+        dataset.id,
+        primaryFile.id,
+        primaryFile.original_name,
+        primaryFile.file_type
+      );
+    }
+  };
+
+  return (
+    <div>
+      <div
+        data-testid={`catalog-dataset-item-${dataset.id}`}
+        className={`w-full flex items-center gap-1 pr-1.5 rounded-md group transition-colors duration-100 ${
+          isSelected
+            ? 'bg-primary/10 text-primary font-medium'
+            : 'text-foreground hover:bg-surface'
+        }`}
+        style={{ paddingLeft }}
+      >
+        {hasChildren ? (
+          <button
+            type="button"
+            aria-label={`Toggle files for ${dataset.name}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              handleToggle();
+            }}
+            className="w-4 h-4 flex items-center justify-center text-muted shrink-0 cursor-pointer"
+          >
+            {isExpanded ? (
+              <ChevronDown size={13} strokeWidth={2} />
+            ) : (
+              <ChevronRight size={13} strokeWidth={2} />
+            )}
+          </button>
+        ) : (
+          <span className="w-4 shrink-0" />
+        )}
+
+        <button
+          type="button"
+          onClick={() => void viewDatasetMetadata(dataset.id)}
+          title={
+            dataset.is_stale && dataset.stale_reason
+              ? `${dataset.name} — Stale: ${dataset.stale_reason}`
+              : dataset.name
+          }
+          className="flex-1 flex items-center gap-2 py-1.5 text-left text-sm min-w-0 cursor-pointer"
+        >
+          {isDerived ? (
+            <GitFork
+              size={15}
+              strokeWidth={1.5}
+              className={isSelected ? 'text-primary shrink-0' : 'text-purple-500 shrink-0'}
+            />
+          ) : (
+            <Database
+              size={15}
+              strokeWidth={1.5}
+              className={isSelected ? 'text-primary shrink-0' : 'text-blue-500 shrink-0'}
+            />
+          )}
+          <span className="truncate flex-1">{dataset.name}</span>
+          {dataset.is_stale && (
+            <span
+              data-testid={`tree-stale-badge-${dataset.id}`}
+              title={dataset.stale_reason || 'Dataset is stale — upstream version updated'}
+              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300 text-[10px] font-semibold shrink-0"
+            >
+              <AlertTriangle size={10} className="text-amber-700" />
+              Stale
+            </span>
+          )}
+          {dataset.crf_version && (
+            <span className="text-[10px] px-1.5 py-0.5 rounded bg-surface border border-border text-muted font-mono shrink-0">
+              {dataset.crf_version}
+            </span>
+          )}
+        </button>
+
+        {visibleFiles.length > 0 && (
+          <button
+            type="button"
+            data-testid={`catalog-preview-btn-${dataset.id}`}
+            onClick={handleQuickPreview}
+            title={`预览数据表 (${visibleFiles[0].original_name})`}
+            aria-label={`Preview ${dataset.name}`}
+            className="p-1 text-muted hover:text-primary hover:bg-primary/10 rounded opacity-75 group-hover:opacity-100 transition-all shrink-0 cursor-pointer"
+          >
+            <Table size={13} />
+          </button>
+        )}
+      </div>
+
+      {isExpanded && visibleFiles.length > 0 && (
+        <div className="animate-fade-in">
+          {visibleFiles.map((file) => (
+            <button
+              key={file.id}
+              type="button"
+              data-testid={`catalog-file-item-${file.id}`}
+              onClick={() =>
+                void viewFile(dataset.id, file.id, file.original_name, file.file_type)
+              }
+              className="w-full flex items-center gap-2 px-2 py-1.5 text-sm text-foreground hover:bg-surface rounded-md cursor-pointer text-left"
+              style={{ paddingLeft: 8 + (depth + 1) * INDENT_SIZE }}
+            >
+              <span className="w-4" />
+              <FileSpreadsheet size={15} strokeWidth={1.5} className="text-green-600 shrink-0" />
+              <span className="truncate flex-1 font-mono text-xs">{file.original_name}</span>
+              <span className="text-xs text-muted shrink-0">
+                {file.row_count ? `${file.row_count} rows` : ''}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface CatalogLockVersionFolderProps {
+  studyName: string;
+  versionGroup: CatalogLockVersionGroup;
+  depth: number;
+  effectiveExpandedFolders: Set<string>;
+  isSearching: boolean;
+}
+
+function CatalogLockVersionFolder({
+  studyName,
+  versionGroup,
+  depth,
+  effectiveExpandedFolders,
+  isSearching,
+}: CatalogLockVersionFolderProps) {
+  const { toggleFolder } = useApp();
+  const { folderId, versionName, isDefault, datasets, hasStaleDataset } = versionGroup;
+  const collapsedMarker = `${folderId}-collapsed`;
+  const isExpanded = isSearching
+    ? effectiveExpandedFolders.has(folderId)
+    : effectiveExpandedFolders.has(folderId) || !effectiveExpandedFolders.has(collapsedMarker);
+
+  const handleToggle = () => {
+    if (isSearching) return;
+    toggleFolder(folderId);
+    if (!effectiveExpandedFolders.has(folderId)) {
+      toggleFolder(collapsedMarker);
+    }
+  };
+
+  return (
+    <div data-testid={`catalog-version-folder-${studyName}::${versionName}`}>
+      <TreeItem
+        depth={depth}
+        isExpanded={isExpanded}
+        icon={
+          <Layers
+            size={15}
+            strokeWidth={1.5}
+            className={isDefault ? 'text-gray-400' : 'text-teal-600'}
+          />
+        }
+        label={versionName}
+        badge={`${datasets.length}`}
+        isStale={!isExpanded && hasStaleDataset}
+        staleReason={
+          hasStaleDataset ? 'Contains stale derived dataset(s) requiring re-derive' : null
+        }
+        onClick={handleToggle}
+        onToggle={handleToggle}
+        hasChildren={true}
+        className={isDefault ? 'italic text-muted' : ''}
+      />
+
+      {isExpanded && (
+        <div className="animate-fade-in">
+          {datasets.map((dsEntry) => (
+            <CatalogDatasetItem
+              key={dsEntry.dataset.id}
+              entry={dsEntry}
+              depth={depth + 1}
+              effectiveExpandedFolders={effectiveExpandedFolders}
+              isSearching={isSearching}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface CatalogStudyFolderProps {
+  studyGroup: CatalogStudyGroup;
+  depth: number;
+  effectiveExpandedFolders: Set<string>;
+  isSearching: boolean;
+}
+
+function CatalogStudyFolder({
+  studyGroup,
+  depth,
+  effectiveExpandedFolders,
+  isSearching,
+}: CatalogStudyFolderProps) {
+  const { toggleFolder } = useApp();
+  const { folderId, studyName, isUncategorized, datasetCount, versions, hasStaleDataset } =
+    studyGroup;
+  const collapsedMarker = `${folderId}-collapsed`;
+  const isExpanded = isSearching
+    ? effectiveExpandedFolders.has(folderId)
+    : effectiveExpandedFolders.has(folderId) || !effectiveExpandedFolders.has(collapsedMarker);
+
+  const handleToggle = () => {
+    if (isSearching) return;
+    toggleFolder(folderId);
+    if (!effectiveExpandedFolders.has(folderId)) {
+      toggleFolder(collapsedMarker);
+    }
+  };
+
+  return (
+    <div data-testid={`catalog-study-folder-${studyName}`}>
+      <TreeItem
+        depth={depth}
+        isExpanded={isExpanded}
+        icon={
+          isExpanded ? (
+            <FolderOpen
+              size={16}
+              strokeWidth={1.5}
+              className={isUncategorized ? 'text-gray-400' : 'text-indigo-500'}
+            />
+          ) : (
+            <Folder
+              size={16}
+              strokeWidth={1.5}
+              className={isUncategorized ? 'text-gray-400' : 'text-indigo-500'}
+            />
+          )
+        }
+        label={studyName}
+        badge={`${datasetCount}`}
+        isStale={!isExpanded && hasStaleDataset}
+        staleReason={
+          hasStaleDataset ? 'Contains stale derived dataset(s) requiring re-derive' : null
+        }
+        onClick={handleToggle}
+        onToggle={handleToggle}
+        hasChildren={true}
+        className={isUncategorized ? 'italic text-muted' : 'font-medium'}
+      />
+
+      {isExpanded && (
+        <div className="animate-fade-in">
+          {versions.map((versionGroup) => (
+            <CatalogLockVersionFolder
+              key={versionGroup.folderId}
+              studyName={studyName}
+              versionGroup={versionGroup}
+              depth={depth + 1}
+              effectiveExpandedFolders={effectiveExpandedFolders}
+              isSearching={isSearching}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ============ Script Components ============
 
 interface ScriptItemProps {
@@ -821,7 +1136,13 @@ function UnassignedAssetsSection() {
 // ============ Main FileTree Component ============
 
 export function FileTree() {
-  const { state, uploadReferenceDocument, deleteReferenceDocument, toggleFolder } = useApp();
+  const {
+    state,
+    setDatasetTreeViewMode,
+    uploadReferenceDocument,
+    deleteReferenceDocument,
+    toggleFolder,
+  } = useApp();
   const [showScriptModal, setShowScriptModal] = useState(false);
   const [refUploading, setRefUploading] = useState(false);
   const [refActionError, setRefActionError] = useState<string | null>(null);
@@ -919,8 +1240,38 @@ export function FileTree() {
     }
   };
 
-  const uniqueDatasetCount =
-    filteredTree.sourceEntries.length + filteredTree.orphanedDerivedEntries.length;
+  const catalogTree = useMemo(
+    () =>
+      buildStudyLockCatalogTree({
+        datasets: scopedDatasets,
+        projectTree: state.projectTree,
+        currentProjectId: state.currentProjectId,
+        rawQuery: state.sidebarSearchQuery,
+        baseExpandedFolders: state.expandedFolders,
+      }),
+    [
+      scopedDatasets,
+      state.projectTree,
+      state.currentProjectId,
+      state.sidebarSearchQuery,
+      state.expandedFolders,
+    ]
+  );
+
+  const isStudyLockMode = state.datasetTreeViewMode === 'study_lock';
+  const activeDatasetExpandedFolders = isStudyLockMode
+    ? catalogTree.effectiveExpandedFolders
+    : filteredTree.effectiveExpandedFolders;
+
+  const uniqueDatasetCount = isStudyLockMode
+    ? catalogTree.totalDatasets
+    : filteredTree.sourceEntries.length + filteredTree.orphanedDerivedEntries.length;
+
+  const totalActiveSearchMatches = isStudyLockMode
+    ? catalogTree.totalMatches +
+      filteredTree.visibleScripts.length +
+      filteredTree.visibleReferences.length
+    : filteredTree.totalMatches;
 
   return (
     <div className="py-2 flex flex-col min-h-full justify-between">
@@ -929,9 +1280,9 @@ export function FileTree() {
           <div className="px-4 py-6 text-xs text-muted text-center">
             请在顶部选择或新建一个课题项目以查看工作区资产
           </div>
-        ) : filteredTree.isSearching && filteredTree.totalMatches === 0 ? (
+        ) : filteredTree.isSearching && totalActiveSearchMatches === 0 ? (
           <div className="px-4 py-6 text-xs text-muted text-center">
-            未找到匹配「{state.sidebarSearchQuery.trim()}」的数据集、版本、派生表或脚本
+            未找到匹配「{state.sidebarSearchQuery.trim()}」的研究、锁库分期、数据集或脚本
           </div>
         ) : (
           <>
@@ -944,15 +1295,66 @@ export function FileTree() {
                 iconOpen={<FolderOpen size={16} strokeWidth={1.5} className="text-blue-500" />}
                 badge={`${uniqueDatasetCount}`}
                 defaultExpanded={true}
-                effectiveExpandedFolders={filteredTree.effectiveExpandedFolders}
+                effectiveExpandedFolders={activeDatasetExpandedFolders}
                 isSearching={filteredTree.isSearching}
               >
+                {/* Study > Lock Version View Switcher */}
+                <div
+                  data-testid="dataset-tree-mode-switcher"
+                  className="pr-2 py-1"
+                  style={{ paddingLeft: 8 + INDENT_SIZE }}
+                >
+                  <div className="grid grid-cols-2 gap-1 p-0.5 rounded-md bg-surface border border-border text-[11px]">
+                    <button
+                      type="button"
+                      data-testid="tree-mode-default-btn"
+                      aria-pressed={!isStudyLockMode}
+                      onClick={() => setDatasetTreeViewMode('default')}
+                      className={`px-2 py-1 rounded flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                        !isStudyLockMode
+                          ? 'bg-background text-primary font-semibold shadow-2xs'
+                          : 'text-muted hover:text-foreground'
+                      }`}
+                    >
+                      <Database size={11} />
+                      <span>默认视图</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="tree-mode-study-lock-btn"
+                      aria-pressed={isStudyLockMode}
+                      onClick={() => setDatasetTreeViewMode('study_lock')}
+                      title="按「研究 > 锁库分期 > 数据集」三级目录树归类浏览"
+                      className={`px-2 py-1 rounded flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                        isStudyLockMode
+                          ? 'bg-background text-primary font-semibold shadow-2xs'
+                          : 'text-muted hover:text-foreground'
+                      }`}
+                    >
+                      <FolderTree size={11} />
+                      <span>研究分期</span>
+                    </button>
+                  </div>
+                </div>
+
                 {uniqueDatasetCount === 0 ? (
                   <div
                     className="px-3 py-2 text-xs text-muted italic"
                     style={{ paddingLeft: 8 + INDENT_SIZE }}
                   >
                     No datasets yet
+                  </div>
+                ) : isStudyLockMode ? (
+                  <div data-testid="study-lock-catalog-tree">
+                    {catalogTree.studies.map((studyGroup) => (
+                      <CatalogStudyFolder
+                        key={studyGroup.folderId}
+                        studyGroup={studyGroup}
+                        depth={1}
+                        effectiveExpandedFolders={catalogTree.effectiveExpandedFolders}
+                        isSearching={catalogTree.isSearching}
+                      />
+                    ))}
                   </div>
                 ) : (
                   <>

@@ -9,6 +9,10 @@ import {
   formatDatasetFormatBadge,
   isAllowedDatasetUploadFilename,
 } from '../../utils/datasetPreviewPagination';
+import {
+  resolveCatalogStudyLabel,
+  resolveCatalogVersionLabel,
+} from '../../utils/studyLockCatalog';
 import { runDatasetUploadFlow, type UploadFileDraft } from '../../utils/workspaceAsyncFlows';
 import type { Dataset } from '../../types';
 
@@ -26,6 +30,10 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
   const { state, projectEpochCoordinator } = useApp();
   const [step, setStep] = useState<UploadStep>('input');
   const [datasetName, setDatasetName] = useState('');
+  const [studyName, setStudyName] = useState('');
+  const [versionName, setVersionName] = useState('');
+  const [crfVersion, setCrfVersion] = useState('');
+  const [patientIdColumn, setPatientIdColumn] = useState('');
   const [description, setDescription] = useState('');
   const [files, setFiles] = useState<FileWithPreview[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -38,6 +46,10 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
   const resetLocalModalState = useCallback(() => {
     setStep('input');
     setDatasetName('');
+    setStudyName('');
+    setVersionName('');
+    setCrfVersion('');
+    setPatientIdColumn('');
     setDescription('');
     setFiles([]);
     setError(null);
@@ -113,6 +125,10 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
     await runDatasetUploadFlow({
       activeProjectId: state.currentProjectId,
       datasetName,
+      studyName,
+      versionName,
+      crfVersion,
+      patientIdColumn,
       description,
       files,
       coordinator: projectEpochCoordinator,
@@ -200,12 +216,73 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
                 </label>
                 <input
                   type="text"
+                  data-testid="upload-dataset-name-input"
                   value={datasetName}
                   onChange={(e) => setDatasetName(e.target.value)}
-                  placeholder="e.g., Study ABC-123 Data"
+                  placeholder="e.g., SYNTH_ADSL"
                   className="w-full h-10 px-3 bg-surface border border-border rounded-lg
                     placeholder:text-muted focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary/20"
                 />
+              </div>
+
+              {/* Clinical Study & Lock Version Catalog Grid */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 p-3.5 rounded-lg bg-surface/60 border border-border">
+                <div>
+                  <label className="block text-xs font-medium text-foreground mb-1.5">
+                    Study ID <span className="text-muted">(研究编号，可选)</span>
+                  </label>
+                  <input
+                    type="text"
+                    data-testid="upload-study-name-input"
+                    value={studyName}
+                    onChange={(e) => setStudyName(e.target.value)}
+                    placeholder="e.g., SYNTH-NSCLC-301"
+                    className="w-full h-9 px-3 text-sm bg-background border border-border rounded-md
+                      placeholder:text-muted focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary/20"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-foreground mb-1.5">
+                    Lock Version / Cut <span className="text-muted">(锁库分期，可选)</span>
+                  </label>
+                  <input
+                    type="text"
+                    data-testid="upload-version-name-input"
+                    value={versionName}
+                    onChange={(e) => setVersionName(e.target.value)}
+                    placeholder="e.g., IA1-Cut / Final-DBL"
+                    className="w-full h-9 px-3 text-sm bg-background border border-border rounded-md
+                      placeholder:text-muted focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary/20"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-foreground mb-1.5">
+                    CRF Version <span className="text-muted">(CRF 版本，可选)</span>
+                  </label>
+                  <input
+                    type="text"
+                    data-testid="upload-crf-version-input"
+                    value={crfVersion}
+                    onChange={(e) => setCrfVersion(e.target.value)}
+                    placeholder="e.g., CRF v1.0"
+                    className="w-full h-9 px-3 text-sm bg-background border border-border rounded-md
+                      placeholder:text-muted focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary/20"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-foreground mb-1.5">
+                    Subject Primary Key <span className="text-muted">(单列主键，默认 SUBJID)</span>
+                  </label>
+                  <input
+                    type="text"
+                    data-testid="upload-patient-id-column-input"
+                    value={patientIdColumn}
+                    onChange={(e) => setPatientIdColumn(e.target.value)}
+                    placeholder="SUBJID"
+                    className="w-full h-9 px-3 text-sm font-mono bg-background border border-border rounded-md
+                      placeholder:text-muted focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary/20"
+                  />
+                </div>
               </div>
 
               {/* Description */}
@@ -214,6 +291,7 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
                   Description <span className="text-muted">(optional)</span>
                 </label>
                 <textarea
+                  data-testid="upload-description-input"
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
                   placeholder="Brief description of this dataset..."
@@ -263,7 +341,11 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
 
               {/* Error message */}
               {error && (
-                <div className="flex items-center gap-2 px-4 py-3 bg-error/10 text-error rounded-lg">
+                <div
+                  role="alert"
+                  data-testid="upload-error-banner"
+                  className="flex items-center gap-2 px-4 py-3 bg-error/10 text-error rounded-lg"
+                >
                   <AlertCircle size={18} />
                   <span className="text-sm">{error}</span>
                 </div>
@@ -334,9 +416,43 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
                   </span>
                 </div>
               ) : (
-                <div className="flex items-center gap-2 text-success mb-6">
+                <div className="flex items-center gap-2 text-success mb-4">
                   <CheckCircle2 size={20} />
                   <span className="font-medium">Dataset uploaded successfully!</span>
+                </div>
+              )}
+
+              {createdDataset && (
+                <div
+                  data-testid="upload-catalog-summary"
+                  className="px-3.5 py-2.5 rounded-lg bg-surface border border-border text-xs flex flex-wrap items-center gap-x-4 gap-y-1.5"
+                >
+                  <span>
+                    <span className="text-muted">Study: </span>
+                    <strong className="text-foreground">
+                      {resolveCatalogStudyLabel(createdDataset.study_name)}
+                    </strong>
+                  </span>
+                  <span>
+                    <span className="text-muted">Lock Version: </span>
+                    <strong className="text-foreground">
+                      {resolveCatalogVersionLabel(createdDataset.version_name)}
+                    </strong>
+                  </span>
+                  {createdDataset.crf_version && (
+                    <span>
+                      <span className="text-muted">CRF: </span>
+                      <strong className="text-foreground">{createdDataset.crf_version}</strong>
+                    </span>
+                  )}
+                  {createdDataset.patient_id_column && (
+                    <span>
+                      <span className="text-muted">Subject PK: </span>
+                      <code className="font-mono font-semibold text-primary">
+                        {createdDataset.patient_id_column}
+                      </code>
+                    </span>
+                  )}
                 </div>
               )}
 
@@ -390,6 +506,7 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
                 Cancel
               </button>
               <button
+                data-testid="upload-submit-btn"
                 onClick={handleUpload}
                 disabled={!state.currentProjectId || !datasetName.trim() || files.length === 0}
                 className="px-4 py-2 text-sm font-medium text-white bg-primary
