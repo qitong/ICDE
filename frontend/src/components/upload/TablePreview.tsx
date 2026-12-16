@@ -1,6 +1,7 @@
 import React from 'react';
 import { Hash, Type, Calendar, List } from 'lucide-react';
 import type { ColumnInfo } from '../../types';
+import { resolveDualHeaderColumn } from '../../utils/datasetPreviewPagination';
 
 interface TablePreviewProps {
   fileName: string;
@@ -50,9 +51,18 @@ export function TablePreview({ fileName, rowCount, columnCount, columns }: Table
             </tr>
           </thead>
           <tbody>
-            {columns.map((col, idx) => (
+            {columns.map((col, idx) => {
+              const headerMeta = resolveDualHeaderColumn(col);
+              return (
               <tr key={idx} className="border-b border-border/50 hover:bg-background/50">
-                <td className="px-4 py-2 font-mono text-foreground">{col.name}</td>
+                <td className="px-4 py-2 text-foreground">
+                  <div className="flex flex-col">
+                    <span className="font-mono font-medium">{headerMeta.code}</span>
+                    {headerMeta.hasLabel && (
+                      <span className="text-xs text-muted">{headerMeta.label}</span>
+                    )}
+                  </div>
+                </td>
                 <td className="px-4 py-2">
                   <div className="flex items-center gap-1.5">
                     {typeIcons[col.data_type]}
@@ -79,7 +89,8 @@ export function TablePreview({ fileName, rowCount, columnCount, columns }: Table
                   </div>
                 </td>
               </tr>
-            ))}
+              );
+            })}
           </tbody>
         </table>
       </div>

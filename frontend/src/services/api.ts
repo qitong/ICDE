@@ -2,6 +2,8 @@ import type { ApprovalItem, HarnessStatus } from '../types';
 import type {
   Dataset,
   DatasetFile,
+  DatasetPreviewQueryOptions,
+  DatasetRawDownloadResult,
   FilePreview,
   Script,
   ScriptCreate,
@@ -50,6 +52,7 @@ import type {
   ReferenceDocumentSummary,
   ReferenceSearchResponse,
 } from '../types';
+import { parseContentDispositionFilename } from '../utils/datasetPreviewPagination';
 
 const API_BASE_URL = ((import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '').replace(/\/$/, '');
 
@@ -339,18 +342,99 @@ export const api = {
     return handleResponse<DatasetFile[]>(response);
   },
 
+  async getDatasetPreview(
+    datasetId: string,
+    projectId: string,
+    options?: DatasetPreviewQueryOptions,
+    signal?: AbortSignal
+  ): Promise<FilePreview> {
+    const scopedId = requireClientProjectScope(projectId, 'getDatasetPreview');
+    const params = new URLSearchParams({ project_id: scopedId });
+    if (options?.fileId && options.fileId.trim()) {
+      params.set('file_id', options.fileId.trim());
+    }
+    if (typeof options?.offset === 'number') {
+      params.set('offset', String(options.offset));
+    }
+    if (typeof options?.limit === 'number') {
+      params.set('limit', String(options.limit));
+    }
+    if (options?.columnFilter && options.columnFilter.trim()) {
+      params.set('column_filter', options.columnFilter.trim());
+    }
+    const response = await fetch(
+      `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/preview?${params.toString()}`,
+      { signal }
+    );
+    return handleResponse<FilePreview>(response);
+  },
+
   async getFilePreview(
     datasetId: string,
     fileId: string,
     projectId: string,
-    signal?: AbortSignal
+    signalOrOptions?: AbortSignal | Omit<DatasetPreviewQueryOptions, 'fileId'>,
+    maybeSignal?: AbortSignal
   ): Promise<FilePreview> {
     const scopedId = requireClientProjectScope(projectId, 'getFilePreview');
+    const isSignal =
+      signalOrOptions !== undefined &&
+      signalOrOptions !== null &&
+      typeof (signalOrOptions as AbortSignal).aborted === 'boolean';
+    const options = isSignal
+      ? undefined
+      : (signalOrOptions as Omit<DatasetPreviewQueryOptions, 'fileId'> | undefined);
+    const signal = isSignal ? (signalOrOptions as AbortSignal) : maybeSignal;
+
+    const params = new URLSearchParams({ project_id: scopedId });
+    if (typeof options?.offset === 'number') {
+      params.set('offset', String(options.offset));
+    }
+    if (typeof options?.limit === 'number') {
+      params.set('limit', String(options.limit));
+    }
+    if (options?.columnFilter && options.columnFilter.trim()) {
+      params.set('column_filter', options.columnFilter.trim());
+    }
     const response = await fetch(
-      `${API_BASE_URL}/api/datasets/${datasetId}/files/${fileId}/preview?project_id=${encodeURIComponent(scopedId)}`,
+      `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/files/${encodeURIComponent(fileId)}/preview?${params.toString()}`,
       { signal }
     );
     return handleResponse<FilePreview>(response);
+  },
+
+  async downloadDatasetFile(
+    datasetId: string,
+    projectId: string,
+    options?: {
+      fileId?: string;
+      fallbackFilename?: string;
+    },
+    signal?: AbortSignal
+  ): Promise<DatasetRawDownloadResult> {
+    const scopedId = requireClientProjectScope(projectId, 'downloadDatasetFile');
+    const params = new URLSearchParams({ project_id: scopedId });
+    const hasFileId = Boolean(options?.fileId && options.fileId.trim());
+    const path = hasFileId
+      ? `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/files/${encodeURIComponent(options!.fileId!.trim())}/download?${params.toString()}`
+      : `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/download?${params.toString()}`;
+
+    const response = await fetch(path, { signal });
+    if (!response.ok) {
+      await handleResponse<never>(response);
+    }
+
+    const contentDisposition = response.headers.get('Content-Disposition');
+    const fallbackName = (options?.fallbackFilename || '').trim() || `${datasetId}_raw`;
+    const filename = parseContentDispositionFilename(contentDisposition, fallbackName);
+    const contentType = response.headers.get('Content-Type') || 'application/octet-stream';
+    const blob = await response.blob();
+
+    return {
+      blob,
+      filename,
+      contentType,
+    };
   },
 
   async reparseFile(datasetId: string, fileId: string, projectId: string): Promise<DatasetFile> {

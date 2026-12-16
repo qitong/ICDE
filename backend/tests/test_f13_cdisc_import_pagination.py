@@ -1,0 +1,1200 @@
+"""
+100% Synthetic (`SYN-*` / `SYNTH_*`) Positive, Negative, Security, Trial-Mode Auth, and
+`#13 x #22 x #18 x #15 x #3` Joint Integration Test Suite for `PIS-F13` (`qitong/ICDE#13`):
+- CDISC `.sas7bdat` / `.xpt` / `.parquet` (plus `.csv` / `.xlsx`) multi-format import (zero committed binaries)
+- Intrinsic CDISC variable label extraction & `#17` `DatasetVariable.label` sync with strict Q2 `sample_values` redaction
+- Windowed server-side `offset` / `limit <= 500` paginated preview & `HTTP 422` parameter boundaries
+- `parse_status == "error"` resilience on corrupted/truncated binaries + immediate recovery on next valid upload
+- Project-isolated byte-for-byte (`SHA-256` identical) `0o444` raw file download & `HTTP 404` ownership checks
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import stat
+from typing import Any, Dict, List, Optional, Tuple
+
+from fastapi.testclient import TestClient
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pyreadstat
+import pytest
+from sqlalchemy import create_engine, event, text
+from sqlalchemy.orm import sessionmaker
+
+import app.config as app_config
+from app.database import get_db, init_db
+from app.harness.approval_store import ApprovalStore
+from app.harness.opencode_config import OpenCodeConfigBuilder
+from app.harness.workspace_guard import WorkspaceGuard
+from app.main import create_app
+from app.mcp.tools import ICDEMCPTools
+from app.models.base import Base
+from app.models.chat import ChatMessage, Conversation
+from app.models.dataset import Dataset, DatasetFile
+from app.models.dataset_variable import DatasetVariable
+from app.schemas.chat import MentionRef
+from app.services.chat_audit_service import ChatAuditService
+from app.services.lineage_manifest_service import LineageManifestDocument
+from app.services.llm_service import LLMService
+
+
+SYN_CDISC_LABELS: Dict[str, str] = {
+    "SUBJID": "Subject ID",
+    "AGE": "Age (Years)",
+    "ARM": "Planned Arm",
+    "AVAL": "Analysis Value",
+}
+
+
+def _build_syn_250_dataframe(*, aval_delta: float = 0.0) -> pd.DataFrame:
+    """Build deterministic 250-row 100% synthetic `SYN-F13` clinical table (4 labeled + 1 unlabeled column)."""
+    rows: List[Dict[str, Any]] = []
+    for i in range(1, 251):
+        rows.append(
+            {
+                "SUBJID": f"SYN-SUBJ-{i:04d}",
+                "AGE": float(30 + (i % 45)),
+                "ARM": "SYN-ARM-A" if i % 2 == 0 else "SYN-ARM-B",
+                "AVAL": round(10.0 + i * 0.25 + aval_delta, 2),
+                "UNLABELED_FLAG": "Y" if i % 3 == 0 else "N",
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def _generate_syn_sas7bdat_bytes(
+    tmp_dir: Path,
+    df: pd.DataFrame,
+    column_labels: Optional[Dict[str, str]] = None,
+    name: str = "gen.sas7bdat",
+) -> bytes:
+    out_path = tmp_dir / name
+    pyreadstat.write_sas7bdat(df, str(out_path), column_labels=column_labels or {})
+    data = out_path.read_bytes()
+    out_path.unlink(missing_ok=True)
+    return data
+
+
+def _generate_syn_xpt_bytes(
+    tmp_dir: Path,
+    df: pd.DataFrame,
+    column_labels: Optional[Dict[str, str]] = None,
+    table_name: str = "SYNF13",
+    name: str = "gen.xpt",
+) -> bytes:
+    out_path = tmp_dir / name
+    pyreadstat.write_xport(
+        df,
+        str(out_path),
+        column_labels=column_labels or {},
+        table_name=table_name,
+    )
+    data = out_path.read_bytes()
+    out_path.unlink(missing_ok=True)
+    return data
+
+
+def _generate_syn_parquet_bytes(
+    df: pd.DataFrame,
+    column_labels: Optional[Dict[str, str]] = None,
+    *,
+    row_group_size: int = 60,
+    use_schema_huggingface_meta_for: Optional[Dict[str, str]] = None,
+) -> bytes:
+    """
+    Generate multi-row-group Parquet bytes in memory with Arrow field-level CDISC labels on
+    specified columns and zero metadata on unlabeled columns.
+    """
+    labels = column_labels or {}
+    base_table = pa.Table.from_pandas(df, preserve_index=False)
+
+    new_fields: List[pa.Field] = []
+    for field in base_table.schema:
+        col_name = str(field.name)
+        if col_name in labels and labels[col_name]:
+            key = b"SAS:label" if col_name == "AVAL" else b"label"
+            new_fields.append(field.with_metadata({key: labels[col_name].encode("utf-8")}))
+        else:
+            new_fields.append(field.remove_metadata())
+
+    schema_meta: Dict[bytes, bytes] = {}
+    if use_schema_huggingface_meta_for:
+        hf_payload = {
+            "info": {
+                "features": {
+                    k: {"description": v}
+                    for k, v in use_schema_huggingface_meta_for.items()
+                }
+            }
+        }
+        schema_meta[b"huggingface"] = json.dumps(hf_payload).encode("utf-8")
+
+    labeled_schema = pa.schema(new_fields, metadata=schema_meta or None)
+    labeled_table = base_table.cast(labeled_schema)
+
+    buf = io.BytesIO()
+    pq.write_table(labeled_table, buf, row_group_size=row_group_size)
+    return buf.getvalue()
+
+
+def _generate_syn_xlsx_bytes(df: pd.DataFrame) -> bytes:
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        df.to_excel(writer, sheet_name="SYN_F13", index=False)
+    return buf.getvalue()
+
+
+@pytest.fixture
+def f13_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Isolated FastAPI app + SQLite (`PRAGMA foreign_keys=ON`) + tmp_path upload & secret dirs."""
+    import app.routers.datasets as datasets_router
+    import app.routers.projects as projects_router
+
+    db_file = tmp_path / "syn_f13.sqlite"
+    upload_dir = tmp_path / "syn_f13_uploads"
+    scratch_gen_dir = tmp_path / "syn_f13_gen"
+    secret_file = tmp_path / ".syn_f13_secret_key"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    scratch_gen_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(app_config, "UPLOAD_DIR", upload_dir)
+    monkeypatch.setattr(datasets_router, "UPLOAD_DIR", upload_dir)
+    if hasattr(projects_router, "UPLOAD_DIR"):
+        monkeypatch.setattr(projects_router, "UPLOAD_DIR", upload_dir)
+    monkeypatch.setenv("ICDE_UPLOAD_DIR", str(upload_dir))
+    monkeypatch.setenv("LLM_SECRET_KEY_FILE", str(secret_file))
+
+    engine = create_engine(
+        f"sqlite:///{db_file}",
+        connect_args={"check_same_thread": False},
+    )
+
+    @event.listens_for(engine, "connect")
+    def _enable_sqlite_fk(dbapi_conn, _conn_record):
+        cur = dbapi_conn.cursor()
+        cur.execute("PRAGMA foreign_keys = ON")
+        cur.close()
+
+    init_db(engine)
+    SessionFactory = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+    application = create_app(static_dir=tmp_path / "no_static")
+
+    def override_get_db():
+        db = SessionFactory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    application.dependency_overrides[get_db] = override_get_db
+
+    with TestClient(application) as client:
+        yield {
+            "app": application,
+            "client": client,
+            "engine": engine,
+            "SessionFactory": SessionFactory,
+            "db_file": db_file,
+            "upload_dir": upload_dir,
+            "gen_dir": scratch_gen_dir,
+            "secret_file": secret_file,
+        }
+
+    application.dependency_overrides.clear()
+    for child in upload_dir.rglob("*"):
+        try:
+            if not child.is_symlink():
+                os.chmod(child, 0o755 if child.is_dir() else 0o644)
+        except OSError:
+            pass
+    engine.dispose()
+
+
+def _create_project(client: TestClient, name: str) -> Dict[str, Any]:
+    resp = client.post(
+        "/api/projects",
+        json={"name": name, "description": f"Synthetic F13 project {name}"},
+    )
+    assert resp.status_code == 201, resp.text
+    return resp.json()
+
+
+def _create_and_upload_dataset(
+    client: TestClient,
+    *,
+    project_id: str,
+    dataset_name: str,
+    filename: str,
+    raw_bytes: bytes,
+    content_type: str = "application/octet-stream",
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    ds_resp = client.post(
+        "/api/datasets",
+        json={
+            "name": dataset_name,
+            "project_id": project_id,
+            "study_name": "SYN-STUDY-13",
+            "version_name": "v1.0",
+        },
+    )
+    assert ds_resp.status_code == 201, ds_resp.text
+    ds = ds_resp.json()
+
+    up_resp = client.post(
+        f"/api/datasets/{ds['id']}/files?project_id={project_id}",
+        files=[("files", (filename, io.BytesIO(raw_bytes), content_type))],
+    )
+    assert up_resp.status_code == 200, up_resp.text
+    file_entry = up_resp.json()[0]
+    refreshed_ds = client.get(f"/api/datasets/{ds['id']}?project_id={project_id}").json()
+    return refreshed_ds, file_entry
+
+
+def test_f13_1_multiformat_250_row_import_labels_and_raw_locks(f13_env):
+    """
+    Positive verification of 250-row `SYN-F13` across `.sas7bdat`, `.xpt`, `.parquet`, `.csv`, and `.xlsx`:
+    - Embedded CDISC variable labels extracted on `.sas7bdat`, `.xpt`, and `.parquet` (while unlabeled columns map cleanly to `None`);
+    - `0o444` file and `0o555` directory read-only locks enforced on disk;
+    - Windowed pagination: Page 1 (`0..50`), Page 3 (`100..150` -> `SYN-SUBJ-0101..0150`),
+      partial final page (`240..250` -> 10 rows `SYN-SUBJ-0241..0250`, `has_more=False`),
+      and max single page (`offset=0, limit=500` -> 250 rows), plus `column_filter` by CDISC label.
+    """
+    client: TestClient = f13_env["client"]
+    gen_dir: Path = f13_env["gen_dir"]
+    project = _create_project(client, "SYN-PROJ-F13-MULTIFORMAT")
+    pid = project["id"]
+
+    df_250 = _build_syn_250_dataframe()
+    format_payloads: List[Tuple[str, str, bytes, bool]] = [
+        (
+            "SYN_F13_SAS7BDAT",
+            "SYN_F13_DM.sas7bdat",
+            _generate_syn_sas7bdat_bytes(gen_dir, df_250, SYN_CDISC_LABELS),
+            True,
+        ),
+        (
+            "SYN_F13_XPT",
+            "SYN_F13_ADSL.xpt",
+            _generate_syn_xpt_bytes(gen_dir, df_250, SYN_CDISC_LABELS),
+            True,
+        ),
+        (
+            "SYN_F13_PARQUET",
+            "SYN_F13_ADLB.parquet",
+            _generate_syn_parquet_bytes(
+                df_250,
+                {"SUBJID": "Subject ID", "AGE": "Age (Years)", "AVAL": "Analysis Value"},
+                row_group_size=60,
+                use_schema_huggingface_meta_for={"ARM": "Planned Arm"},
+            ),
+            True,
+        ),
+        (
+            "SYN_F13_CSV",
+            "SYN_F13_BASE.csv",
+            df_250.to_csv(index=False).encode("utf-8"),
+            False,
+        ),
+        (
+            "SYN_F13_XLSX",
+            "SYN_F13_VISIT.xlsx",
+            _generate_syn_xlsx_bytes(df_250),
+            False,
+        ),
+    ]
+
+    for ds_name, filename, payload_bytes, expects_cdisc_labels in format_payloads:
+        ds, file_meta = _create_and_upload_dataset(
+            client,
+            project_id=pid,
+            dataset_name=ds_name,
+            filename=filename,
+            raw_bytes=payload_bytes,
+        )
+        ds_id = ds["id"]
+        fid = file_meta["id"]
+
+        assert file_meta["parse_status"] == "parsed", f"{filename}: {file_meta}"
+        assert file_meta["parse_error"] is None
+        assert file_meta["row_count"] == 250
+        assert file_meta["column_count"] == 5
+        assert ds["row_count"] == 250
+        assert ds["column_count"] == 5
+        assert ds["parse_status"] == "parsed"
+
+        if expects_cdisc_labels:
+            for code, expected_lbl in SYN_CDISC_LABELS.items():
+                assert ds["column_labels"][code] == expected_lbl, f"{filename} {code}"
+            assert ds["column_labels"]["UNLABELED_FLAG"] is None
+        else:
+            assert ds["column_labels"]["UNLABELED_FLAG"] is None
+
+        # Verify POSIX 0o444 file lock and 0o555 folder lock on RAW dataset
+        with f13_env["SessionFactory"]() as db:
+            db_file = db.query(DatasetFile).filter(DatasetFile.id == fid).one()
+            disk_path = Path(db_file.file_path)
+            assert stat.S_IMODE(os.lstat(disk_path).st_mode) == 0o444
+            assert stat.S_IMODE(os.lstat(disk_path.parent).st_mode) == 0o555
+            assert hashlib.sha256(disk_path.read_bytes()).hexdigest() == hashlib.sha256(
+                payload_bytes
+            ).hexdigest()
+
+        # Page 1: offset=0, limit=50 -> rows 1..50
+        p1 = client.get(
+            f"/api/datasets/{ds_id}/preview?project_id={pid}&offset=0&limit=50"
+        )
+        assert p1.status_code == 200, p1.text
+        p1_body = p1.json()
+        assert p1_body["parse_status"] == "parsed"
+        assert p1_body["total_rows"] == 250
+        assert p1_body["row_count"] == 250
+        assert p1_body["offset"] == 0
+        assert p1_body["limit"] == 50
+        assert p1_body["has_more"] is True
+        assert len(p1_body["rows"]) == 50
+        assert len(p1_body["sample_rows"]) == 50
+        assert p1_body["rows"][0]["SUBJID"] == "SYN-SUBJ-0001"
+        assert p1_body["rows"][-1]["SUBJID"] == "SYN-SUBJ-0050"
+
+        # Page 3: offset=100, limit=50 -> rows 101..150
+        p3 = client.get(
+            f"/api/datasets/{ds_id}/preview?project_id={pid}&offset=100&limit=50"
+        )
+        assert p3.status_code == 200, p3.text
+        p3_body = p3.json()
+        assert len(p3_body["rows"]) == 50
+        assert p3_body["has_more"] is True
+        assert p3_body["rows"][0]["SUBJID"] == "SYN-SUBJ-0101"
+        assert p3_body["rows"][-1]["SUBJID"] == "SYN-SUBJ-0150"
+        assert float(p3_body["rows"][0]["AVAL"]) == pytest.approx(35.25)
+
+        # Partial final page: offset=240, limit=50 -> 10 rows (241..250), has_more=False
+        p_last = client.get(
+            f"/api/datasets/{ds_id}/preview?project_id={pid}&offset=240&limit=50"
+        )
+        assert p_last.status_code == 200
+        p_last_body = p_last.json()
+        assert len(p_last_body["rows"]) == 10
+        assert p_last_body["has_more"] is False
+        assert p_last_body["rows"][0]["SUBJID"] == "SYN-SUBJ-0241"
+        assert p_last_body["rows"][-1]["SUBJID"] == "SYN-SUBJ-0250"
+
+        # Max single page: offset=0, limit=500 -> all 250 rows
+        p_max = client.get(
+            f"/api/datasets/{ds_id}/files/{fid}/preview?project_id={pid}&offset=0&limit=500"
+        )
+        assert p_max.status_code == 200
+        assert len(p_max.json()["rows"]) == 250
+        assert p_max.json()["has_more"] is False
+
+        if expects_cdisc_labels:
+            filtered = client.get(
+                f"/api/datasets/{ds_id}/preview?project_id={pid}&offset=0&limit=5&column_filter=Analysis%20Value"
+            )
+            assert filtered.status_code == 200
+            f_body = filtered.json()
+            assert [c["name"] for c in f_body["columns"]] == ["AVAL"]
+            assert f_body["columns"][0]["label"] == "Analysis Value"
+            assert f_body["total_columns"] == 5
+            assert list(f_body["rows"][0].keys()) == ["AVAL"]
+
+
+def test_f13_2_variable_labels_bridge_to_f17_mcp_and_chat_with_q2_redaction(f13_env):
+    """
+    Verify extracted CDISC variable labels bridge seamlessly into:
+    1. `#17` `GET /api/datasets/{id}/variables` (`DatasetVariable.label`) & JSON/CSV codebook exports;
+    2. `icde_inspect_dataset` MCP tool output;
+    3. `@` dataset & `@` file chat prompt context (`LLMService` + `OpenCodeConfigBuilder`);
+    4. `#5` `GET /api/datasets/{v2}/diff` cross-format version diff (`.xpt` v1 -> `.parquet` v2);
+    while STRICTLY enforcing `#17` Q2 privacy stripping (ZERO canary cell values leaked!).
+    """
+    client: TestClient = f13_env["client"]
+    gen_dir: Path = f13_env["gen_dir"]
+    project = _create_project(client, "SYN-PROJ-F13-Q2-BRIDGE")
+    pid = project["id"]
+
+    canary_pk = "SYN-CANARY-PK-9001"
+    canary_note = "SYN_CANARY_FREE_TEXT_SECRET_NOTE"
+    canary_unlabeled_arm = "SYN_CANARY_UNLABELED_ARM_VAL"
+    canary_numeric = 847261.75
+
+    canary_df = pd.DataFrame(
+        {
+            "SUBJID": [canary_pk, "SYN-SUBJ-0002", "SYN-SUBJ-0003", "SYN-SUBJ-0004"],
+            "VISIT_NOTE": [
+                canary_note,
+                "SYN_NOTE_ROUTINE_2",
+                "SYN_NOTE_ROUTINE_3",
+                "SYN_NOTE_ROUTINE_4",
+            ],
+            "ARM": [
+                canary_unlabeled_arm,
+                "SYN-ARM-STD",
+                "SYN-ARM-STD",
+                "SYN-ARM-STD",
+            ],
+            "AVAL": [canary_numeric, 12.5, 14.0, 15.5],
+        }
+    )
+    canary_labels = {
+        "SUBJID": "Subject Identifier (受试者唯一编码)",
+        "VISIT_NOTE": "Clinical Visit Narrative",
+        "ARM": "Planned Treatment Arm",
+        "AVAL": "Primary Endpoint Analysis Value",
+    }
+
+    xpt_bytes = _generate_syn_xpt_bytes(gen_dir, canary_df, canary_labels, name="canary.xpt")
+    ds, file_meta = _create_and_upload_dataset(
+        client,
+        project_id=pid,
+        dataset_name="SYN_F13_CANARY_XPT",
+        filename="SYN_F13_CANARY.xpt",
+        raw_bytes=xpt_bytes,
+    )
+    ds_id = ds["id"]
+    fid = file_meta["id"]
+
+    # 1. `#17` Variables Codebook endpoint immediately exposes CDISC labels out-of-the-box
+    vars_resp = client.get(f"/api/datasets/{ds_id}/variables?project_id={pid}")
+    assert vars_resp.status_code == 200, vars_resp.text
+    vars_by_col = {v["column_name"]: v for v in vars_resp.json()["variables"]}
+    for col_code, expected_lbl in canary_labels.items():
+        assert vars_by_col[col_code]["label"] == expected_lbl
+
+    export_json_text = client.get(
+        f"/api/datasets/{ds_id}/variables/export?project_id={pid}&format=json"
+    ).text
+    export_csv_text = client.get(
+        f"/api/datasets/{ds_id}/variables/export?project_id={pid}&format=csv"
+    ).text
+
+    # 2. MCP `icde_inspect_dataset` + `@` Chat Context + OpenCode `AGENTS.md`
+    with f13_env["SessionFactory"]() as db:
+        mcp_tools = ICDEMCPTools(db, upload_dir=f13_env["upload_dir"], project_id=pid)
+        inspected = mcp_tools.icde_inspect_dataset(ds_id)
+        inspected_cols = {c["name"]: c for c in inspected["columns"]}
+        for col_code, expected_lbl in canary_labels.items():
+            assert inspected_cols[col_code]["label"] == expected_lbl
+            assert inspected_cols[col_code]["sample_values"] == []
+            assert inspected_cols[col_code]["sample_values_redacted"] is True
+        mcp_text = json.dumps(inspected, ensure_ascii=False)
+
+        llm_svc = LLMService(db, secret_key_file=f13_env["secret_file"])
+        mentions = [
+            MentionRef(type="dataset", id=ds_id, path="@SYN_F13_CANARY_XPT"),
+            MentionRef(
+                type="file",
+                id=f"{ds_id}:{fid}",
+                path="@SYN_F13_CANARY_XPT/SYN_F13_CANARY.xpt",
+            ),
+        ]
+        ctx = llm_svc.build_context(project_id=pid, mentions=mentions)
+        sys_prompt = llm_svc._build_system_prompt(ctx)
+        ctx_json = json.dumps(ctx.model_dump(), ensure_ascii=False)
+
+        assert "SUBJID (Subject Identifier (受试者唯一编码))" in sys_prompt
+        assert "AVAL (Primary Endpoint Analysis Value)" in sys_prompt
+
+        cfg_builder = OpenCodeConfigBuilder(
+            db,
+            database_url=f"sqlite:///{f13_env['db_file']}",
+            upload_dir=f13_env["upload_dir"],
+        )
+        bundle = cfg_builder.build(
+            project_id=pid,
+            mentions=mentions,
+            require_api_key=False,
+        )
+        try:
+            agents_md = bundle.agents_md_path.read_text(encoding="utf-8")
+        finally:
+            bundle.cleanup()
+        assert "SUBJID (Subject Identifier (受试者唯一编码))" in agents_md
+
+    for surface_name, text_blob in {
+        "codebook.json": export_json_text,
+        "codebook.csv": export_csv_text,
+        "icde_inspect_dataset": mcp_text,
+        "chat_context": "\n".join([ctx_json, sys_prompt, agents_md]),
+    }.items():
+        for canary in (
+            canary_pk,
+            canary_note,
+            canary_unlabeled_arm,
+            str(canary_numeric),
+        ):
+            assert canary not in text_blob, f"Canary '{canary}' leaked in {surface_name}"
+
+    # 3. Cross-format `#5` Version Diff (`.xpt` v1 -> `.parquet` v2) preserves CDISC column labels
+    df_v1 = _build_syn_250_dataframe(aval_delta=0.0)
+    df_v2 = _build_syn_250_dataframe(aval_delta=0.0)
+    df_v2.loc[df_v2["SUBJID"] == "SYN-SUBJ-0105", "AVAL"] = 999.25
+
+    ds_v1, _ = _create_and_upload_dataset(
+        client,
+        project_id=pid,
+        dataset_name="SYN_F13_DIFF_V1",
+        filename="SYN_F13_V1.xpt",
+        raw_bytes=_generate_syn_xpt_bytes(gen_dir, df_v1, SYN_CDISC_LABELS, name="v1.xpt"),
+    )
+    ds_v2_create = client.post(
+        "/api/datasets",
+        json={
+            "name": "SYN_F13_DIFF_V2",
+            "project_id": pid,
+            "parent_dataset_id": ds_v1["id"],
+            "version_name": "v2.0",
+        },
+    ).json()
+    up_v2 = client.post(
+        f"/api/datasets/{ds_v2_create['id']}/files?project_id={pid}",
+        files=[
+            (
+                "files",
+                (
+                    "SYN_F13_V2.parquet",
+                    io.BytesIO(_generate_syn_parquet_bytes(df_v2, SYN_CDISC_LABELS)),
+                    "application/octet-stream",
+                ),
+            )
+        ],
+    )
+    assert up_v2.status_code == 200
+
+    diff_resp = client.get(f"/api/datasets/{ds_v2_create['id']}/diff?project_id={pid}")
+    assert diff_resp.status_code == 200, diff_resp.text
+    diff_body = diff_resp.json()
+    assert diff_body["modified_subjects"] == 1
+    assert diff_body["modified_subject_ids"] == ["SYN-SUBJ-0105"]
+    assert diff_body["column_labels"]["AVAL"] == "Analysis Value"
+    assert diff_body["cell_changes"][0]["column_label"] == "Analysis Value"
+
+
+def test_f13_3_raw_file_download_sha256_invariance_and_404_isolation(f13_env):
+    """
+    Verify raw file download endpoints (`/download` and `/files/{file_id}/download`):
+    - Exact byte-for-byte SHA-256 preservation before, during, and after download across `.sas7bdat`, `.xpt`, `.parquet`;
+    - `0o444` POSIX lock preserved;
+    - RFC 5987 `Content-Disposition: attachment` header;
+    - Cross-project access (including identical filenames), missing `dataset_id`, forged `file_id`,
+      and cross-dataset `file_id` (Dataset B's valid `file_id` under Dataset A's URL) ALL return `HTTP 404`!
+    """
+    client: TestClient = f13_env["client"]
+    gen_dir: Path = f13_env["gen_dir"]
+    proj_a = _create_project(client, "SYN-PROJ-F13-ALPHA")
+    proj_b = _create_project(client, "SYN-PROJ-F13-BETA")
+    pid_a = proj_a["id"]
+    pid_b = proj_b["id"]
+
+    df_a = _build_syn_250_dataframe(aval_delta=0.0)
+    df_b = _build_syn_250_dataframe(aval_delta=50.0)
+
+    sas_bytes = _generate_syn_sas7bdat_bytes(gen_dir, df_a, SYN_CDISC_LABELS, name="raw.sas7bdat")
+    xpt_bytes_a = _generate_syn_xpt_bytes(gen_dir, df_a, SYN_CDISC_LABELS, name="raw_a.xpt")
+    xpt_bytes_b = _generate_syn_xpt_bytes(gen_dir, df_b, SYN_CDISC_LABELS, name="raw_b.xpt")
+    pq_bytes = _generate_syn_parquet_bytes(df_a, SYN_CDISC_LABELS)
+
+    ds_sas, f_sas = _create_and_upload_dataset(
+        client,
+        project_id=pid_a,
+        dataset_name="SYN_RAW_SAS",
+        filename="SYN_SHARED_NAME.sas7bdat",
+        raw_bytes=sas_bytes,
+    )
+    ds_xpt_a, f_xpt_a = _create_and_upload_dataset(
+        client,
+        project_id=pid_a,
+        dataset_name="SYN_RAW_XPT_A",
+        filename="SYN_SHARED_ADSL.xpt",
+        raw_bytes=xpt_bytes_a,
+    )
+    ds_pq_a, f_pq_a = _create_and_upload_dataset(
+        client,
+        project_id=pid_a,
+        dataset_name="SYN_RAW_PQ_A",
+        filename="SYN_UTF8_合成_ADLB.parquet",
+        raw_bytes=pq_bytes,
+    )
+    ds_xpt_b, f_xpt_b = _create_and_upload_dataset(
+        client,
+        project_id=pid_b,
+        dataset_name="SYN_RAW_XPT_B",
+        filename="SYN_SHARED_ADSL.xpt",
+        raw_bytes=xpt_bytes_b,
+    )
+
+    for ds_item, f_item, orig_bytes, expected_fname in [
+        (ds_sas, f_sas, sas_bytes, "SYN_SHARED_NAME.sas7bdat"),
+        (ds_xpt_a, f_xpt_a, xpt_bytes_a, "SYN_SHARED_ADSL.xpt"),
+        (ds_pq_a, f_pq_a, pq_bytes, "SYN_UTF8_合成_ADLB.parquet"),
+    ]:
+        expected_sha = hashlib.sha256(orig_bytes).hexdigest()
+
+        with f13_env["SessionFactory"]() as db:
+            disk_file = Path(
+                db.query(DatasetFile).filter(DatasetFile.id == f_item["id"]).one().file_path
+            )
+            assert stat.S_IMODE(os.lstat(disk_file).st_mode) == 0o444
+            assert hashlib.sha256(disk_file.read_bytes()).hexdigest() == expected_sha
+
+        dl_1 = client.get(f"/api/datasets/{ds_item['id']}/download?project_id={pid_a}")
+        assert dl_1.status_code == 200, dl_1.text
+        assert hashlib.sha256(dl_1.content).hexdigest() == expected_sha
+        cd_hdr = dl_1.headers.get("content-disposition", "")
+        assert "attachment;" in cd_hdr
+        assert "filename*=UTF-8''" in cd_hdr
+
+        dl_2 = client.get(
+            f"/api/datasets/{ds_item['id']}/files/{f_item['id']}/download?project_id={pid_a}"
+        )
+        assert dl_2.status_code == 200
+        assert hashlib.sha256(dl_2.content).hexdigest() == expected_sha
+
+        with f13_env["SessionFactory"]() as db:
+            disk_file = Path(
+                db.query(DatasetFile).filter(DatasetFile.id == f_item["id"]).one().file_path
+            )
+            assert stat.S_IMODE(os.lstat(disk_file).st_mode) == 0o444
+            assert hashlib.sha256(disk_file.read_bytes()).hexdigest() == expected_sha
+
+    # Missing project_id -> 422
+    assert client.get(f"/api/datasets/{ds_xpt_a['id']}/download").status_code == 422
+    assert client.get(f"/api/datasets/{ds_xpt_a['id']}/preview").status_code == 422
+
+    # Cross-project, non-existent dataset_id, forged file_id, and cross-dataset file_id -> ALL HTTP 404!
+    not_found_urls = [
+        # Cross-project dataset preview & download (same filename SYN_SHARED_ADSL.xpt in both projects)
+        f"/api/datasets/{ds_xpt_b['id']}/preview?project_id={pid_a}",
+        f"/api/datasets/{ds_xpt_b['id']}/download?project_id={pid_a}",
+        f"/api/datasets/{ds_xpt_b['id']}/files/{f_xpt_b['id']}/download?project_id={pid_a}",
+        # Non-existent dataset_id
+        f"/api/datasets/00000000-0000-4000-8000-000000000404/preview?project_id={pid_a}",
+        f"/api/datasets/00000000-0000-4000-8000-000000000404/download?project_id={pid_a}",
+        # Forged file_id under valid dataset_id
+        f"/api/datasets/{ds_xpt_a['id']}/preview?project_id={pid_a}&file_id=forged-file-id-999",
+        f"/api/datasets/{ds_xpt_a['id']}/download?project_id={pid_a}&file_id=forged-file-id-999",
+        f"/api/datasets/{ds_xpt_a['id']}/files/forged-file-id-999/download?project_id={pid_a}",
+        # Same-project cross-dataset file_id (`f_pq_a` belongs to `ds_pq_a`, NOT `ds_xpt_a`!)
+        f"/api/datasets/{ds_xpt_a['id']}/preview?project_id={pid_a}&file_id={f_pq_a['id']}",
+        f"/api/datasets/{ds_xpt_a['id']}/files/{f_pq_a['id']}/preview?project_id={pid_a}",
+        f"/api/datasets/{ds_xpt_a['id']}/download?project_id={pid_a}&file_id={f_pq_a['id']}",
+        f"/api/datasets/{ds_xpt_a['id']}/files/{f_pq_a['id']}/download?project_id={pid_a}",
+        # Cross-project file_id (`f_xpt_b` under `ds_xpt_a`)
+        f"/api/datasets/{ds_xpt_a['id']}/files/{f_xpt_b['id']}/download?project_id={pid_a}",
+    ]
+    for url in not_found_urls:
+        resp = client.get(url)
+        assert resp.status_code == 404, f"Expected 404 for {url}, got {resp.status_code}: {resp.text}"
+
+
+def test_f13_4_pagination_422_boundaries_and_windowed_slice_accuracy(
+    f13_env,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """
+    Verify strict `HTTP 422` validation on out-of-bounds `offset` / `limit` (`offset < 0`,
+    `limit < 1`, `limit > 500`) vs `200` on `limit=500`, AND prove Parquet windowed preview
+    reads ONLY overlapping row groups without scanning the full multi-row-group file.
+    """
+    client: TestClient = f13_env["client"]
+    project = _create_project(client, "SYN-PROJ-F13-PAGINATION-BOUNDS")
+    pid = project["id"]
+
+    df_250 = _build_syn_250_dataframe()
+    # 250 rows / row_group_size=50 -> 5 distinct Parquet row groups (0..49, 50..99, 100..149, 150..199, 200..249)
+    pq_bytes = _generate_syn_parquet_bytes(df_250, SYN_CDISC_LABELS, row_group_size=50)
+    ds, f_meta = _create_and_upload_dataset(
+        client,
+        project_id=pid,
+        dataset_name="SYN_F13_5RG_PARQUET",
+        filename="SYN_F13_5RG.parquet",
+        raw_bytes=pq_bytes,
+    )
+    ds_id = ds["id"]
+    fid = f_meta["id"]
+
+    # Out-of-bounds query params MUST return HTTP 422
+    invalid_params = [
+        "offset=-1&limit=50",
+        "offset=-10&limit=50",
+        "offset=0&limit=0",
+        "offset=0&limit=-5",
+        "offset=0&limit=501",
+        "offset=0&limit=99999",
+    ]
+    for qs in invalid_params:
+        r_ds = client.get(f"/api/datasets/{ds_id}/preview?project_id={pid}&{qs}")
+        assert r_ds.status_code == 422, f"/preview?{qs} -> {r_ds.status_code}"
+        r_f = client.get(f"/api/datasets/{ds_id}/files/{fid}/preview?project_id={pid}&{qs}")
+        assert r_f.status_code == 422, f"/files/preview?{qs} -> {r_f.status_code}"
+
+    # Valid boundary limit=500 -> HTTP 200
+    ok_500 = client.get(f"/api/datasets/{ds_id}/preview?project_id={pid}&offset=0&limit=500")
+    assert ok_500.status_code == 200
+    assert len(ok_500.json()["rows"]) == 250
+
+    # Offset past total_rows (offset=250, limit=50) -> HTTP 200, empty rows, has_more=False
+    past_end = client.get(f"/api/datasets/{ds_id}/preview?project_id={pid}&offset=250&limit=50")
+    assert past_end.status_code == 200
+    assert past_end.json()["rows"] == []
+    assert past_end.json()["has_more"] is False
+
+    # Spy on `pq.ParquetFile.read_row_group` to prove `offset=110, limit=25` (inside row group #2: 100..149)
+    # reads ONLY 1 row group (index 2) rather than all 5 row groups!
+    read_rg_indices: List[int] = []
+    orig_read_rg = pq.ParquetFile.read_row_group
+
+    def _spy_read_row_group(self, i: int, *args, **kwargs):
+        read_rg_indices.append(i)
+        return orig_read_rg(self, i, *args, **kwargs)
+
+    monkeypatch.setattr(pq.ParquetFile, "read_row_group", _spy_read_row_group)
+
+    window_resp = client.get(
+        f"/api/datasets/{ds_id}/preview?project_id={pid}&offset=110&limit=25"
+    )
+    assert window_resp.status_code == 200
+    w_body = window_resp.json()
+    assert len(w_body["rows"]) == 25
+    assert w_body["rows"][0]["SUBJID"] == "SYN-SUBJ-0111"
+    assert w_body["rows"][-1]["SUBJID"] == "SYN-SUBJ-0135"
+    assert read_rg_indices == [2], f"Expected only row group [2] read, got {read_rg_indices}"
+
+
+def test_f13_5_corrupted_binaries_error_recovery_and_disallowed_extension_400(
+    f13_env,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """
+    Negative & resilience verification:
+    1. Disallowed extensions (`.exe`, `.sh`, `.py`, `.bat`) and files exceeding `MAX_FILE_SIZE`
+       fail closed (`HTTP 400`) BEFORE writing to disk;
+    2. Corrupted / truncated `.sas7bdat`, `.xpt`, `.parquet`, `.xlsx`, and NUL-byte `.csv`
+       uploads do NOT crash with `500` — they persist `parse_status == "error"` with readable
+       `parse_error`, lock `0o444` on disk, return safe `parse_status == "error"` on `/preview`,
+       and allow immediate subsequent valid `250`-row uploads in the same project to succeed!
+    """
+    import app.routers.datasets as datasets_router
+
+    client: TestClient = f13_env["client"]
+    gen_dir: Path = f13_env["gen_dir"]
+    project = _create_project(client, "SYN-PROJ-F13-RESILIENCE")
+    pid = project["id"]
+
+    # 1. Disallowed executable/script extensions -> HTTP 400, zero disk files
+    ds_reject = client.post(
+        "/api/datasets",
+        json={"name": "SYN_REJECT_TARGET", "project_id": pid},
+    ).json()
+    for bad_name, bad_bytes in [
+        ("SYN_MALWARE.exe", b"MZ\x90\x00SYN_PE_HEADER"),
+        ("SYN_DROPPER.sh", b"#!/bin/sh\necho syn\n"),
+        ("SYN_SCRIPT.py", b"import os\n"),
+        ("SYN_BATCH.bat", b"@echo off\n"),
+    ]:
+        rej = client.post(
+            f"/api/datasets/{ds_reject['id']}/files?project_id={pid}",
+            files=[("files", (bad_name, io.BytesIO(bad_bytes), "application/octet-stream"))],
+        )
+        assert rej.status_code == 400, f"Expected 400 for {bad_name}, got {rej.status_code}"
+
+    # Size cap check (monkeypatch MAX_FILE_SIZE to 1024 bytes temporarily to avoid 51MB memory spike in CI)
+    monkeypatch.setattr(datasets_router, "MAX_FILE_SIZE", 1024)
+    too_large = client.post(
+        f"/api/datasets/{ds_reject['id']}/files?project_id={pid}",
+        files=[("files", ("SYN_BIG.xpt", io.BytesIO(b"X" * 2048), "application/octet-stream"))],
+    )
+    assert too_large.status_code == 400
+    monkeypatch.undo()
+
+    # 2. Corrupted / truncated binary uploads across .sas7bdat, .xpt, .parquet, .xlsx, .csv
+    df_valid = _build_syn_250_dataframe()
+    valid_sas = _generate_syn_sas7bdat_bytes(gen_dir, df_valid, SYN_CDISC_LABELS, name="ok.sas7bdat")
+    valid_xpt = _generate_syn_xpt_bytes(gen_dir, df_valid, SYN_CDISC_LABELS, name="ok.xpt")
+    valid_pq = _generate_syn_parquet_bytes(df_valid, SYN_CDISC_LABELS)
+
+    corrupted_cases = [
+        ("SYN_TRUNC.sas7bdat", valid_sas[:48]),
+        ("SYN_GARBAGE.sas7bdat", b"NOT_A_VALID_SAS7BDAT_BINARY_PAYLOAD" * 8),
+        ("SYN_TRUNC.xpt", b"HEADER RECORD*******INVALID_TRUNCATED_XPT"),
+        ("SYN_BAD.parquet", b"PAR1_CORRUPTED_FOOTER_BYTES_NOT_PARQUET"),
+        ("SYN_EMPTY.parquet", b""),
+        ("SYN_NUL.csv", b"SUBJID,AGE\nSYN-0001,\x00\xff\xfe\n"),
+    ]
+
+    for bad_fname, corrupt_bytes in corrupted_cases:
+        ds_bad, f_bad = _create_and_upload_dataset(
+            client,
+            project_id=pid,
+            dataset_name=f"SYN_BAD_{bad_fname}",
+            filename=bad_fname,
+            raw_bytes=corrupt_bytes,
+        )
+        assert f_bad["parse_status"] == "error", f"Expected error for {bad_fname}: {f_bad}"
+        assert f_bad["parse_error"] and len(f_bad["parse_error"]) > 0
+        assert ds_bad["parse_status"] == "error"
+
+        prev_resp = client.get(f"/api/datasets/{ds_bad['id']}/preview?project_id={pid}")
+        assert prev_resp.status_code == 200, prev_resp.text
+        prev_body = prev_resp.json()
+        assert prev_body["parse_status"] == "error"
+        assert prev_body["parse_error"]
+        assert prev_body["rows"] == []
+        assert prev_body["total_rows"] == 0
+
+        # Stored raw file is still locked 0o444 and cleanly deletable via 3-phase DeletionCoordinator
+        del_resp = client.delete(f"/api/datasets/{ds_bad['id']}?project_id={pid}")
+        assert del_resp.status_code == 204
+
+    # 3. Immediately following valid 250-row uploads in the exact same project succeed seamlessly!
+    for rec_name, rec_fname, rec_bytes in [
+        ("SYN_RECOVERED_SAS", "SYN_OK_250.sas7bdat", valid_sas),
+        ("SYN_RECOVERED_XPT", "SYN_OK_250.xpt", valid_xpt),
+        ("SYN_RECOVERED_PQ", "SYN_OK_250.parquet", valid_pq),
+    ]:
+        ds_ok, f_ok = _create_and_upload_dataset(
+            client,
+            project_id=pid,
+            dataset_name=rec_name,
+            filename=rec_fname,
+            raw_bytes=rec_bytes,
+        )
+        assert f_ok["parse_status"] == "parsed"
+        assert f_ok["row_count"] == 250
+        p3 = client.get(
+            f"/api/datasets/{ds_ok['id']}/preview?project_id={pid}&offset=100&limit=50"
+        )
+        assert p3.status_code == 200
+        assert len(p3.json()["rows"]) == 50
+        assert p3.json()["rows"][0]["SUBJID"] == "SYN-SUBJ-0101"
+
+
+def test_f13_6_trial_mode_401_and_sqlite_sha256_invariance(
+    f13_env,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """
+    Verify `ICDE_TRIAL_MODE=1` Bearer auth gate on F13 upload, paginated preview, and raw download:
+    - Unauthenticated / invalid-token requests return `HTTP 401` with byte-identical SQLite SHA-256;
+    - Valid Bearer token requests succeed (`200`).
+    """
+    client: TestClient = f13_env["client"]
+    gen_dir: Path = f13_env["gen_dir"]
+    db_file: Path = f13_env["db_file"]
+    engine = f13_env["engine"]
+
+    project = _create_project(client, "SYN-PROJ-F13-TRIAL-AUTH")
+    pid = project["id"]
+    df_250 = _build_syn_250_dataframe()
+    xpt_bytes = _generate_syn_xpt_bytes(gen_dir, df_250, SYN_CDISC_LABELS)
+    ds, f_meta = _create_and_upload_dataset(
+        client,
+        project_id=pid,
+        dataset_name="SYN_TRIAL_AUTH_XPT",
+        filename="SYN_TRIAL.xpt",
+        raw_bytes=xpt_bytes,
+    )
+    ds_id = ds["id"]
+    fid = f_meta["id"]
+
+    syn_token = "syn-f13-trial-bearer-token-2026"
+    monkeypatch.setenv("ICDE_TRIAL_MODE", "1")
+    monkeypatch.setenv("ICDE_AUTH_TOKEN", syn_token)
+
+    engine.dispose()
+    sqlite_sha_before = hashlib.sha256(db_file.read_bytes()).hexdigest()
+
+    for method, url, kwargs in [
+        ("GET", f"/api/datasets/{ds_id}/preview?project_id={pid}&offset=0&limit=50", {}),
+        ("GET", f"/api/datasets/{ds_id}/files/{fid}/preview?project_id={pid}", {}),
+        ("GET", f"/api/datasets/{ds_id}/download?project_id={pid}", {}),
+        ("GET", f"/api/datasets/{ds_id}/files/{fid}/download?project_id={pid}", {}),
+        (
+            "POST",
+            f"/api/datasets/{ds_id}/files?project_id={pid}",
+            {
+                "files": [
+                    ("files", ("UNAUTH.xpt", io.BytesIO(xpt_bytes), "application/octet-stream"))
+                ]
+            },
+        ),
+        (
+            "GET",
+            f"/api/datasets/{ds_id}/download?project_id={pid}",
+            {"headers": {"Authorization": "Bearer wrong-syn-token"}},
+        ),
+    ]:
+        unauth_resp = client.request(method, url, **kwargs)
+        assert unauth_resp.status_code == 401, f"{method} {url} -> {unauth_resp.status_code}"
+
+    engine.dispose()
+    sqlite_sha_after = hashlib.sha256(db_file.read_bytes()).hexdigest()
+    assert sqlite_sha_after == sqlite_sha_before
+
+    auth_headers = {"Authorization": f"Bearer {syn_token}"}
+    ok_prev = client.get(
+        f"/api/datasets/{ds_id}/preview?project_id={pid}&offset=100&limit=50",
+        headers=auth_headers,
+    )
+    assert ok_prev.status_code == 200
+    assert ok_prev.json()["rows"][0]["SUBJID"] == "SYN-SUBJ-0101"
+
+    ok_dl = client.get(
+        f"/api/datasets/{ds_id}/download?project_id={pid}",
+        headers=auth_headers,
+    )
+    assert ok_dl.status_code == 200
+    assert hashlib.sha256(ok_dl.content).hexdigest() == hashlib.sha256(xpt_bytes).hexdigest()
+
+
+def test_f13_7_joint_lineage_f22_manifest_f18_references_f15_and_17_table_cascade_delete(f13_env):
+    """
+    Joint `#13 x #22 x #18 x #15 x #3` end-to-end integration test:
+    1. Import 250-row `.xpt` (`RAW`), `.parquet`, and `.sas7bdat` datasets + `#15` `SYNTH_F13_SAP.md`
+       reference + `#18` script revision + `#6` cohort draft + `#14` chat turn audit + approval record
+       so all project-scoped tables are populated;
+    2. Bind `.xpt -> .parquet` via `#22` `PUT /api/datasets/{id}/relationship`, verify cycle guard
+       (`422 LINEAGE_CYCLE_DETECTED`), unbind (`none`), and rebind (`derived` with script provenance),
+       confirming paginated preview (`101..150`) and raw download `SHA-256` remain byte-identical;
+    3. Export `#18` `GET /api/projects/{id}/lineage-manifest`: validate closed-set Pydantic schema,
+       `file_format` values (`"xpt"`, `"parquet"`, `"sas7bdat"`), exact `file_sha256` digests, and
+       ZERO free-text / variable-label / row-value leakage;
+    4. Execute `DELETE /api/projects/{id}` with `PRAGMA foreign_keys=ON` and verify `HTTP 204`,
+       ALL 17 SQLite tables cleared to `0` rows, and ALL `0o444` files/folders removed from disk!
+    """
+    client: TestClient = f13_env["client"]
+    gen_dir: Path = f13_env["gen_dir"]
+    upload_dir: Path = f13_env["upload_dir"]
+
+    project = _create_project(client, "SYN-PROJ-F13-JOINT-17TBL")
+    pid = project["id"]
+
+    df_250 = _build_syn_250_dataframe()
+    xpt_bytes = _generate_syn_xpt_bytes(gen_dir, df_250, SYN_CDISC_LABELS, name="joint.xpt")
+    pq_bytes = _generate_syn_parquet_bytes(df_250, SYN_CDISC_LABELS)
+    sas_bytes = _generate_syn_sas7bdat_bytes(gen_dir, df_250, SYN_CDISC_LABELS, name="joint.sas7bdat")
+
+    xpt_sha = hashlib.sha256(xpt_bytes).hexdigest()
+    pq_sha = hashlib.sha256(pq_bytes).hexdigest()
+    sas_sha = hashlib.sha256(sas_bytes).hexdigest()
+
+    ds_xpt, _ = _create_and_upload_dataset(
+        client,
+        project_id=pid,
+        dataset_name="SYN_JOINT_RAW_XPT",
+        filename="SYN_JOINT_RAW.xpt",
+        raw_bytes=xpt_bytes,
+    )
+    ds_pq, _ = _create_and_upload_dataset(
+        client,
+        project_id=pid,
+        dataset_name="SYN_JOINT_DERIVED_PQ",
+        filename="SYN_JOINT_DERIVED.parquet",
+        raw_bytes=pq_bytes,
+    )
+    ds_sas, _ = _create_and_upload_dataset(
+        client,
+        project_id=pid,
+        dataset_name="SYN_JOINT_SAS",
+        filename="SYN_JOINT_DM.sas7bdat",
+        raw_bytes=sas_bytes,
+    )
+
+    # Register a `#18` reusable script in the same project
+    sc_resp = client.post(
+        "/api/scripts",
+        json={
+            "project_id": pid,
+            "name": "syn_f13_cdisc_derive",
+            "display_name": "SYN F13 CDISC Derivation",
+            "description": "Synthetic derivation script for joint F13 x F22 test",
+            "code": "def transform(df):\n    return df[df['AGE'] >= 35]\n",
+        },
+    )
+    assert sc_resp.status_code == 201, sc_resp.text
+    script_id = sc_resp.json()["id"]
+
+    # Upload a `#15` SAP reference document
+    sap_md = b"# SYNTH-F13 SAP\n\n## 1. Primary Endpoint\nSynthetic AVAL endpoint definition.\n"
+    ref_resp = client.post(
+        "/api/references/upload",
+        data={"project_id": pid},
+        files=[("file", ("SYNTH_F13_SAP.md", io.BytesIO(sap_md), "text/markdown"))],
+    )
+    assert ref_resp.status_code == 201, ref_resp.text
+
+    # Create a `#6` Cohort draft on the `.xpt` dataset (verifying F06 works natively on `.xpt`!)
+    draft_resp = client.post(
+        f"/api/datasets/{ds_xpt['id']}/cohorts/drafts?project_id={pid}",
+        json={
+            "project_id": pid,
+            "name": "SYN-F13-XPT-COHORT",
+            "criteria": [
+                {
+                    "step_id": "inc_age",
+                    "criterion_type": "inclusion",
+                    "column_name": "AGE",
+                    "operator": "gte",
+                    "value": 40,
+                }
+            ],
+        },
+    )
+    assert draft_resp.status_code == 201, draft_resp.text
+
+    # Populate `#14` conversation + chat_messages + chat_turn_audits + chat_turn_events + harness_approvals
+    with f13_env["SessionFactory"]() as db:
+        conv = Conversation(project_id=pid, title="SYN-F13 Joint Turn")
+        db.add(conv)
+        db.flush()
+        u_msg = ChatMessage(conversation_id=conv.id, role="user", content="Inspect @SYN_JOINT_RAW_XPT")
+        a_msg = ChatMessage(conversation_id=conv.id, role="assistant", content="SYN summary")
+        db.add_all([u_msg, a_msg])
+        db.flush()
+
+        audit_svc = ChatAuditService(db)
+        turn_audit = audit_svc.start_turn(
+            project_id=pid,
+            conversation_id=conv.id,
+            user_message_id=u_msg.id,
+            assistant_message_id=a_msg.id,
+            model_name="syn-model",
+            execution_mode="direct_llm",
+            mentions=[MentionRef(type="dataset", id=ds_xpt["id"], path="@SYN_JOINT_RAW_XPT")],
+        )
+        audit_svc.record_error_event(
+            turn_audit,
+            error_code="SYN_DIAG",
+            raw_error_text="synthetic event",
+            tool_name="icde_inspect_dataset",
+        )
+        audit_svc.finalize_turn(
+            turn_audit,
+            model_name="syn-model",
+            execution_mode="direct_llm",
+            provider_usage=None,
+            prompt_text_for_estimate="Inspect",
+            completion_text_for_estimate="SYN summary",
+            turn_latency_ms=12,
+        )
+        ApprovalStore(db).create(
+            action="confirm_syn_f13",
+            title="SYN F13 Approval",
+            summary="Synthetic approval record",
+            options=["Approve", "Reject"],
+            conversation_id=conv.id,
+            project_id=pid,
+        )
+        db.commit()
+
+    # `#22` Bind `.parquet` as derived from `.xpt` with script provenance
+    bind_resp = client.put(
+        f"/api/datasets/{ds_pq['id']}/relationship?project_id={pid}",
+        json={
+            "project_id": pid,
+            "relationship_type": "derived",
+            "source_dataset_id": ds_xpt["id"],
+            "script_id": script_id,
+        },
+    )
+    assert bind_resp.status_code == 200, bind_resp.text
+    assert bind_resp.json()["type"] == "DERIVED"
+
+    # Attempt reverse cycle `.xpt` -> `.parquet` -> MUST fail closed with 422 LINEAGE_CYCLE_DETECTED
+    cycle_resp = client.put(
+        f"/api/datasets/{ds_xpt['id']}/relationship?project_id={pid}",
+        json={
+            "project_id": pid,
+            "relationship_type": "derived",
+            "source_dataset_id": ds_pq["id"],
+        },
+    )
+    assert cycle_resp.status_code == 422, cycle_resp.text
+    assert cycle_resp.json()["code"] == "LINEAGE_CYCLE_DETECTED"
+
+    # Unbind `.parquet` (`none`) and rebind (`derived`)
+    unbind_resp = client.put(
+        f"/api/datasets/{ds_pq['id']}/relationship?project_id={pid}",
+        json={"project_id": pid, "relationship_type": "none"},
+    )
+    assert unbind_resp.status_code == 200
+    assert unbind_resp.json()["type"] == "RAW"
+
+    rebind_resp = client.put(
+        f"/api/datasets/{ds_pq['id']}/relationship?project_id={pid}",
+        json={
+            "project_id": pid,
+            "relationship_type": "derived",
+            "source_dataset_id": ds_xpt["id"],
+            "script_id": script_id,
+        },
+    )
+    assert rebind_resp.status_code == 200
+
+    # Paginated preview & raw download SHA-256 remain 100% intact after bind/cycle/unbind/rebind!
+    for target_id, expected_sha in [(ds_xpt["id"], xpt_sha), (ds_pq["id"], pq_sha), (ds_sas["id"], sas_sha)]:
+        p3 = client.get(f"/api/datasets/{target_id}/preview?project_id={pid}&offset=100&limit=50")
+        assert p3.status_code == 200
+        assert p3.json()["rows"][0]["SUBJID"] == "SYN-SUBJ-0101"
+        dl = client.get(f"/api/datasets/{target_id}/download?project_id={pid}")
+        assert dl.status_code == 200
+        assert hashlib.sha256(dl.content).hexdigest() == expected_sha
+
+    # `#18` Zero-free-text closed-set `lineage-manifest` validation
+    manifest_resp = client.get(f"/api/projects/{pid}/lineage-manifest")
+    assert manifest_resp.status_code == 200, manifest_resp.text
+    manifest_raw = manifest_resp.text
+    validated_doc = LineageManifestDocument.model_validate_json(manifest_raw)
+    assert validated_doc.dataset_count == 3
+    exported_formats = {
+        f.file_format for ds_entry in validated_doc.datasets for f in ds_entry.files
+    }
+    assert exported_formats == {"xpt", "parquet", "sas7bdat"}
+    exported_shas = {
+        f.file_sha256 for ds_entry in validated_doc.datasets for f in ds_entry.files
+    }
+    assert exported_shas == {xpt_sha, pq_sha, sas_sha}
+
+    for forbidden_free_text in (
+        "Subject ID",
+        "Age (Years)",
+        "Analysis Value",
+        "SYN-SUBJ-0001",
+        "SYN_JOINT_RAW_XPT",
+        "SYNTH_F13_SAP.md",
+    ):
+        assert forbidden_free_text not in manifest_raw
+
+    # `#3` 3-Phase Crash-Safe `DELETE /api/projects/{id}` with `PRAGMA foreign_keys=ON` across all 17 tables
+    with f13_env["SessionFactory"]() as db:
+        table_names = [
+            row[0]
+            for row in db.execute(
+                text(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+                )
+            ).fetchall()
+        ]
+    assert len(table_names) == 17, f"Expected 17 SQLite business tables, got {len(table_names)}: {table_names}"
+
+    del_proj = client.delete(f"/api/projects/{pid}")
+    assert del_proj.status_code == 204, del_proj.text
+
+    # All 16 project-scoped tables (everything except global `llm_settings`) must have 0 rows!
+    with f13_env["SessionFactory"]() as db:
+        for tbl in table_names:
+            if tbl == "llm_settings":
+                continue
+            cnt = db.execute(text(f'SELECT COUNT(*) FROM "{tbl}"')).scalar()
+            assert cnt == 0, f"Residual rows ({cnt}) in table '{tbl}' after project delete!"
+
+    remaining_disk_items = [p for p in upload_dir.iterdir() if p.name != ".gitkeep"]
+    assert remaining_disk_items == [], f"Residual disk items after project delete: {remaining_disk_items}"

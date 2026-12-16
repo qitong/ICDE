@@ -1,16 +1,25 @@
 import os
 from pathlib import Path
+import re
 import stat
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import quote
 import uuid
 
 from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, Response, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy.orm import Session
 
-from ..config import ALLOWED_EXTENSIONS, MAX_FILE_SIZE, UPLOAD_DIR
+from ..config import (
+    ALLOWED_EXTENSIONS,
+    DEFAULT_PREVIEW_LIMIT,
+    MAX_FILE_SIZE,
+    MAX_PREVIEW_LIMIT,
+    UPLOAD_DIR,
+)
 from ..database import get_db
 from ..models.dataset import Dataset, DatasetFile, DatasetLineage, DatasetType
+from ..models.dataset_variable import DatasetVariable
 from ..models.project import Project
 from ..models.script import Script
 from ..schemas.dataset import (
@@ -25,6 +34,7 @@ from ..schemas.dataset import (
     SetRelationshipRequest,
 )
 from ..schemas.script import DeriveDatasetRequest
+from ..services.codebook_service import CodebookService
 from ..services.deletion_coordinator import DeletionCoordinator, DeletionError
 from ..services.diff_calculator import (
     DEFAULT_CELL_DIFF_LIMIT,
@@ -164,6 +174,197 @@ async def create_dataset(
     return dataset
 
 
+def _sanitize_upload_filename(raw_filename: Optional[str]) -> Tuple[str, str]:
+    """Validate uploaded filename and allowed extension before touching disk."""
+    raw = (raw_filename or "").strip()
+    if not raw or "\x00" in raw or any(ord(ch) < 32 for ch in raw):
+        raise HTTPException(status_code=400, detail="Invalid or empty upload filename")
+
+    normalized = raw.replace("\\", "/")
+    base_name = Path(normalized).name.strip()
+    if not base_name or base_name in (".", ".."):
+        raise HTTPException(status_code=400, detail="Invalid upload filename")
+
+    ext = Path(base_name).suffix.lower()
+    allowed_sorted = ", ".join(sorted(ALLOWED_EXTENSIONS))
+    if not ext or ext not in ALLOWED_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"File type '{ext}' not allowed. Allowed types: {allowed_sorted}",
+        )
+    return base_name, ext
+
+
+def _build_rfc5987_content_disposition(download_name: str) -> str:
+    """Build a header-injection-safe RFC 5987 `Content-Disposition: attachment` header."""
+    clean_name = (
+        Path(download_name).name.replace("\r", "").replace("\n", "").replace("\x00", "").strip()
+        or "dataset_file"
+    )
+    ascii_fallback = re.sub(r'[^A-Za-z0-9._\- ]', "_", clean_name).strip() or "dataset_file"
+    encoded_utf8 = quote(clean_name, safe="")
+    return f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded_utf8}"
+
+
+_DOWNLOAD_MEDIA_TYPES: Dict[str, str] = {
+    "csv": "text/csv",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "xls": "application/vnd.ms-excel",
+    "parquet": "application/vnd.apache.parquet",
+    "sas7bdat": "application/x-sas-data",
+    "xpt": "application/x-sas-xport",
+}
+
+
+def _resolve_scoped_dataset_file_or_404(
+    db: Session,
+    dataset: Dataset,
+    file_id: Optional[str] = None,
+) -> DatasetFile:
+    """
+    Resolve a `DatasetFile` strictly owned by `dataset`.
+    Returns HTTP 404 when `file_id` is forged, missing, or belongs to a different dataset,
+    or when `dataset` has no uploaded files.
+    """
+    if file_id is not None and file_id.strip():
+        target_fid = file_id.strip()
+        ds_file = (
+            db.query(DatasetFile)
+            .filter(DatasetFile.id == target_fid, DatasetFile.dataset_id == dataset.id)
+            .first()
+        )
+        if not ds_file:
+            raise HTTPException(status_code=404, detail="File not found")
+        return ds_file
+
+    ordered = (
+        db.query(DatasetFile)
+        .filter(DatasetFile.dataset_id == dataset.id)
+        .order_by(DatasetFile.created_at.asc(), DatasetFile.id.asc())
+        .all()
+    )
+    if not ordered:
+        raise HTTPException(status_code=404, detail="No files found in dataset")
+
+    parsed_first = sorted(
+        ordered,
+        key=lambda f: (0 if f.parse_status == "parsed" else 1),
+    )
+    return parsed_first[0]
+
+
+def _verify_confined_disk_file_or_404(raw_file_path: Optional[str]) -> Path:
+    """Verify physical dataset file exists inside `UPLOAD_DIR` with zero symlinks or `.deleting` segments."""
+    from ..harness.workspace_guard import WorkspaceGuard
+
+    if not raw_file_path or not raw_file_path.strip():
+        raise HTTPException(status_code=404, detail="File not found on disk")
+
+    raw_root = Path(UPLOAD_DIR).expanduser()
+    try:
+        root_st = os.lstat(raw_root)
+    except OSError as exc:
+        raise HTTPException(status_code=404, detail="Upload directory unavailable") from exc
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+        raise HTTPException(status_code=404, detail="Invalid upload directory")
+
+    resolved_root = raw_root.resolve(strict=True)
+    candidate = Path(raw_file_path).expanduser()
+    resolved_file = WorkspaceGuard._verify_confined_nonsymlink_path(candidate, resolved_root)
+    if resolved_file is None or not resolved_file.is_file():
+        raise HTTPException(status_code=404, detail="File not found on disk")
+
+    rel_parts = resolved_file.relative_to(resolved_root).parts
+    if not rel_parts or rel_parts[0] == ".deleting":
+        raise HTTPException(status_code=404, detail="File not found on disk")
+
+    return resolved_file
+
+
+def _build_paginated_dataset_preview(
+    db: Session,
+    *,
+    dataset: Dataset,
+    dataset_file: DatasetFile,
+    offset: int,
+    limit: int,
+    column_filter: Optional[str] = None,
+) -> Dict:
+    """Build paginated `FilePreview` payload, returning safe degraded payload when `parse_status == 'error'`."""
+    display_name = dataset_file.original_name or dataset_file.file_name
+    if dataset_file.parse_status == "error":
+        return {
+            "dataset_id": dataset.id,
+            "file_id": dataset_file.id,
+            "file_name": display_name,
+            "file_type": dataset_file.file_type,
+            "parse_status": "error",
+            "parse_error": dataset_file.parse_error or "File parsing failed",
+            "row_count": 0,
+            "total_rows": 0,
+            "column_count": 0,
+            "total_columns": 0,
+            "offset": offset,
+            "limit": limit,
+            "has_more": False,
+            "columns": [],
+            "column_labels": {},
+            "rows": [],
+            "sample_rows": [],
+        }
+
+    resolved_file = _verify_confined_disk_file_or_404(dataset_file.file_path)
+
+    var_rows = (
+        db.query(DatasetVariable)
+        .filter(
+            DatasetVariable.dataset_id == dataset.id,
+            DatasetVariable.file_id == dataset_file.id,
+        )
+        .all()
+    )
+    label_overrides: Dict[str, Optional[str]] = {
+        row.column_name: row.label.strip()
+        for row in var_rows
+        if row.column_name and row.label and row.label.strip()
+    }
+
+    try:
+        return FileParser.read_preview_slice(
+            resolved_file,
+            file_id=dataset_file.id,
+            file_name=display_name,
+            dataset_id=dataset.id,
+            file_type=dataset_file.file_type,
+            offset=offset,
+            limit=limit,
+            known_total_rows=dataset_file.row_count,
+            stored_column_info_json=dataset_file.column_info,
+            label_overrides=label_overrides,
+            column_filter=column_filter,
+        )
+    except Exception as exc:
+        return {
+            "dataset_id": dataset.id,
+            "file_id": dataset_file.id,
+            "file_name": display_name,
+            "file_type": dataset_file.file_type,
+            "parse_status": "error",
+            "parse_error": str(exc) or "Error reading file preview",
+            "row_count": 0,
+            "total_rows": 0,
+            "column_count": 0,
+            "total_columns": 0,
+            "offset": offset,
+            "limit": limit,
+            "has_more": False,
+            "columns": [],
+            "column_labels": {},
+            "rows": [],
+            "sample_rows": [],
+        }
+
+
 @router.post("/{dataset_id}/files", response_model=List[DatasetFileResponse])
 async def upload_files(
     dataset_id: str,
@@ -171,103 +372,120 @@ async def upload_files(
     project_id: Optional[str] = Query(None),
     db: Session = Depends(get_db),
 ):
-    """Upload files to a dataset."""
+    """Upload `.csv`, `.xlsx`, `.xls`, `.sas7bdat`, `.xpt`, or `.parquet` files to a dataset."""
     dataset = _get_scoped_dataset(db, dataset_id, project_id=project_id)
 
-    # Temporarily restore folder write bit when appending new uploaded files to an existing RAW dataset
-    dataset_folder = Path(dataset.folder_path)
-    if dataset.type == DatasetType.RAW and dataset_folder.exists():
-        os.chmod(dataset_folder, 0o755)
-
-    uploaded_files: List[DatasetFile] = []
-
+    # Pre-validate all extensions and 50 MB size caps in memory BEFORE touching disk or permissions
+    validated_payloads: List[Tuple[str, str, bytes]] = []
     for file in files:
-        ext = Path(file.filename).suffix.lower()
-        if ext not in ALLOWED_EXTENSIONS:
-            raise HTTPException(
-                status_code=400,
-                detail=f"File type '{ext}' not allowed. Allowed types: {', '.join(ALLOWED_EXTENSIONS)}"
-            )
-
-        file_id = str(uuid.uuid4())
-        file_name = f"{file_id}{ext}"
-        file_path = Path(dataset.folder_path) / file_name
-
+        safe_original_name, ext = _sanitize_upload_filename(file.filename)
         content = await file.read()
         if len(content) > MAX_FILE_SIZE:
             raise HTTPException(
                 status_code=400,
-                detail=f"File '{file.filename}' exceeds maximum size of {MAX_FILE_SIZE // (1024*1024)}MB"
+                detail=(
+                    f"File '{safe_original_name}' exceeds maximum size of "
+                    f"{MAX_FILE_SIZE // (1024 * 1024)}MB"
+                ),
             )
+        validated_payloads.append((safe_original_name, ext, content))
 
-        with open(file_path, "wb") as f:
-            f.write(content)
+    dataset_folder = Path(dataset.folder_path)
+    dataset_folder.mkdir(parents=True, exist_ok=True)
+    if dataset.type == DatasetType.RAW and dataset_folder.exists():
+        os.chmod(dataset_folder, 0o755)
 
-        dataset_file = DatasetFile(
-            id=file_id,
-            dataset_id=dataset_id,
-            file_name=file_name,
-            original_name=file.filename,
-            file_path=str(file_path),
-            file_type=ext.lstrip("."),
-            file_size=len(content),
-            parse_status="pending",
-        )
+    existing_count = db.query(DatasetFile).filter(DatasetFile.dataset_id == dataset_id).count()
+    uploaded_files: List[DatasetFile] = []
 
-        try:
-            row_count, column_count, columns, column_info_json = FileParser.parse_file(file_path)
-            dataset_file.row_count = row_count
-            dataset_file.column_count = column_count
-            dataset_file.column_info = column_info_json
-            dataset_file.parse_status = "parsed"
-            if dataset.row_count is None:
-                dataset.row_count = row_count
-            if dataset.column_count is None:
-                dataset.column_count = column_count
-        except Exception as e:
-            dataset_file.parse_status = "error"
-            dataset_file.parse_error = str(e)
+    try:
+        for safe_original_name, ext, content in validated_payloads:
+            file_id = str(uuid.uuid4())
+            file_name = f"{file_id}{ext}"
+            file_path = dataset_folder / file_name
 
-        db.add(dataset_file)
-        uploaded_files.append(dataset_file)
+            with open(file_path, "wb") as f:
+                f.write(content)
 
-    dataset.file_count = (
-        db.query(DatasetFile).filter(DatasetFile.dataset_id == dataset_id).count()
-        + len(uploaded_files)
-    )
-    dataset.total_size = sum(f.file_size for f in uploaded_files) + dataset.total_size
-
-    if dataset.project_id:
-        if dataset.parent_dataset_id:
-            parent_ver = (
-                db.query(Dataset)
-                .filter(
-                    Dataset.id == dataset.parent_dataset_id,
-                    Dataset.project_id == dataset.project_id,
-                )
-                .first()
+            dataset_file = DatasetFile(
+                id=file_id,
+                dataset_id=dataset_id,
+                file_name=file_name,
+                original_name=safe_original_name,
+                file_path=str(file_path),
+                file_type=ext.lstrip("."),
+                file_size=len(content),
+                parse_status="pending",
             )
-            if parent_ver is not None:
-                propagate_stale_on_new_version(
+            db.add(dataset_file)
+            db.flush()
+
+            try:
+                (
+                    row_count,
+                    column_count,
+                    columns,
+                    column_info_json,
+                    column_labels,
+                ) = FileParser.parse_file_with_labels(file_path)
+                dataset_file.row_count = row_count
+                dataset_file.column_count = column_count
+                dataset_file.column_info = column_info_json
+                dataset_file.parse_status = "parsed"
+                dataset_file.parse_error = None
+                if dataset.row_count is None:
+                    dataset.row_count = row_count
+                if dataset.column_count is None:
+                    dataset.column_count = column_count
+
+                CodebookService.seed_extracted_variable_labels(
                     db,
-                    parent_version=parent_ver,
-                    new_version=dataset,
-                    bound_project_id=dataset.project_id,
+                    dataset=dataset,
+                    ds_file=dataset_file,
+                    columns=columns,
+                    column_labels=column_labels,
                 )
-        propagate_stale_downstream_of_dataset(
-            db,
-            refreshed_dataset=dataset,
-            bound_project_id=dataset.project_id,
-        )
+            except Exception as e:
+                dataset_file.parse_status = "error"
+                dataset_file.parse_error = str(e) or "Failed to parse dataset file"
 
-    db.commit()
+            uploaded_files.append(dataset_file)
 
-    for f in uploaded_files:
-        db.refresh(f)
+        dataset.file_count = existing_count + len(uploaded_files)
+        dataset.total_size = sum(f.file_size for f in uploaded_files) + dataset.total_size
 
-    if dataset.type == DatasetType.RAW:
-        from ..harness.workspace_guard import WorkspaceGuard
-        WorkspaceGuard(db, workspace_root=UPLOAD_DIR).lock_raw_dataset_files(dataset.id)
+        if dataset.project_id:
+            if dataset.parent_dataset_id:
+                parent_ver = (
+                    db.query(Dataset)
+                    .filter(
+                        Dataset.id == dataset.parent_dataset_id,
+                        Dataset.project_id == dataset.project_id,
+                    )
+                    .first()
+                )
+                if parent_ver is not None:
+                    propagate_stale_on_new_version(
+                        db,
+                        parent_version=parent_ver,
+                        new_version=dataset,
+                        bound_project_id=dataset.project_id,
+                    )
+            propagate_stale_downstream_of_dataset(
+                db,
+                refreshed_dataset=dataset,
+                bound_project_id=dataset.project_id,
+            )
+
+        db.commit()
+
+        for f in uploaded_files:
+            db.refresh(f)
+    finally:
+        if dataset.type == DatasetType.RAW:
+            from ..harness.workspace_guard import WorkspaceGuard
+
+            WorkspaceGuard(db, workspace_root=UPLOAD_DIR).lock_raw_dataset_files(dataset.id)
 
     return uploaded_files
 
@@ -418,40 +636,101 @@ async def assign_dataset_to_project(
     return dataset
 
 
+@router.get("/{dataset_id}/preview", response_model=FilePreview)
+async def get_dataset_preview(
+    dataset_id: str,
+    project_id: Optional[str] = Query(None),
+    file_id: Optional[str] = Query(None),
+    offset: int = Query(0, ge=0),
+    limit: int = Query(DEFAULT_PREVIEW_LIMIT, ge=1, le=MAX_PREVIEW_LIMIT),
+    column_filter: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """
+    Server-side chunked paginated preview (`offset >= 0`, `1 <= limit <= 500`) for a dataset's
+    primary tabular file (or an explicit owned `file_id`), including merged CDISC / `#17` variable labels.
+    """
+    dataset = _get_scoped_dataset(db, dataset_id, project_id=project_id)
+    dataset_file = _resolve_scoped_dataset_file_or_404(db, dataset, file_id=file_id)
+    effective_filter = (column_filter or "").strip() or (search or "").strip() or None
+    return _build_paginated_dataset_preview(
+        db,
+        dataset=dataset,
+        dataset_file=dataset_file,
+        offset=offset,
+        limit=limit,
+        column_filter=effective_filter,
+    )
+
+
 @router.get("/{dataset_id}/files/{file_id}/preview", response_model=FilePreview)
 async def get_file_preview(
     dataset_id: str,
     file_id: str,
     project_id: Optional[str] = Query(None),
+    offset: int = Query(0, ge=0),
+    limit: int = Query(DEFAULT_PREVIEW_LIMIT, ge=1, le=MAX_PREVIEW_LIMIT),
+    column_filter: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
     db: Session = Depends(get_db),
 ):
-    """Get file structure preview with sample rows."""
-    _get_scoped_dataset(db, dataset_id, project_id=project_id)
-
-    dataset_file = (
-        db.query(DatasetFile)
-        .filter(DatasetFile.id == file_id, DatasetFile.dataset_id == dataset_id)
-        .first()
+    """Get paginated file structure preview with variable labels and windowed rows."""
+    dataset = _get_scoped_dataset(db, dataset_id, project_id=project_id)
+    dataset_file = _resolve_scoped_dataset_file_or_404(db, dataset, file_id=file_id)
+    effective_filter = (column_filter or "").strip() or (search or "").strip() or None
+    return _build_paginated_dataset_preview(
+        db,
+        dataset=dataset,
+        dataset_file=dataset_file,
+        offset=offset,
+        limit=limit,
+        column_filter=effective_filter,
     )
 
-    if not dataset_file:
-        raise HTTPException(status_code=404, detail="File not found")
 
-    if dataset_file.parse_status == "error":
-        raise HTTPException(
-            status_code=400,
-            detail=f"File parsing failed: {dataset_file.parse_error}"
-        )
+@router.get("/{dataset_id}/download")
+async def download_dataset_raw_file(
+    dataset_id: str,
+    project_id: Optional[str] = Query(None),
+    file_id: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """
+    Stream the original `0o444` dataset file byte-for-byte (`SHA-256` identical) with strict
+    `#3` `project_id` isolation and RFC 5987 `Content-Disposition: attachment`.
+    """
+    dataset = _get_scoped_dataset(db, dataset_id, project_id=project_id)
+    dataset_file = _resolve_scoped_dataset_file_or_404(db, dataset, file_id=file_id)
+    resolved_file = _verify_confined_disk_file_or_404(dataset_file.file_path)
 
-    file_path = Path(dataset_file.file_path)
-    if not file_path.exists():
-        raise HTTPException(status_code=404, detail="File not found on disk")
+    download_name = dataset_file.original_name or dataset_file.file_name
+    fmt = (dataset_file.file_type or resolved_file.suffix.lstrip(".")).strip().lower()
+    media_type = _DOWNLOAD_MEDIA_TYPES.get(fmt, "application/octet-stream")
 
-    try:
-        preview = FileParser.get_preview(file_path, file_id, dataset_file.original_name)
-        return preview
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error reading file: {str(e)}")
+    return FileResponse(
+        path=resolved_file,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": _build_rfc5987_content_disposition(download_name),
+        },
+    )
+
+
+@router.get("/{dataset_id}/files/{file_id}/download")
+async def download_specific_dataset_file(
+    dataset_id: str,
+    file_id: str,
+    project_id: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """Stream a specific owned `file_id` of `dataset_id` byte-for-byte with strict `HTTP 404` ownership checks."""
+    return await download_dataset_raw_file(
+        dataset_id=dataset_id,
+        project_id=project_id,
+        file_id=file_id,
+        db=db,
+    )
 
 
 @router.post("/{dataset_id}/files/{file_id}/reparse", response_model=DatasetFileResponse)
@@ -462,28 +741,34 @@ async def reparse_file(
     db: Session = Depends(get_db),
 ):
     """Re-parse a file that previously failed or needs updating."""
-    _get_scoped_dataset(db, dataset_id, project_id=project_id)
-
-    dataset_file = (
-        db.query(DatasetFile)
-        .filter(DatasetFile.id == file_id, DatasetFile.dataset_id == dataset_id)
-        .first()
-    )
-
-    if not dataset_file:
-        raise HTTPException(status_code=404, detail="File not found")
-
-    file_path = Path(dataset_file.file_path)
-    if not file_path.exists():
-        raise HTTPException(status_code=404, detail="File not found on disk")
+    dataset = _get_scoped_dataset(db, dataset_id, project_id=project_id)
+    dataset_file = _resolve_scoped_dataset_file_or_404(db, dataset, file_id=file_id)
+    file_path = _verify_confined_disk_file_or_404(dataset_file.file_path)
 
     try:
-        row_count, column_count, columns, column_info_json = FileParser.parse_file(file_path)
+        (
+            row_count,
+            column_count,
+            columns,
+            column_info_json,
+            column_labels,
+        ) = FileParser.parse_file_with_labels(file_path)
         dataset_file.row_count = row_count
         dataset_file.column_count = column_count
         dataset_file.column_info = column_info_json
         dataset_file.parse_status = "parsed"
         dataset_file.parse_error = None
+        if dataset.row_count is None:
+            dataset.row_count = row_count
+        if dataset.column_count is None:
+            dataset.column_count = column_count
+        CodebookService.seed_extracted_variable_labels(
+            db,
+            dataset=dataset,
+            ds_file=dataset_file,
+            columns=columns,
+            column_labels=column_labels,
+        )
     except Exception as e:
         dataset_file.parse_status = "error"
         dataset_file.parse_error = str(e)
@@ -503,26 +788,40 @@ async def reparse_all_files(
     db: Session = Depends(get_db),
 ):
     """Re-parse all files in a dataset."""
-    _get_scoped_dataset(db, dataset_id, project_id=project_id)
+    dataset = _get_scoped_dataset(db, dataset_id, project_id=project_id)
 
     files = db.query(DatasetFile).filter(DatasetFile.dataset_id == dataset_id).all()
 
     results = []
     for dataset_file in files:
-        file_path = Path(dataset_file.file_path)
-        if not file_path.exists():
+        try:
+            file_path = _verify_confined_disk_file_or_404(dataset_file.file_path)
+        except HTTPException:
             dataset_file.parse_status = "error"
             dataset_file.parse_error = "File not found on disk"
             results.append(dataset_file)
             continue
 
         try:
-            row_count, column_count, columns, column_info_json = FileParser.parse_file(file_path)
+            (
+                row_count,
+                column_count,
+                columns,
+                column_info_json,
+                column_labels,
+            ) = FileParser.parse_file_with_labels(file_path)
             dataset_file.row_count = row_count
             dataset_file.column_count = column_count
             dataset_file.column_info = column_info_json
             dataset_file.parse_status = "parsed"
             dataset_file.parse_error = None
+            CodebookService.seed_extracted_variable_labels(
+                db,
+                dataset=dataset,
+                ds_file=dataset_file,
+                columns=columns,
+                column_labels=column_labels,
+            )
         except Exception as e:
             dataset_file.parse_status = "error"
             dataset_file.parse_error = str(e)

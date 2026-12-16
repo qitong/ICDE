@@ -61,7 +61,7 @@ PositiveInt = Annotated[int, Field(ge=1, strict=True)]
 StrictBool = Annotated[bool, Field(strict=True)]
 
 ManifestDataLayer = Literal["RAW", "DERIVED", "UNKNOWN"]
-ManifestFileFormat = Literal["csv", "xlsx", "xls", "parquet", "unknown"]
+ManifestFileFormat = Literal["csv", "xlsx", "xls", "sas7bdat", "xpt", "parquet", "unknown"]
 ManifestParseStatus = Literal["pending", "parsed", "error", "unknown"]
 ManifestScriptLanguage = Literal["python", "r", "sas", "sql", "unknown"]
 ManifestChangeKind = Literal["initial", "edit", "rollback"]
@@ -212,7 +212,7 @@ def _normalize_data_layer(ds_type: Any) -> ManifestDataLayer:
 
 def _normalize_file_format(raw_fmt: Optional[str]) -> ManifestFileFormat:
     val = (raw_fmt or "").strip().lower().lstrip(".")
-    if val in ("csv", "xlsx", "xls", "parquet"):
+    if val in ("csv", "xlsx", "xls", "sas7bdat", "xpt", "parquet"):
         return val  # type: ignore[return-value]
     return "unknown"
 

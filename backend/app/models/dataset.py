@@ -130,6 +130,50 @@ class Dataset(Base):
         back_populates="datasets"
     )
 
+    @property
+    def primary_file(self) -> Optional["DatasetFile"]:
+        """Return primary parsed file if present, otherwise first uploaded file."""
+        try:
+            ordered = sorted(
+                list(self.files or []),
+                key=lambda f: (
+                    0 if f.parse_status == "parsed" else 1,
+                    f.created_at or datetime.min,
+                    f.id or "",
+                ),
+            )
+            return ordered[0] if ordered else None
+        except Exception:
+            return None
+
+    @property
+    def parse_status(self) -> Optional[str]:
+        pf = self.primary_file
+        return pf.parse_status if pf is not None else None
+
+    @property
+    def parse_error(self) -> Optional[str]:
+        pf = self.primary_file
+        return pf.parse_error if pf is not None else None
+
+    @property
+    def column_labels(self) -> dict[str, Optional[str]]:
+        """Merged CDISC intrinsic variable labels and `#17` DatasetVariable label overlays."""
+        pf = self.primary_file
+        if pf is None:
+            return {}
+        merged = dict(pf.column_labels)
+        try:
+            for var in self.variables or []:
+                if var.file_id == pf.id and var.column_name:
+                    if var.label is not None and var.label.strip():
+                        merged[var.column_name] = var.label
+                    elif var.column_name not in merged:
+                        merged[var.column_name] = None
+        except Exception:
+            pass
+        return merged
+
 
 class DatasetFile(Base):
     __tablename__ = "dataset_files"
@@ -143,7 +187,7 @@ class DatasetFile(Base):
     file_name: Mapped[str] = mapped_column(String(255), nullable=False)
     original_name: Mapped[str] = mapped_column(String(255), nullable=False)
     file_path: Mapped[str] = mapped_column(String(512), nullable=False)
-    file_type: Mapped[str] = mapped_column(String(10), nullable=False)  # csv, xlsx, xls
+    file_type: Mapped[str] = mapped_column(String(16), nullable=False)  # csv, xlsx, xls, sas7bdat, xpt, parquet
     file_size: Mapped[int] = mapped_column(Integer, nullable=False)
     row_count: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     column_count: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
@@ -159,6 +203,35 @@ class DatasetFile(Base):
         back_populates="file",
         cascade="all, delete-orphan"
     )
+
+    @property
+    def column_labels(self) -> dict[str, Optional[str]]:
+        """Extract per-column variable labels stored in `column_info` JSON + `#17` overlays."""
+        import json
+
+        labels: dict[str, Optional[str]] = {}
+        if self.column_info:
+            try:
+                parsed = json.loads(self.column_info)
+                if isinstance(parsed, list):
+                    for item in parsed:
+                        if isinstance(item, dict) and item.get("name"):
+                            raw_lbl = item.get("label")
+                            clean_lbl = (
+                                str(raw_lbl).strip()
+                                if isinstance(raw_lbl, str) and raw_lbl.strip()
+                                else None
+                            )
+                            labels[str(item["name"])] = clean_lbl
+            except Exception:
+                pass
+        try:
+            for var in self.variables or []:
+                if var.column_name and var.label is not None and var.label.strip():
+                    labels[var.column_name] = var.label
+        except Exception:
+            pass
+        return labels
 
 
 from .lineage import DatasetLineage  # noqa: F401

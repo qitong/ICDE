@@ -27,12 +27,15 @@ CORS_ORIGINS = [
 # Persistent encryption key file for LLM API keys (fallback when LLM_ENCRYPTION_KEY env var is unset)
 SECRET_KEY_FILE = Path(os.getenv("LLM_SECRET_KEY_FILE", str(BASE_DIR / ".icde_secret_key")))
 
-# Allowed file extensions
-ALLOWED_EXTENSIONS = {".csv", ".xlsx", ".xls"}
+# Allowed file extensions (CSV, Excel, SAS7BDAT, CDISC SAS XPORT, Parquet)
+ALLOWED_EXTENSIONS = {".csv", ".xlsx", ".xls", ".sas7bdat", ".xpt", ".parquet"}
 
 # File size limit (50MB)
 MAX_FILE_SIZE = 50 * 1024 * 1024
+MAX_DATASET_UPLOAD_BYTES = MAX_FILE_SIZE
 
 # Preview settings
 PREVIEW_ROWS = 10
+DEFAULT_PREVIEW_LIMIT = 50
+MAX_PREVIEW_LIMIT = 500
 MAX_SAMPLE_VALUES = 5

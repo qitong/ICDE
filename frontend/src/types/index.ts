@@ -316,6 +316,9 @@ export interface Dataset {
   total_size: number;
   row_count: number | null;
   column_count: number | null;
+  column_labels?: Record<string, string | null>;
+  parse_status?: 'pending' | 'parsed' | 'error' | null;
+  parse_error?: string | null;
   files?: DatasetFile[];
   // Version lineage (time dimension)
   parent_dataset_id: string | null;
@@ -365,6 +368,7 @@ export interface DatasetFile {
   file_size: number;
   row_count: number | null;
   column_count: number | null;
+  column_labels?: Record<string, string | null>;
   parse_status: 'pending' | 'parsed' | 'error';
   parse_error: string | null;
   created_at: string;
@@ -372,6 +376,7 @@ export interface DatasetFile {
 
 export interface ColumnInfo {
   name: string;
+  label?: string | null;
   data_type: 'numeric' | 'categorical' | 'date' | 'text';
   non_null_count: number;
   unique_count: number;
@@ -379,12 +384,36 @@ export interface ColumnInfo {
 }
 
 export interface FilePreview {
+  dataset_id?: string | null;
   file_id: string;
   file_name: string;
+  file_type?: string | null;
+  parse_status?: 'pending' | 'parsed' | 'error';
+  parse_error?: string | null;
   row_count: number;
+  total_rows?: number;
   column_count: number;
+  total_columns?: number;
+  offset?: number;
+  limit?: number;
+  has_more?: boolean;
   columns: ColumnInfo[];
+  column_labels?: Record<string, string | null>;
+  rows?: Record<string, unknown>[];
   sample_rows: Record<string, unknown>[];
+}
+
+export interface DatasetPreviewQueryOptions {
+  fileId?: string;
+  offset?: number;
+  limit?: number;
+  columnFilter?: string;
+}
+
+export interface DatasetRawDownloadResult {
+  blob: Blob;
+  filename: string;
+  contentType: string;
 }
 
 // Clinical Variable Codebook Types (S2 / ICDE#17)

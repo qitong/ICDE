@@ -37,6 +37,7 @@ import {
   runSwitchProjectFlow,
 } from '../utils/workspaceAsyncFlows';
 import { readPersistedProjectConversationMap } from '../utils/sessionAudit';
+import { isTabularFileType } from '../utils/variablesCodebook';
 
 const STORAGE_KEYS = {
   CURRENT_PROJECT_ID: 'icde_current_project_id',
@@ -998,8 +999,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     dispatch({ type: 'SET_ACTIVE_TAB', payload: 'content' });
 
     try {
-      const tabularTypes = ['xlsx', 'xls', 'csv'];
-      if (tabularTypes.includes(fileType.toLowerCase())) {
+      if (isTabularFileType(fileType)) {
         const previewData = await api.getFilePreview(
           datasetId,
           fileId,

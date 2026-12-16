@@ -160,6 +160,33 @@ class CohortEngine:
                     message="MALFORMED_TABULAR_FILE: Excel (.xls) 数据文件格式损坏，无法解析",
                 ) from exc
 
+        if suffix in (".sas7bdat", ".xpt", ".parquet"):
+            from app.services.file_parser import FileParser
+
+            try:
+                raw_df = FileParser.read_file(file_path)
+            except Exception as exc:
+                raise CohortValidationError(
+                    code="MALFORMED_TABULAR_FILE",
+                    message=f"MALFORMED_TABULAR_FILE: 数据文件 ({suffix}) 格式损坏，无法解析",
+                ) from exc
+
+            lexical_cols: Dict[str, List[str]] = {}
+            for raw_col in raw_df.columns:
+                col_key = str(raw_col)
+                cells: List[str] = []
+                for val in raw_df[raw_col].tolist():
+                    if val is None or (not isinstance(val, (str, bytes)) and pd.isna(val)):
+                        cells.append("")
+                    elif isinstance(val, bytes):
+                        cells.append(val.decode("utf-8", errors="replace"))
+                    elif isinstance(val, str):
+                        cells.append(val)
+                    else:
+                        cells.append(CodebookService.normalize_cell_key(val))
+                lexical_cols[col_key] = cells
+            return pd.DataFrame(lexical_cols)
+
         raise CohortValidationError(
             code="UNSUPPORTED_TABULAR_FILE",
             message=f"UNSUPPORTED_TABULAR_FILE: 不支持的表格文件后缀 '{suffix}'",

@@ -10,7 +10,14 @@ import type {
 } from '../types';
 import { isAbortError, ProjectEpochCoordinator } from './workspaceState';
 
-export const TABULAR_EXTENSIONS = new Set(['csv', 'xlsx', 'xls']);
+export const TABULAR_EXTENSIONS = new Set([
+  'csv',
+  'xlsx',
+  'xls',
+  'sas7bdat',
+  'xpt',
+  'parquet',
+]);
 
 export const VARIABLE_DATA_TYPE_OPTIONS: Array<{
   value: VariableDataType;
