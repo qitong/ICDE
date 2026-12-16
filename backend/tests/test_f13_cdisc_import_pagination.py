@@ -1198,3 +1198,206 @@ def test_f13_7_joint_lineage_f22_manifest_f18_references_f15_and_17_table_cascad
 
     remaining_disk_items = [p for p in upload_dir.iterdir() if p.name != ".gitkeep"]
     assert remaining_disk_items == [], f"Residual disk items after project delete: {remaining_disk_items}"
+
+
+def test_f13_8_multifile_upload_file_count_cap_400_zero_residue(f13_env):
+    """
+    Verify multi-file upload file-count cap (`P1-2`):
+    - Exceeding `MAX_DATASET_FILES_PER_UPLOAD` (`20`) fails closed (`HTTP 400`) in Step A before
+      reading bytes or creating staging files: `0` `DatasetFile` DB rows, `0` uploaded files,
+      and `0` `.staging` directories on disk.
+    """
+    client: TestClient = f13_env["client"]
+    upload_dir: Path = f13_env["upload_dir"]
+    project = _create_project(client, "SYN-PROJ-F13-FILECOUNT-CAP")
+    pid = project["id"]
+
+    ds_resp = client.post(
+        "/api/datasets",
+        json={"name": "SYN_FILECOUNT_CAP_TARGET", "project_id": pid},
+    )
+    assert ds_resp.status_code == 201, ds_resp.text
+    ds_id = ds_resp.json()["id"]
+    ds_folder = upload_dir / ds_id
+
+    assert app_config.MAX_DATASET_FILES_PER_UPLOAD == 20
+    assert app_config.MAX_DATASET_TOTAL_UPLOAD_BYTES == 100 * 1024 * 1024
+    too_many_files = [
+        (
+            "files",
+            (
+                f"SYN_BATCH_{idx:02d}.csv",
+                io.BytesIO(f"SUBJID,AVAL\nSYN-SUBJ-{idx:04d},{idx}\n".encode("utf-8")),
+                "text/csv",
+            ),
+        )
+        for idx in range(1, app_config.MAX_DATASET_FILES_PER_UPLOAD + 2)
+    ]
+    cnt_resp = client.post(
+        f"/api/datasets/{ds_id}/files?project_id={pid}",
+        files=too_many_files,
+    )
+    assert cnt_resp.status_code == 400, cnt_resp.text
+
+    with f13_env["SessionFactory"]() as db:
+        assert db.query(DatasetFile).filter(DatasetFile.dataset_id == ds_id).count() == 0
+    assert list(ds_folder.iterdir()) == []
+    assert not (upload_dir / ".staging").exists()
+    assert [p for p in upload_dir.rglob("*") if p.is_file() and p.name != ".gitkeep"] == []
+
+
+def test_f13_9_streamed_multifile_upload_aggregate_byte_cap(
+    f13_env,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """
+    Verify bounded streamed multi-file upload aggregate byte cap (`P1-2`):
+    1. Multi-file upload where each file is `<= MAX_DATASET_UPLOAD_BYTES` (`2,048` bytes) individually,
+       but their aggregate sum (`1,800 + 1,800 = 3,600 > 3,072`) exceeds `MAX_DATASET_TOTAL_UPLOAD_BYTES`:
+       fails closed (`HTTP 400`), cleans up staging directory (`rm -rf`), commits `0` `DatasetFile` rows,
+       and leaves `0` staging/upload files on disk.
+    2. Multi-file upload within both caps streams to staging, atomically promotes to final folder,
+       locks `0o444` files / `0o555` directory, and leaves `0` `.staging` residue.
+    """
+    import app.routers.datasets as datasets_router
+
+    client: TestClient = f13_env["client"]
+    upload_dir: Path = f13_env["upload_dir"]
+    project = _create_project(client, "SYN-PROJ-F13-STREAM-AGG-CAP")
+    pid = project["id"]
+
+    ds_resp = client.post(
+        "/api/datasets",
+        json={"name": "SYN_MULTIFILE_CAP_TARGET", "project_id": pid},
+    )
+    assert ds_resp.status_code == 201, ds_resp.text
+    ds_id = ds_resp.json()["id"]
+    ds_folder = upload_dir / ds_id
+
+    # Per-file <= 2048 bytes individually, aggregate 1800 + 1800 = 3600 > 3072 -> HTTP 400!
+    monkeypatch.setattr(app_config, "MAX_DATASET_UPLOAD_BYTES", 2048)
+    monkeypatch.setattr(datasets_router, "MAX_DATASET_UPLOAD_BYTES", 2048)
+    monkeypatch.setattr(app_config, "MAX_DATASET_TOTAL_UPLOAD_BYTES", 3072)
+    monkeypatch.setattr(datasets_router, "MAX_DATASET_TOTAL_UPLOAD_BYTES", 3072)
+
+    def _make_exact_size_syn_csv(target_bytes: int, tag: str) -> bytes:
+        header = b"SUBJID,SYN_NOTE\n"
+        lines: List[bytes] = [header]
+        current = len(header)
+        idx = 1
+        while current + 48 < target_bytes:
+            row = f"SYN-{tag}-{idx:04d},SYN_PAYLOAD_VALUE\n".encode("utf-8")
+            lines.append(row)
+            current += len(row)
+            idx += 1
+        rem = target_bytes - current
+        assert rem >= 12
+        pad_len = rem - len(f"SYN-{tag}-END,\n".encode("utf-8"))
+        assert pad_len >= 1
+        lines.append(f"SYN-{tag}-END,{'S' * pad_len}\n".encode("utf-8"))
+        out = b"".join(lines)
+        assert len(out) == target_bytes
+        return out
+
+    csv_1800_a = _make_exact_size_syn_csv(1800, "A")
+    csv_1800_b = _make_exact_size_syn_csv(1800, "B")
+
+    agg_resp = client.post(
+        f"/api/datasets/{ds_id}/files?project_id={pid}",
+        files=[
+            ("files", ("SYN_PART_1.csv", io.BytesIO(csv_1800_a), "text/csv")),
+            ("files", ("SYN_PART_2.csv", io.BytesIO(csv_1800_b), "text/csv")),
+        ],
+    )
+    assert agg_resp.status_code == 400, agg_resp.text
+
+    with f13_env["SessionFactory"]() as db:
+        assert db.query(DatasetFile).filter(DatasetFile.dataset_id == ds_id).count() == 0
+        ds_row = db.query(Dataset).filter(Dataset.id == ds_id).one()
+        assert ds_row.file_count == 0
+        assert ds_row.total_size == 0
+
+    assert list(ds_folder.iterdir()) == []
+    assert not (upload_dir / ".staging").exists()
+    assert [p for p in upload_dir.rglob("*") if p.is_file() and p.name != ".gitkeep"] == []
+
+    # Valid 2-file upload within aggregate cap (1200 + 1200 = 2400 <= 3072) succeeds & cleans .staging
+    csv_1200_a = _make_exact_size_syn_csv(1200, "OKA")
+    csv_1200_b = _make_exact_size_syn_csv(1200, "OKB")
+    ok_resp = client.post(
+        f"/api/datasets/{ds_id}/files?project_id={pid}",
+        files=[
+            ("files", ("SYN_OK_1.csv", io.BytesIO(csv_1200_a), "text/csv")),
+            ("files", ("SYN_OK_2.csv", io.BytesIO(csv_1200_b), "text/csv")),
+        ],
+    )
+    assert ok_resp.status_code == 200, ok_resp.text
+    assert len(ok_resp.json()) == 2
+    assert all(item["parse_status"] == "parsed" for item in ok_resp.json())
+    assert not (upload_dir / ".staging").exists()
+    assert stat.S_IMODE(os.lstat(ds_folder).st_mode) == 0o555
+
+
+def test_f13_10_streamed_csv_window_preview_forbids_full_file_read_bytes(
+    f13_env,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """
+    Verify bounded streamed `.csv` window preview (`P2-1`):
+    - Upload a 320-row `SYN-STREAM.csv` including CJK/UTF-8 clinical labels/values and null cells;
+    - Monkeypatch `Path.read_bytes` to raise `AssertionError` so any full-file `.read_bytes()` call fails immediately;
+    - Request `GET /api/datasets/{id}/preview?project_id={pid}&offset=100&limit=50` and verify
+      `HTTP 200` with exact rows `101..150`, intact CJK strings, and `has_more=True`.
+    """
+    client: TestClient = f13_env["client"]
+    project = _create_project(client, "SYN-PROJ-F13-CSV-STREAM")
+    pid = project["id"]
+
+    stream_rows: List[Dict[str, Any]] = []
+    for idx in range(1, 321):
+        stream_rows.append(
+            {
+                "SUBJID": f"SYN-STREAM-{idx:04d}",
+                "VISIT_CJK": f"合成访视第{idx:03d}周_队列评估",
+                "AVAL": None if idx == 105 else round(20.0 + idx * 0.5, 2),
+                "ARM": "SYN-实验组A" if idx % 2 == 0 else "SYN-对照组B",
+            }
+        )
+    csv_bytes = pd.DataFrame(stream_rows).to_csv(index=False).encode("utf-8-sig")
+
+    ds, file_meta = _create_and_upload_dataset(
+        client,
+        project_id=pid,
+        dataset_name="SYN_F13_STREAM_CSV",
+        filename="SYN-STREAM.csv",
+        raw_bytes=csv_bytes,
+        content_type="text/csv",
+    )
+    assert file_meta["parse_status"] == "parsed"
+    assert file_meta["row_count"] == 320
+
+    def _forbid_full_file_read_bytes(_self: Path) -> bytes:
+        raise AssertionError("Full-file read_bytes forbidden during CSV window preview")
+
+    monkeypatch.setattr(Path, "read_bytes", _forbid_full_file_read_bytes)
+
+    resp = client.get(
+        f"/api/datasets/{ds['id']}/preview?project_id={pid}&offset=100&limit=50"
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["parse_status"] == "parsed"
+    assert body["total_rows"] == 320
+    assert body["offset"] == 100
+    assert body["limit"] == 50
+    assert body["has_more"] is True
+    assert len(body["rows"]) == 50
+    assert body["rows"][0]["SUBJID"] == "SYN-STREAM-0101"
+    assert body["rows"][0]["VISIT_CJK"] == "合成访视第101周_队列评估"
+    assert body["rows"][0]["ARM"] == "SYN-对照组B"
+    assert float(body["rows"][0]["AVAL"]) == pytest.approx(70.5)
+    # Row 105 (index 4 in slice 101..150) preserves NaN -> JSON null
+    assert body["rows"][4]["SUBJID"] == "SYN-STREAM-0105"
+    assert body["rows"][4]["AVAL"] is None
+    assert body["rows"][-1]["SUBJID"] == "SYN-STREAM-0150"
+    assert body["rows"][-1]["VISIT_CJK"] == "合成访视第150周_队列评估"

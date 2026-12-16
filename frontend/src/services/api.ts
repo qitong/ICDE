@@ -52,9 +52,18 @@ import type {
   ReferenceDocumentSummary,
   ReferenceSearchResponse,
 } from '../types';
+import {
+  authenticatedFetch,
+  buildAuthenticatedRequestInit,
+  configureEnvTrialAuthToken,
+  getTrialAuthToken,
+  setTrialAuthToken,
+  TRIAL_AUTH_SESSION_STORAGE_KEY,
+} from '../utils/clientAuth';
 import { parseContentDispositionFilename } from '../utils/datasetPreviewPagination';
 
 const API_BASE_URL = ((import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '').replace(/\/$/, '');
+configureEnvTrialAuthToken(import.meta.env.VITE_ICDE_AUTH_TOKEN as string | undefined);
 
 class ApiError extends Error {
   status: number;
@@ -134,6 +143,11 @@ async function handleResponse<T>(response: Response): Promise<T> {
   return response.json();
 }
 
+async function request<T>(input: RequestInfo | URL, init?: RequestInit): Promise<T> {
+  const response = await authenticatedFetch(input, init);
+  return handleResponse<T>(response);
+}
+
 function requireClientProjectScope(projectId: string | null | undefined, operation: string): string {
   const trimmed = (projectId ?? '').trim();
   if (!trimmed) {
@@ -165,7 +179,7 @@ interface ScopedListOptions {
 export const api = {
   // Projects
   async createProject(project: ProjectCreate): Promise<Project> {
-    const response = await fetch(`${API_BASE_URL}/api/projects`, {
+    const response = await authenticatedFetch(`${API_BASE_URL}/api/projects`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -176,22 +190,22 @@ export const api = {
   },
 
   async listProjects(signal?: AbortSignal): Promise<Project[]> {
-    const response = await fetch(`${API_BASE_URL}/api/projects`, { signal });
+    const response = await authenticatedFetch(`${API_BASE_URL}/api/projects`, { signal });
     return handleResponse<Project[]>(response);
   },
 
   async listUnassignedAssets(signal?: AbortSignal): Promise<UnassignedAssets> {
-    const response = await fetch(`${API_BASE_URL}/api/projects/unassigned`, { signal });
+    const response = await authenticatedFetch(`${API_BASE_URL}/api/projects/unassigned`, { signal });
     return handleResponse<UnassignedAssets>(response);
   },
 
   async getProject(id: string, signal?: AbortSignal): Promise<Project> {
-    const response = await fetch(`${API_BASE_URL}/api/projects/${id}`, { signal });
+    const response = await authenticatedFetch(`${API_BASE_URL}/api/projects/${id}`, { signal });
     return handleResponse<Project>(response);
   },
 
   async updateProject(id: string, data: Partial<ProjectCreate>): Promise<Project> {
-    const response = await fetch(`${API_BASE_URL}/api/projects/${id}`, {
+    const response = await authenticatedFetch(`${API_BASE_URL}/api/projects/${id}`, {
       method: 'PUT',
       headers: {
         'Content-Type': 'application/json',
@@ -202,7 +216,7 @@ export const api = {
   },
 
   async deleteProject(id: string): Promise<void> {
-    const response = await fetch(`${API_BASE_URL}/api/projects/${id}`, {
+    const response = await authenticatedFetch(`${API_BASE_URL}/api/projects/${id}`, {
       method: 'DELETE',
     });
     return handleResponse<void>(response);
@@ -210,7 +224,7 @@ export const api = {
 
   async getProjectTree(projectId: string, signal?: AbortSignal): Promise<ProjectTree> {
     const scopedId = requireClientProjectScope(projectId, 'getProjectTree');
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/projects/${encodeURIComponent(scopedId)}/tree`,
       { signal }
     );
@@ -218,7 +232,7 @@ export const api = {
   },
 
   async seedSyntheticDemo(signal?: AbortSignal): Promise<SeedSyntheticDemoResponse> {
-    const response = await fetch(`${API_BASE_URL}/api/projects/seed-synthetic-demo`, {
+    const response = await authenticatedFetch(`${API_BASE_URL}/api/projects/seed-synthetic-demo`, {
       method: 'POST',
       signal,
     });
@@ -228,7 +242,7 @@ export const api = {
   // Datasets
   async createDataset(options: CreateDatasetOptions, signal?: AbortSignal): Promise<Dataset> {
     const scopedId = requireClientProjectScope(options.project_id, 'createDataset');
-    const response = await fetch(`${API_BASE_URL}/api/datasets`, {
+    const response = await authenticatedFetch(`${API_BASE_URL}/api/datasets`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -247,7 +261,7 @@ export const api = {
       const scopedId = requireClientProjectScope(options.projectId, 'listDatasets');
       params.set('project_id', scopedId);
     }
-    const response = await fetch(`${API_BASE_URL}/api/datasets?${params.toString()}`, {
+    const response = await authenticatedFetch(`${API_BASE_URL}/api/datasets?${params.toString()}`, {
       signal,
     });
     return handleResponse<Dataset[]>(response);
@@ -255,7 +269,7 @@ export const api = {
 
   async getDataset(id: string, projectId: string, signal?: AbortSignal): Promise<Dataset> {
     const scopedId = requireClientProjectScope(projectId, 'getDataset');
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/datasets/${id}?project_id=${encodeURIComponent(scopedId)}`,
       { signal }
     );
@@ -264,7 +278,7 @@ export const api = {
 
   async deleteDataset(id: string, projectId: string): Promise<void> {
     const scopedId = requireClientProjectScope(projectId, 'deleteDataset');
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/datasets/${id}?project_id=${encodeURIComponent(scopedId)}`,
       {
         method: 'DELETE',
@@ -275,7 +289,7 @@ export const api = {
 
   async assignDatasetToProject(datasetId: string, projectId: string): Promise<Dataset> {
     const scopedId = requireClientProjectScope(projectId, 'assignDatasetToProject');
-    const response = await fetch(`${API_BASE_URL}/api/datasets/${datasetId}/assign-project`, {
+    const response = await authenticatedFetch(`${API_BASE_URL}/api/datasets/${datasetId}/assign-project`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -292,7 +306,7 @@ export const api = {
     signal?: AbortSignal
   ): Promise<Dataset> {
     const scopedId = requireClientProjectScope(projectId, 'updateDatasetRelationship');
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/relationship?project_id=${encodeURIComponent(scopedId)}`,
       {
         method: 'PUT',
@@ -331,7 +345,7 @@ export const api = {
       formData.append('files', file);
     });
 
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/datasets/${datasetId}/files?project_id=${encodeURIComponent(scopedId)}`,
       {
         method: 'POST',
@@ -362,7 +376,7 @@ export const api = {
     if (options?.columnFilter && options.columnFilter.trim()) {
       params.set('column_filter', options.columnFilter.trim());
     }
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/preview?${params.toString()}`,
       { signal }
     );
@@ -396,7 +410,7 @@ export const api = {
     if (options?.columnFilter && options.columnFilter.trim()) {
       params.set('column_filter', options.columnFilter.trim());
     }
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/files/${encodeURIComponent(fileId)}/preview?${params.toString()}`,
       { signal }
     );
@@ -419,7 +433,7 @@ export const api = {
       ? `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/files/${encodeURIComponent(options!.fileId!.trim())}/download?${params.toString()}`
       : `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/download?${params.toString()}`;
 
-    const response = await fetch(path, { signal });
+    const response = await authenticatedFetch(path, { signal });
     if (!response.ok) {
       await handleResponse<never>(response);
     }
@@ -439,7 +453,7 @@ export const api = {
 
   async reparseFile(datasetId: string, fileId: string, projectId: string): Promise<DatasetFile> {
     const scopedId = requireClientProjectScope(projectId, 'reparseFile');
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/datasets/${datasetId}/files/${fileId}/reparse?project_id=${encodeURIComponent(scopedId)}`,
       { method: 'POST' }
     );
@@ -448,7 +462,7 @@ export const api = {
 
   async reparseAllFiles(datasetId: string, projectId: string): Promise<DatasetFile[]> {
     const scopedId = requireClientProjectScope(projectId, 'reparseAllFiles');
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/datasets/${datasetId}/reparse-all?project_id=${encodeURIComponent(scopedId)}`,
       { method: 'POST' }
     );
@@ -462,7 +476,7 @@ export const api = {
     signal?: AbortSignal
   ): Promise<Dataset[]> {
     const scopedId = requireClientProjectScope(projectId, 'getDatasetVersions');
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/datasets/${datasetId}/versions?project_id=${encodeURIComponent(scopedId)}`,
       { signal }
     );
@@ -496,7 +510,7 @@ export const api = {
     if (options?.search && options.search.trim()) {
       params.set('search', options.search.trim());
     }
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/datasets/${encodeURIComponent(targetDatasetId)}/diff?${params.toString()}`,
       { signal }
     );
@@ -517,7 +531,7 @@ export const api = {
     if (options?.sourceDatasetId && options.sourceDatasetId.trim()) {
       body.source_dataset_id = options.sourceDatasetId.trim();
     }
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/re-derive?project_id=${encodeURIComponent(scopedId)}`,
       {
         method: 'POST',
@@ -538,7 +552,7 @@ export const api = {
     projectId: string
   ): Promise<Dataset> {
     const scopedId = requireClientProjectScope(projectId, 'deriveDataset');
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/datasets/${sourceDatasetId}/derive?project_id=${encodeURIComponent(scopedId)}`,
       {
         method: 'POST',
@@ -557,7 +571,7 @@ export const api = {
     signal?: AbortSignal
   ): Promise<Dataset[]> {
     const scopedId = requireClientProjectScope(projectId, 'getDerivedDatasets');
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/datasets/${datasetId}/derived?project_id=${encodeURIComponent(scopedId)}`,
       { signal }
     );
@@ -571,7 +585,7 @@ export const api = {
     signal?: AbortSignal
   ): Promise<DatasetLineage> {
     const scopedId = requireClientProjectScope(projectId, 'getDatasetLineage');
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/datasets/${datasetId}/lineage?project_id=${encodeURIComponent(scopedId)}`,
       { signal }
     );
@@ -579,7 +593,7 @@ export const api = {
   },
 
   async seedLineageDemo(signal?: AbortSignal): Promise<SeedLineageDemoResponse> {
-    const response = await fetch(`${API_BASE_URL}/api/projects/seed-lineage-demo`, {
+    const response = await authenticatedFetch(`${API_BASE_URL}/api/projects/seed-lineage-demo`, {
       method: 'POST',
       signal,
     });
@@ -600,7 +614,7 @@ export const api = {
     const url = `${API_BASE_URL}/api/projects/${encodeURIComponent(scopedId)}/lineage${
       qs ? `?${qs}` : ''
     }`;
-    const response = await fetch(url, { signal });
+    const response = await authenticatedFetch(url, { signal });
     return handleResponse<ProjectLineageGraph>(response);
   },
 
@@ -616,7 +630,7 @@ export const api = {
     if (options?.fileId) {
       params.set('file_id', options.fileId);
     }
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/variables?${params.toString()}`,
       { signal }
     );
@@ -635,7 +649,7 @@ export const api = {
     if (options?.fileId) {
       params.set('file_id', options.fileId);
     }
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/variables?${params.toString()}`,
       {
         method: 'PATCH',
@@ -670,7 +684,7 @@ export const api = {
     if (options?.columnNames && options.columnNames.length > 0) {
       bodyPayload.column_names = options.columnNames;
     }
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/variables/reset?${params.toString()}`,
       {
         method: 'POST',
@@ -701,7 +715,7 @@ export const api = {
     if (typeof File !== 'undefined' && payload instanceof File) {
       const formData = new FormData();
       formData.append('file', payload);
-      response = await fetch(
+      response = await authenticatedFetch(
         `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/variables/import?${params.toString()}`,
         {
           method: 'POST',
@@ -712,7 +726,7 @@ export const api = {
     } else {
       const textPayload = payload as { format: CodebookExportFormat; content: string };
       params.set('format', textPayload.format);
-      response = await fetch(
+      response = await authenticatedFetch(
         `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/variables/import?${params.toString()}`,
         {
           method: 'POST',
@@ -745,7 +759,7 @@ export const api = {
     if (options?.fileId) {
       params.set('file_id', options.fileId);
     }
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/variables/export?${params.toString()}`,
       { signal }
     );
@@ -771,7 +785,7 @@ export const api = {
   ): Promise<CohortNLParseResponse> {
     const scopedId = requireClientProjectScope(projectId, 'parseCohortNaturalLanguage');
     const params = new URLSearchParams({ project_id: scopedId });
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/cohorts/nl-parse?${params.toString()}`,
       {
         method: 'POST',
@@ -796,7 +810,7 @@ export const api = {
   ): Promise<CohortConsortSummary> {
     const scopedId = requireClientProjectScope(projectId, 'previewDatasetCohort');
     const params = new URLSearchParams({ project_id: scopedId });
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/cohorts/preview?${params.toString()}`,
       {
         method: 'POST',
@@ -823,7 +837,7 @@ export const api = {
   ): Promise<CohortDraftDetail> {
     const scopedId = requireClientProjectScope(projectId, 'createCohortDraft');
     const params = new URLSearchParams({ project_id: scopedId });
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/cohorts/drafts?${params.toString()}`,
       {
         method: 'POST',
@@ -846,7 +860,7 @@ export const api = {
     if (options?.fileId) {
       params.set('file_id', options.fileId);
     }
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/cohorts/drafts?${params.toString()}`,
       { signal }
     );
@@ -860,7 +874,7 @@ export const api = {
   ): Promise<CohortDraftDetail> {
     const scopedId = requireClientProjectScope(projectId, 'getCohortDraft');
     const params = new URLSearchParams({ project_id: scopedId });
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/cohorts/drafts/${encodeURIComponent(draftId)}?${params.toString()}`,
       { signal }
     );
@@ -882,7 +896,7 @@ export const api = {
   ): Promise<CohortDraftDetail> {
     const scopedId = requireClientProjectScope(projectId, 'updateCohortDraft');
     const params = new URLSearchParams({ project_id: scopedId });
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/cohorts/drafts/${encodeURIComponent(draftId)}?${params.toString()}`,
       {
         method: 'PATCH',
@@ -901,7 +915,7 @@ export const api = {
   ): Promise<void> {
     const scopedId = requireClientProjectScope(projectId, 'deleteCohortDraft');
     const params = new URLSearchParams({ project_id: scopedId });
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/cohorts/drafts/${encodeURIComponent(draftId)}?${params.toString()}`,
       {
         method: 'DELETE',
@@ -919,7 +933,7 @@ export const api = {
   ): Promise<CohortDraftDetail> {
     const scopedId = requireClientProjectScope(projectId, 'upsertCohortDateAdjudications');
     const params = new URLSearchParams({ project_id: scopedId });
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/cohorts/drafts/${encodeURIComponent(draftId)}/adjudications?${params.toString()}`,
       {
         method: 'PUT',
@@ -939,7 +953,7 @@ export const api = {
   ): Promise<CohortDraftCompareResponse> {
     const scopedId = requireClientProjectScope(projectId, 'compareCohortDrafts');
     const params = new URLSearchParams({ project_id: scopedId });
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/cohorts/drafts/${encodeURIComponent(v1DraftId)}/compare/${encodeURIComponent(v2DraftId)}?${params.toString()}`,
       { signal }
     );
@@ -954,7 +968,7 @@ export const api = {
   ): Promise<CohortConfirmResponse> {
     const scopedId = requireClientProjectScope(projectId, 'confirmCohortDraft');
     const params = new URLSearchParams({ project_id: scopedId });
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/cohorts/drafts/${encodeURIComponent(draftId)}/confirm?${params.toString()}`,
       {
         method: 'POST',
@@ -969,7 +983,7 @@ export const api = {
   // Scripts
   async createScript(script: ScriptCreate, signal?: AbortSignal): Promise<Script> {
     const scopedId = requireClientProjectScope(script.project_id, 'createScript');
-    const response = await fetch(`${API_BASE_URL}/api/scripts`, {
+    const response = await authenticatedFetch(`${API_BASE_URL}/api/scripts`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -988,7 +1002,7 @@ export const api = {
       const scopedId = requireClientProjectScope(options.projectId, 'listScripts');
       params.set('project_id', scopedId);
     }
-    const response = await fetch(`${API_BASE_URL}/api/scripts?${params.toString()}`, {
+    const response = await authenticatedFetch(`${API_BASE_URL}/api/scripts?${params.toString()}`, {
       signal,
     });
     return handleResponse<Script[]>(response);
@@ -996,7 +1010,7 @@ export const api = {
 
   async getScript(id: string, projectId: string, signal?: AbortSignal): Promise<Script> {
     const scopedId = requireClientProjectScope(projectId, 'getScript');
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/scripts/${id}?project_id=${encodeURIComponent(scopedId)}`,
       { signal }
     );
@@ -1006,13 +1020,13 @@ export const api = {
   async searchScripts(query: string, projectId: string, signal?: AbortSignal): Promise<Script[]> {
     const scopedId = requireClientProjectScope(projectId, 'searchScripts');
     const params = new URLSearchParams({ q: query, project_id: scopedId });
-    const response = await fetch(`${API_BASE_URL}/api/scripts/search?${params}`, { signal });
+    const response = await authenticatedFetch(`${API_BASE_URL}/api/scripts/search?${params}`, { signal });
     return handleResponse<Script[]>(response);
   },
 
   async updateScript(id: string, data: Partial<ScriptCreate>, projectId: string): Promise<Script> {
     const scopedId = requireClientProjectScope(projectId, 'updateScript');
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/scripts/${id}?project_id=${encodeURIComponent(scopedId)}`,
       {
         method: 'PUT',
@@ -1027,7 +1041,7 @@ export const api = {
 
   async deleteScript(id: string, projectId: string): Promise<void> {
     const scopedId = requireClientProjectScope(projectId, 'deleteScript');
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/scripts/${id}?project_id=${encodeURIComponent(scopedId)}`,
       {
         method: 'DELETE',
@@ -1038,7 +1052,7 @@ export const api = {
 
   async assignScriptToProject(scriptId: string, projectId: string): Promise<Script> {
     const scopedId = requireClientProjectScope(projectId, 'assignScriptToProject');
-    const response = await fetch(`${API_BASE_URL}/api/scripts/${scriptId}/assign-project`, {
+    const response = await authenticatedFetch(`${API_BASE_URL}/api/scripts/${scriptId}/assign-project`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -1052,7 +1066,7 @@ export const api = {
 
   async sendMessage(request: ChatRequest, signal?: AbortSignal): Promise<ChatResponse> {
     const scopedId = requireClientProjectScope(request.project_id, 'sendMessage');
-    const response = await fetch(`${API_BASE_URL}/api/chat/message`, {
+    const response = await authenticatedFetch(`${API_BASE_URL}/api/chat/message`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -1074,7 +1088,7 @@ export const api = {
       limit: String(limit),
     });
 
-    const response = await fetch(`${API_BASE_URL}/api/chat/conversations?${params}`, {
+    const response = await authenticatedFetch(`${API_BASE_URL}/api/chat/conversations?${params}`, {
       signal,
     });
     return handleResponse<Conversation[]>(response);
@@ -1086,7 +1100,7 @@ export const api = {
     signal?: AbortSignal
   ): Promise<ConversationWithMessages> {
     const scopedId = requireClientProjectScope(projectId, 'getConversation');
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/chat/conversations/${conversationId}?project_id=${encodeURIComponent(scopedId)}`,
       { signal }
     );
@@ -1095,7 +1109,7 @@ export const api = {
 
   async deleteConversation(conversationId: string, projectId: string): Promise<void> {
     const scopedId = requireClientProjectScope(projectId, 'deleteConversation');
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/chat/conversations/${conversationId}?project_id=${encodeURIComponent(scopedId)}`,
       { method: 'DELETE' }
     );
@@ -1108,7 +1122,7 @@ export const api = {
     signal?: AbortSignal
   ): Promise<SessionAuditResponse> {
     const scopedId = requireClientProjectScope(projectId, 'getConversationAudit');
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/chat/conversations/${encodeURIComponent(conversationId)}/audit?project_id=${encodeURIComponent(scopedId)}`,
       { signal }
     );
@@ -1121,7 +1135,7 @@ export const api = {
     signal?: AbortSignal
   ): Promise<SessionAuditExportDownload> {
     const scopedId = requireClientProjectScope(projectId, 'exportConversationAudit');
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/chat/conversations/${encodeURIComponent(conversationId)}/audit/export?project_id=${encodeURIComponent(scopedId)}`,
       { signal }
     );
@@ -1140,12 +1154,12 @@ export const api = {
   // ============== LLM Settings ==============
 
   async getLLMSettings(): Promise<LLMSettings> {
-    const response = await fetch(`${API_BASE_URL}/api/settings/llm`);
+    const response = await authenticatedFetch(`${API_BASE_URL}/api/settings/llm`);
     return handleResponse<LLMSettings>(response);
   },
 
   async updateLLMSettings(settings: LLMSettingsUpdate): Promise<LLMSettings> {
-    const response = await fetch(`${API_BASE_URL}/api/settings/llm`, {
+    const response = await authenticatedFetch(`${API_BASE_URL}/api/settings/llm`, {
       method: 'PUT',
       headers: {
         'Content-Type': 'application/json',
@@ -1156,7 +1170,7 @@ export const api = {
   },
 
   async validateLLMApiKey(provider: string): Promise<ApiKeyValidation> {
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/settings/llm/${provider}/validate`,
       { method: 'POST' }
     );
@@ -1171,7 +1185,7 @@ export const api = {
   ): Promise<HarnessStatus> {
     const trimmed = (projectId ?? '').trim();
     const query = trimmed ? `?project_id=${encodeURIComponent(trimmed)}` : '';
-    const response = await fetch(`${API_BASE_URL}/api/harness/status${query}`, { signal });
+    const response = await authenticatedFetch(`${API_BASE_URL}/api/harness/status${query}`, { signal });
     return handleResponse<HarnessStatus>(response);
   },
 
@@ -1186,7 +1200,7 @@ export const api = {
     signal?: AbortSignal
   ): Promise<ApprovalItem> {
     const scopedId = requireClientProjectScope(projectId, 'resolveHarnessApproval');
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/harness/approvals/${encodeURIComponent(approvalId)}?project_id=${encodeURIComponent(scopedId)}`,
       {
         method: 'POST',
@@ -1209,7 +1223,7 @@ export const api = {
   ): Promise<ScriptRevisionSummary[]> {
     const scopedId = requireClientProjectScope(projectId, 'listScriptRevisions');
     const params = new URLSearchParams({ project_id: scopedId });
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/scripts/${encodeURIComponent(scriptId)}/revisions?${params.toString()}`,
       { signal }
     );
@@ -1224,7 +1238,7 @@ export const api = {
   ): Promise<ScriptRevisionDetail> {
     const scopedId = requireClientProjectScope(projectId, 'getScriptRevisionDetail');
     const params = new URLSearchParams({ project_id: scopedId });
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/scripts/${encodeURIComponent(scriptId)}/revisions/${encodeURIComponent(
         String(revisionNumber)
       )}?${params.toString()}`,
@@ -1246,7 +1260,7 @@ export const api = {
       from_revision: String(fromRevision),
       to_revision: String(toRevision),
     });
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/scripts/${encodeURIComponent(scriptId)}/revisions/diff?${params.toString()}`,
       { signal }
     );
@@ -1261,7 +1275,7 @@ export const api = {
   ): Promise<ScriptRollbackResponse> {
     const scopedId = requireClientProjectScope(projectId, 'rollbackScriptRevision');
     const params = new URLSearchParams({ project_id: scopedId });
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/scripts/${encodeURIComponent(scriptId)}/revisions/${encodeURIComponent(
         String(targetRevision)
       )}/rollback?${params.toString()}`,
@@ -1278,7 +1292,7 @@ export const api = {
     signal?: AbortSignal
   ): Promise<LineageManifestExportResult> {
     const scopedId = requireClientProjectScope(projectId, 'exportProjectLineageManifest');
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/projects/${encodeURIComponent(scopedId)}/lineage-manifest?download=1`,
       { signal }
     );
@@ -1305,7 +1319,7 @@ export const api = {
     formData.append('file', file);
     formData.append('project_id', scopedId);
     const params = new URLSearchParams({ project_id: scopedId });
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/references/upload?${params.toString()}`,
       {
         method: 'POST',
@@ -1322,7 +1336,7 @@ export const api = {
   ): Promise<ReferenceDocumentSummary[]> {
     const scopedId = requireClientProjectScope(projectId, 'listReferences');
     const params = new URLSearchParams({ project_id: scopedId });
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/references?${params.toString()}`,
       { signal }
     );
@@ -1336,7 +1350,7 @@ export const api = {
   ): Promise<ReferenceDocumentDetail> {
     const scopedId = requireClientProjectScope(projectId, 'getReference');
     const params = new URLSearchParams({ project_id: scopedId });
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/references/${encodeURIComponent(referenceId)}?${params.toString()}`,
       { signal }
     );
@@ -1363,7 +1377,7 @@ export const api = {
     if (options.referenceId) {
       body.reference_id = options.referenceId;
     }
-    const response = await fetch(`${API_BASE_URL}/api/references/search`, {
+    const response = await authenticatedFetch(`${API_BASE_URL}/api/references/search`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -1377,7 +1391,7 @@ export const api = {
   async deleteReference(referenceId: string, projectId: string): Promise<void> {
     const scopedId = requireClientProjectScope(projectId, 'deleteReference');
     const params = new URLSearchParams({ project_id: scopedId });
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${API_BASE_URL}/api/references/${encodeURIComponent(referenceId)}?${params.toString()}`,
       {
         method: 'DELETE',
@@ -1398,7 +1412,7 @@ export async function* streamChatMessage(
     return;
   }
 
-  const response = await fetch(`${API_BASE_URL}/api/chat/stream`, {
+  const response = await authenticatedFetch(`${API_BASE_URL}/api/chat/stream`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -1530,7 +1544,7 @@ export async function getMentionableItems(
   const params = new URLSearchParams({ project_id: scopedId });
   if (query) params.append('query', query);
 
-  const response = await fetch(`${API_BASE_URL}/api/chat/mentionables?${params}`, {
+  const response = await authenticatedFetch(`${API_BASE_URL}/api/chat/mentionables?${params}`, {
     signal,
   });
   return handleResponse<MentionablesResponse>(response);
@@ -1545,4 +1559,12 @@ export const projectsApi = {
   ) => api.getProjectLineage(projectId, focusDatasetId, signal),
 };
 
-export { ApiError };
+export {
+  ApiError,
+  authenticatedFetch,
+  buildAuthenticatedRequestInit,
+  getTrialAuthToken,
+  request,
+  setTrialAuthToken,
+  TRIAL_AUTH_SESSION_STORAGE_KEY,
+};

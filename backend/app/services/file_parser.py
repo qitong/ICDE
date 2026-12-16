@@ -2,6 +2,7 @@ import csv
 from datetime import date, datetime, time
 from decimal import Decimal
 import io
+import itertools
 import json
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -679,6 +680,89 @@ class FileParser:
             raise ValueError(f"Failed to read Parquet slice: {exc}") from exc
 
     @classmethod
+    def _read_csv_window(
+        cls,
+        file_path: Path,
+        *,
+        offset: int,
+        limit: int,
+        known_total_rows: Optional[int] = None,
+    ) -> Tuple[pd.DataFrame, int, List[str], Dict[str, Optional[str]]]:
+        """
+        Stream `[offset : offset + limit)` from a CSV file without calling `Path.read_bytes()`
+        or materializing/decoding the full file into memory.
+        """
+        cls._ensure_non_empty_file(file_path)
+
+        with open(file_path, "rb") as bf:
+            prefix_sample = bf.read(65536)
+        if not prefix_sample:
+            raise ValueError("Uploaded CSV file is empty (0 bytes).")
+        if b"\x00" in prefix_sample:
+            raise ValueError("Malformed CSV file: binary NUL bytes detected.")
+
+        for enc in ("utf-8-sig", "gb18030", "latin-1"):
+            try:
+                with open(file_path, "r", encoding=enc, newline="") as text_stream:
+                    raw_reader = csv.reader(text_stream)
+                    non_empty_records = (row for row in raw_reader if len(row) > 0)
+
+                    header = next(non_empty_records, None)
+                    if header is None or all(cell.strip() == "" for cell in header) and len(header) <= 1:
+                        raise ValueError("Uploaded CSV file contains no tabular header or data.")
+                    if any("\x00" in cell for cell in header):
+                        raise ValueError("Malformed CSV file: binary NUL bytes detected.")
+
+                    head_buf = io.StringIO()
+                    csv.writer(head_buf, lineterminator="\n").writerow(header)
+                    head_buf.seek(0)
+                    head_df = pd.read_csv(head_buf, nrows=0)
+                    col_names = [str(c) for c in head_df.columns]
+                    labels: Dict[str, Optional[str]] = {c: None for c in col_names}
+
+                    if known_total_rows is not None:
+                        total_rows = int(known_total_rows)
+                        if total_rows <= 0 or offset >= total_rows or limit <= 0:
+                            return pd.DataFrame(columns=col_names), total_rows, col_names, labels
+                        # Stream and skip `offset` data records, stop reading immediately at `offset + limit`
+                        for skipped_row in itertools.islice(non_empty_records, offset):
+                            if any("\x00" in cell for cell in skipped_row):
+                                raise ValueError("Malformed CSV file: binary NUL bytes detected.")
+                        window_records = list(itertools.islice(non_empty_records, limit))
+                    else:
+                        skipped = 0
+                        for skipped_row in itertools.islice(non_empty_records, offset):
+                            if any("\x00" in cell for cell in skipped_row):
+                                raise ValueError("Malformed CSV file: binary NUL bytes detected.")
+                            skipped += 1
+                        if skipped < offset or limit <= 0:
+                            remaining = sum(1 for _ in non_empty_records) if skipped == offset else 0
+                            total_rows = skipped + remaining
+                            return pd.DataFrame(columns=col_names), total_rows, col_names, labels
+                        window_records = list(itertools.islice(non_empty_records, limit))
+                        remaining = sum(1 for _ in non_empty_records)
+                        total_rows = skipped + len(window_records) + remaining
+
+                    for rec in window_records:
+                        if any("\x00" in cell for cell in rec):
+                            raise ValueError("Malformed CSV file: binary NUL bytes detected.")
+
+                    if not window_records:
+                        return pd.DataFrame(columns=col_names), total_rows, col_names, labels
+
+                    slice_buf = io.StringIO()
+                    writer = csv.writer(slice_buf, lineterminator="\n")
+                    writer.writerow(header)
+                    writer.writerows(window_records)
+                    slice_buf.seek(0)
+                    slice_df = pd.read_csv(slice_buf)
+                    return slice_df, total_rows, col_names, labels
+            except UnicodeDecodeError:
+                continue
+
+        raise ValueError("Failed to decode character encoding in CSV file.")
+
+    @classmethod
     def _read_window_dataframe(
         cls,
         file_path: Path,
@@ -742,28 +826,12 @@ class FileParser:
             return slice_df, total_rows, col_names, labels
 
         if suffix == ".csv":
-            decoded = _decode_csv_bytes(file_path.read_bytes())
-            head_df = pd.read_csv(io.StringIO(decoded), nrows=0)
-            col_names = [str(c) for c in head_df.columns]
-            labels = {c: None for c in col_names}
-
-            if known_total_rows is not None:
-                total_rows = int(known_total_rows)
-            else:
-                reader = csv.reader(io.StringIO(decoded))
-                # Subtract header row
-                total_rows = max(0, sum(1 for _ in reader) - 1)
-
-            if total_rows <= 0 or offset >= total_rows:
-                return pd.DataFrame(columns=col_names), total_rows, col_names, labels
-
-            skip_arg = range(1, offset + 1) if offset > 0 else None
-            slice_df = pd.read_csv(
-                io.StringIO(decoded),
-                skiprows=skip_arg,
-                nrows=limit,
+            return cls._read_csv_window(
+                file_path,
+                offset=offset,
+                limit=limit,
+                known_total_rows=known_total_rows,
             )
-            return slice_df, total_rows, col_names, labels
 
         if suffix in (".xlsx", ".xls"):
             engine = "openpyxl" if suffix == ".xlsx" else "xlrd"

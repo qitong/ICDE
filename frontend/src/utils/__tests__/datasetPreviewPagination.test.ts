@@ -2,6 +2,13 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import type { ColumnInfo, FilePreview } from '../../types';
+import {
+  authenticatedFetch,
+  configureEnvTrialAuthToken,
+  getTrialAuthToken,
+  setTrialAuthToken,
+  TRIAL_AUTH_SESSION_STORAGE_KEY,
+} from '../clientAuth';
 import { isCohortTabAvailable } from '../cohortConsort';
 import {
   clampPreviewPageSize,
@@ -318,5 +325,89 @@ describe('datasetPreviewPagination (PIS-F13): CDISC formats, dual headers, pagin
     assert.equal(p4Res.committed, false);
     assert.equal((committedPreview as FilePreview | null)?.offset, 50);
     assert.equal(guard.isLoading, false);
+  });
+
+  it('merges Authorization: Bearer SYN-TRIAL-BEARER-TOKEN and credentials: same-origin in authenticatedFetch and omits Authorization when cleared', async () => {
+    const storageMap = new Map<string, string>();
+    const prevStorage = (globalThis as { sessionStorage?: unknown }).sessionStorage;
+    Object.defineProperty(globalThis, 'sessionStorage', {
+      configurable: true,
+      writable: true,
+      value: {
+        getItem: (key: string) => (storageMap.has(key) ? storageMap.get(key)! : null),
+        setItem: (key: string, val: string) => {
+          storageMap.set(key, String(val));
+        },
+        removeItem: (key: string) => {
+          storageMap.delete(key);
+        },
+      },
+    });
+
+    try {
+      setTrialAuthToken(null);
+      configureEnvTrialAuthToken(null);
+      assert.equal(getTrialAuthToken(), null);
+
+      const capturedCalls: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
+      const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        capturedCalls.push({ input, init });
+        return new Response('SYN-RAW-BYTES', { status: 200 });
+      }) as typeof fetch;
+
+      // 1. Unset token -> credentials: 'same-origin', NO Authorization header
+      await authenticatedFetch('/api/datasets/syn-ds-1/download?project_id=syn-proj-1', undefined, mockFetch);
+      assert.equal(capturedCalls.length, 1);
+      assert.equal(capturedCalls[0].init?.credentials, 'same-origin');
+      assert.equal(capturedCalls[0].init?.headers, undefined);
+
+      // 2. Programmatic setTrialAuthToken -> attaches Bearer header + credentials: 'same-origin'
+      setTrialAuthToken('SYN-TRIAL-BEARER-TOKEN');
+      assert.equal(getTrialAuthToken(), 'SYN-TRIAL-BEARER-TOKEN');
+      await authenticatedFetch(
+        '/api/datasets/syn-ds-1/download?project_id=syn-proj-1',
+        { headers: { Accept: 'application/octet-stream' } },
+        mockFetch
+      );
+      assert.equal(capturedCalls.length, 2);
+      assert.equal(capturedCalls[1].init?.credentials, 'same-origin');
+      assert.deepEqual(capturedCalls[1].init?.headers, {
+        Accept: 'application/octet-stream',
+        Authorization: 'Bearer SYN-TRIAL-BEARER-TOKEN',
+      });
+
+      // 3. Clearing via setTrialAuthToken(null) omits Authorization again
+      setTrialAuthToken(null);
+      assert.equal(getTrialAuthToken(), null);
+      await authenticatedFetch('/api/datasets/syn-ds-1/download?project_id=syn-proj-1', undefined, mockFetch);
+      assert.equal(capturedCalls.length, 3);
+      assert.equal(capturedCalls[2].init?.credentials, 'same-origin');
+      assert.equal(capturedCalls[2].init?.headers, undefined);
+
+      // 4. sessionStorage fallback ('icde_auth_token') attaches Bearer header and clears cleanly
+      storageMap.set(TRIAL_AUTH_SESSION_STORAGE_KEY, 'SYN-TRIAL-BEARER-TOKEN');
+      assert.equal(getTrialAuthToken(), 'SYN-TRIAL-BEARER-TOKEN');
+      await authenticatedFetch('/api/datasets/syn-ds-1/download?project_id=syn-proj-1', undefined, mockFetch);
+      assert.equal(capturedCalls.length, 4);
+      assert.deepEqual(capturedCalls[3].init?.headers, {
+        Authorization: 'Bearer SYN-TRIAL-BEARER-TOKEN',
+      });
+
+      setTrialAuthToken(null);
+      assert.equal(storageMap.has(TRIAL_AUTH_SESSION_STORAGE_KEY), false);
+      assert.equal(getTrialAuthToken(), null);
+    } finally {
+      setTrialAuthToken(null);
+      configureEnvTrialAuthToken(null);
+      if (prevStorage === undefined) {
+        delete (globalThis as { sessionStorage?: unknown }).sessionStorage;
+      } else {
+        Object.defineProperty(globalThis, 'sessionStorage', {
+          configurable: true,
+          writable: true,
+          value: prevStorage,
+        });
+      }
+    }
   });
 });

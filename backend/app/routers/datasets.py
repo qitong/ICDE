@@ -1,6 +1,9 @@
+from dataclasses import dataclass
+import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import quote
@@ -10,9 +13,13 @@ from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, Respon
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy.orm import Session
 
+from .. import config as app_config
 from ..config import (
     ALLOWED_EXTENSIONS,
     DEFAULT_PREVIEW_LIMIT,
+    MAX_DATASET_FILES_PER_UPLOAD,
+    MAX_DATASET_TOTAL_UPLOAD_BYTES,
+    MAX_DATASET_UPLOAD_BYTES,
     MAX_FILE_SIZE,
     MAX_PREVIEW_LIMIT,
     UPLOAD_DIR,
@@ -275,7 +282,7 @@ def _verify_confined_disk_file_or_404(raw_file_path: Optional[str]) -> Path:
         raise HTTPException(status_code=404, detail="File not found on disk")
 
     rel_parts = resolved_file.relative_to(resolved_root).parts
-    if not rel_parts or rel_parts[0] == ".deleting":
+    if not rel_parts or rel_parts[0] in (".deleting", ".staging"):
         raise HTTPException(status_code=404, detail="File not found on disk")
 
     return resolved_file
@@ -365,6 +372,78 @@ def _build_paginated_dataset_preview(
         }
 
 
+UPLOAD_STREAM_CHUNK_SIZE: int = 1024 * 1024  # 1 MB streamed chunks
+_BASELINE_MAX_PER_FILE_BYTES: int = MAX_DATASET_UPLOAD_BYTES
+_BASELINE_MAX_FILES_PER_UPLOAD: int = MAX_DATASET_FILES_PER_UPLOAD
+_BASELINE_MAX_TOTAL_UPLOAD_BYTES: int = MAX_DATASET_TOTAL_UPLOAD_BYTES
+
+
+@dataclass(frozen=True)
+class _StagedUploadFile:
+    file_id: str
+    file_name: str
+    safe_original_name: str
+    ext: str
+    staged_path: Path
+    byte_size: int
+    sha256: str
+    has_nul_bytes: bool
+
+
+def _resolve_dataset_upload_limits() -> Tuple[int, int, int]:
+    """
+    Resolve `(max_files_per_upload, max_per_file_bytes, max_total_upload_bytes)`,
+    honoring runtime/test overrides on either `app.routers.datasets` or `app.config`.
+    """
+    max_files = MAX_DATASET_FILES_PER_UPLOAD
+    if max_files == _BASELINE_MAX_FILES_PER_UPLOAD:
+        max_files = app_config.MAX_DATASET_FILES_PER_UPLOAD
+
+    max_per_file = _BASELINE_MAX_PER_FILE_BYTES
+    for candidate in (
+        MAX_DATASET_UPLOAD_BYTES,
+        MAX_FILE_SIZE,
+        app_config.MAX_DATASET_UPLOAD_BYTES,
+        app_config.MAX_FILE_SIZE,
+    ):
+        if candidate != _BASELINE_MAX_PER_FILE_BYTES:
+            max_per_file = candidate
+            break
+
+    max_total = MAX_DATASET_TOTAL_UPLOAD_BYTES
+    if max_total == _BASELINE_MAX_TOTAL_UPLOAD_BYTES:
+        max_total = app_config.MAX_DATASET_TOTAL_UPLOAD_BYTES
+
+    return int(max_files), int(max_per_file), int(max_total)
+
+
+def _format_byte_limit_label(num_bytes: int) -> str:
+    if num_bytes >= 1024 * 1024 and num_bytes % (1024 * 1024) == 0:
+        return f"{num_bytes // (1024 * 1024)}MB"
+    return f"{num_bytes} bytes"
+
+
+def _cleanup_request_staging_dir(request_staging_dir: Path, staging_root: Path) -> None:
+    """Restore write bits (`chmod u+w`), recursively delete request staging dir, and prune empty `.staging`."""
+    if request_staging_dir.exists() or request_staging_dir.is_symlink():
+        try:
+            if request_staging_dir.is_symlink():
+                request_staging_dir.unlink(missing_ok=True)
+            else:
+                from ..harness.workspace_guard import WorkspaceGuard
+
+                WorkspaceGuard.unlock_for_deletion(request_staging_dir)
+                shutil.rmtree(request_staging_dir, ignore_errors=True)
+        except OSError:
+            shutil.rmtree(request_staging_dir, ignore_errors=True)
+
+    try:
+        if staging_root.exists() and not staging_root.is_symlink():
+            staging_root.rmdir()
+    except OSError:
+        pass
+
+
 @router.post("/{dataset_id}/files", response_model=List[DatasetFileResponse])
 async def upload_files(
     dataset_id: str,
@@ -372,62 +451,160 @@ async def upload_files(
     project_id: Optional[str] = Query(None),
     db: Session = Depends(get_db),
 ):
-    """Upload `.csv`, `.xlsx`, `.xls`, `.sas7bdat`, `.xpt`, or `.parquet` files to a dataset."""
+    """
+    Upload `.csv`, `.xlsx`, `.xls`, `.sas7bdat`, `.xpt`, or `.parquet` files to a dataset
+    using bounded 1 MB chunked streaming into a request-scoped staging directory (zero full-payload
+    `list[bytes]` buffering in RAM, enforcing per-file, file-count, and aggregate request byte caps).
+    """
     dataset = _get_scoped_dataset(db, dataset_id, project_id=project_id)
+    max_files_per_upload, max_per_file_bytes, max_total_upload_bytes = (
+        _resolve_dataset_upload_limits()
+    )
 
-    # Pre-validate all extensions and 50 MB size caps in memory BEFORE touching disk or permissions
-    validated_payloads: List[Tuple[str, str, bytes]] = []
-    for file in files:
-        safe_original_name, ext = _sanitize_upload_filename(file.filename)
-        content = await file.read()
-        if len(content) > MAX_FILE_SIZE:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"File '{safe_original_name}' exceeds maximum size of "
-                    f"{MAX_FILE_SIZE // (1024 * 1024)}MB"
-                ),
+    # Step A: Validate file count and pre-validate all filenames & allowed extensions BEFORE touching disk
+    if not files or len(files) < 1:
+        raise HTTPException(status_code=400, detail="At least one file is required for upload")
+    if len(files) > max_files_per_upload:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Too many files in a single upload ({len(files)} exceeds maximum of "
+                f"{max_files_per_upload} files per request)"
+            ),
+        )
+
+    prevalidated_files: List[Tuple[UploadFile, str, str]] = []
+    for upload_file in files:
+        safe_original_name, ext = _sanitize_upload_filename(upload_file.filename)
+        prevalidated_files.append((upload_file, safe_original_name, ext))
+
+    # Step B & C: Stream each UploadFile in 1 MB chunks to UPLOAD_DIR / ".staging" / <uuid>
+    staging_root = Path(UPLOAD_DIR) / ".staging"
+    request_staging_dir = staging_root / str(uuid.uuid4())
+    staged_items: List[_StagedUploadFile] = []
+    aggregate_request_bytes = 0
+
+    try:
+        request_staging_dir.mkdir(parents=True, exist_ok=False)
+        for upload_file, safe_original_name, ext in prevalidated_files:
+            file_id = str(uuid.uuid4())
+            file_name = f"{file_id}{ext}"
+            staged_path = request_staging_dir / file_name
+            per_file_bytes = 0
+            hasher = hashlib.sha256()
+            has_nul_bytes = False
+
+            with open(staged_path, "wb") as out_f:
+                while True:
+                    chunk = await upload_file.read(UPLOAD_STREAM_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    chunk_len = len(chunk)
+                    per_file_bytes += chunk_len
+                    aggregate_request_bytes += chunk_len
+
+                    if per_file_bytes > max_per_file_bytes:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=(
+                                f"File '{safe_original_name}' exceeds maximum size of "
+                                f"{_format_byte_limit_label(max_per_file_bytes)}"
+                            ),
+                        )
+                    if aggregate_request_bytes > max_total_upload_bytes:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=(
+                                f"Total upload size exceeds maximum aggregate request size of "
+                                f"{_format_byte_limit_label(max_total_upload_bytes)}"
+                            ),
+                        )
+
+                    hasher.update(chunk)
+                    if not has_nul_bytes and b"\x00" in chunk:
+                        has_nul_bytes = True
+                    out_f.write(chunk)
+
+            await upload_file.close()
+            staged_items.append(
+                _StagedUploadFile(
+                    file_id=file_id,
+                    file_name=file_name,
+                    safe_original_name=safe_original_name,
+                    ext=ext,
+                    staged_path=staged_path,
+                    byte_size=per_file_bytes,
+                    sha256=hasher.hexdigest(),
+                    has_nul_bytes=has_nul_bytes,
+                )
             )
-        validated_payloads.append((safe_original_name, ext, content))
+    except HTTPException:
+        for upload_file, _, _ in prevalidated_files:
+            try:
+                await upload_file.close()
+            except Exception:
+                pass
+        _cleanup_request_staging_dir(request_staging_dir, staging_root)
+        raise
+    except Exception as exc:
+        for upload_file, _, _ in prevalidated_files:
+            try:
+                await upload_file.close()
+            except Exception:
+                pass
+        _cleanup_request_staging_dir(request_staging_dir, staging_root)
+        raise HTTPException(
+            status_code=400,
+            detail="I/O error while streaming uploaded dataset files",
+        ) from exc
 
+    # Step D: Atomically promote staged files into final dataset folder, extract metadata, lock RAW, commit DB
+    existing_count = db.query(DatasetFile).filter(DatasetFile.dataset_id == dataset_id).count()
     dataset_folder = Path(dataset.folder_path)
+    folder_existed_before = dataset_folder.exists()
     dataset_folder.mkdir(parents=True, exist_ok=True)
     if dataset.type == DatasetType.RAW and dataset_folder.exists():
         os.chmod(dataset_folder, 0o755)
 
-    existing_count = db.query(DatasetFile).filter(DatasetFile.dataset_id == dataset_id).count()
+    moved_final_paths: List[Path] = []
     uploaded_files: List[DatasetFile] = []
+    committed = False
 
     try:
-        for safe_original_name, ext, content in validated_payloads:
-            file_id = str(uuid.uuid4())
-            file_name = f"{file_id}{ext}"
-            file_path = dataset_folder / file_name
+        promoted_items: List[Tuple[_StagedUploadFile, Path]] = []
+        for item in staged_items:
+            final_path = dataset_folder / item.file_name
+            os.replace(item.staged_path, final_path)
+            moved_final_paths.append(final_path)
+            promoted_items.append((item, final_path))
 
-            with open(file_path, "wb") as f:
-                f.write(content)
+        _cleanup_request_staging_dir(request_staging_dir, staging_root)
 
+        for item, final_path in promoted_items:
             dataset_file = DatasetFile(
-                id=file_id,
+                id=item.file_id,
                 dataset_id=dataset_id,
-                file_name=file_name,
-                original_name=safe_original_name,
-                file_path=str(file_path),
-                file_type=ext.lstrip("."),
-                file_size=len(content),
+                file_name=item.file_name,
+                original_name=item.safe_original_name,
+                file_path=str(final_path),
+                file_type=item.ext.lstrip("."),
+                file_size=item.byte_size,
                 parse_status="pending",
             )
             db.add(dataset_file)
             db.flush()
 
             try:
+                if item.ext == ".csv" and item.has_nul_bytes:
+                    raise ValueError("Malformed CSV file: binary NUL bytes detected.")
+
                 (
                     row_count,
                     column_count,
                     columns,
                     column_info_json,
                     column_labels,
-                ) = FileParser.parse_file_with_labels(file_path)
+                ) = FileParser.parse_file_with_labels(final_path)
                 dataset_file.row_count = row_count
                 dataset_file.column_count = column_count
                 dataset_file.column_info = column_info_json
@@ -478,11 +655,29 @@ async def upload_files(
             )
 
         db.commit()
+        committed = True
 
         for f in uploaded_files:
             db.refresh(f)
+    except Exception:
+        db.rollback()
+        _cleanup_request_staging_dir(request_staging_dir, staging_root)
+        for fp in moved_final_paths:
+            try:
+                if fp.exists() and not fp.is_symlink():
+                    os.chmod(fp, 0o644)
+                fp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if not folder_existed_before and existing_count == 0:
+            try:
+                dataset_folder.rmdir()
+            except OSError:
+                pass
+        raise
     finally:
-        if dataset.type == DatasetType.RAW:
+        _cleanup_request_staging_dir(request_staging_dir, staging_root)
+        if dataset.type == DatasetType.RAW and (committed or existing_count > 0):
             from ..harness.workspace_guard import WorkspaceGuard
 
             WorkspaceGuard(db, workspace_root=UPLOAD_DIR).lock_raw_dataset_files(dataset.id)

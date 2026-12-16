@@ -26,9 +26,9 @@
 2. **沙箱与宿主保护红线**：
    - **严禁修改**受保护脚本沙箱执行文件：`backend/app/services/script_executor.py`、`backend/app/services/_script_runner.py`。
    - 严禁触碰任何外部工作目录或远端试用节点。
-3. **文件安全门禁、`RAW 0o444` 不可变锁与损坏二进制无崩溃容错**：
-   - 仅允许白名单后缀 `{.csv, .xlsx, .xls, .sas7bdat, .xpt, .parquet}`，单文件上限 `<= 50 MB`；任何可执行/脚本或非白名单后缀（如 `.exe`、`.sh`、`.py`、`.bat`）及超限文件在落盘前 fail-closed 返 `HTTP 400`。
-   - 上传落盘后的 `RAW` 数据文件立即锁定 `0o444`（目录锁定 `0o555`），无论是解析、分页切片预览还是原文件流式下载，落盘前后的文件权限与 SHA-256 摘要必须 100% 保持不变。
+3. **文件安全门禁、有界流式多文件上传上限、`RAW 0o444` 不可变锁与损坏二进制无崩溃容错**：
+   - 仅允许白名单后缀 `{.csv, .xlsx, .xls, .sas7bdat, .xpt, .parquet}`，并强制执行三层上传容量门禁：单文件上限 `MAX_DATASET_UPLOAD_BYTES = 50 MB`、单次请求文件数上限 `MAX_DATASET_FILES_PER_UPLOAD = 20`、单次请求聚合总字节上限 `MAX_DATASET_TOTAL_UPLOAD_BYTES = 100 MB`。上传采用 `1 MB` 分块流式写入同卷请求级暂存目录（`UPLOAD_DIR/.staging/<uuid>`，绝不在内存保留 `list[bytes]` 全量缓冲），增量计算 SHA-256 与 NUL 字节检查；任何非白名单后缀、文件数超限、单文件超限、聚合总体积超限或流式 I/O 错误立即关闭句柄并清理暂存目录（`0` 数据库提交、`0` 磁盘残留），fail-closed 返 `HTTP 400`。
+   - 上传全部校验通过后原子提升至 `uploads/<dataset_id>/` 最终目录并清理空暂存目录，落盘后的 `RAW` 数据文件立即锁定 `0o444`（目录锁定 `0o555`），无论是解析、分页切片预览还是原文件流式下载，落盘前后的文件权限与 SHA-256 摘要必须 100% 保持不变。
    - 对扩展名与体积合法但内部结构截断或损坏的二进制 `.sas7bdat`、`.xpt`、`.parquet`（以及损坏的 `.csv`/`.xlsx`），解析器干净捕获异常，持久化 `parse_status="error"` 与可读 `parse_error`（**绝不抛出未捕获 `HTTP 500` 或拖垮服务进程**），预览接口返回 `parse_status="error"` 与空行列表供前端展示降级提示卡片，且同一项目紧随其后的合法文件上传 100% 正常成功。
 4. **`#17` Q2 隐私脱敏铁律与 `100% SYN-*` 合成数据**：
    - 自动同步至 `DatasetVariable.label` 的 CDISC 变量标签在 `icde_inspect_dataset` 与 `@` 数据集对话上下文中展示变量名与标签含义的同时，**严格保留 `#17` Q2 脱敏规则**：主键列（`primary_key` / `patient_id_column`）、自由文本/日期/标识符列以及任何未显式配置受控 `value_labels` 码表的列一律剥离个体 `sample_values`（`sample_values = []`, `sample_values_redacted = True`）。
@@ -52,7 +52,7 @@
    - `.sas7bdat`：使用 `pyreadstat.read_sas7bdat(path, row_offset=offset, row_limit=limit)` 仅反序列化当前页窗口 `[offset, offset + limit)`。
    - `.xpt`：使用 `pyreadstat.read_xport(path, row_offset=offset, row_limit=limit)` 仅读取目标窗口行。
    - `.parquet`：遍历 `ParquetFile` 的 `num_row_groups`，通过各 Row Group 的 `num_rows` 跳过窗口之前的 Row Groups，仅读取与 `[offset, offset + limit)` 相交的 Row Group 并在内存中精确切片，避免将数万/百万行全表一次性物化并序列化为 JSON。
-   - `.csv`：流式跳过前 `offset` 条数据记录并仅读取 `limit` 行（`skiprows=range(1, offset + 1), nrows=limit`），保留表头列名。
+   - `.csv`：严禁调用 `Path.read_bytes()` 将整文件一次性读入内存解码；先对首部最多 `64 KB` 前缀做非空与 NUL 字节快速门禁，再基于打开的文件流按 `("utf-8-sig", "gb18030", "latin-1")` 顺序通过 `csv.reader` + `itertools.islice` 流式读取表头、跳过 `offset` 条记录并仅截取最多 `limit` 条记录（读至 `offset + limit` 即刻停止磁盘读取），完整保持列类型推断、`NaN` -> JSON `null` 与中英文编码兼容。
    - `.xlsx` / `.xls`：使用 `skiprows=range(1, offset + 1), nrows=limit` 窗口化读取当前页并安全转换 `NaN` / `NaT` / `Timestamp` / `±Infinity` / `bytes` 为 JSON 安全标量。
 
 ### 3.2 `#17` 临床变量字典桥接与下游全链路兼容（`codebook_service.py`, `diff_calculator.py`, `cohort_engine.py`, `lineage_manifest_service.py`）
@@ -98,6 +98,6 @@
    - `UploadModal.tsx`：支持拖入/选择 `.csv,.xlsx,.xls,.sas7bdat,.xpt,.parquet`，展示格式徽标（`CSV`、`Excel`、`SAS7BDAT`、`CDISC XPT`、`Parquet`），在上传完成步骤展示提取的 CDISC 变量标签列或 `parse_status === 'error'` 文件级清晰错误提示。
    - `FilePreviewView.tsx` & `ExportBar.tsx`：
      - 表头双行展示：第 1 行高亮显示变量编码（`SUBJID`），第 2 行在存在 CDISC 标签时清晰显示变量含义（`Subject ID`），无标签时保持整洁不展示空占位字面量；
-     - 顶部提供列编码/标签实时过滤框与一键原文件 `Download` 按钮（同时在底部 `ExportBar.tsx` 当选中数据集文件时提供快捷原始文件下载入口，保留既有零自由文本 `manifest.json` 导出能力）；
+     - 顶部提供列编码/标签实时过滤框与一键原文件 `Download` 按钮（同时在底部 `ExportBar.tsx` 当选中数据集文件时提供快捷原始文件下载入口，保留既有零自由文本 `manifest.json` 导出能力）；前端全量 REST、分块上传、SSE 流式对话与 `downloadDatasetFile()` 原始 `Blob` 下载统一经由 `frontend/src/utils/clientAuth.ts` / `api.ts` 的 `authenticatedFetch` 发起，支持 `setTrialAuthToken()` / `getTrialAuthToken()`、`sessionStorage.getItem('icde_auth_token')` 及 `VITE_ICDE_AUTH_TOKEN` 自动注入 `Authorization: Bearer <token>`（未配置 Token 时省略 `Authorization` 头并默认 `credentials: 'same-origin'`，无缝兼容浏览器 HTTP Basic Auth 与仅 Token 的 `ICDE_TRIAL_MODE=1` 模式）；
      - 底部接通真实服务端分页控制栏（`First`、`Prev`、`Next`、`Last`、精确行区间 `101–150 of 250`、每页条数选择器 `25 / 50 / 100 / 500`）；
      - 当 `parse_status === 'error'` 时展示非崩溃结构化错误告警卡片（含具体 `parse_error` 原因、重试解析与原始文件下载按钮）。

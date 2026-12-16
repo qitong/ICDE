@@ -30,9 +30,11 @@ SECRET_KEY_FILE = Path(os.getenv("LLM_SECRET_KEY_FILE", str(BASE_DIR / ".icde_se
 # Allowed file extensions (CSV, Excel, SAS7BDAT, CDISC SAS XPORT, Parquet)
 ALLOWED_EXTENSIONS = {".csv", ".xlsx", ".xls", ".sas7bdat", ".xpt", ".parquet"}
 
-# File size limit (50MB)
+# File size & multi-file upload limits (50MB per file, 20 files / 100MB aggregate per request)
 MAX_FILE_SIZE = 50 * 1024 * 1024
-MAX_DATASET_UPLOAD_BYTES = MAX_FILE_SIZE
+MAX_DATASET_UPLOAD_BYTES: int = MAX_FILE_SIZE
+MAX_DATASET_FILES_PER_UPLOAD: int = 20
+MAX_DATASET_TOTAL_UPLOAD_BYTES: int = 100 * 1024 * 1024
 
 # Preview settings
 PREVIEW_ROWS = 10
