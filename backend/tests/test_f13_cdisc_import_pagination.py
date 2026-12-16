@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import builtins
 import hashlib
 import io
 import json
@@ -40,6 +41,8 @@ from app.models.dataset import Dataset, DatasetFile
 from app.models.dataset_variable import DatasetVariable
 from app.schemas.chat import MentionRef
 from app.services.chat_audit_service import ChatAuditService
+from app.services import file_parser as file_parser_mod
+from app.services.file_parser import FileParser, clear_csv_file_encoding_cache
 from app.services.lineage_manifest_service import LineageManifestDocument
 from app.services.llm_service import LLMService
 
@@ -1736,3 +1739,223 @@ def test_f13_13_corrupted_binary_and_control_bytes_disguised_as_csv_rejected(f13
         prev_body = prev.json()
         assert prev_body["parse_status"] == "error"
         assert prev_body["rows"] == []
+
+
+def _count_preview_disk_reads(monkeypatch: pytest.MonkeyPatch, tracked_paths: set) -> Dict[str, int]:
+    """Count bytes returned by `read`/`readinto` on `builtins.open` of `tracked_paths`."""
+    totals: Dict[str, int] = {path: 0 for path in tracked_paths}
+    real_open = builtins.open
+
+    class _CountingIO:
+        def __init__(self, fh: Any, key: str):
+            self._fh = fh
+            self._key = key
+
+        def read(self, size: int = -1) -> Any:
+            data = self._fh.read(size)
+            if data:
+                totals[self._key] += len(data)
+            return data
+
+        def readinto(self, b: Any) -> int:
+            n = self._fh.readinto(b)
+            if n:
+                totals[self._key] += int(n)
+            return n
+
+        def __enter__(self) -> "_CountingIO":
+            return self
+
+        def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+            self.close()
+            return False
+
+        def close(self) -> None:
+            self._fh.close()
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._fh, name)
+
+    def _tracking_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        fh = real_open(file, mode, *args, **kwargs)
+        if isinstance(file, (str, Path)):
+            try:
+                key = str(Path(file).resolve())
+            except OSError:
+                key = None
+            if key in totals:
+                return _CountingIO(fh, key)
+        return fh
+
+    monkeypatch.setattr(builtins, "open", _tracking_open)
+    return totals
+
+
+def test_f13_14_cold_cache_gb18030_latin1_preview_reads_are_window_bounded(
+    f13_env,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """
+    Cold-cache paginated preview of 2,000-row `SYN-R3-BOUNDED-GB.csv` (`GB18030`, `'合成访视'`
+    on every row) and `SYN-R3-BOUNDED-LATIN1.csv` (`Latin-1`, `'Montréal, 10 µg/mL ± 2'`
+    on every row) must stay strictly inside `offset + limit`:
+    `GET .../preview?offset=100&limit=50` returns rows 101..150 and the bytes read from
+    disk across every encoding attempt stay under 35% of the file.
+    """
+    client: TestClient = f13_env["client"]
+    project = _create_project(client, "SYN-PROJ-F13-R3-BOUNDED")
+    pid = project["id"]
+    pad = "S" * 480
+
+    gb_rows = [
+        {
+            "SUBJID": f"SYN-R3-GB-{idx:04d}",
+            "NOTE": "合成访视",
+            "SYN_PAD": pad,
+        }
+        for idx in range(1, 2001)
+    ]
+    gb_bytes = pd.DataFrame(gb_rows).to_csv(index=False).encode("gb18030")
+    assert len(gb_bytes) > 400_000
+    with pytest.raises(UnicodeDecodeError):
+        gb_bytes.decode("utf-8-sig")
+
+    latin_rows = [
+        {
+            "SUBJID": f"SYN-R3-LAT-{idx:04d}",
+            "NOTE": "Montréal, 10 µg/mL ± 2",
+            "SYN_PAD": pad,
+        }
+        for idx in range(1, 2001)
+    ]
+    latin_bytes = pd.DataFrame(latin_rows).to_csv(index=False).encode("latin-1")
+    assert len(latin_bytes) > 400_000
+    with pytest.raises(UnicodeDecodeError):
+        latin_bytes.decode("utf-8-sig")
+    with pytest.raises(UnicodeDecodeError):
+        latin_bytes.decode("gb18030")
+
+    gb_ds, gb_meta = _create_and_upload_dataset(
+        client,
+        project_id=pid,
+        dataset_name="SYN_F13_R3_BOUNDED_GB",
+        filename="SYN-R3-BOUNDED-GB.csv",
+        raw_bytes=gb_bytes,
+        content_type="text/csv",
+    )
+    lat_ds, lat_meta = _create_and_upload_dataset(
+        client,
+        project_id=pid,
+        dataset_name="SYN_F13_R3_BOUNDED_LATIN1",
+        filename="SYN-R3-BOUNDED-LATIN1.csv",
+        raw_bytes=latin_bytes,
+        content_type="text/csv",
+    )
+    assert gb_meta["parse_status"] == "parsed"
+    assert lat_meta["parse_status"] == "parsed"
+    assert gb_meta["row_count"] == 2000
+    assert lat_meta["row_count"] == 2000
+
+    with f13_env["SessionFactory"]() as db:
+        gb_disk = Path(
+            db.query(DatasetFile).filter(DatasetFile.id == gb_meta["id"]).one().file_path
+        ).resolve()
+        lat_disk = Path(
+            db.query(DatasetFile).filter(DatasetFile.id == lat_meta["id"]).one().file_path
+        ).resolve()
+
+    assert file_parser_mod._lookup_csv_file_encoding(gb_disk) == "gb18030"
+    assert file_parser_mod._lookup_csv_file_encoding(lat_disk) == "latin-1"
+    clear_csv_file_encoding_cache()
+    assert file_parser_mod._lookup_csv_file_encoding(gb_disk) is None
+    assert file_parser_mod._lookup_csv_file_encoding(lat_disk) is None
+
+    detect_calls = {"n": 0}
+
+    def _forbid_full_file_detect(file_path: Path) -> str:
+        detect_calls["n"] += 1
+        raise AssertionError(
+            f"Full-file _detect_csv_file_encoding forbidden during preview: {file_path.name}"
+        )
+
+    monkeypatch.setattr(file_parser_mod, "_detect_csv_file_encoding", _forbid_full_file_detect)
+    byte_totals = _count_preview_disk_reads(
+        monkeypatch,
+        {str(gb_disk), str(lat_disk)},
+    )
+
+    cases = [
+        (gb_ds["id"], gb_disk, "SYN-R3-GB-0101", "SYN-R3-GB-0150", "合成访视"),
+        (
+            lat_ds["id"],
+            lat_disk,
+            "SYN-R3-LAT-0101",
+            "SYN-R3-LAT-0150",
+            "Montréal, 10 µg/mL ± 2",
+        ),
+    ]
+    for ds_id, disk_path, first_id, last_id, note in cases:
+        resp = client.get(
+            f"/api/datasets/{ds_id}/preview?project_id={pid}&offset=100&limit=50"
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["parse_status"] == "parsed", body
+        assert body["total_rows"] == 2000
+        assert body["offset"] == 100
+        assert body["limit"] == 50
+        assert len(body["rows"]) == 50
+        assert body["rows"][0]["SUBJID"] == first_id
+        assert body["rows"][-1]["SUBJID"] == last_id
+        assert all(row["NOTE"] == note for row in body["rows"])
+        file_size = disk_path.stat().st_size
+        bytes_read = byte_totals[str(disk_path)]
+        assert bytes_read > 0
+        assert bytes_read < file_size * 0.35, (bytes_read, file_size, bytes_read / file_size)
+
+    assert detect_calls["n"] == 0
+
+    gen_dir: Path = f13_env["gen_dir"]
+    magic_path = gen_dir / "SYN-R3-BINARY-MAGIC.csv"
+    magic_path.write_bytes(b"PK\x03\x04SYN-FAKE-ZIP")
+    with pytest.raises(ValueError, match="binary"):
+        FileParser.read_preview_slice(
+            magic_path,
+            file_id="syn-r3-magic",
+            file_name=magic_path.name,
+            offset=0,
+            limit=50,
+        )
+
+    nul_path = gen_dir / "SYN-R3-BINARY-NUL.csv"
+    nul_path.write_bytes(b"SUBJID,NOTE\nSYN-0001,\x00binary\n")
+    with pytest.raises(ValueError, match="NUL"):
+        FileParser.read_preview_slice(
+            nul_path,
+            file_id="syn-r3-nul",
+            file_name=nul_path.name,
+            offset=0,
+            limit=50,
+        )
+
+    utf16_path = gen_dir / "SYN-R3-UTF16-NUL.csv"
+    utf16_path.write_bytes(b"\xff\xfeS\x00U\x00B\x00J\x00I\x00D\x00\n")
+    with pytest.raises(ValueError, match="NUL"):
+        FileParser.read_preview_slice(
+            utf16_path,
+            file_id="syn-r3-utf16",
+            file_name=utf16_path.name,
+            offset=0,
+            limit=50,
+        )
+
+    c1_path = gen_dir / "SYN-R3-C1.csv"
+    c1_path.write_bytes(b"SUBJID,NOTE\nSYN-0001,\x81\n")
+    with pytest.raises(UnicodeDecodeError):
+        FileParser.read_preview_slice(
+            c1_path,
+            file_id="syn-r3-c1",
+            file_name=c1_path.name,
+            offset=0,
+            limit=50,
+        )

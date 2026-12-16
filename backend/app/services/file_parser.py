@@ -1,5 +1,6 @@
 import codecs
 import csv
+from collections import OrderedDict
 from datetime import date, datetime, time
 from decimal import Decimal
 import io
@@ -47,7 +48,12 @@ def _normalize_label_text(raw_val: Any) -> Optional[str]:
 
 
 CSV_STREAM_CHUNK_BYTES = 65536
+# Preview windows stop at `offset + limit` rows. Keep each disk read small so a
+# cold encoding probe cannot prefetch the rest of a multi-megabyte CSV.
+CSV_WINDOW_STREAM_BYTES = 8192
 CSV_ENCODING_FALLBACK_ORDER: Tuple[str, ...] = ("utf-8-sig", "gb18030", "latin-1")
+_CSV_ENCODING_CACHE_MAX = 256
+_CSV_ENCODING_CACHE: "OrderedDict[Tuple[str, int, int], str]" = OrderedDict()
 
 _FORBIDDEN_CSV_CONTROL_BYTES = bytes(
     [0x00, *range(0x01, 0x09), 0x0B, 0x0C, *range(0x0E, 0x20), 0x7F]
@@ -104,6 +110,56 @@ def _validate_csv_binary_chunk(chunk: bytes, *, is_first_chunk: bool = False) ->
         raise ValueError(
             f"Malformed CSV file: binary control byte 0x{bad[0]:02x} detected."
         )
+
+
+def _csv_encoding_cache_key(file_path: Path) -> Optional[Tuple[str, int, int]]:
+    """Identity for a CSV on disk: resolved path, size, and mtime."""
+    try:
+        resolved = file_path.resolve()
+        st = resolved.stat()
+    except OSError:
+        return None
+    return (str(resolved), int(st.st_size), int(st.st_mtime_ns))
+
+
+def _remember_csv_file_encoding(file_path: Path, encoding: str) -> None:
+    """Remember a full-file encoding resolution. Window probes must not call this."""
+    key = _csv_encoding_cache_key(file_path)
+    if key is None or encoding not in CSV_ENCODING_FALLBACK_ORDER:
+        return
+    _CSV_ENCODING_CACHE[key] = encoding
+    _CSV_ENCODING_CACHE.move_to_end(key)
+    while len(_CSV_ENCODING_CACHE) > _CSV_ENCODING_CACHE_MAX:
+        _CSV_ENCODING_CACHE.popitem(last=False)
+
+
+def _lookup_csv_file_encoding(file_path: Path) -> Optional[str]:
+    """Return the cached full-file encoding, or None after a restart / file change."""
+    key = _csv_encoding_cache_key(file_path)
+    if key is None:
+        return None
+    encoding = _CSV_ENCODING_CACHE.get(key)
+    if encoding is None:
+        return None
+    _CSV_ENCODING_CACHE.move_to_end(key)
+    return encoding
+
+
+def clear_csv_file_encoding_cache() -> None:
+    """Drop every cached CSV encoding (cold-start stand-in for tests)."""
+    _CSV_ENCODING_CACHE.clear()
+
+
+def _csv_window_encoding_candidates(file_path: Path) -> List[str]:
+    """Cached encoding first, then `utf-8-sig` / `gb18030` / `latin-1`, deduped."""
+    cached = _lookup_csv_file_encoding(file_path)
+    ordered: List[str] = []
+    if cached:
+        ordered.append(cached)
+    for encoding in CSV_ENCODING_FALLBACK_ORDER:
+        if encoding not in ordered:
+            ordered.append(encoding)
+    return ordered
 
 
 def _detect_csv_file_encoding(file_path: Path) -> str:
@@ -214,16 +270,19 @@ def _detect_csv_file_encoding(file_path: Path) -> str:
     if utf8_ok:
         if not utf8_non_ws:
             raise ValueError("Uploaded CSV file contains no tabular header or data.")
+        _remember_csv_file_encoding(file_path, "utf-8-sig")
         return "utf-8-sig"
 
     if gb_ok:
         if not gb_non_ws:
             raise ValueError("Uploaded CSV file contains no tabular header or data.")
+        _remember_csv_file_encoding(file_path, "gb18030")
         return "gb18030"
 
     if latin1_ok:
         if not latin1_non_ws:
             raise ValueError("Uploaded CSV file contains no tabular header or data.")
+        _remember_csv_file_encoding(file_path, "latin-1")
         return "latin-1"
 
     if first_decode_err is not None:
@@ -287,9 +346,11 @@ def _decode_csv_bytes(raw_bytes: bytes) -> str:
 class _ValidatedBinaryFileReader(io.RawIOBase):
     """Streaming binary reader wrapper enforcing `_validate_csv_binary_chunk` on every read."""
 
-    def __init__(self, raw_fh: Any):
+    def __init__(self, raw_fh: Any, *, reject_utf16_bom: bool = False):
         self._fh = raw_fh
         self._first_chunk = True
+        self._reject_utf16_bom = reject_utf16_bom
+        self._prev_tail = b""
 
     def readable(self) -> bool:
         return True
@@ -301,6 +362,11 @@ class _ValidatedBinaryFileReader(io.RawIOBase):
                 raise ValueError("Uploaded CSV file is empty (0 bytes).")
             return 0
         _validate_csv_binary_chunk(data, is_first_chunk=self._first_chunk)
+        if self._reject_utf16_bom:
+            boundary = self._prev_tail + data
+            if b"\xff\xfe" in boundary or b"\xfe\xff" in boundary:
+                raise ValueError("Malformed CSV file: UTF-16 BOM detected.")
+            self._prev_tail = data[-1:]
         self._first_chunk = False
         n = len(data)
         b[:n] = data
@@ -965,10 +1031,13 @@ class FileParser:
     ) -> Tuple[pd.DataFrame, int, List[str], Dict[str, Optional[str]]]:
         """Stream `[offset : offset + limit)` in `encoding` while validating raw chunks."""
         with (
-            open(file_path, "rb") as raw_fh,
+            open(file_path, "rb", buffering=0) as raw_fh,
             io.BufferedReader(
-                _ValidatedBinaryFileReader(raw_fh),
-                buffer_size=CSV_STREAM_CHUNK_BYTES,
+                _ValidatedBinaryFileReader(
+                    raw_fh,
+                    reject_utf16_bom=(encoding == "latin-1"),
+                ),
+                buffer_size=CSV_WINDOW_STREAM_BYTES,
             ) as buffered_raw,
             io.TextIOWrapper(
                 buffered_raw,
@@ -1104,36 +1173,41 @@ class FileParser:
     ) -> Tuple[pd.DataFrame, int, List[str], Dict[str, Optional[str]]]:
         """
         Stream `[offset : offset + limit)` from a CSV file without calling `Path.read_bytes()`
-        or materializing/decoding the full file into memory:
-        - Fast path (`utf-8-sig`): reads ONLY up to row `offset + limit` while validating read chunks
-          for binary magic headers, NUL bytes, and forbidden ASCII control bytes;
-        - Fallback path (`gb18030` -> `latin-1`): triggered only on `UnicodeDecodeError`, using
-          64 KB chunked `_detect_csv_file_encoding(file_path)` so file-wide encoding resolution
-          matches `parse_file` 100% with `O(1)` memory and zero `Path.read_bytes()`.
+        or `_detect_csv_file_encoding()` (that helper still scans to EOF for upload ingestion
+        and full-table readers).
+
+        Candidate order is the cached full-file encoding (when `parse_file` already resolved
+        it) followed by `("utf-8-sig", "gb18030", "latin-1")`. Each attempt opens the file
+        unbuffered, validates only the bytes consumed while reading rows `0 .. offset + limit`,
+        and stops at that window. `UnicodeDecodeError` inside the window closes the attempt
+        and tries the next encoding. It never reads the remainder of the file to EOF to
+        guess an encoding.
         """
         cls._ensure_non_empty_file(file_path)
 
-        try:
-            return cls._read_csv_window_with_encoding(
-                file_path,
-                encoding="utf-8-sig",
-                offset=offset,
-                limit=limit,
-                known_total_rows=known_total_rows,
-                stored_text_columns=stored_text_columns,
-                reject_c1_controls=False,
-            )
-        except UnicodeDecodeError:
-            resolved_enc = _detect_csv_file_encoding(file_path)
-            return cls._read_csv_window_with_encoding(
-                file_path,
-                encoding=resolved_enc,
-                offset=offset,
-                limit=limit,
-                known_total_rows=known_total_rows,
-                stored_text_columns=stored_text_columns,
-                reject_c1_controls=(resolved_enc != "utf-8-sig"),
-            )
+        last_decode_err: Optional[UnicodeDecodeError] = None
+        for encoding in _csv_window_encoding_candidates(file_path):
+            try:
+                return cls._read_csv_window_with_encoding(
+                    file_path,
+                    encoding=encoding,
+                    offset=offset,
+                    limit=limit,
+                    known_total_rows=known_total_rows,
+                    stored_text_columns=stored_text_columns,
+                    reject_c1_controls=(encoding != "utf-8-sig"),
+                )
+            except UnicodeDecodeError as exc:
+                last_decode_err = exc
+        if last_decode_err is not None:
+            raise last_decode_err
+        raise UnicodeDecodeError(
+            "utf-8",
+            b"",
+            0,
+            0,
+            "CSV window encoding could not be resolved",
+        )
 
     @classmethod
     def _read_window_dataframe(
