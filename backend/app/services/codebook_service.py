@@ -36,7 +36,11 @@ from app.schemas.dataset_variable import (
     VALID_CLINICAL_ROLES,
     VALID_DATA_TYPES,
 )
-from app.services.file_parser import FileParser
+from app.services.file_parser import (
+    FileParser,
+    _detect_csv_file_encoding,
+    _detect_csv_leading_zero_columns,
+)
 
 STANDARD_NA_STRINGS = ["", "NaN", "nan", "NAN", "null", "NULL"]
 NON_NUMERIC_STRING_LITERALS = {
@@ -138,7 +142,7 @@ class CodebookValidationError(Exception):
 class CodebookService:
     """Service managing `DatasetVariable` clinical overlays, deterministic profiles, and Q2 redaction."""
 
-    TABULAR_FILE_TYPES = {"csv", "xlsx", "xls"}
+    TABULAR_FILE_TYPES = {"csv", "xlsx", "xls", "sas7bdat", "xpt", "parquet"}
 
     @staticmethod
     def map_inferred_type(raw_type: Optional[str]) -> str:
@@ -209,7 +213,7 @@ class CodebookService:
             if (ds_file.file_type or "").strip().lower().lstrip(".") not in cls.TABULAR_FILE_TYPES:
                 raise CodebookValidationError(
                     code="UNSUPPORTED_TABULAR_FILE",
-                    message=f"UNSUPPORTED_TABULAR_FILE: File '{ds_file.original_name}' is not a tabular CSV/Excel file",
+                    message=f"UNSUPPORTED_TABULAR_FILE: File '{ds_file.original_name}' is not a supported tabular dataset file",
                 )
             return ds_file, tabular_files
 
@@ -232,39 +236,35 @@ class CodebookService:
         suffix = file_path.suffix.lower()
         if suffix == ".csv":
             try:
-                raw_bytes = file_path.read_bytes()
-            except OSError as exc:
-                raise CodebookValidationError(
-                    code="MALFORMED_TABULAR_FILE",
-                    message="MALFORMED_TABULAR_FILE: Tabular CSV file is malformed or unreadable.",
-                ) from exc
-
-            try:
-                decoded_text = raw_bytes.decode("utf-8-sig")
+                enc = _detect_csv_file_encoding(file_path)
             except UnicodeDecodeError as exc:
                 raise CodebookValidationError(
                     code="INVALID_CSV_ENCODING",
-                    message="INVALID_CSV_ENCODING: Tabular CSV file is not valid UTF-8.",
+                    message="INVALID_CSV_ENCODING: Tabular CSV file encoding is invalid or unsupported.",
+                ) from exc
+            except (ValueError, OSError) as exc:
+                raise CodebookValidationError(
+                    code="MALFORMED_TABULAR_FILE",
+                    message="MALFORMED_TABULAR_FILE: Tabular CSV file is malformed or unreadable.",
                 ) from exc
 
-            if "\x00" in decoded_text:
-                raise CodebookValidationError(
-                    code="MALFORMED_TABULAR_FILE",
-                    message="MALFORMED_TABULAR_FILE: Tabular CSV file is malformed or unreadable.",
-                )
-
-            if not decoded_text.strip():
-                raise CodebookValidationError(
-                    code="MALFORMED_TABULAR_FILE",
-                    message="MALFORMED_TABULAR_FILE: Tabular CSV file is malformed or unreadable.",
-                )
-
             try:
+                dtype_map = _detect_csv_leading_zero_columns(
+                    file_path,
+                    encoding=enc,
+                )
                 return pd.read_csv(
-                    io.StringIO(decoded_text),
+                    file_path,
+                    encoding=enc,
+                    dtype=dtype_map,
                     keep_default_na=False,
                     na_values=STANDARD_NA_STRINGS,
                 )
+            except UnicodeDecodeError as exc:
+                raise CodebookValidationError(
+                    code="INVALID_CSV_ENCODING",
+                    message="INVALID_CSV_ENCODING: Tabular CSV file encoding is invalid or unsupported.",
+                ) from exc
             except (pd.errors.ParserError, pd.errors.EmptyDataError, csv.Error, ValueError, OSError) as exc:
                 raise CodebookValidationError(
                     code="MALFORMED_TABULAR_FILE",
@@ -301,7 +301,92 @@ class CodebookService:
                     message="MALFORMED_TABULAR_FILE: Tabular Excel file is malformed or unreadable.",
                 ) from exc
 
+        if suffix in (".sas7bdat", ".xpt", ".parquet"):
+            try:
+                df, _ = FileParser.read_file_with_labels(file_path)
+                return df
+            except Exception as exc:
+                raise CodebookValidationError(
+                    code="MALFORMED_TABULAR_FILE",
+                    message=f"MALFORMED_TABULAR_FILE: Tabular {suffix} file is malformed or unreadable.",
+                ) from exc
+
         raise HTTPException(status_code=400, detail=f"Unsupported tabular file type: {suffix}")
+
+    @staticmethod
+    def extract_intrinsic_labels(ds_file: DatasetFile) -> Dict[str, Optional[str]]:
+        """Extract intrinsic CDISC variable labels stored in `ds_file.column_info` JSON."""
+        labels: Dict[str, Optional[str]] = {}
+        if ds_file.column_info:
+            try:
+                parsed = json.loads(ds_file.column_info)
+                if isinstance(parsed, list):
+                    for entry in parsed:
+                        if isinstance(entry, dict) and entry.get("name"):
+                            raw_lbl = entry.get("label")
+                            if isinstance(raw_lbl, str) and raw_lbl.strip():
+                                labels[str(entry["name"])] = raw_lbl.strip()[:255]
+            except json.JSONDecodeError:
+                pass
+        return labels
+
+    @classmethod
+    def seed_extracted_variable_labels(
+        cls,
+        db: Session,
+        *,
+        dataset: Dataset,
+        ds_file: DatasetFile,
+        columns: List[Any],
+        column_labels: Optional[Dict[str, Optional[str]]] = None,
+    ) -> None:
+        """
+        Idempotently persist non-empty CDISC variable labels extracted on upload/reparse into
+        `#17` `DatasetVariable` rows without overwriting any researcher-authored manual labels.
+        """
+        labels_map = dict(column_labels or {})
+        existing_rows = (
+            db.query(DatasetVariable)
+            .filter(
+                DatasetVariable.dataset_id == dataset.id,
+                DatasetVariable.file_id == ds_file.id,
+            )
+            .all()
+        )
+        existing_by_col: Dict[str, DatasetVariable] = {r.column_name: r for r in existing_rows}
+
+        for idx, col in enumerate(columns):
+            col_name = str(getattr(col, "name", "") or "")
+            if not col_name:
+                continue
+            raw_lbl = labels_map.get(col_name) or getattr(col, "label", None)
+            clean_lbl = (
+                str(raw_lbl).strip()[:255]
+                if isinstance(raw_lbl, str) and raw_lbl.strip()
+                else None
+            )
+            if not clean_lbl:
+                continue
+
+            inf_type = cls.map_inferred_type(getattr(col, "data_type", None))
+            existing = existing_by_col.get(col_name)
+            if existing is None:
+                db.add(
+                    DatasetVariable(
+                        dataset_id=dataset.id,
+                        file_id=ds_file.id,
+                        column_name=col_name,
+                        column_order=idx,
+                        inferred_data_type=inf_type,
+                        effective_data_type=inf_type,
+                        is_type_overridden=False,
+                        label=clean_lbl,
+                        clinical_role="general",
+                    )
+                )
+            elif not (existing.label and existing.label.strip()):
+                existing.label = clean_lbl
+                existing.column_order = idx
 
     @classmethod
     def extract_inferred_types(
@@ -445,12 +530,17 @@ class CodebookService:
         inferred_data_type: str,
         overlay: Optional[DatasetVariable],
         series: pd.Series,
+        intrinsic_label: Optional[str] = None,
     ) -> DatasetVariableProfileResponse:
         effective_data_type = (
             overlay.effective_data_type if overlay is not None else inferred_data_type
         )
         is_type_overridden = effective_data_type != inferred_data_type
-        label = overlay.label if overlay is not None else None
+        label = (
+            overlay.label
+            if (overlay is not None and overlay.label is not None)
+            else intrinsic_label
+        )
         unit = overlay.unit if overlay is not None else None
         clinical_role = overlay.clinical_role if overlay is not None else "general"
         raw_vlabels = overlay.value_labels if overlay is not None else None
@@ -620,6 +710,7 @@ class CodebookService:
         file_path = Path(ds_file.file_path)
         df = cls.read_tabular_for_profiling(file_path)
         inferred_map = cls.extract_inferred_types(file_path, ds_file, df)
+        intrinsic_labels = cls.extract_intrinsic_labels(ds_file)
 
         overlays = (
             db.query(DatasetVariable)
@@ -644,6 +735,7 @@ class CodebookService:
                     inferred_data_type=inferred_type,
                     overlay=overlay_by_col.get(col_name),
                     series=df[raw_col],
+                    intrinsic_label=intrinsic_labels.get(col_name),
                 )
             )
 
@@ -1505,6 +1597,7 @@ class CodebookService:
         safe_columns: List[Dict[str, Any]] = []
 
         if is_tabular and fpath is not None:
+            intrinsic_labels = cls.extract_intrinsic_labels(ds_file)
             try:
                 df = cls.read_tabular_for_profiling(fpath)
                 inferred_map = cls.extract_inferred_types(fpath, ds_file, df)
@@ -1523,6 +1616,7 @@ class CodebookService:
                         inferred_data_type=inferred_map.get(col_name, "text"),
                         overlay=overlay_by_col.get(col_name),
                         series=df[raw_col],
+                        intrinsic_label=intrinsic_labels.get(col_name),
                     )
                     safe_columns.append(cls._to_q2_redacted_column_dict(dataset, prof))
                 return safe_columns
@@ -1573,11 +1667,17 @@ class CodebookService:
                 else []
             )
 
+            raw_stored_lbl = raw_c.get("label")
+            stored_lbl = (
+                str(raw_stored_lbl).strip()[:255]
+                if isinstance(raw_stored_lbl, str) and raw_stored_lbl.strip()
+                else None
+            )
             safe_columns.append(
                 {
                     "name": col_name,
                     "data_type": eff_type,
-                    "label": ov.label if ov is not None else None,
+                    "label": ov.label if (ov is not None and ov.label is not None) else stored_lbl,
                     "inferred_data_type": inf_type,
                     "effective_data_type": eff_type,
                     "is_type_overridden": eff_type != inf_type,

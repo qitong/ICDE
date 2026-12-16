@@ -1594,12 +1594,12 @@ class TestS2CodexRound2Fixes:
                 assert resp.json()["code"] == "MALFORMED_TABULAR_FILE"
                 assert csv_malformed_canary not in resp.text
 
-        # Case 2: Non-UTF8 (Latin-1 / invalid UTF-8) CSV containing `SYN-CSV-LATIN1-8888`
+        # Case 2: Invalid encoding CSV (invalid UTF-8, invalid GB18030, and C1 control 0x8d invalid in ISO-8859-1 text)
         ds_latin1 = client.post(
             "/api/datasets",
             json={"name": "SYN_CSV_LATIN1_DS", "project_id": pid},
         ).json()
-        latin1_bytes = f"SUBJID,NOTE\n{csv_latin1_canary},caf".encode("utf-8") + b"\xe9\xff\n"
+        latin1_bytes = f"SUBJID,NOTE\n{csv_latin1_canary},caf".encode("utf-8") + b"\xe9 \x8d\n"
         up3 = client.post(
             f"/api/datasets/{ds_latin1['id']}/files?project_id={pid}",
             files=[("files", ("SYN_LATIN1.csv", io.BytesIO(latin1_bytes), "text/csv"))],

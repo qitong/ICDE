@@ -1,11 +1,13 @@
-import { AlertCircle, CheckCircle2, FileDown, Loader2, ShieldCheck, X } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { AlertCircle, CheckCircle2, Download, FileDown, Loader2, ShieldCheck, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useApp } from '../../contexts/AppContext';
 import { api } from '../../services/api';
+import { triggerBrowserBlobDownload } from '../../utils/datasetPreviewPagination';
 import {
   ManifestExportRunner,
   triggerBrowserTextDownload,
 } from '../../utils/scriptRevisions';
+import { isAbortError } from '../../utils/workspaceState';
 import { Button } from '../ui';
 
 export function ExportBar() {
@@ -18,15 +20,44 @@ export function ExportBar() {
   }
 
   const [isExporting, setIsExporting] = useState(false);
+  const [isDownloadingRaw, setIsDownloadingRaw] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
   const [exportedFilename, setExportedFilename] = useState<string | null>(null);
   const exportOpGenRef = useRef(0);
+  const rawDownloadGenRef = useRef(0);
+
+  const activeRawDownloadTarget = useMemo(() => {
+    if (!currentProjectId) return null;
+    if (state.selectedFilePreview) {
+      return {
+        datasetId: state.selectedFilePreview.datasetId,
+        fileId: state.selectedFilePreview.fileId,
+        fileName: state.selectedFilePreview.fileName,
+      };
+    }
+    if (state.selectedDatasetId) {
+      const ds = state.datasets.find(
+        (d) => d.id === state.selectedDatasetId && d.project_id === currentProjectId
+      );
+      if (ds && ds.file_count > 0) {
+        const primaryFile = ds.files && ds.files.length > 0 ? ds.files[0] : undefined;
+        return {
+          datasetId: ds.id,
+          fileId: primaryFile?.id,
+          fileName: primaryFile?.original_name || `${ds.name}`,
+        };
+      }
+    }
+    return null;
+  }, [currentProjectId, state.datasets, state.selectedDatasetId, state.selectedFilePreview]);
 
   // Reset download state and cancel any stale export whenever active project switches
   useEffect(() => {
     exportOpGenRef.current += 1;
+    rawDownloadGenRef.current += 1;
     runnerRef.current?.resetForProjectChange(currentProjectId);
     setIsExporting(false);
+    setIsDownloadingRaw(false);
     setExportError(null);
     setExportedFilename(null);
   }, [currentProjectId]);
@@ -124,8 +155,66 @@ export function ExportBar() {
         )}
       </div>
 
-      {/* Right side - manifest.json export button */}
+      {/* Right side - active raw file download + manifest.json export button */}
       <div className="flex items-center gap-2 flex-shrink-0">
+        {activeRawDownloadTarget && (
+          <Button
+            variant="secondary"
+            size="sm"
+            data-testid="export-bar-download-raw-btn"
+            disabled={!currentProjectId || isDownloadingRaw}
+            onClick={() => {
+              if (!currentProjectId || !activeRawDownloadTarget || isDownloadingRaw) return;
+              const capturedGen = ++rawDownloadGenRef.current;
+              const capturedEpoch = projectEpochCoordinator.currentEpoch;
+              const targetPid = currentProjectId;
+              setIsDownloadingRaw(true);
+              setExportError(null);
+              setExportedFilename(null);
+              void api
+                .downloadDatasetFile(activeRawDownloadTarget.datasetId, targetPid, {
+                  fileId: activeRawDownloadTarget.fileId,
+                  fallbackFilename: activeRawDownloadTarget.fileName,
+                })
+                .then((res) => {
+                  if (
+                    rawDownloadGenRef.current !== capturedGen ||
+                    projectEpochCoordinator.currentEpoch !== capturedEpoch ||
+                    projectEpochCoordinator.currentProjectId !== targetPid
+                  ) {
+                    return;
+                  }
+                  triggerBrowserBlobDownload(res.blob, res.filename);
+                  setExportedFilename(res.filename);
+                })
+                .catch((err) => {
+                  if (
+                    rawDownloadGenRef.current !== capturedGen ||
+                    projectEpochCoordinator.currentEpoch !== capturedEpoch ||
+                    isAbortError(err)
+                  ) {
+                    return;
+                  }
+                  setExportError(
+                    err instanceof Error ? err.message : 'Failed to download raw dataset file'
+                  );
+                })
+                .finally(() => {
+                  if (rawDownloadGenRef.current === capturedGen) {
+                    setIsDownloadingRaw(false);
+                  }
+                });
+            }}
+            title={`Download original raw file (${activeRawDownloadTarget.fileName})`}
+          >
+            {isDownloadingRaw ? (
+              <Loader2 size={15} className="animate-spin" />
+            ) : (
+              <Download size={15} />
+            )}
+            <span>{isDownloadingRaw ? 'Downloading...' : 'Download Raw File'}</span>
+          </Button>
+        )}
         <Button
           variant="primary"
           size="sm"

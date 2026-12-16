@@ -4,6 +4,11 @@ import { api } from '../../services/api';
 import { TablePreview } from './TablePreview';
 import { DatasetRelationModal } from '../modals';
 import { useApp } from '../../contexts/AppContext';
+import {
+  DATASET_UPLOAD_ACCEPT_ATTR,
+  formatDatasetFormatBadge,
+  isAllowedDatasetUploadFilename,
+} from '../../utils/datasetPreviewPagination';
 import { runDatasetUploadFlow, type UploadFileDraft } from '../../utils/workspaceAsyncFlows';
 import type { Dataset } from '../../types';
 
@@ -28,8 +33,6 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
   const [createdDataset, setCreatedDataset] = useState<Dataset | null>(null);
   const [showRelationModal, setShowRelationModal] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
-
-  const allowedExtensions = ['.csv', '.xlsx', '.xls'];
   const activeProject = state.projects.find((p) => p.id === state.currentProjectId);
 
   const resetLocalModalState = useCallback(() => {
@@ -68,8 +71,7 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
     const invalidFiles: string[] = [];
 
     Array.from(selectedFiles).forEach((file) => {
-      const ext = '.' + file.name.split('.').pop()?.toLowerCase();
-      if (allowedExtensions.includes(ext)) {
+      if (isAllowedDatasetUploadFilename(file.name)) {
         validFiles.push({ file });
       } else {
         invalidFiles.push(file.name);
@@ -235,14 +237,25 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
                     Drop files here or click to browse
                   </p>
                   <p className="text-sm text-muted mt-1">
-                    Supports CSV, Excel (.xlsx, .xls)
+                    Supports CSV, Excel (.xlsx, .xls), CDISC SAS (.sas7bdat, .xpt), and Parquet (.parquet) · up to 50 MB
                   </p>
+                  <div className="mt-2.5 flex flex-wrap items-center justify-center gap-1.5">
+                    {['CSV', 'Excel', 'SAS7BDAT', 'CDISC XPT', 'Parquet'].map((badge) => (
+                      <span
+                        key={badge}
+                        className="px-2 py-0.5 text-[11px] font-medium rounded bg-surface border border-border text-muted"
+                      >
+                        {badge}
+                      </span>
+                    ))}
+                  </div>
                 </div>
                 <input
                   ref={fileInputRef}
+                  data-testid="dataset-upload-file-input"
                   type="file"
                   multiple
-                  accept=".csv,.xlsx,.xls"
+                  accept={DATASET_UPLOAD_ACCEPT_ATTR}
                   onChange={(e) => handleFileSelect(e.target.files)}
                   className="hidden"
                 />
@@ -271,7 +284,12 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
                         <div className="flex items-center gap-3">
                           <FileSpreadsheet size={18} className="text-primary" />
                           <div>
-                            <p className="text-sm text-foreground">{f.file.name}</p>
+                            <div className="flex items-center gap-2">
+                              <p className="text-sm text-foreground">{f.file.name}</p>
+                              <span className="px-1.5 py-0.5 text-[10px] font-semibold uppercase rounded bg-primary/10 text-primary">
+                                {formatDatasetFormatBadge(f.file.name)}
+                              </span>
+                            </div>
                             <p className="text-xs text-muted">{formatFileSize(f.file.size)}</p>
                           </div>
                         </div>
@@ -305,27 +323,53 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
 
           {step === 'preview' && (
             <div className="space-y-4">
-              <div className="flex items-center gap-2 text-success mb-6">
-                <CheckCircle2 size={20} />
-                <span className="font-medium">Dataset uploaded successfully!</span>
-              </div>
+              {files.every((f) => f.uploaded?.parse_status === 'error') ? (
+                <div
+                  data-testid="upload-parse-error-summary"
+                  className="flex items-center gap-2 text-amber-700 bg-amber-50 border border-amber-200 px-4 py-3 rounded-lg mb-4"
+                >
+                  <AlertCircle size={20} className="shrink-0" />
+                  <span className="text-sm font-medium">
+                    File stored with read-only lock, but tabular parsing encountered an error.
+                  </span>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2 text-success mb-6">
+                  <CheckCircle2 size={20} />
+                  <span className="font-medium">Dataset uploaded successfully!</span>
+                </div>
+              )}
 
               {files.map((f, idx) => (
                 <div key={idx}>
-                  {f.uploaded?.parse_status === 'parsed' && f.columns && f.uploaded.row_count && (
-                    <TablePreview
-                      fileName={f.file.name}
-                      rowCount={f.uploaded.row_count}
-                      columnCount={f.uploaded.column_count || 0}
-                      columns={f.columns}
-                    />
-                  )}
+                  {f.uploaded?.parse_status === 'parsed' &&
+                    f.columns &&
+                    typeof f.uploaded.row_count === 'number' && (
+                      <TablePreview
+                        fileName={f.file.name}
+                        rowCount={f.uploaded.row_count}
+                        columnCount={f.uploaded.column_count || 0}
+                        columns={f.columns}
+                      />
+                    )}
                   {f.uploaded?.parse_status === 'error' && (
-                    <div className="flex items-center gap-2 px-4 py-3 bg-error/10 text-error rounded-lg">
-                      <AlertCircle size={18} />
-                      <span className="text-sm">
-                        {f.file.name}: {f.uploaded.parse_error}
-                      </span>
+                    <div
+                      role="alert"
+                      data-testid="upload-file-parse-error"
+                      className="flex items-start gap-2.5 px-4 py-3 bg-error/10 border border-error/20 text-error rounded-lg"
+                    >
+                      <AlertCircle size={18} className="shrink-0 mt-0.5" />
+                      <div className="text-sm">
+                        <div className="font-medium flex items-center gap-2">
+                          <span>{f.file.name}</span>
+                          <span className="px-1.5 py-0.5 text-[10px] uppercase rounded bg-error/15">
+                            {formatDatasetFormatBadge(f.file.name)}
+                          </span>
+                        </div>
+                        <p className="text-xs mt-1 opacity-90">
+                          {f.uploaded.parse_error || 'Failed to parse dataset file structure.'}
+                        </p>
+                      </div>
                     </div>
                   )}
                 </div>

@@ -96,34 +96,33 @@ class CohortEngine:
 
         suffix = file_path.suffix.lower()
         if suffix == ".csv":
-            try:
-                raw_bytes = file_path.read_bytes()
-            except OSError as exc:
-                raise CohortValidationError(
-                    code="MALFORMED_TABULAR_FILE",
-                    message="MALFORMED_TABULAR_FILE: 数据文件无法读取或已损坏",
-                ) from exc
+            from app.services.file_parser import _detect_csv_file_encoding
 
             try:
-                decoded_text = raw_bytes.decode("utf-8-sig")
+                enc = _detect_csv_file_encoding(file_path)
             except UnicodeDecodeError as exc:
                 raise CohortValidationError(
                     code="INVALID_CSV_ENCODING",
-                    message="INVALID_CSV_ENCODING: CSV 数据文件不是合法的 UTF-8 编码",
+                    message="INVALID_CSV_ENCODING: CSV 数据文件字符编码无效或不受支持",
                 ) from exc
-
-            if "\x00" in decoded_text or not decoded_text.strip():
+            except (ValueError, OSError) as exc:
                 raise CohortValidationError(
                     code="MALFORMED_TABULAR_FILE",
-                    message="MALFORMED_TABULAR_FILE: CSV 数据文件为空或包含非法空字节",
-                )
+                    message="MALFORMED_TABULAR_FILE: CSV 数据文件为空、损坏或包含非法二进制字节",
+                ) from exc
 
             try:
                 return pd.read_csv(
-                    io.StringIO(decoded_text),
+                    file_path,
+                    encoding=enc,
                     dtype=str,
                     keep_default_na=False,
                 )
+            except UnicodeDecodeError as exc:
+                raise CohortValidationError(
+                    code="INVALID_CSV_ENCODING",
+                    message="INVALID_CSV_ENCODING: CSV 数据文件字符编码无效或不受支持",
+                ) from exc
             except (pd.errors.ParserError, pd.errors.EmptyDataError, csv.Error, ValueError, OSError) as exc:
                 raise CohortValidationError(
                     code="MALFORMED_TABULAR_FILE",
@@ -159,6 +158,33 @@ class CohortEngine:
                     code="MALFORMED_TABULAR_FILE",
                     message="MALFORMED_TABULAR_FILE: Excel (.xls) 数据文件格式损坏，无法解析",
                 ) from exc
+
+        if suffix in (".sas7bdat", ".xpt", ".parquet"):
+            from app.services.file_parser import FileParser
+
+            try:
+                raw_df = FileParser.read_file(file_path)
+            except Exception as exc:
+                raise CohortValidationError(
+                    code="MALFORMED_TABULAR_FILE",
+                    message=f"MALFORMED_TABULAR_FILE: 数据文件 ({suffix}) 格式损坏，无法解析",
+                ) from exc
+
+            lexical_cols: Dict[str, List[str]] = {}
+            for raw_col in raw_df.columns:
+                col_key = str(raw_col)
+                cells: List[str] = []
+                for val in raw_df[raw_col].tolist():
+                    if val is None or (not isinstance(val, (str, bytes)) and pd.isna(val)):
+                        cells.append("")
+                    elif isinstance(val, bytes):
+                        cells.append(val.decode("utf-8", errors="replace"))
+                    elif isinstance(val, str):
+                        cells.append(val)
+                    else:
+                        cells.append(CodebookService.normalize_cell_key(val))
+                lexical_cols[col_key] = cells
+            return pd.DataFrame(lexical_cols)
 
         raise CohortValidationError(
             code="UNSUPPORTED_TABULAR_FILE",

@@ -408,7 +408,7 @@ class LLMService:
                     return None
                 # Merge clinical codebook overlay and apply Q2 sample_values redaction
                 columns = None
-                tabular_files = CodebookService.list_tabular_files(self.db, dataset)
+                tabular_files = CodebookService.canonical_tabular_files(self.db, dataset)
                 target_file = tabular_files[0] if tabular_files else (
                     dataset.files[0] if dataset.files else None
                 )

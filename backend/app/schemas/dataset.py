@@ -16,6 +16,7 @@ class DatasetCreate(BaseModel):
 
 class ColumnInfo(BaseModel):
     name: str
+    label: Optional[str] = None
     data_type: str  # numeric, categorical, date, text
     non_null_count: int
     unique_count: int
@@ -30,6 +31,7 @@ class DatasetFileResponse(BaseModel):
     file_size: int
     row_count: Optional[int] = None
     column_count: Optional[int] = None
+    column_labels: Dict[str, Optional[str]] = Field(default_factory=dict)
     parse_status: str
     parse_error: Optional[str] = None
     created_at: datetime
@@ -47,6 +49,9 @@ class DatasetResponse(BaseModel):
     total_size: int
     row_count: Optional[int] = None
     column_count: Optional[int] = None
+    column_labels: Dict[str, Optional[str]] = Field(default_factory=dict)
+    parse_status: Optional[str] = None
+    parse_error: Optional[str] = None
     files: List[DatasetFileResponse] = []
     parent_dataset_id: Optional[str] = None
     source_dataset_id: Optional[str] = None
@@ -77,6 +82,9 @@ class DatasetResponse(BaseModel):
             "total_size": obj.total_size,
             "row_count": obj.row_count,
             "column_count": obj.column_count,
+            "column_labels": getattr(obj, "column_labels", None) or {},
+            "parse_status": getattr(obj, "parse_status", None),
+            "parse_error": getattr(obj, "parse_error", None),
             "files": obj.files,
             "parent_dataset_id": obj.parent_dataset_id,
             "source_dataset_id": obj.source_dataset_id,
@@ -109,12 +117,23 @@ class DatasetListResponse(BaseModel):
 
 
 class FilePreview(BaseModel):
+    dataset_id: Optional[str] = None
     file_id: str
     file_name: str
+    file_type: Optional[str] = None
+    parse_status: str = "parsed"
+    parse_error: Optional[str] = None
     row_count: int
+    total_rows: int = 0
     column_count: int
+    total_columns: int = 0
+    offset: int = 0
+    limit: int = 50
+    has_more: bool = False
     columns: List[ColumnInfo]
-    sample_rows: List[dict[str, Any]]
+    column_labels: Dict[str, Optional[str]] = Field(default_factory=dict)
+    rows: List[dict[str, Any]] = Field(default_factory=list)
+    sample_rows: List[dict[str, Any]] = Field(default_factory=list)
 
 
 class SetRelationshipRequest(BaseModel):
