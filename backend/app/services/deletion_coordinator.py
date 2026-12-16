@@ -62,6 +62,7 @@ from app.models.cohort import CohortDateAdjudication, CohortDraft
 from app.models.dataset import Dataset, DatasetFile, DatasetLineage, DatasetType
 from app.models.dataset_variable import DatasetVariable
 from app.models.project import Project
+from app.models.reference import ReferenceDocument, ReferenceSection
 from app.models.script import Script, ScriptRevision
 
 logger = logging.getLogger(__name__)
@@ -542,6 +543,105 @@ def _snapshot_dataset_entry(
     }
 
 
+def _snapshot_reference_entry(
+    ref_doc: ReferenceDocument,
+    planned_op_dir: Path,
+    raw_upload_abs: str,
+    upload_real: Path,
+) -> Dict[str, Any]:
+    """
+    Validate confinement + no-symlinks and capture reference directory path, planned staged path,
+    POSIX modes, and `0o444` file SHA-256 digests BEFORE `.deleting/<op_id>/` is created.
+    """
+    raw_file_str = (ref_doc.file_path or "").strip()
+    raw_folder_str = ""
+    if raw_file_str:
+        file_candidate = Path(os.path.expanduser(raw_file_str))
+        raw_folder_str = str(file_candidate.parent) if file_candidate.suffix else raw_file_str
+
+    folder_existed = False
+    original_path_str = ""
+    staged_path_str = ""
+    dir_mode = RAW_DIR_LOCK_MODE
+    subdir_modes: Dict[str, int] = {}
+    raw_file_hashes: Dict[str, Dict[str, Any]] = {}
+
+    if raw_folder_str:
+        confined_orig, exists_on_disk = _validate_confined_dataset_path(
+            raw_folder_str,
+            raw_upload_abs,
+            upload_real,
+            allow_in_deleting=False,
+            require_exists=False,
+        )
+        original_path_str = str(confined_orig)
+        if exists_on_disk:
+            folder_existed = True
+            staged_path_str = str(planned_op_dir / f"ref_{ref_doc.id}")
+            orig_lstat = os.lstat(str(confined_orig))
+            dir_mode = stat.S_IMODE(orig_lstat.st_mode)
+
+            stack: List[Path] = [confined_orig]
+            while stack:
+                cur_dir = stack.pop()
+                with os.scandir(str(cur_dir)) as it:
+                    for entry in it:
+                        entry_st = entry.stat(follow_symlinks=False)
+                        if stat.S_ISLNK(entry_st.st_mode):
+                            raise DeletionError(
+                                status_code=409,
+                                code="SYMLINK_PATH_FORBIDDEN",
+                                detail=(
+                                    f"SYMLINK_PATH_FORBIDDEN: Symlink '{entry.path}' forbidden "
+                                    f"inside reference '{ref_doc.id}'."
+                                ),
+                            )
+                        entry_path = Path(entry.path)
+                        rel_posix = entry_path.relative_to(confined_orig).as_posix()
+                        if stat.S_ISDIR(entry_st.st_mode):
+                            subdir_modes[rel_posix] = stat.S_IMODE(entry_st.st_mode)
+                            stack.append(entry_path)
+                        elif stat.S_ISREG(entry_st.st_mode):
+                            raw_file_hashes[rel_posix] = {
+                                "sha256": WorkspaceGuard.compute_sha256(entry_path),
+                                "size": entry_st.st_size,
+                                "mode": stat.S_IMODE(entry_st.st_mode),
+                            }
+
+    return {
+        "entry_kind": "reference",
+        "reference_id": ref_doc.id,
+        "dataset_id": None,
+        "dataset_name": ref_doc.filename,
+        "is_raw": True,
+        "folder_existed": folder_existed,
+        "original_path": original_path_str,
+        "staged_path": staged_path_str,
+        "dir_mode": dir_mode,
+        "subdir_modes": subdir_modes,
+        "raw_file_hashes": raw_file_hashes,
+    }
+
+
+def _cleanup_empty_reference_ancestors(upload_real: Path) -> None:
+    """Remove empty `<UPLOAD_DIR>/references/<project_id>` and `<UPLOAD_DIR>/references` folders."""
+    refs_root = upload_real / "references"
+    try:
+        if not os.path.lexists(str(refs_root)) or os.path.islink(str(refs_root)) or not refs_root.is_dir():
+            return
+        for child in list(refs_root.iterdir()):
+            if not os.path.islink(str(child)) and child.is_dir():
+                try:
+                    if not any(child.iterdir()):
+                        os.rmdir(str(child))
+                except OSError:
+                    pass
+        if not any(refs_root.iterdir()):
+            os.rmdir(str(refs_root))
+    except OSError:
+        pass
+
+
 def _atomic_move_directory(
     src_dir: Path,
     dst_dir: Path,
@@ -580,6 +680,8 @@ def _atomic_move_directory(
     if dst_exists or os.path.lexists(str(validated_dst)):
         raise FileExistsError(f"Destination path '{validated_dst}' already exists")
 
+    if not dst_in_deleting and validated_dst.parent != upload_real:
+        validated_dst.parent.mkdir(parents=True, exist_ok=True)
     src_lstat = os.lstat(str(validated_src))
     current_mode = stat.S_IMODE(src_lstat.st_mode)
     temporarily_unlocked = False
@@ -846,6 +948,17 @@ class DeletionCoordinator:
             scope="dataset",
             target_id=dataset.id,
             datasets=[dataset],
+            references=[],
+            project=None,
+        )
+
+    def delete_reference(self, reference: ReferenceDocument) -> Dict[str, Any]:
+        """Execute 3-phase crash-safe deletion for a single `ReferenceDocument`."""
+        return self._execute_three_phase_delete(
+            scope="reference",
+            target_id=reference.id,
+            datasets=[],
+            references=[reference],
             project=None,
         )
 
@@ -857,16 +970,27 @@ class DeletionCoordinator:
             .order_by(Dataset.created_at.asc())
             .all()
         )
+        bind = self.db.get_bind()
+        project_references: List[ReferenceDocument] = []
+        if bind.dialect.has_table(self.db.connection(), ReferenceDocument.__tablename__):
+            project_references = (
+                self.db.query(ReferenceDocument)
+                .filter(ReferenceDocument.project_id == project.id)
+                .order_by(ReferenceDocument.created_at.asc())
+                .all()
+            )
         return self._execute_three_phase_delete(
             scope="project",
             target_id=project.id,
             datasets=project_datasets,
+            references=project_references,
             project=project,
         )
 
     def _verify_same_filesystem_and_confinement(
         self,
         datasets: List[Dataset],
+        references: Optional[List[ReferenceDocument]] = None,
     ) -> Tuple[str, Path]:
         """
         Verify `UPLOAD_DIR` is not a symlink, confine all dataset `folder_path`s inside `UPLOAD_DIR`
@@ -925,6 +1049,33 @@ class DeletionCoordinator:
                         f"CROSS_DEVICE_STAGING_FORBIDDEN: Dataset '{ds.id}' folder '{confined_src}' "
                         f"(st_dev={src_dev}) is on a different filesystem than staging root "
                         f"'{staging_probe}' (st_dev={staging_dev})."
+                    ),
+                )
+
+        for ref_doc in references or []:
+            raw_file = (ref_doc.file_path or "").strip()
+            if not raw_file:
+                continue
+            file_cand = Path(os.path.expanduser(raw_file))
+            raw_ref_dir = str(file_cand.parent) if file_cand.suffix else raw_file
+            confined_ref, ref_exists = _validate_confined_dataset_path(
+                raw_ref_dir,
+                raw_upload_abs,
+                upload_real,
+                allow_in_deleting=False,
+                require_exists=False,
+            )
+            if not ref_exists:
+                continue
+            ref_dev = os.stat(confined_ref).st_dev
+            if ref_dev != staging_dev:
+                raise DeletionError(
+                    status_code=409,
+                    code="CROSS_DEVICE_STAGING_FORBIDDEN",
+                    detail=(
+                        f"CROSS_DEVICE_STAGING_FORBIDDEN: Reference '{ref_doc.id}' folder "
+                        f"'{confined_ref}' (st_dev={ref_dev}) is on a different filesystem than "
+                        f"staging root '{staging_probe}' (st_dev={staging_dev})."
                     ),
                 )
 
@@ -1012,28 +1163,43 @@ class DeletionCoordinator:
                 durability_error=None,
             )
 
+    def _session_has_table(self, table_name: str) -> bool:
+        """Check table existence on the active `Session` connection without opening a nested `Inspector` connection."""
+        return bool(self.db.get_bind().dialect.has_table(self.db.connection(), table_name))
+
     def _delete_sqlite_records(
         self,
         *,
         scope: str,
         target_id: str,
         datasets: List[Dataset],
+        references: Optional[List[ReferenceDocument]] = None,
         project: Optional[Project],
     ) -> None:
         """Delete target SQLite rows within the caller's transaction prior to `db.commit()`."""
+        if scope == "reference":
+            assert references
+            ref_doc = references[0]
+            ref_id = ref_doc.id
+            if self._session_has_table(ReferenceSection.__tablename__):
+                self.db.query(ReferenceSection).filter(
+                    ReferenceSection.reference_id == ref_id
+                ).delete(synchronize_session="fetch")
+            self.db.expire(ref_doc)
+            self.db.delete(ref_doc)
+            return
+
         if scope == "dataset":
             dataset = datasets[0]
             ds_id = dataset.id
-            bind = self.db.get_bind()
-            inspector = sa_inspect(bind)
-            if inspector.has_table(CohortDraft.__tablename__):
+            if self._session_has_table(CohortDraft.__tablename__):
                 draft_ids = [
                     row[0]
                     for row in self.db.query(CohortDraft.id)
                     .filter(CohortDraft.dataset_id == ds_id)
                     .all()
                 ]
-                if draft_ids and inspector.has_table(CohortDateAdjudication.__tablename__):
+                if draft_ids and self._session_has_table(CohortDateAdjudication.__tablename__):
                     self.db.query(CohortDateAdjudication).filter(
                         CohortDateAdjudication.draft_id.in_(draft_ids)
                     ).delete(synchronize_session="fetch")
@@ -1043,7 +1209,7 @@ class DeletionCoordinator:
                 self.db.query(CohortDraft).filter(CohortDraft.dataset_id == ds_id).delete(
                     synchronize_session="fetch"
                 )
-            if inspector.has_table(DatasetVariable.__tablename__):
+            if self._session_has_table(DatasetVariable.__tablename__):
                 self.db.query(DatasetVariable).filter(
                     DatasetVariable.dataset_id == ds_id
                 ).delete(synchronize_session="fetch")
@@ -1065,8 +1231,6 @@ class DeletionCoordinator:
 
         # scope == "project"
         assert project is not None
-        bind = self.db.get_bind()
-        inspector = sa_inspect(bind)
         dataset_ids = [ds.id for ds in datasets]
         project_scripts = self.db.query(Script).filter(Script.project_id == target_id).all()
         script_ids = [sc.id for sc in project_scripts]
@@ -1077,9 +1241,9 @@ class DeletionCoordinator:
 
         # 1. Dataset / Cohort / Script subtree in strict FK topological order:
         #    CohortDateAdjudication -> CohortDraft -> DatasetVariable -> DatasetLineage -> DatasetFile -> Dataset -> ScriptRevision -> Script
-        if inspector.has_table(CohortDateAdjudication.__tablename__):
+        if self._session_has_table(CohortDateAdjudication.__tablename__):
             adj_filters = [CohortDateAdjudication.project_id == target_id]
-            if inspector.has_table(CohortDraft.__tablename__):
+            if self._session_has_table(CohortDraft.__tablename__):
                 draft_filters = [CohortDraft.project_id == target_id]
                 if dataset_ids:
                     draft_filters.append(CohortDraft.dataset_id.in_(dataset_ids))
@@ -1093,7 +1257,7 @@ class DeletionCoordinator:
                 synchronize_session="fetch"
             )
 
-        if inspector.has_table(CohortDraft.__tablename__):
+        if self._session_has_table(CohortDraft.__tablename__):
             if dataset_ids:
                 self.db.query(CohortDraft).filter(
                     CohortDraft.confirmed_dataset_id.in_(dataset_ids)
@@ -1109,7 +1273,7 @@ class DeletionCoordinator:
                 synchronize_session="fetch"
             )
 
-        if dataset_ids and inspector.has_table(DatasetVariable.__tablename__):
+        if dataset_ids and self._session_has_table(DatasetVariable.__tablename__):
             self.db.query(DatasetVariable).filter(
                 DatasetVariable.dataset_id.in_(dataset_ids)
             ).delete(synchronize_session="fetch")
@@ -1145,7 +1309,7 @@ class DeletionCoordinator:
                 synchronize_session="fetch"
             )
 
-        if inspector.has_table(ScriptRevision.__tablename__):
+        if self._session_has_table(ScriptRevision.__tablename__):
             rev_filters = [ScriptRevision.project_id == target_id]
             if script_ids:
                 rev_filters.append(ScriptRevision.script_id.in_(script_ids))
@@ -1163,7 +1327,7 @@ class DeletionCoordinator:
 
         # 2. Chat / Audit / Harness subtree in strict FK topological order:
         #    ChatTurnEvent -> ChatTurnAudit -> HarnessApprovalRecord -> ChatMessage -> Conversation -> Project
-        if inspector.has_table(ChatTurnEvent.__tablename__):
+        if self._session_has_table(ChatTurnEvent.__tablename__):
             event_filters = [ChatTurnEvent.project_id == target_id]
             if conv_ids:
                 event_filters.append(ChatTurnEvent.conversation_id.in_(conv_ids))
@@ -1171,7 +1335,7 @@ class DeletionCoordinator:
                 synchronize_session="fetch"
             )
 
-        if inspector.has_table(ChatTurnAudit.__tablename__):
+        if self._session_has_table(ChatTurnAudit.__tablename__):
             audit_filters = [ChatTurnAudit.project_id == target_id]
             if conv_ids:
                 audit_filters.append(ChatTurnAudit.conversation_id.in_(conv_ids))
@@ -1179,7 +1343,7 @@ class DeletionCoordinator:
                 synchronize_session="fetch"
             )
 
-        if inspector.has_table(HarnessApprovalRecord.__tablename__):
+        if self._session_has_table(HarnessApprovalRecord.__tablename__):
             approval_filters = [HarnessApprovalRecord.project_id == target_id]
             if conv_ids:
                 approval_filters.append(HarnessApprovalRecord.conversation_id.in_(conv_ids))
@@ -1195,6 +1359,21 @@ class DeletionCoordinator:
                 synchronize_session="fetch"
             )
 
+        # 3. Reference Document / Section subtree in strict FK topological order:
+        #    ReferenceSection -> ReferenceDocument (before Project)
+        if self._session_has_table(ReferenceSection.__tablename__):
+            ref_ids = [r.id for r in (references or [])]
+            sec_filters = [ReferenceSection.project_id == target_id]
+            if ref_ids:
+                sec_filters.append(ReferenceSection.reference_id.in_(ref_ids))
+            self.db.query(ReferenceSection).filter(or_(*sec_filters)).delete(
+                synchronize_session="fetch"
+            )
+        if self._session_has_table(ReferenceDocument.__tablename__):
+            self.db.query(ReferenceDocument).filter(
+                ReferenceDocument.project_id == target_id
+            ).delete(synchronize_session="fetch")
+
         self.db.expire(project)
         self.db.delete(project)
 
@@ -1204,10 +1383,15 @@ class DeletionCoordinator:
         scope: str,
         target_id: str,
         datasets: List[Dataset],
+        references: Optional[List[ReferenceDocument]] = None,
         project: Optional[Project],
     ) -> Dict[str, Any]:
+        ref_list = list(references or [])
         # Pre-check confinement, symlinks, and same filesystem BEFORE creating `.deleting/<op_id>/`
-        raw_upload_abs, upload_real = self._verify_same_filesystem_and_confinement(datasets)
+        raw_upload_abs, upload_real = self._verify_same_filesystem_and_confinement(
+            datasets,
+            ref_list,
+        )
         self.upload_dir = upload_real
 
         op_id = str(uuid.uuid4())
@@ -1220,6 +1404,9 @@ class DeletionCoordinator:
             entries = [
                 _snapshot_dataset_entry(ds, op_dir, raw_upload_abs, upload_real)
                 for ds in datasets
+            ] + [
+                _snapshot_reference_entry(ref_doc, op_dir, raw_upload_abs, upload_real)
+                for ref_doc in ref_list
             ]
         except DeletionError:
             raise
@@ -1430,6 +1617,7 @@ class DeletionCoordinator:
                 scope=scope,
                 target_id=target_id,
                 datasets=datasets,
+                references=ref_list,
                 project=project,
             )
             self.db.commit()
@@ -1504,6 +1692,7 @@ class DeletionCoordinator:
                 os.rmdir(op_dir)
             _fsync_directory(staging_parent)
             _try_cleanup_empty_deleting_root(staging_parent)
+            _cleanup_empty_reference_ancestors(upload_real)
             _fsync_directory(upload_real)
         except Exception as purge_exc:
             purge_err_str = f"{type(purge_exc).__name__}: {purge_exc}"
@@ -1592,13 +1781,18 @@ class DeletionCoordinator:
 def _is_deletion_committed_in_db(db: Session, manifest: Dict[str, Any]) -> bool:
     """
     Determine whether Phase 2 SQLite commit succeeded before crash:
-    - For `scope == "project"`: committed iff `Project(target_id)` is gone AND zero entry datasets remain.
+    - For `scope == "project"`: committed iff `Project(target_id)` is gone AND zero entry datasets/references remain.
     - For `scope == "dataset"`: committed iff `Dataset(target_id)` is gone.
+    - For `scope == "reference"`: committed iff `ReferenceDocument(target_id)` is gone.
     """
     scope = manifest.get("scope")
     target_id = manifest.get("target_id")
     entries = manifest.get("entries") or []
     entry_ds_ids = [e["dataset_id"] for e in entries if e.get("dataset_id")]
+    entry_ref_ids = [e["reference_id"] for e in entries if e.get("reference_id")]
+    has_ref_tbl = bool(
+        db.get_bind().dialect.has_table(db.connection(), ReferenceDocument.__tablename__)
+    )
 
     if scope == "project" and target_id:
         proj_exists = db.query(Project.id).filter(Project.id == target_id).first() is not None
@@ -1608,13 +1802,37 @@ def _is_deletion_committed_in_db(db: Session, manifest: Dict[str, Any]) -> bool:
             rem = db.query(Dataset.id).filter(Dataset.id.in_(entry_ds_ids)).first()
             if rem is not None:
                 return False
+        if entry_ref_ids and has_ref_tbl:
+            rem_ref = (
+                db.query(ReferenceDocument.id)
+                .filter(ReferenceDocument.id.in_(entry_ref_ids))
+                .first()
+            )
+            if rem_ref is not None:
+                return False
         return True
 
     if scope == "dataset" and target_id:
         return db.query(Dataset.id).filter(Dataset.id == target_id).first() is None
 
+    if scope == "reference" and target_id and has_ref_tbl:
+        return (
+            db.query(ReferenceDocument.id)
+            .filter(ReferenceDocument.id == target_id)
+            .first()
+            is None
+        )
+
     if entry_ds_ids:
         return db.query(Dataset.id).filter(Dataset.id.in_(entry_ds_ids)).first() is None
+
+    if entry_ref_ids and has_ref_tbl:
+        return (
+            db.query(ReferenceDocument.id)
+            .filter(ReferenceDocument.id.in_(entry_ref_ids))
+            .first()
+            is None
+        )
 
     return False
 
@@ -1907,4 +2125,5 @@ def reconcile_staged_deletions(
                 )
 
     _try_cleanup_empty_deleting_root(staging_parent)
+    _cleanup_empty_reference_ancestors(resolved_upload)
     return report

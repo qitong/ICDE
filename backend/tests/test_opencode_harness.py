@@ -573,7 +573,7 @@ class TestHarnessFastAPIEndToEnd:
                 json={"jsonrpc": "2.0", "id": 99, "method": "tools/list"},
             )
             assert mcp_http_resp.status_code == 200
-            assert len(mcp_http_resp.json()["result"]["tools"]) == 6
+            assert len(mcp_http_resp.json()["result"]["tools"]) == 7
 
             # 6. Verify RAW source file remained byte-for-byte untouched AND locked 0o444 / 0o555
             assert WorkspaceGuard.compute_sha256(harness_fixture["raw_csv"]) == sha_before

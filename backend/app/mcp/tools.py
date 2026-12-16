@@ -21,6 +21,13 @@ from app.models.dataset import Dataset, DatasetFile, DatasetLineage, DatasetType
 from app.models.script import Script, compute_code_sha256
 from app.services.codebook_service import CodebookService
 from app.services.file_parser import FileParser
+from app.services.reference_bm25 import DEFAULT_MAX_TOTAL_CHARS, DEFAULT_TOP_K
+from app.services.reference_service import (
+    CrossProjectReferenceError,
+    ReferenceNotFoundInProjectError,
+    format_citation_header,
+    search_project_references_bm25,
+)
 from app.services.script_executor import ScriptExecutor
 from app.services.script_revision_service import ScriptRevisionService
 
@@ -171,6 +178,51 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
             },
             "required": ["action", "title", "summary"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "icde_read_reference",
+        "description": (
+            "Search and retrieve ranked clinical Protocol or SAP clauses from project-scoped "
+            "`references/` documents using pure local Okapi BM25 (zero cloud Embedding/OCR). "
+            "Returns bounded excerpts with section paths and page numbers."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Clinical clause search query (English or Chinese, e.g. 'Exclusion Criteria' or '全分析集 FAS').",
+                },
+                "reference_id": {
+                    "type": "string",
+                    "description": "Optional specific reference document UUID within the active project.",
+                },
+                "filename": {
+                    "type": "string",
+                    "description": "Optional reference filename (e.g. 'SYNTH_SAP_v1.md') within the active project.",
+                },
+                "top_k": {
+                    "type": "integer",
+                    "default": 5,
+                    "minimum": 1,
+                    "maximum": 10,
+                    "description": "Maximum number of top BM25 sections to return (1..10, default 5).",
+                },
+                "max_total_chars": {
+                    "type": "integer",
+                    "default": 4000,
+                    "minimum": 200,
+                    "maximum": 8000,
+                    "description": "Total excerpt character budget (200..8000, default 4000).",
+                },
+                "project_id": {
+                    "type": "string",
+                    "description": "Optional project UUID scope guard.",
+                },
+            },
+            "required": ["query"],
             "additionalProperties": False,
         },
     },
@@ -942,6 +994,63 @@ class ICDEMCPTools:
             "_icde_events": [ev_approval],
         }
 
+    # ============== Tool 7: icde_read_reference ==============
+
+    def icde_read_reference(
+        self,
+        *,
+        query: str,
+        reference_id: Optional[str] = None,
+        filename: Optional[str] = None,
+        top_k: int = DEFAULT_TOP_K,
+        max_total_chars: int = DEFAULT_MAX_TOTAL_CHARS,
+        project_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Retrieve bounded, deterministic Okapi BM25 Protocol/SAP clauses within bound `project_id`,
+        applying `SecretScrubber` and failing closed on cross-project access.
+        """
+        scope_project_id = self._resolve_scope_project_id(project_id)
+        clean_query = (query or "").strip()
+        if not clean_query:
+            raise ValueError("query must not be empty for icde_read_reference")
+
+        try:
+            search_resp = search_project_references_bm25(
+                self.db,
+                project_id=scope_project_id,
+                query=clean_query,
+                reference_id=reference_id,
+                filename=filename,
+                top_k=top_k,
+                max_total_chars=max_total_chars,
+                strict_cross_project_error=True,
+                scrub_output=True,
+            )
+        except CrossProjectReferenceError as exc:
+            raise CrossProjectToolAccessError(str(exc)) from exc
+        except ReferenceNotFoundInProjectError as exc:
+            raise ValueError(str(exc)) from exc
+
+        formatted_hits: List[Dict[str, Any]] = []
+        for hit in search_resp.hits:
+            hit_dict = hit.model_dump()
+            hit_dict["citation"] = format_citation_header(hit)
+            formatted_hits.append(hit_dict)
+
+        return {
+            "project_id": search_resp.project_id,
+            "query": search_resp.query,
+            "reference_id": search_resp.reference_id,
+            "top_k": search_resp.top_k,
+            "max_total_chars": search_resp.max_total_chars,
+            "total_chars_returned": search_resp.total_chars_returned,
+            "hit_count": search_resp.hit_count,
+            "hits": formatted_hits,
+            "degraded_references": search_resp.degraded_references,
+            "warning": search_resp.warning,
+        }
+
     # ============== Dynamic Dispatcher ==============
 
     def call_tool(self, tool_name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -954,6 +1063,7 @@ class ICDEMCPTools:
             "icde_save_script": self.icde_save_script,
             "icde_derive_dataset": self.icde_derive_dataset,
             "icde_request_approval": self.icde_request_approval,
+            "icde_read_reference": self.icde_read_reference,
         }
         handler = dispatch_map.get(tool_name)
         if handler is None:

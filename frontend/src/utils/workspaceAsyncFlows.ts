@@ -15,6 +15,7 @@ import type {
   Message,
   Project,
   ProjectTree,
+  ReferenceDocumentSummary,
   Script,
   ScriptCreate,
   SeedSyntheticDemoResponse,
@@ -41,6 +42,10 @@ export interface ScopedWorkspaceApi {
     options: { projectId?: string; unassignedOnly?: boolean },
     signal?: AbortSignal
   ) => Promise<Script[]>;
+  listReferences?: (
+    projectId: string,
+    signal?: AbortSignal
+  ) => Promise<ReferenceDocumentSummary[]>;
   getProjectTree: (projectId: string, signal?: AbortSignal) => Promise<ProjectTree>;
   getDatasetLineage: (
     datasetId: string,
@@ -179,9 +184,10 @@ export async function runSeedSyntheticDemoFlow(params: {
     | 'getProjectTree'
     | 'listConversations'
     | 'listUnassignedAssets'
-  > & {
-    seedSyntheticDemo: (signal?: AbortSignal) => Promise<SeedSyntheticDemoResponse>;
-  };
+  > &
+    Partial<Pick<ScopedWorkspaceApi, 'listReferences'>> & {
+      seedSyntheticDemo: (signal?: AbortSignal) => Promise<SeedSyntheticDemoResponse>;
+    };
   persistProjectId?: (projectId: string | null) => void;
 }): Promise<SeedSyntheticDemoResponse> {
   const { coordinator, dispatch, api, persistProjectId } = params;
@@ -232,7 +238,7 @@ export async function runSwitchProjectFlow(params: {
     | 'listConversations'
     | 'listUnassignedAssets'
   > &
-    Partial<Pick<ScopedWorkspaceApi, 'getConversation'>>;
+    Partial<Pick<ScopedWorkspaceApi, 'getConversation' | 'listReferences'>>;
   persistProjectId?: (projectId: string | null) => void;
   preferredConversationId?: string | null;
   persistActiveConversationId?: (projectId: string, conversationId: string | null) => void;
@@ -264,10 +270,13 @@ export async function runSwitchProjectFlow(params: {
       return;
     }
 
-    const [datasetsRes, scriptsRes, treeRes, convsRes, unassignedRes] =
+    const [datasetsRes, scriptsRes, refsRes, treeRes, convsRes, unassignedRes] =
       await Promise.allSettled([
         api.listDatasets({ projectId }, op.signal),
         api.listScripts({ projectId }, op.signal),
+        typeof api.listReferences === 'function'
+          ? api.listReferences(projectId, op.signal)
+          : Promise.resolve([] as ReferenceDocumentSummary[]),
         api.getProjectTree(projectId, op.signal),
         api.listConversations(projectId, 50, op.signal),
         api.listUnassignedAssets(op.signal),
@@ -282,6 +291,9 @@ export async function runSwitchProjectFlow(params: {
     }
     if (scriptsRes.status === 'fulfilled') {
       dispatch({ type: 'SET_SCRIPTS', payload: scriptsRes.value });
+    }
+    if (refsRes.status === 'fulfilled') {
+      dispatch({ type: 'SET_REFERENCES', payload: refsRes.value });
     }
     if (treeRes.status === 'fulfilled') {
       dispatch({ type: 'SET_PROJECT_TREE', payload: treeRes.value });
@@ -713,6 +725,21 @@ export function flattenMentionablesResponse(
       metadata: {
         description: s.description,
         language: s.language,
+      },
+    })),
+    ...(result.references || []).map((r) => ({
+      type: 'reference' as const,
+      id: r.id,
+      name: r.name,
+      path: r.path,
+      metadata: {
+        title: r.title,
+        file_type: r.file_type,
+        page_count: r.page_count,
+        section_count: r.section_count,
+        has_text_layer: r.has_text_layer,
+        parse_status: r.parse_status,
+        description: r.title && r.title !== r.name ? r.title : undefined,
       },
     })),
   ];

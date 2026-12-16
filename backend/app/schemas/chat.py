@@ -11,10 +11,10 @@ from app.services.secret_scrubber import SecretScrubber
 # ============== Mention/Reference Types ==============
 
 class MentionRef(BaseModel):
-    """Reference to a file or dataset mentioned with @ in the chat."""
-    type: Literal["dataset", "file", "script"]  # Type of reference
+    """Reference to a file, dataset, script, or protocol/SAP reference mentioned with @ in the chat."""
+    type: Literal["dataset", "file", "script", "reference"]  # Type of reference
     id: str  # ID of the referenced item
-    path: str  # Display path like "@ADSL/ADSL.xlsx"
+    path: str  # Display path like "@ADSL/ADSL.xlsx" or "@references/SYNTH_SAP_v1.md"
     name: Optional[str] = None  # Human-readable name
 
     # Optional metadata that gets populated when building context
@@ -432,4 +432,7 @@ class ChatContext(BaseModel):
     project_name: Optional[str] = None
     available_datasets: List[Dict[str, Any]] = Field(default_factory=list)
     available_scripts: List[Dict[str, Any]] = Field(default_factory=list)
+    available_references: List[Dict[str, Any]] = Field(default_factory=list)
     mentioned_files: List[FileContext] = Field(default_factory=list)
+    cited_reference_clauses: List[Dict[str, Any]] = Field(default_factory=list)
+    reference_warnings: List[str] = Field(default_factory=list)

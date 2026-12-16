@@ -46,6 +46,9 @@ import type {
   ScriptRollbackResponse,
   SessionAuditExportDownload,
   SessionAuditResponse,
+  ReferenceDocumentDetail,
+  ReferenceDocumentSummary,
+  ReferenceSearchResponse,
 } from '../types';
 
 const API_BASE_URL = ((import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '').replace(/\/$/, '');
@@ -1205,6 +1208,98 @@ export const api = {
     const contentType =
       response.headers.get('Content-Type') || 'application/json; charset=utf-8';
     return { content, filename, contentType };
+  },
+
+  // Protocol & SAP References & Pure Local Okapi BM25 (PIS-F15 / ICDE#15)
+  async uploadReference(
+    file: File,
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<ReferenceDocumentDetail> {
+    const scopedId = requireClientProjectScope(projectId, 'uploadReference');
+    const formData = new FormData();
+    formData.append('file', file);
+    formData.append('project_id', scopedId);
+    const params = new URLSearchParams({ project_id: scopedId });
+    const response = await fetch(
+      `${API_BASE_URL}/api/references/upload?${params.toString()}`,
+      {
+        method: 'POST',
+        body: formData,
+        signal,
+      }
+    );
+    return handleResponse<ReferenceDocumentDetail>(response);
+  },
+
+  async listReferences(
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<ReferenceDocumentSummary[]> {
+    const scopedId = requireClientProjectScope(projectId, 'listReferences');
+    const params = new URLSearchParams({ project_id: scopedId });
+    const response = await fetch(
+      `${API_BASE_URL}/api/references?${params.toString()}`,
+      { signal }
+    );
+    return handleResponse<ReferenceDocumentSummary[]>(response);
+  },
+
+  async getReference(
+    referenceId: string,
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<ReferenceDocumentDetail> {
+    const scopedId = requireClientProjectScope(projectId, 'getReference');
+    const params = new URLSearchParams({ project_id: scopedId });
+    const response = await fetch(
+      `${API_BASE_URL}/api/references/${encodeURIComponent(referenceId)}?${params.toString()}`,
+      { signal }
+    );
+    return handleResponse<ReferenceDocumentDetail>(response);
+  },
+
+  async searchReferences(
+    options: {
+      projectId: string;
+      query: string;
+      referenceId?: string | null;
+      topK?: number;
+      maxTotalChars?: number;
+    },
+    signal?: AbortSignal
+  ): Promise<ReferenceSearchResponse> {
+    const scopedId = requireClientProjectScope(options.projectId, 'searchReferences');
+    const body: Record<string, unknown> = {
+      project_id: scopedId,
+      query: options.query,
+      top_k: options.topK ?? 5,
+      max_total_chars: options.maxTotalChars ?? 4000,
+    };
+    if (options.referenceId) {
+      body.reference_id = options.referenceId;
+    }
+    const response = await fetch(`${API_BASE_URL}/api/references/search`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+      signal,
+    });
+    return handleResponse<ReferenceSearchResponse>(response);
+  },
+
+  async deleteReference(referenceId: string, projectId: string): Promise<void> {
+    const scopedId = requireClientProjectScope(projectId, 'deleteReference');
+    const params = new URLSearchParams({ project_id: scopedId });
+    const response = await fetch(
+      `${API_BASE_URL}/api/references/${encodeURIComponent(referenceId)}?${params.toString()}`,
+      {
+        method: 'DELETE',
+      }
+    );
+    return handleResponse<void>(response);
   },
 };
 

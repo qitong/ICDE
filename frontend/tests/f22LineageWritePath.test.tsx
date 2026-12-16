@@ -447,6 +447,7 @@ describe('PIS-F22 (ICDE#22) Lineage Write-Path, Upstream Dataset/Script Jump & 4
       .mockResolvedValue([project]);
     vi.spyOn(api, 'listDatasets').mockImplementation(async () => currentDatasetsState);
     vi.spyOn(api, 'listScripts').mockResolvedValue([]);
+    vi.spyOn(api, 'listReferences').mockResolvedValue([]);
     vi.spyOn(api, 'getProjectTree').mockResolvedValue({
       project_id: project.id,
       project_name: project.name,
@@ -616,6 +617,7 @@ describe('PIS-F22 (ICDE#22) Lineage Write-Path, Upstream Dataset/Script Jump & 4
       .mockResolvedValue([project]);
     vi.spyOn(api, 'listDatasets').mockResolvedValue([synA, synB]);
     vi.spyOn(api, 'listScripts').mockResolvedValue([]);
+    vi.spyOn(api, 'listReferences').mockResolvedValue([]);
     vi.spyOn(api, 'getProjectTree').mockResolvedValue({
       project_id: project.id,
       project_name: project.name,

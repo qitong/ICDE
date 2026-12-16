@@ -1,10 +1,11 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { useApp } from '../../contexts/AppContext';
 import {
   ChevronRight,
   ChevronDown,
   Database,
   FileSpreadsheet,
+  FileText,
   Folder,
   FolderOpen,
   FileCode,
@@ -15,9 +16,16 @@ import {
   ArchiveRestore,
   AlertCircle,
   AlertTriangle,
+  Trash2,
+  Upload,
 } from 'lucide-react';
-import type { Dataset, DatasetFile, Script } from '../../types';
+import type { Dataset, DatasetFile, ReferenceDocumentSummary, Script } from '../../types';
 import { ScriptCreateModal } from '../modals';
+import {
+  formatReferenceFormatBadge,
+  REFERENCE_FILE_ACCEPT_ATTR,
+  validateClientReferenceFilename,
+} from '../../utils/referenceLibrary';
 import {
   filterProjectAssetTree,
   getScriptExtension,
@@ -600,6 +608,83 @@ function ScriptItem({ script, depth }: ScriptItemProps) {
   );
 }
 
+// ============ Protocol & SAP Reference Item ============
+
+interface ReferenceItemProps {
+  reference: ReferenceDocumentSummary;
+  depth: number;
+  onDelete: (referenceId: string) => void;
+  deletingId: string | null;
+}
+
+function ReferenceItem({ reference, depth, onDelete, deletingId }: ReferenceItemProps) {
+  const { state, viewReference } = useApp();
+  const isSelected =
+    state.selectedReferenceId === reference.id && state.activeTab === 'reference';
+  const paddingLeft = 8 + depth * INDENT_SIZE;
+
+  return (
+    <div
+      data-testid={`tree-reference-item-${reference.id}`}
+      className={`w-full flex items-center gap-1 px-2 py-1 text-sm rounded-md group transition-colors ${
+        isSelected
+          ? 'bg-primary/10 text-primary font-medium'
+          : 'text-foreground hover:bg-surface'
+      }`}
+      style={{ paddingLeft }}
+    >
+      <button
+        type="button"
+        onClick={() => viewReference(reference.id)}
+        title={
+          !reference.has_text_layer
+            ? `${reference.filename} — No embedded text layer`
+            : `${reference.filename} (${reference.section_count} sections)`
+        }
+        className="flex-1 flex items-center gap-2 text-left min-w-0 py-0.5"
+      >
+        <span className="w-4 shrink-0" />
+        <FileText
+          size={15}
+          strokeWidth={1.5}
+          className={isSelected ? 'text-primary shrink-0' : 'text-orange-600 shrink-0'}
+        />
+        <span className="truncate flex-1 text-xs">{reference.filename}</span>
+        {!reference.has_text_layer && (
+          <span
+            data-testid={`tree-reference-no-text-${reference.id}`}
+            title={
+              reference.parse_warning ||
+              'No embedded text layer detected (scanned/image-only PDF)'
+            }
+            className="inline-flex items-center gap-0.5 px-1 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300 text-[10px] font-semibold shrink-0"
+          >
+            <AlertTriangle size={10} className="text-amber-700" />
+            No text
+          </span>
+        )}
+        <span className="px-1 py-0.5 rounded bg-surface border border-border text-[10px] font-mono text-muted shrink-0">
+          {formatReferenceFormatBadge(reference.file_type)}
+        </span>
+      </button>
+      <button
+        type="button"
+        data-testid={`delete-reference-btn-${reference.id}`}
+        aria-label={`Delete reference ${reference.filename}`}
+        disabled={deletingId === reference.id}
+        onClick={(e) => {
+          e.stopPropagation();
+          onDelete(reference.id);
+        }}
+        className="p-1 text-muted hover:text-red-600 hover:bg-red-50 rounded opacity-70 group-hover:opacity-100 transition-all shrink-0 disabled:opacity-30"
+        title={`Delete ${reference.filename}`}
+      >
+        <Trash2 size={12} />
+      </button>
+    </div>
+  );
+}
+
 // ============ Unassigned Legacy Assets Collapsible Section ============
 
 function UnassignedAssetsSection() {
@@ -736,8 +821,12 @@ function UnassignedAssetsSection() {
 // ============ Main FileTree Component ============
 
 export function FileTree() {
-  const { state } = useApp();
+  const { state, uploadReferenceDocument, deleteReferenceDocument, toggleFolder } = useApp();
   const [showScriptModal, setShowScriptModal] = useState(false);
+  const [refUploading, setRefUploading] = useState(false);
+  const [refActionError, setRefActionError] = useState<string | null>(null);
+  const [deletingRefId, setDeletingRefId] = useState<string | null>(null);
+  const referenceInputRef = useRef<HTMLInputElement | null>(null);
 
   // Strictly guarantee only currentProjectId assets enter the active project tree
   const scopedDatasets = useMemo(
@@ -756,16 +845,79 @@ export function FileTree() {
     [state.scripts, state.currentProjectId]
   );
 
+  const scopedReferences = useMemo(
+    () =>
+      state.currentProjectId
+        ? state.references.filter((r) => r.project_id === state.currentProjectId)
+        : [],
+    [state.references, state.currentProjectId]
+  );
+
   const filteredTree = useMemo(
     () =>
       filterProjectAssetTree(
         scopedDatasets,
         scopedScripts,
         state.sidebarSearchQuery,
-        state.expandedFolders
+        state.expandedFolders,
+        scopedReferences
       ),
-    [scopedDatasets, scopedScripts, state.sidebarSearchQuery, state.expandedFolders]
+    [
+      scopedDatasets,
+      scopedScripts,
+      scopedReferences,
+      state.sidebarSearchQuery,
+      state.expandedFolders,
+    ]
   );
+
+  const handleOpenReferencePicker = () => {
+    setRefActionError(null);
+    if (!state.expandedFolders.has('folder-references')) {
+      toggleFolder('folder-references');
+    }
+    referenceInputRef.current?.click();
+  };
+
+  const handleReferenceFileSelected = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const check = validateClientReferenceFilename(file.name);
+    if (!check.valid) {
+      setRefActionError(check.errorMessage);
+      return;
+    }
+
+    setRefActionError(null);
+    setRefUploading(true);
+    try {
+      await uploadReferenceDocument(file);
+    } catch (err) {
+      setRefActionError(
+        err instanceof Error ? err.message : 'Failed to upload reference document'
+      );
+    } finally {
+      setRefUploading(false);
+    }
+  };
+
+  const handleDeleteReference = async (referenceId: string) => {
+    setRefActionError(null);
+    setDeletingRefId(referenceId);
+    try {
+      await deleteReferenceDocument(referenceId);
+    } catch (err) {
+      setRefActionError(
+        err instanceof Error ? err.message : 'Failed to delete reference document'
+      );
+    } finally {
+      setDeletingRefId(null);
+    }
+  };
 
   const uniqueDatasetCount =
     filteredTree.sourceEntries.length + filteredTree.orphanedDerivedEntries.length;
@@ -856,45 +1008,91 @@ export function FileTree() {
               </FolderCategory>
             )}
 
-            {/* Collapse unmatched references/reports branches automatically during active search */}
-            {!filteredTree.isSearching && (
-              <>
-                <FolderCategory
-                  folderId="folder-references"
-                  label="references"
-                  icon={<Folder size={16} strokeWidth={1.5} className="text-orange-500" />}
-                  iconOpen={
-                    <FolderOpen size={16} strokeWidth={1.5} className="text-orange-500" />
-                  }
-                  defaultExpanded={false}
-                  effectiveExpandedFolders={filteredTree.effectiveExpandedFolders}
-                  isSearching={false}
-                >
-                  <div
-                    className="px-3 py-2 text-xs text-muted italic"
-                    style={{ paddingLeft: 8 + INDENT_SIZE }}
-                  >
-                    No references yet
-                  </div>
-                </FolderCategory>
+            {/* references/ folder (Protocol & SAP Reference Library, PIS-F15 / ICDE#15) */}
+            {(!filteredTree.isSearching || filteredTree.visibleReferences.length > 0) && (
+              <FolderCategory
+                folderId="folder-references"
+                label="references"
+                icon={<Folder size={16} strokeWidth={1.5} className="text-orange-500" />}
+                iconOpen={
+                  <FolderOpen size={16} strokeWidth={1.5} className="text-orange-500" />
+                }
+                badge={`${filteredTree.visibleReferences.length}`}
+                defaultExpanded={scopedReferences.length > 0}
+                effectiveExpandedFolders={filteredTree.effectiveExpandedFolders}
+                isSearching={filteredTree.isSearching}
+                onAdd={state.currentProjectId ? handleOpenReferencePicker : undefined}
+              >
+                <div className="space-y-1">
+                  {state.currentProjectId && !filteredTree.isSearching && (
+                    <div
+                      className="pr-2 py-1"
+                      style={{ paddingLeft: 8 + INDENT_SIZE }}
+                    >
+                      <button
+                        type="button"
+                        data-testid="upload-reference-btn"
+                        disabled={refUploading}
+                        onClick={handleOpenReferencePicker}
+                        className="w-full flex items-center justify-center gap-1.5 px-2.5 py-1 rounded-md border border-dashed border-orange-300 bg-orange-50/50 text-orange-800 hover:bg-orange-100/60 text-xs font-medium transition-colors disabled:opacity-50"
+                      >
+                        <Upload size={12} />
+                        <span>{refUploading ? 'Uploading...' : '+ Upload Reference'}</span>
+                      </button>
+                    </div>
+                  )}
 
-                <FolderCategory
-                  folderId="folder-reports"
-                  label="reports"
-                  icon={<Folder size={16} strokeWidth={1.5} className="text-red-500" />}
-                  iconOpen={<FolderOpen size={16} strokeWidth={1.5} className="text-red-500" />}
-                  defaultExpanded={false}
-                  effectiveExpandedFolders={filteredTree.effectiveExpandedFolders}
-                  isSearching={false}
+                  {refActionError && (
+                    <div
+                      role="alert"
+                      data-testid="reference-upload-error"
+                      className="mx-2 p-2 rounded bg-red-50 border border-red-200 text-red-700 text-[11px] flex items-start gap-1.5"
+                    >
+                      <AlertCircle size={12} className="shrink-0 mt-0.5" />
+                      <span className="break-words">{refActionError}</span>
+                    </div>
+                  )}
+
+                  {filteredTree.visibleReferences.length === 0 ? (
+                    <div
+                      className="px-3 py-2 text-xs text-muted italic"
+                      style={{ paddingLeft: 8 + INDENT_SIZE }}
+                    >
+                      No references yet (.md, .txt, .pdf, .docx)
+                    </div>
+                  ) : (
+                    filteredTree.visibleReferences.map((refDoc) => (
+                      <ReferenceItem
+                        key={refDoc.id}
+                        reference={refDoc}
+                        depth={1}
+                        onDelete={(id) => void handleDeleteReference(id)}
+                        deletingId={deletingRefId}
+                      />
+                    ))
+                  )}
+                </div>
+              </FolderCategory>
+            )}
+
+            {/* Collapse unmatched reports branch automatically during active search */}
+            {!filteredTree.isSearching && (
+              <FolderCategory
+                folderId="folder-reports"
+                label="reports"
+                icon={<Folder size={16} strokeWidth={1.5} className="text-red-500" />}
+                iconOpen={<FolderOpen size={16} strokeWidth={1.5} className="text-red-500" />}
+                defaultExpanded={false}
+                effectiveExpandedFolders={filteredTree.effectiveExpandedFolders}
+                isSearching={false}
+              >
+                <div
+                  className="px-3 py-2 text-xs text-muted italic"
+                  style={{ paddingLeft: 8 + INDENT_SIZE }}
                 >
-                  <div
-                    className="px-3 py-2 text-xs text-muted italic"
-                    style={{ paddingLeft: 8 + INDENT_SIZE }}
-                  >
-                    No reports yet
-                  </div>
-                </FolderCategory>
-              </>
+                  No reports yet
+                </div>
+              </FolderCategory>
             )}
           </>
         )}
@@ -902,6 +1100,15 @@ export function FileTree() {
 
       {/* Dedicated Unassigned Legacy Pool — strictly separated from active project tree */}
       <UnassignedAssetsSection />
+
+      <input
+        ref={referenceInputRef}
+        type="file"
+        data-testid="reference-file-input"
+        accept={REFERENCE_FILE_ACCEPT_ATTR}
+        onChange={(e) => void handleReferenceFileSelected(e)}
+        className="hidden"
+      />
 
       <ScriptCreateModal
         isOpen={showScriptModal}

@@ -24,6 +24,7 @@
     "src/utils/sessionAudit.ts",
     "src/utils/scriptRevisions.ts",
     "src/utils/lineageWritePath.ts",
+    "src/utils/referenceLibrary.ts",
     "src/utils/__tests__/**/*.test.ts"
   ]
 }

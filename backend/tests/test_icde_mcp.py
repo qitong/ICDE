@@ -414,6 +414,7 @@ class TestICDEMCPJsonRpcServer:
             "icde_save_script",
             "icde_derive_dataset",
             "icde_request_approval",
+            "icde_read_reference",
         }
 
         # 3 & 4. list & inspect
@@ -571,6 +572,6 @@ class TestICDEMCPJsonRpcServer:
         lines = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
         assert [msg["id"] for msg in lines] == [1, 2, 3, 4]
         assert lines[0]["result"]["serverInfo"]["name"] == "icde-mcp"
-        assert len(lines[1]["result"]["tools"]) == 6
+        assert len(lines[1]["result"]["tools"]) == 7
         assert lines[2]["result"]["isError"] is False
         assert lines[3]["result"]["structuredContent"]["count"] == 1

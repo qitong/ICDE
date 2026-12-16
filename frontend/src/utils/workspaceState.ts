@@ -63,6 +63,8 @@ export function createInitialAppState(options?: {
     metadataLoading: false,
     scripts: [],
     selectedScriptId: null,
+    references: [],
+    selectedReferenceId: null,
     selectedFilePreview: null,
     filePreviewData: null,
     filePreviewLoading: false,
@@ -497,6 +499,21 @@ export function appReducer(state: AppState, action: AppAction): AppState {
       return { ...state, scripts: action.payload };
     case 'SET_SELECTED_SCRIPT':
       return { ...state, selectedScriptId: action.payload };
+    case 'SET_REFERENCES':
+      return { ...state, references: action.payload };
+    case 'ADD_REFERENCE': {
+      const filtered = state.references.filter((r) => r.id !== action.payload.id);
+      return { ...state, references: [action.payload, ...filtered] };
+    }
+    case 'REMOVE_REFERENCE':
+      return {
+        ...state,
+        references: state.references.filter((r) => r.id !== action.payload),
+        selectedReferenceId:
+          state.selectedReferenceId === action.payload ? null : state.selectedReferenceId,
+      };
+    case 'SET_SELECTED_REFERENCE':
+      return { ...state, selectedReferenceId: action.payload };
     case 'SET_SELECTED_FILE_PREVIEW':
       return { ...state, selectedFilePreview: action.payload };
     case 'SET_FILE_PREVIEW_DATA':

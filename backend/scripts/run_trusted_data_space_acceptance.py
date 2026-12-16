@@ -67,6 +67,7 @@ EXPECTED_MCP_TOOLS: Tuple[str, ...] = (
     "icde_save_script",
     "icde_derive_dataset",
     "icde_request_approval",
+    "icde_read_reference",
 )
 
 EXPECTED_LINEAGE_DEMO_RAW_TABLES: Tuple[str, ...] = (

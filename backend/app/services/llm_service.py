@@ -16,8 +16,16 @@ from app.harness.events import (
 )
 from app.models.chat import LLMSetting, Conversation, ChatMessage
 from app.models.dataset import Dataset, DatasetFile
+from app.models.reference import ReferenceDocument
 from app.models.script import Script
 from app.services.codebook_service import CodebookService
+from app.services.reference_service import (
+    ReferenceNotFoundInProjectError,
+    format_citation_header,
+    format_grounded_degraded_reference_reply,
+    resolve_chat_reference_documents,
+    retrieve_cited_clauses_for_chat,
+)
 from app.services.secret_scrubber import MAX_PAYLOAD_BYTES, SecretScrubber
 from app.schemas.chat import (
     ChatContext,
@@ -270,6 +278,8 @@ class LLMService:
         self,
         project_id: Optional[str] = None,
         mentions: List[MentionRef] = None,
+        *,
+        user_message: Optional[str] = None,
     ) -> ChatContext:
         """Build context information for the LLM strictly confined to mandatory `project_id`."""
         normalized_project_id = (project_id or "").strip()
@@ -320,11 +330,62 @@ class LLMService:
                 "language": script.language,
             })
 
+        # Get available Protocol/SAP references strictly in `normalized_project_id`
+        references = (
+            self.db.query(ReferenceDocument)
+            .filter(ReferenceDocument.project_id == normalized_project_id)
+            .order_by(ReferenceDocument.created_at.desc(), ReferenceDocument.id.asc())
+            .all()
+        )
+        for ref_doc in references:
+            context.available_references.append({
+                "id": ref_doc.id,
+                "filename": ref_doc.filename,
+                "title": ref_doc.title,
+                "file_type": ref_doc.file_type,
+                "page_count": ref_doc.page_count,
+                "section_count": ref_doc.section_count,
+                "has_text_layer": bool(ref_doc.has_text_layer),
+                "parse_status": ref_doc.parse_status,
+            })
+
         # Process mentions to get detailed file context
         for mention in mentions:
             file_context = self._get_file_context(mention, project_id=normalized_project_id)
             if file_context:
                 context.mentioned_files.append(file_context)
+
+        # Resolve any `@references/<filename>` or MentionRef(type='reference') via pure local Okapi BM25
+        has_ref_mention = any(getattr(m, "type", None) == "reference" for m in mentions) or (
+            bool(user_message) and "@references/" in (user_message or "").lower()
+        )
+        if has_ref_mention:
+            ref_docs = resolve_chat_reference_documents(
+                self.db,
+                project_id=normalized_project_id,
+                message=user_message or "",
+                mentions=mentions,
+            )
+            if ref_docs:
+                hits, degraded_warnings = retrieve_cited_clauses_for_chat(
+                    self.db,
+                    project_id=normalized_project_id,
+                    message=user_message or "",
+                    reference_docs=ref_docs,
+                )
+                context.cited_reference_clauses = [
+                    {
+                        "citation": format_citation_header(hit),
+                        "filename": hit.filename,
+                        "section_path": hit.section_path,
+                        "page_start": hit.page_start,
+                        "page_end": hit.page_end,
+                        "score": hit.score,
+                        "excerpt": hit.excerpt,
+                    }
+                    for hit in hits
+                ]
+                context.reference_warnings = list(degraded_warnings)
 
         return context
 
@@ -422,6 +483,19 @@ class LLMService:
                     parameters_schema=params_schema,
                 )
 
+        elif mention.type == "reference":
+            ref_doc = self.db.query(ReferenceDocument).filter(ReferenceDocument.id == mention.id).first()
+            if ref_doc and ref_doc.project_id == normalized_project_id:
+                return FileContext(
+                    type="reference",
+                    id=ref_doc.id,
+                    name=ref_doc.filename,
+                    path=mention.path or f"@references/{ref_doc.filename}",
+                    description=ref_doc.title,
+                    file_type=ref_doc.file_type,
+                    file_size=ref_doc.file_size,
+                )
+
         return None
 
     def _build_system_prompt(self, context: ChatContext) -> str:
@@ -445,6 +519,16 @@ class LLMService:
             for script in context.available_scripts:
                 parts.append(f"  - {script['display_name'] or script['name']}: {script.get('description', 'No description')[:100]}")
 
+        if context.available_references:
+            parts.append("\n\nAvailable Protocol & SAP References:")
+            for ref_item in context.available_references:
+                status_tag = "text-layer" if ref_item.get("has_text_layer") else "no-text-layer"
+                parts.append(
+                    f"  - @references/{ref_item['filename']} ({ref_item.get('title', '')}, "
+                    f"{ref_item.get('file_type', '').upper()}, {status_tag}, "
+                    f"{ref_item.get('section_count', 0)} sections)"
+                )
+
         if context.mentioned_files:
             parts.append("\n\nUser is referencing these specific files:")
             for file in context.mentioned_files:
@@ -457,6 +541,19 @@ class LLMService:
                         parts.append(f"      ... and {len(file.columns) - 50} more columns")
                 if file.description:
                     parts.append(f"    Description: {file.description}")
+
+        if context.reference_warnings or context.cited_reference_clauses:
+            parts.append(
+                "\n\nCited Clinical Protocol & SAP Clauses (Retrieved via Pure Local Okapi BM25):"
+            )
+            for warn in context.reference_warnings:
+                parts.append(f"\n  [WARNING] {warn}")
+            for clause in context.cited_reference_clauses:
+                parts.append(f"\n  {clause['citation']}\n  {clause['excerpt']}")
+            parts.append(
+                "\nGround clinical criteria, population definitions, and endpoints strictly in the "
+                "cited clauses above and cite the `[Reference: ... | Section: ...]` header."
+            )
 
         parts.append("\n\nProvide helpful, accurate responses based on this context.")
 
@@ -489,6 +586,13 @@ class LLMService:
 
         mentions = mentions or []
 
+        # Build context BEFORE mutating Conversation/ChatMessage so missing/cross-project @references fail closed
+        context = self.build_context(
+            normalized_project_id,
+            mentions,
+            user_message=message,
+        )
+
         # Get or create conversation
         conversation = None
         if conversation_id:
@@ -503,9 +607,6 @@ class LLMService:
             self.db.add(conversation)
             self.db.commit()
             self.db.refresh(conversation)
-
-        # Build context
-        context = self.build_context(normalized_project_id, mentions)
 
         # Get conversation history
         history_messages = (
@@ -549,10 +650,55 @@ class LLMService:
             else None
         )
 
-        # Get provider and make request; sanitize any error before persisting
+        has_explicit_ref_citation = bool(
+            context.cited_reference_clauses or context.reference_warnings
+        ) or any(getattr(m, "type", None) == "reference" for m in mentions) or (
+            "@references/" in message.lower()
+        )
+
+        # Get provider and make request; if @references is cited and no cloud LLM API key is configured,
+        # return deterministic local BM25 grounded clause citations (zero fabricated clinical statistics).
         try:
             provider = self.get_provider(provider_name)
             response = await provider.chat(messages)
+        except ValueError as cfg_exc:
+            if has_explicit_ref_citation and "API key not configured" in str(cfg_exc):
+                ref_docs = resolve_chat_reference_documents(
+                    self.db,
+                    project_id=normalized_project_id,
+                    message=message,
+                    mentions=mentions,
+                )
+                hits, warnings = retrieve_cited_clauses_for_chat(
+                    self.db,
+                    project_id=normalized_project_id,
+                    message=message,
+                    reference_docs=ref_docs,
+                )
+                grounded_text = format_grounded_degraded_reference_reply(hits, warnings)
+                response = LLMResponse(
+                    content=grounded_text,
+                    provider="local_bm25",
+                    model="okapi-bm25-local",
+                    usage=None,
+                    error=None,
+                )
+            else:
+                err_code, safe_err = classify_and_sanitize_chat_error(cfg_exc)
+                failed_msg = ChatMessage(
+                    conversation_id=conversation.id,
+                    role="assistant",
+                    content="",
+                    provider=provider_name,
+                    status="error",
+                    error_code=err_code,
+                    error_message=safe_err,
+                    execution_mode=execution_mode,
+                    degraded_reason=safe_degraded_reason,
+                )
+                self.db.add(failed_msg)
+                self.db.commit()
+                raise
         except Exception as exc:
             err_code, safe_err = classify_and_sanitize_chat_error(exc)
             failed_msg = ChatMessage(
@@ -635,6 +781,13 @@ class LLMService:
 
         mentions = mentions or []
 
+        # Build context BEFORE mutating Conversation/ChatMessage so missing/cross-project @references fail closed
+        context = self.build_context(
+            normalized_project_id,
+            mentions,
+            user_message=message,
+        )
+
         # Get or create conversation
         conversation = None
         if conversation_id:
@@ -649,9 +802,6 @@ class LLMService:
             self.db.add(conversation)
             self.db.commit()
             self.db.refresh(conversation)
-
-        # Build context
-        context = self.build_context(normalized_project_id, mentions)
 
         # Get conversation history
         history_messages = (
@@ -710,12 +860,39 @@ class LLMService:
 
         # Get provider and stream (inside try so missing-key / provider errors mark assistant_msg)
         full_content = ""
+        has_explicit_ref_citation = bool(
+            context.cited_reference_clauses or context.reference_warnings
+        ) or any(getattr(m, "type", None) == "reference" for m in mentions) or (
+            "@references/" in message.lower()
+        )
 
         try:
-            provider = self.get_provider(provider_name)
-            async for chunk in provider.stream_chat(messages):
-                full_content += chunk
-                yield chunk, conversation.id, assistant_msg.id
+            try:
+                provider = self.get_provider(provider_name)
+                active_model_name = provider.model
+                async for chunk in provider.stream_chat(messages):
+                    full_content += chunk
+                    yield chunk, conversation.id, assistant_msg.id
+            except ValueError as cfg_exc:
+                if has_explicit_ref_citation and "API key not configured" in str(cfg_exc):
+                    ref_docs = resolve_chat_reference_documents(
+                        self.db,
+                        project_id=normalized_project_id,
+                        message=message,
+                        mentions=mentions,
+                    )
+                    hits, warnings = retrieve_cited_clauses_for_chat(
+                        self.db,
+                        project_id=normalized_project_id,
+                        message=message,
+                        reference_docs=ref_docs,
+                    )
+                    grounded_text = format_grounded_degraded_reference_reply(hits, warnings)
+                    full_content = grounded_text
+                    active_model_name = "okapi-bm25-local"
+                    yield grounded_text, conversation.id, assistant_msg.id
+                else:
+                    raise
 
             # Update assistant message with full joined scrubbed content
             assistant_msg.content = SecretScrubber.scrub_text_with_limit(
@@ -723,7 +900,7 @@ class LLMService:
                 max_bytes=MAX_PAYLOAD_BYTES,
             ).text
             assistant_msg.status = "success"
-            assistant_msg.model = provider.model
+            assistant_msg.model = active_model_name
 
             # Update conversation title from first message
             if not conversation.title and len(history_messages) == 0:

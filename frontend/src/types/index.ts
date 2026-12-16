@@ -90,7 +90,7 @@ export interface Message {
 }
 
 // Tab Types
-export type TabType = 'content' | 'variables' | 'cohort' | 'metadata';
+export type TabType = 'content' | 'variables' | 'cohort' | 'reference' | 'metadata';
 
 export interface Tab {
   id: string;
@@ -157,6 +157,10 @@ export interface AppState {
   // Scripts
   scripts: Script[];
   selectedScriptId: string | null;
+
+  // Protocol & SAP References (`references/`, PIS-F15 / ICDE#15)
+  references: ReferenceDocumentSummary[];
+  selectedReferenceId: string | null;
 
   // File Preview
   selectedFilePreview: {
@@ -230,6 +234,10 @@ export type AppAction =
   | { type: 'SET_METADATA_LOADING'; payload: boolean }
   | { type: 'SET_SCRIPTS'; payload: Script[] }
   | { type: 'SET_SELECTED_SCRIPT'; payload: string | null }
+  | { type: 'SET_REFERENCES'; payload: ReferenceDocumentSummary[] }
+  | { type: 'ADD_REFERENCE'; payload: ReferenceDocumentSummary }
+  | { type: 'REMOVE_REFERENCE'; payload: string }
+  | { type: 'SET_SELECTED_REFERENCE'; payload: string | null }
   | { type: 'SET_SELECTED_FILE_PREVIEW'; payload: { datasetId: string; fileId: string; fileName: string; fileType: string } | null }
   | { type: 'SET_FILE_PREVIEW_DATA'; payload: FilePreview | null }
   | { type: 'SET_FILE_PREVIEW_LOADING'; payload: boolean };
@@ -967,7 +975,7 @@ export interface ReDeriveDatasetOptions {
 
 // Mention reference for @ mentions in chat
 export interface MentionRef {
-  type: 'dataset' | 'file' | 'script';
+  type: 'dataset' | 'file' | 'script' | 'reference';
   id: string;
   path: string;
   name?: string;
@@ -976,7 +984,7 @@ export interface MentionRef {
 
 // Mentionable item returned from API
 export interface MentionableItem {
-  type: 'dataset' | 'file' | 'script';
+  type: 'dataset' | 'file' | 'script' | 'reference';
   id: string;
   name: string;
   path: string;
@@ -988,6 +996,11 @@ export interface MentionableItem {
     file_type?: string;
     description?: string;
     language?: string;
+    title?: string;
+    page_count?: number | null;
+    section_count?: number;
+    has_text_layer?: boolean;
+    parse_status?: ReferenceParseStatus;
   };
 }
 
@@ -1019,10 +1032,23 @@ export interface MentionableScriptRaw {
   language?: string;
 }
 
+export interface MentionableReferenceRaw {
+  id: string;
+  name: string;
+  title?: string;
+  path: string;
+  file_type?: ReferenceFileType;
+  page_count?: number | null;
+  section_count?: number;
+  has_text_layer?: boolean;
+  parse_status?: ReferenceParseStatus;
+}
+
 export interface MentionablesResponse {
   datasets: MentionableDatasetRaw[];
   files: MentionableFileRaw[];
   scripts: MentionableScriptRaw[];
+  references?: MentionableReferenceRaw[];
 }
 
 // Chat request sent to API
@@ -1387,4 +1413,89 @@ export interface SessionAuditExportDownload {
   content: string;
   filename: string;
   contentType: string;
+}
+
+// ============== Protocol & SAP References & Pure Local BM25 Types (PIS-F15 / ICDE#15) ==============
+
+export type ReferenceFileType = 'md' | 'txt' | 'pdf' | 'docx';
+export type ReferenceParseStatus = 'parsed' | 'no_text_layer' | 'error';
+
+export interface ReferenceDocumentSummary {
+  id: string;
+  project_id: string;
+  filename: string;
+  title: string;
+  file_type: ReferenceFileType;
+  file_size: number;
+  sha256: string;
+  page_count: number | null;
+  section_count: number;
+  char_count: number;
+  has_text_layer: boolean;
+  parse_status: ReferenceParseStatus;
+  parse_warning?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ReferenceTocItem {
+  section_id: string;
+  section_index: number;
+  heading_level: number;
+  section_number?: string | null;
+  heading_title: string;
+  section_path: string;
+  page_start?: number | null;
+  page_end?: number | null;
+  char_count: number;
+}
+
+export interface ReferenceSectionItem {
+  id: string;
+  reference_id: string;
+  project_id: string;
+  section_index: number;
+  heading_level: number;
+  section_number?: string | null;
+  heading_title: string;
+  section_path: string;
+  page_start?: number | null;
+  page_end?: number | null;
+  content: string;
+  char_count: number;
+}
+
+export interface ReferenceDocumentDetail extends ReferenceDocumentSummary {
+  toc: ReferenceTocItem[];
+  sections: ReferenceSectionItem[];
+}
+
+export interface ReferenceSearchHit {
+  section_id: string;
+  reference_id: string;
+  filename: string;
+  document_title: string;
+  section_index: number;
+  heading_level: number;
+  section_number?: string | null;
+  heading_title: string;
+  section_path: string;
+  page_start?: number | null;
+  page_end?: number | null;
+  score: number;
+  excerpt: string;
+  char_count: number;
+}
+
+export interface ReferenceSearchResponse {
+  project_id: string;
+  query: string;
+  reference_id?: string | null;
+  top_k: number;
+  max_total_chars: number;
+  total_chars_returned: number;
+  hit_count: number;
+  hits: ReferenceSearchHit[];
+  degraded_references: string[];
+  warning?: string | null;
 }

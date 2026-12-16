@@ -4,6 +4,7 @@ from .dataset import Dataset, DatasetFile, DatasetType
 from .dataset_variable import DatasetVariable
 from .lineage import DatasetLineage
 from .project import Project
+from .reference import ReferenceDocument, ReferenceSection
 from .script import Script, ScriptRevision
 from .chat import Conversation, ChatMessage, LLMSetting, ChatTurnAudit, ChatTurnEvent
 
@@ -17,6 +18,8 @@ __all__ = [
     "DatasetType",
     "DatasetVariable",
     "Project",
+    "ReferenceDocument",
+    "ReferenceSection",
     "Script",
     "ScriptRevision",
     "Conversation",

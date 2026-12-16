@@ -1,9 +1,19 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, {
+  useState,
+  useRef,
+  useEffect,
+  useLayoutEffect,
+  useCallback,
+} from 'react';
 import { Send, Paperclip, Mic, Settings } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext';
 import { MentionDropdown, MentionTag } from './MentionDropdown';
 import type { MentionableItem, MentionRef } from '../../types';
 import { getMentionableItems } from '../../services/api';
+import {
+  insertMentionPathWithCursor,
+  mergeProjectReferencesIntoMentionables,
+} from '../../utils/referenceLibrary';
 import { runFetchMentionablesFlow } from '../../utils/workspaceAsyncFlows';
 
 interface ChatInputProps {
@@ -23,6 +33,17 @@ export function ChatInput({ onOpenSettings }: ChatInputProps) {
   const { sendMessage, state, projectEpochCoordinator } = useApp();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const inputContainerRef = useRef<HTMLDivElement>(null);
+  const pendingSelectionRef = useRef<number | null>(null);
+
+  // Restore exact mid-draft caret offset AFTER React commits controlled `message` to `<textarea>`
+  useLayoutEffect(() => {
+    if (pendingSelectionRef.current !== null && textareaRef.current) {
+      const pos = pendingSelectionRef.current;
+      pendingSelectionRef.current = null;
+      textareaRef.current.focus();
+      textareaRef.current.setSelectionRange(pos, pos);
+    }
+  }, [message, showMentionDropdown, mentionStartIndex]);
 
   // Auto-resize textarea
   useEffect(() => {
@@ -53,6 +74,16 @@ export function ChatInput({ onOpenSettings }: ChatInputProps) {
     }
 
     const activeProjectId = state.currentProjectId;
+    const localRefs = state.references;
+    // Immediately populate local @references/<filename> items before debounced network fetch resolves
+    setMentionableItems((prev) =>
+      mergeProjectReferencesIntoMentionables(
+        prev.filter((item) => item.type !== 'reference'),
+        localRefs,
+        activeProjectId,
+        mentionQuery
+      )
+    );
     let abortActiveFetch: (() => void) | null = null;
 
     const debounceTimer = setTimeout(() => {
@@ -63,7 +94,14 @@ export function ChatInput({ onOpenSettings }: ChatInputProps) {
         fetchMentionables: getMentionableItems,
         onLoading: setMentionLoading,
         onResolved: (items) => {
-          setMentionableItems(items);
+          setMentionableItems(
+            mergeProjectReferencesIntoMentionables(
+              items,
+              localRefs,
+              activeProjectId,
+              mentionQuery
+            )
+          );
           setSelectedMentionIndex(0);
         },
         onError: (error) => {
@@ -77,7 +115,13 @@ export function ChatInput({ onOpenSettings }: ChatInputProps) {
       clearTimeout(debounceTimer);
       abortActiveFetch?.();
     };
-  }, [mentionQuery, projectEpochCoordinator, showMentionDropdown, state.currentProjectId]);
+  }, [
+    mentionQuery,
+    projectEpochCoordinator,
+    showMentionDropdown,
+    state.currentProjectId,
+    state.references,
+  ]);
 
   // Handle text input changes
   const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -126,21 +170,23 @@ export function ChatInput({ onOpenSettings }: ChatInputProps) {
         setMentions([...mentions, mentionRef]);
       }
 
-      // Replace @ query with the mention path in the message
+      // Replace @ query with the mention path in the message and place caret right after mention + space
       if (mentionStartIndex !== -1) {
-        const beforeAt = message.slice(0, mentionStartIndex);
-        const afterQuery = message.slice(
-          mentionStartIndex + 1 + mentionQuery.length
+        const insertion = insertMentionPathWithCursor(
+          message,
+          mentionStartIndex,
+          mentionQuery,
+          item.path
         );
-        setMessage(beforeAt + item.path + ' ' + afterQuery);
+        pendingSelectionRef.current = insertion.cursorIndex;
+        setMessage(insertion.text);
+      } else {
+        textareaRef.current?.focus();
       }
 
       setShowMentionDropdown(false);
       setMentionStartIndex(-1);
       setMentionQuery('');
-
-      // Focus back on textarea
-      textareaRef.current?.focus();
     },
     [mentions, message, mentionStartIndex, mentionQuery]
   );

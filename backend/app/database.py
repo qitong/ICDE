@@ -504,6 +504,40 @@ def migrate_sqlite_schema(target_engine: Optional[Engine] = None) -> bool:
                 )
             )
 
+        rd_exists = conn.execute(
+            text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='reference_documents'")
+        ).fetchone()
+        if rd_exists is not None:
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_reference_documents_project_id "
+                    "ON reference_documents (project_id)"
+                )
+            )
+
+        rs_exists = conn.execute(
+            text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='reference_sections'")
+        ).fetchone()
+        if rs_exists is not None:
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_reference_sections_reference_id "
+                    "ON reference_sections (reference_id)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_reference_sections_project_id "
+                    "ON reference_sections (project_id)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_reference_sections_ref_idx "
+                    "ON reference_sections (reference_id, section_index)"
+                )
+            )
+
     return migrated
 
 
@@ -511,7 +545,16 @@ def init_db(target_engine: Optional[Engine] = None) -> None:
     """Initialize database tables and apply idempotent SQLite schema migrations."""
     active_engine = target_engine or engine
     from .models.base import Base
-    from .models import cohort, project, dataset, dataset_variable, lineage, script, chat  # noqa: F401
+    from .models import (  # noqa: F401
+        cohort,
+        project,
+        reference,
+        dataset,
+        dataset_variable,
+        lineage,
+        script,
+        chat,
+    )
     from .harness import approval_store  # noqa: F401
 
     # Migrate legacy pre-S1 `scripts` table BEFORE `create_all` attempts partial index creation
