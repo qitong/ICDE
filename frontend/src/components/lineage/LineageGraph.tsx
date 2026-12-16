@@ -9,6 +9,7 @@ interface LineageGraphProps {
   lineageData?: DatasetLineage | null;
   projectGraph?: ProjectLineageGraph | null;
   focusDatasetId?: string | null;
+  centerNodeRequest?: { nodeId: string; seq: number } | null;
   datasets: Dataset[];
   onNodeClick: (id: string) => void;
 }
@@ -21,10 +22,12 @@ export function LineageGraph({
   lineageData,
   projectGraph,
   focusDatasetId,
+  centerNodeRequest = null,
   datasets,
   onNodeClick,
 }: LineageGraphProps) {
   const [zoom, setZoom] = useState(1);
+  const [dismissedCenterSeq, setDismissedCenterSeq] = useState<number>(0);
 
   const layout = useMemo(
     () =>
@@ -37,16 +40,27 @@ export function LineageGraph({
     [lineageData, projectGraph, focusDatasetId, datasets]
   );
 
+  const activeCenteredNode = useMemo(() => {
+    if (!centerNodeRequest || centerNodeRequest.seq <= dismissedCenterSeq) {
+      return null;
+    }
+    return layout.nodes.find((n) => n.id === centerNodeRequest.nodeId) ?? null;
+  }, [centerNodeRequest, dismissedCenterSeq, layout.nodes]);
+
   const viewBox = useMemo(() => {
     const { minX, minY, width, height } = layout.bounds;
-    const centerX = minX + width / 2;
-    const centerY = minY + height / 2;
+    const centerX = activeCenteredNode
+      ? activeCenteredNode.x + activeCenteredNode.width / 2
+      : minX + width / 2;
+    const centerY = activeCenteredNode
+      ? activeCenteredNode.y + activeCenteredNode.height / 2
+      : minY + height / 2;
     const scaledWidth = width / zoom;
     const scaledHeight = height / zoom;
     return `${centerX - scaledWidth / 2} ${
       centerY - scaledHeight / 2
     } ${scaledWidth} ${scaledHeight}`;
-  }, [layout.bounds, zoom]);
+  }, [activeCenteredNode, layout.bounds, zoom]);
 
   if (layout.nodes.length === 0) {
     return (
@@ -60,7 +74,12 @@ export function LineageGraph({
     setZoom((z) => Math.min(MAX_ZOOM, Math.round((z + ZOOM_STEP) * 100) / 100));
   const handleZoomOut = () =>
     setZoom((z) => Math.max(MIN_ZOOM, Math.round((z - ZOOM_STEP) * 100) / 100));
-  const handleZoomReset = () => setZoom(1);
+  const handleZoomReset = () => {
+    setZoom(1);
+    if (centerNodeRequest) {
+      setDismissedCenterSeq(centerNodeRequest.seq);
+    }
+  };
 
   return (
     <div className="relative w-full h-full select-none">

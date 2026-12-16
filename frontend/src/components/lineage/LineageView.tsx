@@ -12,6 +12,11 @@ import { api, projectsApi } from '../../services/api';
 import type { ProjectLineageGraph } from '../../types';
 import { isSyntheticLineageDemoProject } from '../../utils/lineageLayout';
 import {
+  buildRelationshipUpdatePayload,
+  LineageRelationshipOpGuard,
+  type LineageRelationshipErrorDiagnostic,
+} from '../../utils/lineageWritePath';
+import {
   ScopedDatasetRequestGuard,
   type StructuredDiffDiagnostic,
 } from '../../utils/versionDiffStale';
@@ -19,12 +24,17 @@ import type { ScopedOperationHandle } from '../../utils/workspaceState';
 import { isAbortError } from '../../utils/workspaceState';
 import { CompareVersionsModal } from '../modals';
 import { LineageGraph } from './LineageGraph';
-import { DatasetMetaPanel } from './DatasetMetaPanel';
+import {
+  DatasetMetaPanel,
+  type RelationshipSubmitInput,
+} from './DatasetMetaPanel';
 
 export function MetadataView() {
   const {
     state,
+    dispatch,
     viewDatasetMetadata,
+    viewScript,
     refreshDatasets,
     projectEpochCoordinator,
     beginScopedOperation,
@@ -86,25 +96,88 @@ export function MetadataView() {
       : null;
 
   const reDeriveGuardRef = useRef(new ScopedDatasetRequestGuard('reDeriveDataset'));
+  const relationshipGuardRef = useRef(
+    new LineageRelationshipOpGuard('lineageRelationshipWrite')
+  );
+  const scriptJumpGuardRef = useRef(
+    new LineageRelationshipOpGuard('lineageScriptJump')
+  );
   const latestScopeKeyRef = useRef<string>(currentScopeKey);
+  const latestScopePartsRef = useRef<{
+    projectId: string | null;
+    datasetId: string | null;
+  }>({
+    projectId: currentProjectId,
+    datasetId: effectiveDatasetId,
+  });
 
-  // Abort any in-flight re-derive request when project or active dataset switches
+  const [centerNodeRequest, setCenterNodeRequest] = useState<{
+    nodeId: string;
+    seq: number;
+  } | null>(null);
+  const [relationshipActiveTicket, setRelationshipActiveTicket] = useState<{
+    scopeKey: string;
+    ticket: number;
+  } | null>(null);
+  const [relationshipErrorState, setRelationshipErrorState] = useState<{
+    scopeKey: string;
+    diag: LineageRelationshipErrorDiagnostic;
+  } | null>(null);
+  const [relationshipSuccessState, setRelationshipSuccessState] = useState<{
+    scopeKey: string;
+    message: string;
+  } | null>(null);
+  const [scriptJumpActiveTicket, setScriptJumpActiveTicket] = useState<{
+    scopeKey: string;
+    ticket: number;
+  } | null>(null);
+  const [deletedScriptIdsByProject, setDeletedScriptIdsByProject] = useState<
+    Record<string, string[]>
+  >({});
+
+  const relationshipLoading =
+    relationshipActiveTicket?.scopeKey === currentScopeKey;
+  const relationshipError =
+    relationshipErrorState?.scopeKey === currentScopeKey
+      ? relationshipErrorState.diag
+      : null;
+  const relationshipSuccessMessage =
+    relationshipSuccessState?.scopeKey === currentScopeKey
+      ? relationshipSuccessState.message
+      : null;
+  const scriptJumpLoading =
+    scriptJumpActiveTicket?.scopeKey === currentScopeKey;
+  const activeDeletedScriptIds = new Set(
+    currentProjectId ? deletedScriptIdsByProject[currentProjectId] ?? [] : []
+  );
+
+  // Abort any in-flight re-derive, relationship write, or script jump when project or active dataset switches
   useEffect(() => {
     latestScopeKeyRef.current = currentScopeKey;
+    latestScopePartsRef.current = {
+      projectId: currentProjectId,
+      datasetId: effectiveDatasetId,
+    };
     reDeriveGuardRef.current.invalidate();
-  }, [currentScopeKey]);
+    relationshipGuardRef.current.setActiveScope(currentProjectId, effectiveDatasetId);
+    scriptJumpGuardRef.current.setActiveScope(currentProjectId, effectiveDatasetId);
+  }, [currentProjectId, currentScopeKey, effectiveDatasetId]);
 
   const projectGraph =
     projectGraphState && projectGraphState.projectId === currentProjectId
       ? projectGraphState.graph
       : null;
 
-  // Abort any in-flight project lineage fetch or re-derive request on unmount
+  // Abort any in-flight project lineage fetch, re-derive, or relationship write on unmount
   useEffect(() => {
     const guard = reDeriveGuardRef.current;
+    const relGuard = relationshipGuardRef.current;
+    const jumpGuard = scriptJumpGuardRef.current;
     return () => {
       activeProjectGraphOpRef.current?.abort();
       guard.invalidate();
+      relGuard.invalidateAll();
+      jumpGuard.invalidateAll();
     };
   }, []);
 
@@ -187,6 +260,183 @@ export function MetadataView() {
       void viewDatasetMetadata(datasetId);
     }
   };
+
+  const handleJumpToUpstreamDataset = useCallback(
+    (upstreamDatasetId: string) => {
+      setCenterNodeRequest((prev) => ({
+        nodeId: upstreamDatasetId,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
+      if (upstreamDatasetId !== effectiveDatasetId) {
+        void viewDatasetMetadata(upstreamDatasetId);
+      }
+      if (scopeMode === 'project' && currentProjectId) {
+        fetchFullProjectGraph(currentProjectId, upstreamDatasetId);
+      }
+    },
+    [currentProjectId, effectiveDatasetId, fetchFullProjectGraph, scopeMode, viewDatasetMetadata]
+  );
+
+  const handleJumpToTransformScript = useCallback(
+    async (scriptId: string) => {
+      if (!currentProjectId || !effectiveDatasetId) {
+        return;
+      }
+      const existing = scripts.find(
+        (s) => s.id === scriptId && s.project_id === currentProjectId
+      );
+      if (existing) {
+        viewScript(existing.id);
+        return;
+      }
+
+      const targetProjectId = currentProjectId;
+      const targetDatasetId = effectiveDatasetId;
+      await scriptJumpGuardRef.current.run({
+        projectId: targetProjectId,
+        datasetId: targetDatasetId,
+        coordinator: projectEpochCoordinator,
+        getCurrentScope: () => latestScopePartsRef.current,
+        onStart: (handle) => {
+          setScriptJumpActiveTicket({
+            scopeKey: handle.scopeKey,
+            ticket: handle.ticket,
+          });
+        },
+        task: (signal) => api.getScript(scriptId, targetProjectId, signal),
+        onSuccess: (fetchedScript) => {
+          const merged = scripts.some((s) => s.id === fetchedScript.id)
+            ? scripts.map((s) => (s.id === fetchedScript.id ? fetchedScript : s))
+            : [...scripts, fetchedScript];
+          dispatch({ type: 'SET_SCRIPTS', payload: merged });
+          viewScript(fetchedScript.id);
+        },
+        onError: (diag, handle) => {
+          if (diag.status === 404) {
+            setDeletedScriptIdsByProject((prev) => {
+              const curr = prev[targetProjectId] ?? [];
+              return curr.includes(scriptId)
+                ? prev
+                : { ...prev, [targetProjectId]: [...curr, scriptId] };
+            });
+            return;
+          }
+          setRelationshipErrorState({ scopeKey: handle.scopeKey, diag });
+        },
+        onSettled: (handle) => {
+          setScriptJumpActiveTicket((prev) =>
+            prev?.ticket === handle.ticket ? null : prev
+          );
+        },
+      });
+    },
+    [
+      currentProjectId,
+      dispatch,
+      effectiveDatasetId,
+      projectEpochCoordinator,
+      scripts,
+      viewScript,
+    ]
+  );
+
+  const handleUpdateRelationship = useCallback(
+    async (input: RelationshipSubmitInput): Promise<boolean> => {
+      if (!currentProjectId || !selectedDataset) {
+        return false;
+      }
+      const targetProjectId = currentProjectId;
+      const targetDatasetId = selectedDataset.id;
+      const payload = buildRelationshipUpdatePayload({
+        projectId: targetProjectId,
+        relationshipType: input.relationshipType,
+        sourceDatasetId: input.sourceDatasetId,
+        scriptId: input.scriptId,
+      });
+
+      let appliedHandleTicket: number | null = null;
+      const updatedDataset = await relationshipGuardRef.current.run({
+        projectId: targetProjectId,
+        datasetId: targetDatasetId,
+        coordinator: projectEpochCoordinator,
+        getCurrentScope: () => latestScopePartsRef.current,
+        onStart: (handle) => {
+          appliedHandleTicket = handle.ticket;
+          setRelationshipActiveTicket({
+            scopeKey: handle.scopeKey,
+            ticket: handle.ticket,
+          });
+          setRelationshipErrorState(null);
+          setRelationshipSuccessState(null);
+        },
+        task: (signal) =>
+          api.updateDatasetRelationship(
+            targetDatasetId,
+            payload,
+            targetProjectId,
+            signal
+          ),
+        onSuccess: (refreshed, handle) => {
+          setRelationshipErrorState(null);
+          const actionText =
+            input.relationshipType === 'none'
+              ? `已解除「${refreshed.name}」的上游血缘绑定。`
+              : `已更新「${refreshed.name}」的上游血缘关系。`;
+          setRelationshipSuccessState({
+            scopeKey: handle.scopeKey,
+            message: actionText,
+          });
+        },
+        onError: (diag, handle) => {
+          setRelationshipErrorState({
+            scopeKey: handle.scopeKey,
+            diag,
+          });
+        },
+        onSettled: (handle) => {
+          setRelationshipActiveTicket((prev) =>
+            prev?.ticket === handle.ticket ? null : prev
+          );
+        },
+      });
+
+      if (!updatedDataset) {
+        return false;
+      }
+
+      if (
+        latestScopePartsRef.current.projectId === targetProjectId &&
+        latestScopePartsRef.current.datasetId === targetDatasetId
+      ) {
+        await Promise.all([
+          refreshDatasets(),
+          viewDatasetMetadata(targetDatasetId, targetProjectId),
+        ]);
+        if (
+          scopeMode === 'project' &&
+          latestScopePartsRef.current.projectId === targetProjectId
+        ) {
+          fetchFullProjectGraph(targetProjectId, targetDatasetId);
+        }
+      }
+      void appliedHandleTicket;
+      return true;
+    },
+    [
+      currentProjectId,
+      fetchFullProjectGraph,
+      projectEpochCoordinator,
+      refreshDatasets,
+      scopeMode,
+      selectedDataset,
+      viewDatasetMetadata,
+    ]
+  );
+
+  const handleDismissRelationshipFeedback = useCallback(() => {
+    setRelationshipErrorState(null);
+    setRelationshipSuccessState(null);
+  }, []);
 
   const handleSeedDemoClick = () => {
     if (lineageDemoLoading) return;
@@ -478,6 +728,16 @@ export function MetadataView() {
               dataset={selectedDataset}
               datasets={datasets}
               scripts={scripts}
+              deletedScriptIds={activeDeletedScriptIds}
+              isReadOnlyDemoProject={isSyntheticDemoProject}
+              onJumpToDataset={handleJumpToUpstreamDataset}
+              onJumpToScript={handleJumpToTransformScript}
+              scriptJumpLoading={scriptJumpLoading}
+              onUpdateRelationship={handleUpdateRelationship}
+              relationshipLoading={relationshipLoading}
+              relationshipError={relationshipError}
+              relationshipSuccessMessage={relationshipSuccessMessage}
+              onDismissRelationshipFeedback={handleDismissRelationshipFeedback}
               onOpenCompareVersions={handleOpenCompareModal}
               onReDerive={handleReDerive}
               reDeriveLoading={reDeriveLoading}
@@ -519,6 +779,7 @@ export function MetadataView() {
             lineageData={scopeMode === 'connected' ? metadataData : null}
             projectGraph={scopeMode === 'project' ? projectGraph : null}
             focusDatasetId={effectiveDatasetId}
+            centerNodeRequest={centerNodeRequest}
             datasets={datasets}
             onNodeClick={handleNodeClick}
           />
@@ -531,6 +792,17 @@ export function MetadataView() {
             scripts={scripts}
             lineageNodes={activeNodes}
             lineageEdges={activeEdges}
+            ancestors={metadataData?.ancestors ?? []}
+            deletedScriptIds={activeDeletedScriptIds}
+            isReadOnlyDemoProject={isSyntheticDemoProject}
+            onJumpToDataset={handleJumpToUpstreamDataset}
+            onJumpToScript={handleJumpToTransformScript}
+            scriptJumpLoading={scriptJumpLoading}
+            onUpdateRelationship={handleUpdateRelationship}
+            relationshipLoading={relationshipLoading}
+            relationshipError={relationshipError}
+            relationshipSuccessMessage={relationshipSuccessMessage}
+            onDismissRelationshipFeedback={handleDismissRelationshipFeedback}
             onOpenCompareVersions={handleOpenCompareModal}
             onReDerive={handleReDerive}
             reDeriveLoading={reDeriveLoading}

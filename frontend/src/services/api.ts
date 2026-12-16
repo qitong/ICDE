@@ -282,23 +282,37 @@ export const api = {
     return handleResponse<Dataset>(response);
   },
 
-  async setDatasetRelationship(
+  async updateDatasetRelationship(
     datasetId: string,
     request: SetRelationshipRequest,
-    projectId: string
+    projectId: string,
+    signal?: AbortSignal
   ): Promise<Dataset> {
-    const scopedId = requireClientProjectScope(projectId, 'setDatasetRelationship');
+    const scopedId = requireClientProjectScope(projectId, 'updateDatasetRelationship');
     const response = await fetch(
-      `${API_BASE_URL}/api/datasets/${datasetId}/relationship?project_id=${encodeURIComponent(scopedId)}`,
+      `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/relationship?project_id=${encodeURIComponent(scopedId)}`,
       {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify(request),
+        body: JSON.stringify({
+          ...request,
+          project_id: scopedId,
+        }),
+        signal,
       }
     );
     return handleResponse<Dataset>(response);
+  },
+
+  async setDatasetRelationship(
+    datasetId: string,
+    request: SetRelationshipRequest,
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<Dataset> {
+    return this.updateDatasetRelationship(datasetId, request, projectId, signal);
   },
 
   // Files

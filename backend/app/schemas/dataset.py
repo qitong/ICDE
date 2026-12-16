@@ -118,10 +118,11 @@ class FilePreview(BaseModel):
 
 
 class SetRelationshipRequest(BaseModel):
-    """Request schema for setting dataset relationships after upload."""
+    """Request schema for setting, rebinding, or unbinding dataset lineage relationships."""
     relationship_type: Literal["none", "version", "derived"]
-    parent_dataset_id: Optional[str] = None      # For version relationship
-    source_dataset_id: Optional[str] = None      # For derived relationship
+    parent_dataset_id: Optional[str] = None      # Upstream dataset ID for version relationship (legacy/alias)
+    source_dataset_id: Optional[str] = None      # Upstream dataset ID for derived or version relationship
+    script_id: Optional[str] = None              # Optional same-project script ID for derived relationship
     version_name: Optional[str] = None           # Version label (e.g., v2.1)
     is_manual: bool = False                      # Whether manually created (自建)
     description: Optional[str] = None            # Additional description

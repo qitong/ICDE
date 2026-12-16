@@ -1,9 +1,11 @@
 import os
 from pathlib import Path
+import stat
 from typing import List, Optional
 import uuid
 
 from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, Response, UploadFile
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
 from ..config import ALLOWED_EXTENSIONS, MAX_FILE_SIZE, UPLOAD_DIR
@@ -30,15 +32,22 @@ from ..services.diff_calculator import (
     compare_project_datasets,
 )
 from ..services.file_parser import FileParser
-from ..services.lineage_graph_service import build_connected_dataset_lineage_graph
+from ..services.lineage_graph_service import (
+    build_connected_dataset_lineage_graph,
+    find_rebind_lineage_cycle,
+)
 from ..services.script_executor import ScriptExecutor
+from ..services.script_revision_service import ScriptRevisionService
 from ..services.stale_propagation import (
     StaleRederiveError,
-    assert_no_lineage_cycle,
+    evaluate_and_propagate_stale_on_derived_bind,
     propagate_stale_downstream_of_dataset,
     propagate_stale_on_new_version,
     re_derive_dataset,
     sync_dataset_relationship_lineage,
+)
+from ..services.synthetic_lineage_demo_seeder import (
+    is_verified_official_synthetic_lineage_demo_project,
 )
 
 router = APIRouter(prefix="/api/datasets", tags=["datasets"])
@@ -545,6 +554,48 @@ async def delete_dataset(
     return Response(status_code=204)
 
 
+def _relationship_error_response(
+    status_code: int,
+    code: str,
+    detail: str,
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "code": code,
+            "message": detail,
+            "detail": detail,
+        },
+    )
+
+
+def _dataset_has_writable_disk_paths(dataset: Dataset) -> bool:
+    """
+    Check whether a `RAW` dataset currently has any writable file or directory bit (`0o222`)
+    on disk (e.g. a previously `DERIVED` dataset just unbound to `RAW`). When already `0o444` /
+    `0o555`, returns `False` so `os.chmod` is never called on existing read-only `RAW` files.
+    """
+    write_bits = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
+    if dataset.folder_path:
+        folder = Path(dataset.folder_path).expanduser()
+        try:
+            if folder.exists() and not folder.is_symlink():
+                if (os.lstat(folder).st_mode & write_bits) != 0:
+                    return True
+        except OSError:
+            pass
+    for ds_file in dataset.files:
+        if ds_file.file_path:
+            fpath = Path(ds_file.file_path).expanduser()
+            try:
+                if fpath.exists() and not fpath.is_symlink():
+                    if (os.lstat(fpath).st_mode & write_bits) != 0:
+                        return True
+            except OSError:
+                pass
+    return False
+
+
 @router.put("/{dataset_id}/relationship", response_model=DatasetResponse)
 async def set_dataset_relationship(
     dataset_id: str,
@@ -552,27 +603,117 @@ async def set_dataset_relationship(
     project_id: Optional[str] = Query(None),
     db: Session = Depends(get_db),
 ):
-    """Set relationship for a dataset (version or derived), strictly within the same bound project_id."""
-    required_pid = _resolve_dual_project_scope(
-        project_id,
-        request.project_id,
-        "CROSS_PROJECT_LINK_FORBIDDEN",
-    )
+    """
+    Set, rebind, or unbind (`relationship_type="none"`) upstream lineage for a dataset strictly
+    within a single project scope, enforcing incremental DAG reachability cycle protection (`422`),
+    `#5` stale propagation, `#18` `ScriptRevision` provenance locking, and `RAW 0o444` invariance.
+    """
+    q_pid = (project_id or "").strip() or None
+    b_pid = (request.project_id or "").strip() or None
+    if q_pid is not None and b_pid is not None and q_pid != b_pid:
+        return _relationship_error_response(
+            422,
+            "CROSS_PROJECT_RELATIONSHIP_FORBIDDEN",
+            (
+                "CROSS_PROJECT_LINK_FORBIDDEN (CROSS_PROJECT_RELATIONSHIP_FORBIDDEN): "
+                "Conflicting project_id in query and request body"
+            ),
+        )
+
+    explicit_pid = q_pid if q_pid is not None else b_pid
+
     dataset = db.query(Dataset).filter(Dataset.id == dataset_id).first()
     if not dataset:
         raise HTTPException(status_code=404, detail="Dataset not found")
-    if dataset.project_id != required_pid:
-        raise HTTPException(
-            status_code=422,
-            detail="CROSS_PROJECT_LINK_FORBIDDEN: Target dataset does not belong to requested project_id",
+
+    if explicit_pid is not None:
+        if dataset.project_id is None:
+            return _relationship_error_response(
+                422,
+                "CROSS_PROJECT_RELATIONSHIP_FORBIDDEN",
+                "CROSS_PROJECT_LINK_FORBIDDEN: Target dataset does not belong to requested project_id",
+            )
+        if dataset.project_id != explicit_pid:
+            return _relationship_error_response(
+                404,
+                "CROSS_PROJECT_DATASET_ACCESS_DENIED",
+                "CROSS_PROJECT_DATASET_ACCESS_DENIED: Dataset does not belong to requested project_id",
+            )
+        effective_pid = explicit_pid
+    else:
+        if not dataset.project_id:
+            return _relationship_error_response(
+                422,
+                "PROJECT_SCOPE_REQUIRED",
+                (
+                    "PROJECT_SCOPE_REQUIRED: Target dataset must belong to an assigned project_id "
+                    "before configuring lineage relationships"
+                ),
+            )
+        effective_pid = dataset.project_id
+
+    norm_source_id = (request.source_dataset_id or "").strip() or None
+    norm_parent_id = (request.parent_dataset_id or "").strip() or None
+    norm_script_id = (request.script_id or "").strip() or None
+
+    target_project = db.query(Project).filter(Project.id == effective_pid).first()
+    is_readonly_demo_project = (
+        target_project is not None
+        and is_verified_official_synthetic_lineage_demo_project(
+            db, target_project, upload_dir=UPLOAD_DIR
+        )
+    )
+    readonly_demo_detail = (
+        "DEMO_PROJECT_READ_ONLY: SYN-LINEAGE-DEMO is a canonical verification baseline; "
+        "duplicate or use a custom project to edit relationships"
+    )
+
+    was_stale = bool(dataset.is_stale)
+    prev_stale_reason = dataset.stale_reason
+    existing_incoming_edges = (
+        db.query(DatasetLineage)
+        .filter(DatasetLineage.child_id == dataset.id)
+        .all()
+    )
+    prev_derived_provenance: set[
+        tuple[str, Optional[str], Optional[int], Optional[str]]
+    ] = {
+        (
+            edge.parent_id,
+            edge.script_id,
+            edge.script_revision_number,
+            edge.script_code_sha256,
+        )
+        for edge in existing_incoming_edges
+        if (edge.relationship or "").strip().upper() == "DERIVED_FROM" and edge.parent_id
+    }
+    prev_derived_parent_ids = {prov[0] for prov in prev_derived_provenance}
+    if dataset.source_dataset_id and dataset.source_dataset_id not in prev_derived_parent_ids:
+        prev_derived_parent_ids.add(dataset.source_dataset_id)
+        prev_derived_provenance.add(
+            (
+                dataset.source_dataset_id,
+                dataset.script_id,
+                None,
+                None,
+            )
         )
 
     try:
         version_parent_for_stale: Optional[Dataset] = None
         if request.relationship_type == "none":
+            if is_readonly_demo_project:
+                return _relationship_error_response(
+                    409,
+                    "DEMO_PROJECT_READ_ONLY",
+                    readonly_demo_detail,
+                )
             dataset.parent_dataset_id = None
             dataset.source_dataset_id = None
+            dataset.script_id = None
             dataset.is_manual = False
+            dataset.is_stale = False
+            dataset.stale_reason = None
             dataset.type = DatasetType.RAW
             sync_dataset_relationship_lineage(
                 db,
@@ -581,39 +722,78 @@ async def set_dataset_relationship(
             )
 
         elif request.relationship_type == "version":
-            if not request.parent_dataset_id:
-                raise HTTPException(
-                    status_code=400,
-                    detail="parent_dataset_id is required for version relationship"
+            if (
+                norm_source_id is not None
+                and norm_parent_id is not None
+                and norm_source_id != norm_parent_id
+            ):
+                return _relationship_error_response(
+                    422,
+                    "CONFLICTING_UPSTREAM_DATASET_ID",
+                    "Conflicting source_dataset_id and parent_dataset_id for version relationship",
                 )
-            if request.parent_dataset_id == dataset.id:
-                raise StaleRederiveError(
-                    code="VERSION_CYCLE_DETECTED",
-                    message=f"Dataset '{dataset.name}' cannot be linked as a version of itself.",
-                    extra={"dataset_id": dataset.id, "parent_dataset_id": request.parent_dataset_id},
+            upstream_id = norm_source_id or norm_parent_id
+            if not upstream_id:
+                return _relationship_error_response(
+                    422,
+                    "SOURCE_DATASET_REQUIRED",
+                    "source_dataset_id (or parent_dataset_id) is required for version relationship",
                 )
-            parent = db.query(Dataset).filter(Dataset.id == request.parent_dataset_id).first()
+
+            parent = db.query(Dataset).filter(Dataset.id == upstream_id).first()
             if not parent:
-                raise HTTPException(status_code=404, detail="Parent dataset not found")
-            if parent.project_id != dataset.project_id:
-                raise HTTPException(
-                    status_code=422,
-                    detail=(
-                        "CROSS_PROJECT_LINK_FORBIDDEN: Parent dataset and target dataset must "
-                        "belong to the exact same project_id"
+                if upstream_id == dataset.id:
+                    parent = dataset
+                else:
+                    raise HTTPException(status_code=404, detail="Parent dataset not found")
+            if parent.project_id != effective_pid:
+                return _relationship_error_response(
+                    422,
+                    "CROSS_PROJECT_RELATIONSHIP_FORBIDDEN",
+                    (
+                        "CROSS_PROJECT_LINK_FORBIDDEN (CROSS_PROJECT_RELATIONSHIP_FORBIDDEN): "
+                        "Parent dataset and target dataset must belong to the exact same project_id"
                     ),
                 )
-            assert_no_lineage_cycle(
-                db,
-                upstream_id=parent.id,
-                downstream_id=dataset.id,
-                bound_project_id=required_pid,
-                relationship="VERSION_OF",
-            )
 
-            dataset.parent_dataset_id = request.parent_dataset_id
+            cycle_hit = find_rebind_lineage_cycle(
+                db,
+                bound_project_id=effective_pid,
+                target_dataset=dataset,
+                upstream_dataset=parent,
+            )
+            if cycle_hit is not None:
+                cycle_path, cycle_display, has_derived_on_path = cycle_hit
+                used_legacy_parent_only = (
+                    norm_source_id is None and norm_parent_id is not None
+                )
+                err_code = (
+                    "VERSION_CYCLE_DETECTED"
+                    if (used_legacy_parent_only and not has_derived_on_path)
+                    else "LINEAGE_CYCLE_DETECTED"
+                )
+                raise StaleRederiveError(
+                    code=err_code,
+                    message=f"Detected lineage cycle: {cycle_display}",
+                    extra={
+                        "cycle_path": cycle_path,
+                        "cycle_display": cycle_display,
+                    },
+                )
+
+            if is_readonly_demo_project:
+                return _relationship_error_response(
+                    409,
+                    "DEMO_PROJECT_READ_ONLY",
+                    readonly_demo_detail,
+                )
+
+            dataset.parent_dataset_id = parent.id
             dataset.source_dataset_id = None
+            dataset.script_id = None
             dataset.is_manual = False
+            dataset.is_stale = False
+            dataset.stale_reason = None
             dataset.type = DatasetType.RAW
             if request.version_name:
                 dataset.version_name = request.version_name
@@ -626,46 +806,115 @@ async def set_dataset_relationship(
             version_parent_for_stale = parent
 
         elif request.relationship_type == "derived":
-            if not request.source_dataset_id:
-                raise HTTPException(
-                    status_code=400,
-                    detail="source_dataset_id is required for derived relationship"
+            upstream_id = norm_source_id
+            if not upstream_id:
+                return _relationship_error_response(
+                    422,
+                    "SOURCE_DATASET_REQUIRED",
+                    "source_dataset_id is required for derived relationship",
                 )
-            if request.source_dataset_id == dataset.id:
-                raise StaleRederiveError(
-                    code="LINEAGE_CYCLE_DETECTED",
-                    message=f"Dataset '{dataset.name}' cannot be derived from itself.",
-                    extra={"dataset_id": dataset.id, "source_dataset_id": request.source_dataset_id},
-                )
-            source = db.query(Dataset).filter(Dataset.id == request.source_dataset_id).first()
+
+            source = db.query(Dataset).filter(Dataset.id == upstream_id).first()
             if not source:
-                raise HTTPException(status_code=404, detail="Source dataset not found")
-            if source.project_id != dataset.project_id:
-                raise HTTPException(
-                    status_code=422,
-                    detail=(
-                        "CROSS_PROJECT_LINK_FORBIDDEN: Source dataset and target dataset must "
-                        "belong to the exact same project_id"
+                if upstream_id == dataset.id:
+                    source = dataset
+                else:
+                    raise HTTPException(status_code=404, detail="Source dataset not found")
+            if source.project_id != effective_pid:
+                return _relationship_error_response(
+                    422,
+                    "CROSS_PROJECT_RELATIONSHIP_FORBIDDEN",
+                    (
+                        "CROSS_PROJECT_LINK_FORBIDDEN (CROSS_PROJECT_RELATIONSHIP_FORBIDDEN): "
+                        "Source dataset and target dataset must belong to the exact same project_id"
                     ),
                 )
-            assert_no_lineage_cycle(
-                db,
-                upstream_id=source.id,
-                downstream_id=dataset.id,
-                bound_project_id=required_pid,
-                relationship="DERIVED_FROM",
-            )
 
-            dataset.source_dataset_id = request.source_dataset_id
+            resolved_script: Optional[Script] = None
+            locked_rev_num: Optional[int] = None
+            locked_code_sha: Optional[str] = None
+            if norm_script_id is not None:
+                script_obj = db.query(Script).filter(Script.id == norm_script_id).first()
+                if not script_obj:
+                    raise HTTPException(status_code=404, detail="Script not found")
+                if script_obj.project_id != effective_pid:
+                    return _relationship_error_response(
+                        422,
+                        "CROSS_PROJECT_RELATIONSHIP_FORBIDDEN",
+                        (
+                            "CROSS_PROJECT_LINK_FORBIDDEN (CROSS_PROJECT_RELATIONSHIP_FORBIDDEN): "
+                            "Script and target dataset must belong to the exact same project_id"
+                        ),
+                    )
+                resolved_script = script_obj
+
+            cycle_hit = find_rebind_lineage_cycle(
+                db,
+                bound_project_id=effective_pid,
+                target_dataset=dataset,
+                upstream_dataset=source,
+            )
+            if cycle_hit is not None:
+                cycle_path, cycle_display, _ = cycle_hit
+                raise StaleRederiveError(
+                    code="LINEAGE_CYCLE_DETECTED",
+                    message=f"Detected lineage cycle: {cycle_display}",
+                    extra={
+                        "cycle_path": cycle_path,
+                        "cycle_display": cycle_display,
+                    },
+                )
+
+            if is_readonly_demo_project:
+                return _relationship_error_response(
+                    409,
+                    "DEMO_PROJECT_READ_ONLY",
+                    readonly_demo_detail,
+                )
+
+            resolved_script_id = resolved_script.id if resolved_script is not None else None
+            if resolved_script is not None:
+                latest_rev = ScriptRevisionService.ensure_initial_revision(db, resolved_script)
+                locked_rev_num = (
+                    resolved_script.current_revision_number or latest_rev.revision_number
+                )
+                locked_code_sha = resolved_script.code_sha256 or latest_rev.code_sha256
+
+            new_derived_provenance: set[
+                tuple[str, Optional[str], Optional[int], Optional[str]]
+            ] = {
+                (
+                    source.id,
+                    resolved_script_id,
+                    locked_rev_num if resolved_script_id else None,
+                    locked_code_sha if resolved_script_id else None,
+                )
+            }
+
+            dataset.source_dataset_id = source.id
             dataset.parent_dataset_id = None
-            dataset.is_manual = request.is_manual
+            dataset.script_id = resolved_script_id
+            dataset.is_manual = bool(request.is_manual) if resolved_script is None else False
             dataset.type = DatasetType.DERIVED
-            dataset.script_id = None
             sync_dataset_relationship_lineage(
                 db,
                 dataset_id=dataset.id,
                 relationship_type="derived",
                 parent_id=source.id,
+                script_id=resolved_script_id,
+                script_revision_number=locked_rev_num,
+                script_code_sha256=locked_code_sha,
+            )
+            evaluate_and_propagate_stale_on_derived_bind(
+                db,
+                target_dataset=dataset,
+                source_dataset=source,
+                bound_project_id=effective_pid,
+                was_stale=was_stale,
+                prev_stale_reason=prev_stale_reason,
+                prev_derived_parent_ids=prev_derived_parent_ids,
+                prev_derived_provenance=prev_derived_provenance,
+                new_derived_provenance=new_derived_provenance,
             )
 
         if request.description:
@@ -676,7 +925,7 @@ async def set_dataset_relationship(
                 db,
                 parent_version=version_parent_for_stale,
                 new_version=dataset,
-                bound_project_id=required_pid,
+                bound_project_id=effective_pid,
             )
     except StaleRederiveError as exc:
         db.rollback()
@@ -685,12 +934,14 @@ async def set_dataset_relationship(
     db.commit()
     db.refresh(dataset)
 
-    if dataset.type == DatasetType.RAW and dataset.files:
+    if (
+        dataset.type == DatasetType.RAW
+        and dataset.files
+        and _dataset_has_writable_disk_paths(dataset)
+    ):
         from ..harness.workspace_guard import WorkspaceGuard
+
         WorkspaceGuard(db, workspace_root=UPLOAD_DIR).lock_raw_dataset_files(dataset.id)
-    elif dataset.type == DatasetType.DERIVED and dataset.folder_path:
-        from ..harness.workspace_guard import WorkspaceGuard
-        WorkspaceGuard.unlock_for_deletion(dataset)
 
     return dataset
 

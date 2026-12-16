@@ -341,13 +341,20 @@ export interface Dataset {
 // Relationship types for dataset upload
 export type RelationshipType = 'none' | 'version' | 'derived';
 
+export interface LineageCycleStep {
+  dataset_id: string;
+  dataset_name: string;
+}
+
 export interface SetRelationshipRequest {
   relationship_type: RelationshipType;
-  parent_dataset_id?: string;
-  source_dataset_id?: string;
+  parent_dataset_id?: string | null;
+  source_dataset_id?: string | null;
+  script_id?: string | null;
   version_name?: string;
   is_manual?: boolean;
   description?: string;
+  project_id?: string | null;
 }
 
 export interface DatasetFile {
@@ -835,6 +842,7 @@ export interface LineageGraphNode {
   stale_reason?: string | null;
   script_id?: string | null;
   script_name?: string | null;
+  script_display_name?: string | null;
   row_count?: number | null;
   column_count?: number | null;
   hop_distance?: number | null;
@@ -844,9 +852,12 @@ export interface LineageGraphEdge {
   id: string;
   source_id: string;
   target_id: string;
+  parent_name?: string | null;
+  child_name?: string | null;
   relationship: LineageEdgeRelationship;
   script_id?: string | null;
   script_name?: string | null;
+  script_display_name?: string | null;
   script_revision_number?: number | null;
   script_code_sha256?: string | null;
 }
