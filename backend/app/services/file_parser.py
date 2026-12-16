@@ -80,6 +80,11 @@ _C1_CONTROL_RE = re.compile(r"[\x80-\x9f]")
 # A UTF-8 document that fully decodes and still contains C1 is terminal: those bytes
 # must not be re-read as GB18030 (for example `C2 81` is both U+0081 and U+805B).
 _CSV_UTF8_C1_HARD_FAIL = "CSV file contains C1 control characters"
+# After UTF-8 has already decoded a C1 control inside the requested window, validate
+# at most this many following bytes. The bound stays O(1) and never walks a large
+# file to EOF. Valid UTF-8 in the lookahead is a terminal C1 rejection; a decode
+# error means the candidate is not UTF-8 and the next encoding may be tried.
+_CSV_UTF8_C1_LOOKAHEAD_BYTES = 65536
 _LEADING_ZERO_TOKEN_RE = re.compile(r"^0[0-9]+$")
 _FLOAT_TOKEN_RE = re.compile(
     r"^[+-]?(?:[0-9]+\.[0-9]*|\.[0-9]+|[0-9]+(?:\.[0-9]*)?[eE][+-]?[0-9]+)$"
@@ -1088,37 +1093,35 @@ class FileParser:
                     return
                 if not any(_C1_CONTROL_RE.search(cell) for cell in cells):
                     return
-                # UTF-8 C1 is deferred until the decoder finishes. A later invalid
-                # byte means this candidate is not UTF-8 (GB18030 aliases such as
-                # U+805B share the `C2 81` bytes) and the caller must try the next
-                # encoding. EOF plus C1 means the file really is UTF-8 with C1.
+                # UTF-8 C1 stays on this decoder for a bounded lookahead. Valid
+                # UTF-8 (including rows after the requested window) is terminal.
+                # A later invalid byte means GB18030 aliases such as U+805B, which
+                # share the `C2 81` bytes, and the caller must try the next encoding.
+                # Decoded GB18030 C1 is terminal too: do not reinterpret it as Latin-1.
                 if encoding == "utf-8-sig":
                     utf8_c1_deferred = True
+                    _flush_deferred_c1()
                     return
+                if encoding == "gb18030":
+                    raise ValueError(reason)
                 raise UnicodeDecodeError(encoding, b"\x80", 0, 1, reason)
 
             def _flush_deferred_c1() -> None:
                 if not utf8_c1_deferred:
                     return
+                # Continue the same strict UTF-8 decoder so a lead byte already
+                # held at a chunk boundary is not re-read as a fresh sequence.
+                # Count decoded bytes, not characters, and stop at 64 KB.
+                remaining = _CSV_UTF8_C1_LOOKAHEAD_BYTES
                 try:
-                    extra = next(non_empty_records, None)
+                    while remaining > 0:
+                        piece = text_stream.read(min(4096, remaining))
+                        if piece == "":
+                            break
+                        remaining -= len(piece.encode("utf-8"))
                 except UnicodeDecodeError:
                     raise
-                if extra is None:
-                    raise UnicodeDecodeError(
-                        encoding,
-                        b"\xc2\x81",
-                        0,
-                        1,
-                        _CSV_UTF8_C1_HARD_FAIL,
-                    )
-                raise UnicodeDecodeError(
-                    encoding,
-                    b"\xc2\x81",
-                    0,
-                    1,
-                    "CSV record contains C1 control characters",
-                )
+                raise ValueError(_CSV_UTF8_C1_HARD_FAIL)
 
             header = next(non_empty_records, None)
             if header is None or (all(cell.strip() == "" for cell in header) and len(header) <= 1):
@@ -1213,9 +1216,13 @@ class FileParser:
         unbuffered, validates only the bytes consumed while reading rows `0 .. offset + limit`,
         and stops at that window. `UnicodeDecodeError` inside the window closes the attempt
         and tries the next encoding. C1 controls are rejected for every candidate, including
-        `utf-8-sig`. When that UTF-8 decode reaches EOF and still contains C1, the failure
-        is terminal and is not reinterpreted as GB18030. It never reads the remainder of
-        the file to EOF to guess an encoding.
+        `utf-8-sig` and `gb18030`. When UTF-8 has decoded a C1 control inside the window,
+        at most 64 KB of further bytes are validated on that same decoder. If they are
+        valid UTF-8, `ValueError(_CSV_UTF8_C1_HARD_FAIL)` is terminal and is not
+        reinterpreted as GB18030 or Latin-1, whether or not rows follow the window.
+        A `UnicodeDecodeError` in that lookahead tries the next encoding. A decoded
+        GB18030 C1 control is terminal as well. The window never reads to EOF to
+        guess an encoding.
         """
         cls._ensure_non_empty_file(file_path)
 

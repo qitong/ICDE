@@ -2009,3 +2009,113 @@ def test_f13_15_utf8_and_gb18030_c1_controls_rejected_on_preview_and_upload(f13_
         body = prev.json()
         assert body["parse_status"] == "error"
         assert body["rows"] == []
+
+
+def test_f13_16_utf8_c1_hard_fail_is_terminal_when_rows_follow_window(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """
+    UTF-8 C1 inside the requested window is terminal even when rows follow it.
+
+    `SYN-R5-C1-UTF8-TRAIL.csv` is the Codex round-5 file
+    `"SUBJID,NOTE\\nSYN-1,\\u0081\\nSYN-2,plain\\n".encode("utf-8")` read with
+    `offset=0, limit=1, known_total_rows=2`. `SYN-R5-C1-UTF8-LONG.csv` places
+    `\\u0081` on row 1 and 1,000 ASCII rows after it (> 100 KB) and must reject
+    while reading under 100 KB. `SYN-R5-C1-GB18030-ALIAS.csv` is real GB18030:
+    row 1 is `'聛'` (`C2 81`) and row 2 is `'合成访视'` (invalid UTF-8), so the
+    same window falls back to GB18030. `SYN-R5-C1-GB18030.csv` is U+0081 encoded
+    as GB18030 (`81 30 81 31`) and must not fall through to Latin-1.
+    """
+    attempted: List[str] = []
+    raw_impl = FileParser._read_csv_window_with_encoding.__func__
+
+    def _tracking(cls: Any, file_path: Path, *, encoding: str, **kwargs: Any) -> Any:
+        attempted.append(encoding)
+        return raw_impl(cls, file_path, encoding=encoding, **kwargs)
+
+    monkeypatch.setattr(FileParser, "_read_csv_window_with_encoding", classmethod(_tracking))
+
+    trail_path = tmp_path / "SYN-R5-C1-UTF8-TRAIL.csv"
+    trail_path.write_bytes("SUBJID,NOTE\nSYN-1,\u0081\nSYN-2,plain\n".encode("utf-8"))
+    clear_csv_file_encoding_cache()
+    attempted.clear()
+    with pytest.raises(ValueError, match="CSV file contains C1 control characters"):
+        FileParser.read_preview_slice(
+            trail_path,
+            file_id="syn-r5",
+            file_name=trail_path.name,
+            offset=0,
+            limit=1,
+            known_total_rows=2,
+        )
+    assert attempted == ["utf-8-sig"]
+
+    clear_csv_file_encoding_cache()
+    attempted.clear()
+    with pytest.raises(ValueError, match="CSV file contains C1 control characters"):
+        FileParser.read_preview_slice(
+            trail_path,
+            file_id="syn-r5-unk",
+            file_name=trail_path.name,
+            offset=0,
+            limit=1,
+        )
+    assert attempted == ["utf-8-sig"]
+
+    pad = "A" * 120
+    long_lines = ["SUBJID,NOTE", "SYN-1,\u0081"]
+    long_lines.extend(f"SYN-{idx},plain-{pad}" for idx in range(2, 1002))
+    long_bytes = ("\n".join(long_lines) + "\n").encode("utf-8")
+    assert len(long_bytes) > 100_000
+    long_path = tmp_path / "SYN-R5-C1-UTF8-LONG.csv"
+    long_path.write_bytes(long_bytes)
+    byte_totals = _count_preview_disk_reads(monkeypatch, {str(long_path.resolve())})
+    clear_csv_file_encoding_cache()
+    attempted.clear()
+    with pytest.raises(ValueError, match="CSV file contains C1 control characters"):
+        FileParser.read_preview_slice(
+            long_path,
+            file_id="syn-r5-long",
+            file_name=long_path.name,
+            offset=0,
+            limit=1,
+            known_total_rows=1001,
+        )
+    assert attempted == ["utf-8-sig"]
+    bytes_read = byte_totals[str(long_path.resolve())]
+    assert 0 < bytes_read < 100_000, (bytes_read, len(long_bytes))
+
+    alias_path = tmp_path / "SYN-R5-C1-GB18030-ALIAS.csv"
+    alias_bytes = "SUBJID,NOTE\nSYN-1,聛\nSYN-2,合成访视\n".encode("gb18030")
+    assert alias_bytes.startswith(b"SUBJID,NOTE\nSYN-1,\xc2\x81\n")
+    with pytest.raises(UnicodeDecodeError):
+        alias_bytes.decode("utf-8")
+    alias_path.write_bytes(alias_bytes)
+    clear_csv_file_encoding_cache()
+    attempted.clear()
+    alias_preview = FileParser.read_preview_slice(
+        alias_path,
+        file_id="syn-r5-alias",
+        file_name=alias_path.name,
+        offset=0,
+        limit=1,
+        known_total_rows=2,
+    )
+    assert alias_preview["rows"] == [{"SUBJID": "SYN-1", "NOTE": "聛"}]
+    assert attempted == ["utf-8-sig", "gb18030"]
+
+    gb_c1_path = tmp_path / "SYN-R5-C1-GB18030.csv"
+    gb_c1_path.write_bytes("SUBJID,NOTE\nSYN-1,\u0081\n".encode("gb18030"))
+    clear_csv_file_encoding_cache()
+    attempted.clear()
+    with pytest.raises(ValueError, match="C1 control"):
+        FileParser.read_preview_slice(
+            gb_c1_path,
+            file_id="syn-r5-gb-c1",
+            file_name=gb_c1_path.name,
+            offset=0,
+            limit=1,
+            known_total_rows=1,
+        )
+    assert attempted == ["utf-8-sig", "gb18030"]
