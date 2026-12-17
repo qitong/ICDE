@@ -18,12 +18,14 @@ import {
   ArchiveRestore,
   AlertCircle,
   AlertTriangle,
+  GitCompare,
   Table,
   Trash2,
   Upload,
 } from 'lucide-react';
 import type { Dataset, DatasetFile, ReferenceDocumentSummary, Script } from '../../types';
 import { ScriptCreateModal } from '../modals';
+import { LockInventoryCompareModal } from '../modals/LockInventoryCompareModal';
 import {
   formatReferenceFormatBadge,
   REFERENCE_FILE_ACCEPT_ATTR,
@@ -827,6 +829,7 @@ interface CatalogStudyFolderProps {
   depth: number;
   effectiveExpandedFolders: Set<string>;
   isSearching: boolean;
+  onCompare?: (studyName: string) => void;
 }
 
 function CatalogStudyFolder({
@@ -834,6 +837,7 @@ function CatalogStudyFolder({
   depth,
   effectiveExpandedFolders,
   isSearching,
+  onCompare,
 }: CatalogStudyFolderProps) {
   const { toggleFolder } = useApp();
   const { folderId, studyName, isUncategorized, datasetCount, versions, hasStaleDataset } =
@@ -848,37 +852,54 @@ function CatalogStudyFolder({
 
   return (
     <div data-testid={`catalog-study-folder-${studyName}`}>
-      <TreeItem
-        depth={depth}
-        isExpanded={isExpanded}
-        dataTestId={`catalog-study-toggle-${studyName}`}
-        chevronTestId={`catalog-study-chevron-${studyName}`}
-        icon={
-          isExpanded ? (
-            <FolderOpen
-              size={16}
-              strokeWidth={1.5}
-              className={isUncategorized ? 'text-gray-400' : 'text-indigo-500'}
-            />
-          ) : (
-            <Folder
-              size={16}
-              strokeWidth={1.5}
-              className={isUncategorized ? 'text-gray-400' : 'text-indigo-500'}
-            />
-          )
-        }
-        label={studyName}
-        badge={`${datasetCount}`}
-        isStale={!isExpanded && hasStaleDataset}
-        staleReason={
-          hasStaleDataset ? 'Contains stale derived dataset(s) requiring re-derive' : null
-        }
-        onClick={handleToggle}
-        onToggle={handleToggle}
-        hasChildren={true}
-        className={isUncategorized ? 'italic text-muted' : 'font-medium'}
-      />
+      <div className="flex items-center gap-1 pr-1">
+        <div className="min-w-0 flex-1">
+          <TreeItem
+            depth={depth}
+            isExpanded={isExpanded}
+            dataTestId={`catalog-study-toggle-${studyName}`}
+            chevronTestId={`catalog-study-chevron-${studyName}`}
+            icon={
+              isExpanded ? (
+                <FolderOpen
+                  size={16}
+                  strokeWidth={1.5}
+                  className={isUncategorized ? 'text-gray-400' : 'text-indigo-500'}
+                />
+              ) : (
+                <Folder
+                  size={16}
+                  strokeWidth={1.5}
+                  className={isUncategorized ? 'text-gray-400' : 'text-indigo-500'}
+                />
+              )
+            }
+            label={studyName}
+            badge={`${datasetCount}`}
+            isStale={!isExpanded && hasStaleDataset}
+            staleReason={
+              hasStaleDataset ? 'Contains stale derived dataset(s) requiring re-derive' : null
+            }
+            onClick={handleToggle}
+            onToggle={handleToggle}
+            hasChildren={true}
+            className={isUncategorized ? 'italic text-muted' : 'font-medium'}
+          />
+        </div>
+        {!isUncategorized && onCompare && (
+          <button
+            type="button"
+            data-testid={`lock-inventory-open-${studyName}`}
+            aria-label={`对比锁库分期清单 ${studyName}`}
+            title={`对比 ${studyName} 的锁库分期数据集清单`}
+            onClick={() => onCompare(studyName)}
+            className="mr-1 inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 text-[10px] font-medium text-indigo-700 hover:bg-indigo-50"
+          >
+            <GitCompare size={12} />
+            对比
+          </button>
+        )}
+      </div>
 
       {isExpanded && (
         <div className="animate-fade-in">
@@ -1151,7 +1172,16 @@ export function FileTree() {
   const [refUploading, setRefUploading] = useState(false);
   const [refActionError, setRefActionError] = useState<string | null>(null);
   const [deletingRefId, setDeletingRefId] = useState<string | null>(null);
+  const [inventoryStudy, setInventoryStudy] = useState<string | null>(null);
+  const [inventoryOpen, setInventoryOpen] = useState(false);
+  const [inventorySession, setInventorySession] = useState(0);
   const referenceInputRef = useRef<HTMLInputElement | null>(null);
+
+  const openLockInventory = (studyName: string | null) => {
+    setInventoryStudy(studyName);
+    setInventorySession((session) => session + 1);
+    setInventoryOpen(true);
+  };
 
   // Strictly guarantee only currentProjectId assets enter the active project tree
   const scopedDatasets = useMemo(
@@ -1339,6 +1369,22 @@ export function FileTree() {
                       <span>研究分期</span>
                     </button>
                   </div>
+                  {isStudyLockMode && (
+                    <button
+                      type="button"
+                      data-testid="lock-inventory-open-header"
+                      onClick={() => {
+                        const firstCategorized = catalogTree.studies.find(
+                          (study) => !study.isUncategorized
+                        );
+                        openLockInventory(firstCategorized?.studyName ?? null);
+                      }}
+                      className="mt-1 flex w-full items-center justify-center gap-1 rounded-md border border-indigo-200 bg-indigo-50/70 px-2 py-1 text-[11px] font-medium text-indigo-800 hover:bg-indigo-100/80"
+                    >
+                      <GitCompare size={12} />
+                      锁库清单对比
+                    </button>
+                  )}
                 </div>
 
                 {uniqueDatasetCount === 0 ? (
@@ -1357,6 +1403,7 @@ export function FileTree() {
                         depth={1}
                         effectiveExpandedFolders={catalogTree.effectiveExpandedFolders}
                         isSearching={catalogTree.isSearching}
+                        onCompare={openLockInventory}
                       />
                     ))}
                   </div>
@@ -1520,6 +1567,14 @@ export function FileTree() {
         isOpen={showScriptModal}
         onClose={() => setShowScriptModal(false)}
       />
+
+      {inventoryOpen && (
+        <LockInventoryCompareModal
+          key={`${inventorySession}:${inventoryStudy ?? ''}`}
+          initialStudyName={inventoryStudy}
+          onClose={() => setInventoryOpen(false)}
+        />
+      )}
     </div>
   );
 }
