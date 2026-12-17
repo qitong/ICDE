@@ -97,6 +97,10 @@ export function LockInventoryCompareModal({
     const guard = guardRef.current;
     if (!guard || !projectId) {
       guard?.invalidate();
+      setLoading(false);
+      setLoadError(null);
+      setAppliedTicket(null);
+      setSnapshot(null);
       return;
     }
 

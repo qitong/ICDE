@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { FileTree } from '../src/components/sidebar/FileTree';
-import { AppProvider } from '../src/contexts/AppContext';
+import { AppProvider, useApp } from '../src/contexts/AppContext';
 import { api } from '../src/services/api';
 import type { Dataset, DatasetFile, Project, ProjectTree } from '../src/types';
 import { DATASET_TREE_VIEW_MODE_STORAGE_KEY } from '../src/utils/studyLockCatalog';
@@ -574,5 +574,132 @@ describe('SYN lock inventory comparison UI', () => {
       'retry did not restore the inventory'
     );
     expect(container.querySelector('[data-testid="lock-inventory-load-error"]')).toBeNull();
+  });
+
+  it('excludes literal Uncategorized studies and Default lock versions from the picker and results', async () => {
+    const datasets: Dataset[] = [
+      ...positiveDatasets.filter((item) => item.project_id === PROJECT_A),
+      buildDataset({
+        id: 'literal-default',
+        name: 'LITERAL_DEFAULT',
+        version_name: ' Default ',
+        files: [buildFile('literal-default-file', 'LITERAL_DEFAULT.csv', 'csv')],
+      }),
+      buildDataset({
+        id: 'literal-study',
+        name: 'LITERAL_STUDY',
+        study_name: 'Uncategorized',
+        version_name: 'IA1',
+        files: [buildFile('literal-study-file', 'LITERAL_STUDY.csv', 'csv')],
+      }),
+      buildDataset({
+        id: 'padded-study',
+        name: 'PADDED_STUDY',
+        study_name: ' Uncategorized ',
+        version_name: 'FINAL',
+        files: [buildFile('padded-study-file', 'PADDED_STUDY.csv', 'csv')],
+      }),
+    ];
+    installApi({
+      datasetsFor: (projectId) => datasets.filter((item) => item.project_id === projectId),
+      treeFor: (projectId) => buildTree(projectId, datasets, [' Default ']),
+    });
+    await renderTree();
+    await openStudyCompare();
+    await chooseVersions('IA1', 'FINAL');
+
+    const baselineSelect = container.querySelector(
+      '[data-testid="lock-inventory-baseline-select"]'
+    ) as HTMLSelectElement;
+    const studySelect = container.querySelector(
+      '[data-testid="lock-inventory-study-select"]'
+    ) as HTMLSelectElement;
+    const optionValues = Array.from(baselineSelect.options).map((option) => option.value);
+    const studyValues = Array.from(studySelect.options).map((option) => option.value);
+    expect(optionValues).not.toContain('Default');
+    expect(studyValues).not.toContain('Uncategorized');
+    expect(container.textContent).not.toContain('LITERAL_DEFAULT.csv');
+    expect(container.textContent).not.toContain('LITERAL_STUDY.csv');
+    expect(container.textContent).not.toContain('PADDED_STUDY.csv');
+    expect(container.querySelector('[data-testid="lock-inventory-exclusion-count"]')?.textContent).toContain(
+      '未编目记录'
+    );
+    expect(container.querySelector('[data-testid="lock-inventory-row-both-ADSL.xpt"]')).not.toBeNull();
+  });
+
+  it('clears a stuck loading state when the active project becomes null during a pending read', async () => {
+    const projectBHolds: Array<(value: Dataset[]) => void> = [];
+    installApi();
+    vi.mocked(api.listDatasets).mockImplementation(async (request) => {
+      if (request.projectId === PROJECT_B) {
+        return new Promise<Dataset[]>((resolve) => {
+          projectBHolds.push(resolve);
+        });
+      }
+      return positiveDatasets.filter((item) => item.project_id === request.projectId);
+    });
+
+    function ProjectSwitch() {
+      const { switchProject } = useApp();
+      return (
+        <div>
+          <button type="button" data-testid="go-project-b" onClick={() => void switchProject(PROJECT_B)}>
+            Project B
+          </button>
+          <button type="button" data-testid="clear-project" onClick={() => void switchProject(null)}>
+            Clear
+          </button>
+        </div>
+      );
+    }
+
+    await act(async () => {
+      root!.render(
+        <AppProvider>
+          <ProjectSwitch />
+          <FileTree />
+        </AppProvider>
+      );
+    });
+    await flush();
+    const studyLockBtn = container.querySelector(
+      '[data-testid="tree-mode-study-lock-btn"]'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      studyLockBtn.click();
+    });
+    await flush();
+    await openStudyCompare();
+    await chooseVersions('IA1', 'FINAL');
+
+    await act(async () => {
+      (container.querySelector('[data-testid="go-project-b"]') as HTMLButtonElement).click();
+    });
+    await waitFor(
+      () => container.querySelector('[data-testid="lock-inventory-loading"]') != null,
+      'project B read did not enter loading'
+    );
+
+    await act(async () => {
+      (container.querySelector('[data-testid="clear-project"]') as HTMLButtonElement).click();
+    });
+    await flush();
+    expect(container.querySelector('[data-testid="lock-inventory-loading"]')).toBeNull();
+    expect(container.textContent).not.toContain('正在读取项目编目清单');
+
+    const poison = [
+      buildDataset({
+        id: 'project-b-poison',
+        name: 'B_POISON',
+        project_id: PROJECT_B,
+        version_name: 'FINAL',
+        files: [buildFile('b-poison-file', 'PROJECT_B_POISON.csv', 'csv')],
+      }),
+    ];
+    for (const resolve of projectBHolds) resolve(poison);
+    await flush();
+    expect(container.querySelector('[data-testid="lock-inventory-loading"]')).toBeNull();
+    expect(container.textContent).not.toContain('PROJECT_B_POISON.csv');
+    expect(container.querySelector('[data-testid="lock-inventory-results"]')).toBeNull();
   });
 });

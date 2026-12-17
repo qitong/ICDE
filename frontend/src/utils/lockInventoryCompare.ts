@@ -93,6 +93,14 @@ function cmpStr(a: string, b: string): number {
   return 0;
 }
 
+function isExcludedStudyLabel(studyName: string): boolean {
+  return studyName === '' || studyName === UNCATEGORIZED_STUDY_LABEL;
+}
+
+function isExcludedVersionLabel(versionName: string): boolean {
+  return versionName === '' || versionName === DEFAULT_LOCK_VERSION_LABEL;
+}
+
 export function classifyDatasetInventoryDisposition(
   dataset: Dataset,
   currentProjectId: string
@@ -105,7 +113,7 @@ export function classifyDatasetInventoryDisposition(
   }
   const study = (dataset.study_name ?? '').trim();
   const version = (dataset.version_name ?? '').trim();
-  if (study === '' || study === UNCATEGORIZED_STUDY_LABEL || version === '') {
+  if (isExcludedStudyLabel(study) || isExcludedVersionLabel(version)) {
     return 'uncategorized';
   }
   return 'eligible';
@@ -185,9 +193,8 @@ export function extractLockInventoryRecords(params: {
   const versionName = params.versionName.trim();
   if (
     !params.projectId ||
-    !studyName ||
-    studyName === UNCATEGORIZED_STUDY_LABEL ||
-    !versionName
+    isExcludedStudyLabel(studyName) ||
+    isExcludedVersionLabel(versionName)
   ) {
     return [];
   }
@@ -227,10 +234,10 @@ export function listCategorizedStudyNames(params: {
   if (params.projectTree && params.projectTree.project_id === params.projectId) {
     for (const study of params.projectTree.studies) {
       const studyName = study.name.trim();
-      if (!studyName || studyName === UNCATEGORIZED_STUDY_LABEL) continue;
+      if (isExcludedStudyLabel(studyName)) continue;
       const hasCategorizedVersion = study.versions.some((version) => {
         const versionName = version.name.trim();
-        return versionName !== '' && versionName !== DEFAULT_LOCK_VERSION_LABEL;
+        return !isExcludedVersionLabel(versionName);
       });
       if (hasCategorizedVersion) names.add(studyName);
     }
@@ -245,7 +252,7 @@ export function listCategorizedLockVersions(params: {
   studyName: string;
 }): string[] {
   const studyName = params.studyName.trim();
-  if (!params.projectId || !studyName || studyName === UNCATEGORIZED_STUDY_LABEL) {
+  if (!params.projectId || isExcludedStudyLabel(studyName)) {
     return [];
   }
 
@@ -263,7 +270,7 @@ export function listCategorizedLockVersions(params: {
       if (study.name.trim() !== studyName) continue;
       for (const version of study.versions) {
         const versionName = version.name.trim();
-        if (!versionName || versionName === DEFAULT_LOCK_VERSION_LABEL) continue;
+        if (isExcludedVersionLabel(versionName)) continue;
         names.add(versionName);
       }
     }
@@ -347,7 +354,12 @@ export function compareLockInventory(params: {
     exclusion,
   };
 
-  if (!params.projectId || !studyName || !baselineVersion || !targetVersion) {
+  if (
+    !params.projectId ||
+    isExcludedStudyLabel(studyName) ||
+    isExcludedVersionLabel(baselineVersion) ||
+    isExcludedVersionLabel(targetVersion)
+  ) {
     return {
       ...base,
       status: 'missing_selection',
@@ -479,6 +491,9 @@ export interface LockInventoryRequestHandle {
   readonly signal: AbortSignal;
   isCurrent: () => boolean;
 }
+
+export const listCategorizedStudies = listCategorizedStudyNames;
+export const extractLockVersionInventory = extractLockInventoryRecords;
 
 /**
  * Monotonic ticket + AbortController scoped to

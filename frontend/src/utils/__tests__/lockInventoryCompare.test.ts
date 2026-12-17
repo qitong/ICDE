@@ -8,8 +8,10 @@ import {
   classifyDatasetInventoryDisposition,
   compareLockInventory,
   extractLockInventoryRecords,
+  extractLockVersionInventory,
   filterInventoryRows,
   listCategorizedLockVersions,
+  listCategorizedStudies,
   resolveInventoryFileName,
 } from '../lockInventoryCompare';
 
@@ -373,6 +375,118 @@ describe('SYN lock-version inventory comparison', () => {
     assert.deepEqual(INVENTORY_CATEGORY_ORDER.slice(0, 2), ['needs_review', 'both']);
     assert.equal(filterInventoryRows(comparison.rows, 'target_only').length, 2);
     assert.equal(filterInventoryRows(comparison.rows, 'all').length, comparison.rows.length);
+  });
+
+  it('rejects literal Default lock versions and Uncategorized studies, including surrounding whitespace', () => {
+    const datasets = [
+      dataset({
+        id: 'literal-default',
+        name: 'LITERAL_DEFAULT',
+        version_name: ' Default ',
+        files: [file({ id: 'literal-default-file', original_name: 'LITERAL_DEFAULT.csv' })],
+      }),
+      dataset({
+        id: 'literal-study',
+        name: 'LITERAL_STUDY',
+        study_name: 'Uncategorized',
+        version_name: 'IA1',
+        files: [file({ id: 'literal-study-file', original_name: 'LITERAL_STUDY.csv' })],
+      }),
+      dataset({
+        id: 'padded-study',
+        name: 'PADDED_STUDY',
+        study_name: ' Uncategorized ',
+        version_name: ' FINAL ',
+        files: [file({ id: 'padded-study-file', original_name: 'PADDED_STUDY.csv' })],
+      }),
+      dataset({
+        id: 'keep-ia1',
+        name: 'KEEP_IA1',
+        version_name: 'IA1',
+        files: [file({ id: 'keep-file', original_name: 'ADSL.xpt', file_type: 'xpt' })],
+      }),
+    ];
+    const tree: ProjectTree = {
+      project_id: PROJECT_A,
+      project_name: 'SYN-A-PROJECT',
+      studies: [
+        {
+          name: ' Uncategorized ',
+          versions: [{ name: ' Default ', datasets: [] }],
+        },
+        {
+          name: 'SYN-A',
+          versions: [
+            { name: ' Default ', datasets: [] },
+            { name: 'IA1', datasets: [] },
+          ],
+        },
+      ],
+    };
+
+    assert.equal(classifyDatasetInventoryDisposition(datasets[0], PROJECT_A), 'uncategorized');
+    assert.equal(classifyDatasetInventoryDisposition(datasets[1], PROJECT_A), 'uncategorized');
+    assert.equal(classifyDatasetInventoryDisposition(datasets[2], PROJECT_A), 'uncategorized');
+    assert.deepEqual(listCategorizedStudies({ datasets, projectTree: tree, projectId: PROJECT_A }), ['SYN-A']);
+    assert.deepEqual(
+      listCategorizedLockVersions({
+        datasets,
+        projectTree: tree,
+        projectId: PROJECT_A,
+        studyName: 'SYN-A',
+      }),
+      ['IA1']
+    );
+    assert.deepEqual(
+      extractLockVersionInventory({
+        datasets,
+        projectId: PROJECT_A,
+        studyName: 'SYN-A',
+        versionName: ' Default ',
+        side: 'baseline',
+      }),
+      []
+    );
+    assert.deepEqual(
+      extractLockVersionInventory({
+        datasets,
+        projectId: PROJECT_A,
+        studyName: ' Uncategorized ',
+        versionName: 'IA1',
+        side: 'baseline',
+      }),
+      []
+    );
+
+    const rejected = compareLockInventory({
+      datasets,
+      projectId: PROJECT_A,
+      studyName: 'SYN-A',
+      baselineVersion: 'Default',
+      targetVersion: 'IA1',
+    });
+    assert.equal(rejected.status, 'missing_selection');
+    assert.equal(rejected.rows.length, 0);
+    assert.equal(rejected.exclusion.uncategorizedCount, 3);
+
+    const rejectedStudy = compareLockInventory({
+      datasets,
+      projectId: PROJECT_A,
+      studyName: ' Uncategorized ',
+      baselineVersion: 'IA1',
+      targetVersion: 'FINAL',
+    });
+    assert.equal(rejectedStudy.rows.length, 0);
+    assert.equal(
+      extractLockInventoryRecords({
+        datasets,
+        projectId: PROJECT_A,
+        studyName: 'SYN-A',
+        versionName: 'IA1',
+        side: 'baseline',
+      }).some((record) => record.fileName === 'LITERAL_DEFAULT.csv'),
+      false
+    );
   });
 
   it('drops a stale request when the scoped ticket or abort signal moves on', () => {
