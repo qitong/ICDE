@@ -5,6 +5,7 @@ import type {
   Conversation,
   ConversationWithMessages,
   Dataset,
+  DatasetCatalogUpdateRequest,
   DatasetFile,
   DatasetLineage,
   FilePreview,
@@ -892,7 +893,12 @@ export interface DatasetUploadApi<TFile = unknown> {
     options: {
       name: string;
       description?: string;
+      study_name?: string;
+      version_name?: string;
+      crf_version?: string;
+      patient_id_column?: string;
       project_id: string;
+      ephemeral_upload_shell?: boolean;
     },
     signal?: AbortSignal
   ) => Promise<Dataset>;
@@ -900,7 +906,8 @@ export interface DatasetUploadApi<TFile = unknown> {
     datasetId: string,
     files: TFile[],
     projectId: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: { patientIdColumn?: string; uploadCleanupToken?: string | null }
   ) => Promise<DatasetFile[]>;
   getFilePreview: (
     datasetId: string,
@@ -913,6 +920,188 @@ export interface DatasetUploadApi<TFile = unknown> {
     projectId: string,
     signal?: AbortSignal
   ) => Promise<Dataset>;
+  updateDatasetCatalog?: (
+    datasetId: string,
+    payload: DatasetCatalogUpdateRequest,
+    projectId: string,
+    signal?: AbortSignal
+  ) => Promise<Dataset>;
+  deleteDataset?: (
+    id: string,
+    projectId: string,
+    options?: { uploadCleanupToken?: string | null }
+  ) => Promise<void>;
+}
+
+export interface PendingUploadCleanupState {
+  readonly datasetId: string;
+  readonly projectId: string;
+  readonly datasetName: string;
+  readonly primaryError: string;
+  readonly cleanupError: string;
+  readonly uploadCleanupToken?: string | null;
+  readonly ownedByUploadFlow: true;
+}
+
+export interface PostCommitCatalogRecoveryState {
+  readonly datasetId: string;
+  readonly projectId: string;
+  readonly datasetName: string;
+  readonly attemptedCatalog: DatasetCatalogUpdateRequest;
+  readonly catalogError: string;
+  readonly availableColumns: readonly string[];
+}
+
+export interface DatasetUploadFlowOutcome {
+  committed: boolean;
+  cleanupFailedDatasetId?: string | null;
+  cleanupError?: string | null;
+  catalogUpdateFailed?: boolean;
+  catalogUpdateError?: string | null;
+  uploadResponseUncertain?: boolean;
+  recoveredFromUncertainResponse?: boolean;
+}
+
+const _OWNED_UPLOAD_FLOW_SHELLS = new Map<string, string | null>();
+const _OWNED_UPLOAD_FLOW_SHELLS_MAX = 512;
+
+function buildOwnedUploadShellKey(projectId: string, datasetId: string): string {
+  return `${projectId.trim()}::${datasetId.trim()}`;
+}
+
+function registerOwnedTemporaryUploadShell(
+  projectId: string,
+  datasetId: string,
+  uploadCleanupToken?: string | null
+): void {
+  const pid = projectId.trim();
+  const did = datasetId.trim();
+  if (!pid || !did) return;
+  const key = buildOwnedUploadShellKey(pid, did);
+  _OWNED_UPLOAD_FLOW_SHELLS.delete(key);
+  _OWNED_UPLOAD_FLOW_SHELLS.set(key, (uploadCleanupToken ?? '').trim() || null);
+  while (_OWNED_UPLOAD_FLOW_SHELLS.size > _OWNED_UPLOAD_FLOW_SHELLS_MAX) {
+    const oldest = _OWNED_UPLOAD_FLOW_SHELLS.keys().next().value;
+    if (oldest === undefined) break;
+    _OWNED_UPLOAD_FLOW_SHELLS.delete(oldest);
+  }
+}
+
+export function isOwnedTemporaryUploadShell(
+  projectId: string | null | undefined,
+  datasetId: string | null | undefined
+): boolean {
+  const pid = (projectId ?? '').trim();
+  const did = (datasetId ?? '').trim();
+  if (!pid || !did) return false;
+  return _OWNED_UPLOAD_FLOW_SHELLS.has(buildOwnedUploadShellKey(pid, did));
+}
+
+export function getOwnedTemporaryUploadShellToken(
+  projectId: string | null | undefined,
+  datasetId: string | null | undefined
+): string | null {
+  const pid = (projectId ?? '').trim();
+  const did = (datasetId ?? '').trim();
+  if (!pid || !did) return null;
+  return _OWNED_UPLOAD_FLOW_SHELLS.get(buildOwnedUploadShellKey(pid, did)) ?? null;
+}
+
+export function revokeOwnedTemporaryUploadShell(
+  projectId: string | null | undefined,
+  datasetId: string | null | undefined
+): void {
+  const pid = (projectId ?? '').trim();
+  const did = (datasetId ?? '').trim();
+  if (!pid || !did) return;
+  _OWNED_UPLOAD_FLOW_SHELLS.delete(buildOwnedUploadShellKey(pid, did));
+}
+
+function isPlainObjectRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function wasDatasetCleanedOnServer(error: unknown): boolean {
+  if (!isPlainObjectRecord(error)) return false;
+  if (error.dataset_cleaned_up === true) return true;
+  if (isPlainObjectRecord(error.details) && error.details.dataset_cleaned_up === true) {
+    return true;
+  }
+  return false;
+}
+
+function isHttpNotFoundError(error: unknown): boolean {
+  return isPlainObjectRecord(error) && error.status === 404;
+}
+
+function isEphemeralOwnershipRefusedError(error: unknown): boolean {
+  if (!isPlainObjectRecord(error) || error.status !== 409) return false;
+  if (error.code === 'EPHEMERAL_UPLOAD_OWNERSHIP_REQUIRED') return true;
+  if (
+    isPlainObjectRecord(error.details) &&
+    error.details.code === 'EPHEMERAL_UPLOAD_OWNERSHIP_REQUIRED'
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isDeterministicPreCommitUploadRejection(error: unknown): boolean {
+  if (!isPlainObjectRecord(error) || typeof error.status !== 'number') {
+    return false;
+  }
+  return (
+    error.status === 400 ||
+    error.status === 413 ||
+    error.status === 415 ||
+    error.status === 422
+  );
+}
+
+function hasCommittedDatasetFiles(dataset: Dataset | null | undefined): boolean {
+  if (!dataset) return false;
+  if (typeof dataset.file_count === 'number' && dataset.file_count > 0) {
+    return true;
+  }
+  return Array.isArray(dataset.files) && dataset.files.length > 0;
+}
+
+function wasUploadCommitIndeterminateOnServer(error: unknown): boolean {
+  if (!isPlainObjectRecord(error)) return false;
+  if (
+    error.code === 'UPLOAD_COMMIT_OUTCOME_INDETERMINATE' ||
+    error.commit_status === 'indeterminate' ||
+    error.files_preserved === true
+  ) {
+    return true;
+  }
+  if (isPlainObjectRecord(error.details)) {
+    const details = error.details;
+    if (
+      details.code === 'UPLOAD_COMMIT_OUTCOME_INDETERMINATE' ||
+      details.commit_status === 'indeterminate' ||
+      details.files_preserved === true
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function deleteOwnedTemporaryShell(
+  api: DatasetUploadApi<unknown>,
+  datasetId: string,
+  projectId: string,
+  uploadCleanupToken: string | null
+): Promise<void> {
+  if (typeof api.deleteDataset !== 'function') {
+    throw new Error('deleteDataset cleanup handler is unavailable');
+  }
+  if (uploadCleanupToken) {
+    await api.deleteDataset(datasetId, projectId, { uploadCleanupToken });
+  } else {
+    await api.deleteDataset(datasetId, projectId);
+  }
 }
 
 /**
@@ -920,32 +1109,52 @@ export interface DatasetUploadApi<TFile = unknown> {
  * Guarantees that switching or deleting the active project mid-upload aborts all
  * in-flight requests and prevents stale Project A previews/datasets from ever
  * mutating UploadModal or DatasetRelationModal state in Project B.
+ *
+ * Strictly enforces temporary-shell ownership (`_OWNED_UPLOAD_FLOW_SHELLS` + server-minted
+ * `upload_cleanup_token`) so compensation cleanup ONLY ever deletes the temporary shell
+ * explicitly created and owned by THIS upload flow, never pre-existing empty or populated datasets.
  */
 export async function runDatasetUploadFlow<TFile = unknown>(params: {
   activeProjectId: string | null;
   datasetName: string;
   description: string;
+  studyName?: string;
+  versionName?: string;
+  crfVersion?: string;
+  patientIdColumn?: string;
+  pendingCleanup?: PendingUploadCleanupState | null;
   files: UploadFileDraft<TFile>[];
   coordinator: ProjectEpochCoordinator;
   api: DatasetUploadApi<TFile>;
   onStep: (step: 'input' | 'uploading' | 'preview') => void;
   onProgress: (progress: number) => void;
   onError: (error: string | null) => void;
+  onCleanupFailure?: (state: PendingUploadCleanupState | null) => void;
+  onCatalogRecovery?: (state: PostCommitCatalogRecoveryState | null) => void;
+  onUncertainResponse?: () => void;
   onPreviewReady: (result: {
     dataset: Dataset;
     files: UploadFileDraft<TFile>[];
   }) => void;
-}): Promise<{ committed: boolean }> {
+}): Promise<DatasetUploadFlowOutcome> {
   const {
     activeProjectId,
     datasetName,
     description,
+    studyName,
+    versionName,
+    crfVersion,
+    patientIdColumn,
+    pendingCleanup,
     files,
     coordinator,
     api,
     onStep,
     onProgress,
     onError,
+    onCleanupFailure,
+    onCatalogRecovery,
+    onUncertainResponse,
     onPreviewReady,
   } = params;
 
@@ -967,30 +1176,277 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
 
   onStep('uploading');
   onError(null);
+  onCatalogRecovery?.(null);
   onProgress(0);
 
+  const trimmedStudy = (studyName ?? '').trim() || undefined;
+  const trimmedVersion = (versionName ?? '').trim() || undefined;
+  const trimmedCrf = (crfVersion ?? '').trim() || undefined;
+  const trimmedPk = (patientIdColumn ?? '').trim() || undefined;
+  const trimmedDesc = description.trim() || undefined;
+
+  let ownedShellId: string | null = null;
+  let ownedCleanupToken: string | null = null;
+  let requiresCompensationCleanup = false;
+  let filesPersisted = false;
+  let uploadResponseUncertain = false;
+  let recoveredFromUncertainResponse = false;
+  let probedCommittedDataset: Dataset | null = null;
+
   try {
+    // Only clean `pendingCleanup` if it is verifiably an uncommitted shell created and owned
+    // by a prior failed upload attempt in THIS active project; ignore/drop any unowned reference.
+    if (pendingCleanup) {
+      const isVerifiedOwnedPending =
+        pendingCleanup.ownedByUploadFlow === true &&
+        pendingCleanup.projectId === activeProjectId &&
+        isOwnedTemporaryUploadShell(activeProjectId, pendingCleanup.datasetId);
+
+      if (!isVerifiedOwnedPending) {
+        onCleanupFailure?.(null);
+      } else {
+        const pendingId = pendingCleanup.datasetId;
+        const pendingToken =
+          getOwnedTemporaryUploadShellToken(activeProjectId, pendingId) ??
+          pendingCleanup.uploadCleanupToken ??
+          null;
+
+        if (typeof api.deleteDataset !== 'function') {
+          const unavailMsg = '清理接口不可用，无法移除上一次残留的临时数据集';
+          onCleanupFailure?.({
+            datasetId: pendingId,
+            projectId: activeProjectId,
+            datasetName: pendingCleanup.datasetName || trimmedName,
+            primaryError: '上一次上传残留的临时数据集尚未清理',
+            cleanupError: unavailMsg,
+            uploadCleanupToken: pendingToken,
+            ownedByUploadFlow: true,
+          });
+          onError(`无法继续上传：清理残留临时数据集 (${pendingId}) 失败：${unavailMsg}`);
+          onStep('input');
+          return {
+            committed: false,
+            cleanupFailedDatasetId: pendingId,
+            cleanupError: unavailMsg,
+          };
+        }
+        try {
+          await deleteOwnedTemporaryShell(
+            api as DatasetUploadApi<unknown>,
+            pendingId,
+            activeProjectId,
+            pendingToken
+          );
+          revokeOwnedTemporaryUploadShell(activeProjectId, pendingId);
+          if (!op.isCurrent()) {
+            return { committed: false };
+          }
+          onCleanupFailure?.(null);
+        } catch (priorCleanupErr) {
+          if (
+            isHttpNotFoundError(priorCleanupErr) ||
+            isEphemeralOwnershipRefusedError(priorCleanupErr)
+          ) {
+            revokeOwnedTemporaryUploadShell(activeProjectId, pendingId);
+            onCleanupFailure?.(null);
+          } else {
+            if (!op.isCurrent() || isAbortError(priorCleanupErr)) {
+              return { committed: false };
+            }
+            const retryErrMsg =
+              priorCleanupErr instanceof Error
+                ? priorCleanupErr.message
+                : 'Failed to delete leftover dataset';
+            onCleanupFailure?.({
+              datasetId: pendingId,
+              projectId: activeProjectId,
+              datasetName: pendingCleanup.datasetName || trimmedName,
+              primaryError: '上一次上传残留的临时数据集尚未清理',
+              cleanupError: retryErrMsg,
+              uploadCleanupToken: pendingToken,
+              ownedByUploadFlow: true,
+            });
+            onError(
+              `清理上一次残留的临时数据集「${pendingCleanup.datasetName || trimmedName}」(${pendingId}) 失败：${retryErrMsg}。请先重试清理后再上传，避免留下半成品数据集。`
+            );
+            onStep('input');
+            return {
+              committed: false,
+              cleanupFailedDatasetId: pendingId,
+              cleanupError: retryErrMsg,
+            };
+          }
+        }
+      }
+    }
+
     const dataset = await api.createDataset(
       {
         name: trimmedName,
-        description: description.trim() || undefined,
+        description: trimmedDesc,
+        ...(trimmedStudy ? { study_name: trimmedStudy } : {}),
+        ...(trimmedVersion ? { version_name: trimmedVersion } : {}),
+        ...(trimmedCrf ? { crf_version: trimmedCrf } : {}),
         project_id: activeProjectId,
+        ephemeral_upload_shell: true,
       },
       op.signal
     );
+    if (dataset.id && (!dataset.project_id || dataset.project_id === activeProjectId)) {
+      ownedShellId = dataset.id;
+      ownedCleanupToken = (dataset.upload_cleanup_token ?? '').trim() || null;
+      registerOwnedTemporaryUploadShell(activeProjectId, ownedShellId, ownedCleanupToken);
+    }
     if (!op.isCurrent()) {
       return { committed: false };
     }
     onProgress(20);
 
-    const uploadedFiles = await api.uploadFiles(
-      dataset.id,
-      files.map((f) => f.file),
-      activeProjectId,
-      op.signal
-    );
+    let uploadedFiles: DatasetFile[] = [];
+    try {
+      const hasUploadOpts = Boolean(trimmedPk || ownedCleanupToken);
+      uploadedFiles = hasUploadOpts
+        ? await api.uploadFiles(
+            dataset.id,
+            files.map((f) => f.file),
+            activeProjectId,
+            op.signal,
+            {
+              ...(trimmedPk ? { patientIdColumn: trimmedPk } : {}),
+              ...(ownedCleanupToken ? { uploadCleanupToken: ownedCleanupToken } : {}),
+            }
+          )
+        : await api.uploadFiles(
+            dataset.id,
+            files.map((f) => f.file),
+            activeProjectId,
+            op.signal
+          );
+    } catch (uploadErr) {
+      if (!op.isCurrent() || isAbortError(uploadErr)) {
+        throw uploadErr;
+      }
+      if (wasDatasetCleanedOnServer(uploadErr)) {
+        if (ownedShellId) {
+          revokeOwnedTemporaryUploadShell(activeProjectId, ownedShellId);
+        }
+        throw uploadErr;
+      }
+
+      if (isDeterministicPreCommitUploadRejection(uploadErr)) {
+        // Explicit pre-commit 400/413/415/422 validation rejection prior to DB commit.
+        if (ownedShellId) {
+          requiresCompensationCleanup = true;
+        }
+        throw uploadErr;
+      }
+
+      // Ambiguous / uncertain upload response (e.g. HTTP 500 post-commit read/refresh failure,
+      // 502/503/504 gateway error, or network drop mid-response): probe authoritative dataset state
+      // BEFORE deciding whether cleanup is safe, so committed datasets are NEVER deleted or
+      // offered a delete-retry prompt!
+      try {
+        const probed = await api.getDataset(dataset.id, activeProjectId, op.signal);
+        if (!op.isCurrent()) {
+          return { committed: false };
+        }
+        if (hasCommittedDatasetFiles(probed)) {
+          // Server already committed the uploaded files before the response failed!
+          probedCommittedDataset = probed;
+          uploadedFiles = Array.isArray(probed.files) ? probed.files : [];
+          recoveredFromUncertainResponse = true;
+          onUncertainResponse?.();
+        } else if (wasUploadCommitIndeterminateOnServer(uploadErr)) {
+          // Server explicitly reported indeterminate commit outcome and preserved files on disk
+          // while revoking automated cleanup eligibility: do NOT auto-delete; refresh & guide user.
+          uploadResponseUncertain = true;
+          requiresCompensationCleanup = false;
+          if (ownedShellId) {
+            revokeOwnedTemporaryUploadShell(activeProjectId, ownedShellId);
+          }
+          onCleanupFailure?.(null);
+          onUncertainResponse?.();
+          throw uploadErr;
+        } else {
+          // Confirmed `file_count === 0` (pre-commit failure rolled back cleanly on server):
+          // safe to clean the owned uncommitted temporary shell.
+          if (ownedShellId) {
+            requiresCompensationCleanup = true;
+          }
+          throw uploadErr;
+        }
+      } catch (probeErr) {
+        if (probeErr === uploadErr) {
+          throw uploadErr;
+        }
+        if (!op.isCurrent() || isAbortError(probeErr)) {
+          return { committed: false };
+        }
+        if (isHttpNotFoundError(probeErr)) {
+          if (ownedShellId) {
+            revokeOwnedTemporaryUploadShell(activeProjectId, ownedShellId);
+          }
+          requiresCompensationCleanup = false;
+          throw uploadErr;
+        }
+        // `getDataset` probe also failed: commit status is genuinely uncertain.
+        // Never attempt compensation delete and never prompt the user to delete potentially committed data!
+        uploadResponseUncertain = true;
+        requiresCompensationCleanup = false;
+        if (ownedShellId) {
+          revokeOwnedTemporaryUploadShell(activeProjectId, ownedShellId);
+        }
+        onCleanupFailure?.(null);
+        onUncertainResponse?.();
+        throw uploadErr;
+      }
+    }
+
+    // Files are now durably persisted and locked RAW read-only ("文件已落库")!
+    // Immediately revoke temporary-shell deletion ownership so NO post-commit failure
+    // (catalog PATCH, preview fetch, dataset refresh) can ever delete the committed dataset.
+    filesPersisted = true;
+    requiresCompensationCleanup = false;
+    if (ownedShellId) {
+      revokeOwnedTemporaryUploadShell(activeProjectId, ownedShellId);
+    }
+    onCleanupFailure?.(null);
+
     if (!op.isCurrent()) {
       return { committed: false };
+    }
+    onProgress(60);
+
+    // Post-commit catalog metadata confirmation via PATCH /api/datasets/{id}.
+    // If PATCH fails after files are already persisted, retain the committed dataset & files
+    // and transition to preview with actionable catalog recovery instead of deleting data.
+    let postCommitCatalogError: string | null = null;
+    const pkAlreadyConfirmedOnProbe =
+      probedCommittedDataset !== null &&
+      trimmedPk !== undefined &&
+      probedCommittedDataset.patient_id_column === trimmedPk;
+    if (
+      trimmedPk &&
+      !pkAlreadyConfirmedOnProbe &&
+      typeof api.updateDatasetCatalog === 'function'
+    ) {
+      try {
+        await api.updateDatasetCatalog(
+          dataset.id,
+          { patient_id_column: trimmedPk },
+          activeProjectId,
+          op.signal
+        );
+      } catch (pkErr) {
+        if (!op.isCurrent() || isAbortError(pkErr)) {
+          return { committed: false };
+        }
+        postCommitCatalogError =
+          pkErr instanceof Error ? pkErr.message : 'Catalog metadata update failed';
+      }
+      if (!op.isCurrent()) {
+        return { committed: false };
+      }
     }
     onProgress(70);
 
@@ -1022,8 +1478,9 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
         }
       }
 
+      const draftSourceFile = (files[i] ?? files[0]).file;
       updatedFiles.push({
-        file: files[i].file,
+        file: draftSourceFile,
         uploaded: uploadedFile,
         columns,
       });
@@ -1031,11 +1488,27 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
       onProgress(70 + ((i + 1) / uploadedFiles.length) * 30);
     }
 
-    const refreshedDataset = await api.getDataset(
-      dataset.id,
-      activeProjectId,
-      op.signal
-    );
+    let refreshedDataset: Dataset =
+      probedCommittedDataset ?? {
+        ...dataset,
+        file_count: uploadedFiles.length,
+        files: uploadedFiles,
+      };
+    if (!probedCommittedDataset || (trimmedPk && !postCommitCatalogError)) {
+      try {
+        refreshedDataset = await api.getDataset(
+          dataset.id,
+          activeProjectId,
+          op.signal
+        );
+      } catch (refreshErr) {
+        if (!op.isCurrent() || isAbortError(refreshErr)) {
+          return { committed: false };
+        }
+        // Keep fallback committed dataset record so persisted files remain accessible
+      }
+    }
+
     if (
       !op.isCurrent() ||
       (refreshedDataset.project_id && refreshedDataset.project_id !== activeProjectId)
@@ -1043,17 +1516,140 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
       return { committed: false };
     }
 
+    const availableColumns = Array.from(
+      new Set(
+        updatedFiles.flatMap((uf) =>
+          (uf.columns ?? [])
+            .map((c) => (c?.name ?? '').trim())
+            .filter((colName) => colName.length > 0)
+        )
+      )
+    );
+
     onPreviewReady({
       dataset: refreshedDataset,
       files: updatedFiles,
     });
-    onStep('preview');
-    return { committed: true };
-  } catch (err) {
-    if (!op.isCurrent() || isAbortError(err)) {
-      return { committed: false };
+
+    if (postCommitCatalogError) {
+      onCatalogRecovery?.({
+        datasetId: refreshedDataset.id,
+        projectId: activeProjectId,
+        datasetName: refreshedDataset.name || trimmedName,
+        attemptedCatalog: {
+          study_name: trimmedStudy ?? null,
+          version_name: trimmedVersion ?? null,
+          crf_version: trimmedCrf ?? null,
+          patient_id_column: trimmedPk ?? null,
+          description: trimmedDesc ?? null,
+        },
+        catalogError: postCommitCatalogError,
+        availableColumns,
+      });
+      onError(null);
+      onStep('preview');
+      return {
+        committed: true,
+        catalogUpdateFailed: true,
+        catalogUpdateError: postCommitCatalogError,
+        recoveredFromUncertainResponse,
+      };
     }
-    onError(err instanceof Error ? err.message : 'Upload failed');
+
+    onCatalogRecovery?.(null);
+    onStep('preview');
+    return {
+      committed: true,
+      catalogUpdateFailed: false,
+      catalogUpdateError: null,
+      recoveredFromUncertainResponse,
+    };
+  } catch (err) {
+    const primaryMessage = err instanceof Error ? err.message : 'Upload failed';
+    let cleanupFailureMessage: string | null = null;
+
+    if (wasDatasetCleanedOnServer(err)) {
+      if (ownedShellId) {
+        revokeOwnedTemporaryUploadShell(activeProjectId, ownedShellId);
+      }
+      onCleanupFailure?.(null);
+    } else if (
+      !filesPersisted &&
+      requiresCompensationCleanup &&
+      ownedShellId &&
+      isOwnedTemporaryUploadShell(activeProjectId, ownedShellId)
+    ) {
+      if (typeof api.deleteDataset === 'function') {
+        try {
+          await deleteOwnedTemporaryShell(
+            api as DatasetUploadApi<unknown>,
+            ownedShellId,
+            activeProjectId,
+            ownedCleanupToken
+          );
+          revokeOwnedTemporaryUploadShell(activeProjectId, ownedShellId);
+          onCleanupFailure?.(null);
+        } catch (cleanupErr) {
+          if (
+            isHttpNotFoundError(cleanupErr) ||
+            isEphemeralOwnershipRefusedError(cleanupErr)
+          ) {
+            revokeOwnedTemporaryUploadShell(activeProjectId, ownedShellId);
+            onCleanupFailure?.(null);
+          } else {
+            cleanupFailureMessage =
+              cleanupErr instanceof Error
+                ? cleanupErr.message
+                : 'Failed to delete temporary dataset';
+          }
+        }
+      } else if (trimmedPk) {
+        cleanupFailureMessage = 'deleteDataset cleanup handler is unavailable';
+      }
+    }
+
+    if (!op.isCurrent() || isAbortError(err)) {
+      return {
+        committed: false,
+        cleanupFailedDatasetId: cleanupFailureMessage ? ownedShellId : null,
+        cleanupError: cleanupFailureMessage,
+      };
+    }
+
+    if (cleanupFailureMessage && ownedShellId) {
+      onCleanupFailure?.({
+        datasetId: ownedShellId,
+        projectId: activeProjectId,
+        datasetName: trimmedName,
+        primaryError: primaryMessage,
+        cleanupError: cleanupFailureMessage,
+        uploadCleanupToken: ownedCleanupToken,
+        ownedByUploadFlow: true,
+      });
+      onError(
+        `${primaryMessage}（清理失败警告：未能自动删除临时数据集「${trimmedName}」[${ownedShellId}]：${cleanupFailureMessage}。请点击「重试清理残留数据集」，或修正主键后重新提交以先清理再上传。）`
+      );
+      onStep('input');
+      return {
+        committed: false,
+        cleanupFailedDatasetId: ownedShellId,
+        cleanupError: cleanupFailureMessage,
+      };
+    }
+
+    if (uploadResponseUncertain) {
+      onCleanupFailure?.(null);
+      onError(
+        `${primaryMessage}（上传响应中断，服务端可能已完成数据落库；为保护可能已提交的数据，系统未执行自动删除，请先在侧边栏核对数据集「${trimmedName}」状态后再继续操作。）`
+      );
+      onStep('input');
+      return {
+        committed: false,
+        uploadResponseUncertain: true,
+      };
+    }
+
+    onError(primaryMessage);
     onStep('input');
     return { committed: false };
   } finally {

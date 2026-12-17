@@ -40,7 +40,7 @@ export function DatasetRelationModal({
       setRelationshipType('none');
       setParentDatasetId('');
       setSourceDatasetId('');
-      setVersionName('');
+      setVersionName(dataset.version_name || '');
       setDescription(dataset.description || '');
       setError(null);
     }

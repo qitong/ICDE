@@ -2,6 +2,7 @@ import type {
   AppAction,
   AppState,
   ChatMessage,
+  DatasetTreeViewMode,
   Message,
   PersistedApprovalSummary,
   PersistedToolEventSummary,
@@ -29,9 +30,11 @@ export function createInitialMessages(): Message[] {
 export function createInitialAppState(options?: {
   persistedProjectId?: string | null;
   persistedSidebarWidth?: number;
+  persistedDatasetTreeViewMode?: DatasetTreeViewMode;
 }): AppState {
   return {
     selectedFileId: null,
+    datasetTreeViewMode: options?.persistedDatasetTreeViewMode ?? 'default',
     expandedFolders: new Set(['folder-datasets', 'folder-scripts']),
     preSearchExpandedFolders: null,
     sidebarSearchQuery: '',
@@ -263,6 +266,8 @@ export function appReducer(state: AppState, action: AppAction): AppState {
   switch (action.type) {
     case 'SELECT_FILE':
       return { ...state, selectedFileId: action.payload };
+    case 'SET_DATASET_TREE_VIEW_MODE':
+      return { ...state, datasetTreeViewMode: action.payload };
     case 'TOGGLE_FOLDER': {
       const newExpanded = new Set(state.expandedFolders);
       if (newExpanded.has(action.payload)) {
@@ -475,6 +480,41 @@ export function appReducer(state: AppState, action: AppAction): AppState {
       return { ...state, datasets: action.payload };
     case 'ADD_DATASET':
       return { ...state, datasets: [action.payload, ...state.datasets] };
+    case 'UPSERT_DATASET': {
+      const exists = state.datasets.some((d) => d.id === action.payload.id);
+      const nextDatasets = exists
+        ? state.datasets.map((d) => (d.id === action.payload.id ? action.payload : d))
+        : [action.payload, ...state.datasets];
+      const nextMetadata =
+        state.metadataData && state.metadataData.dataset.id === action.payload.id
+          ? {
+              ...state.metadataData,
+              dataset: {
+                ...state.metadataData.dataset,
+                name: action.payload.name,
+                type: action.payload.type,
+              },
+              nodes: state.metadataData.nodes?.map((n) =>
+                n.id === action.payload.id
+                  ? {
+                      ...n,
+                      name: action.payload.name,
+                      version:
+                        action.payload.version_name ??
+                        action.payload.crf_version ??
+                        n.version ??
+                        null,
+                    }
+                  : n
+              ),
+            }
+          : state.metadataData;
+      return {
+        ...state,
+        datasets: nextDatasets,
+        metadataData: nextMetadata,
+      };
+    }
     case 'SET_CURRENT_PROJECT':
       return { ...state, currentProjectId: action.payload };
     case 'RESET_PROJECT_WORKSPACE':
