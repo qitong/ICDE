@@ -5,13 +5,23 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Tuple, Union
 
 from sqlalchemy.orm import Session
 
 from app.models.dataset import Dataset, DatasetFile, DatasetType
+
+RAW_FILE_READONLY_MODE: int = stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH  # 0o444
+RAW_DIR_READONLY_MODE: int = (
+    stat.S_IRUSR
+    | stat.S_IXUSR
+    | stat.S_IRGRP
+    | stat.S_IXGRP
+    | stat.S_IROTH
+    | stat.S_IXOTH
+)  # 0o555
 
 
 class ReadOnlyDatasetViolationError(PermissionError):
@@ -37,14 +47,17 @@ class RawFileDigest:
     file_path: str
     sha256: str
     size: int
+    mode: Optional[int] = None
 
 
 @dataclass(frozen=True)
 class RawSnapshot:
-    """Snapshot of all `RAW` files and folder inventories prior to an agent action."""
+    """Snapshot of all `RAW` files, folder inventories, and optional POSIX read-only modes."""
 
     files: Dict[str, RawFileDigest]
     folder_inventories: Dict[str, Tuple[str, Set[str]]]
+    dir_modes: Dict[str, Tuple[str, int]] = field(default_factory=dict)
+    enforce_readonly_modes: bool = False
 
 
 class WorkspaceGuard:
@@ -319,65 +332,290 @@ class WorkspaceGuard:
                 hasher.update(block)
         return hasher.hexdigest()
 
+    def _resolve_verified_workspace_root(self) -> Optional[Path]:
+        """Resolve `workspace_root` while rejecting missing, symlinked, or non-directory roots."""
+        if self._raw_workspace_root is None:
+            return None
+        try:
+            root_st = os.lstat(self._raw_workspace_root)
+        except OSError as exc:
+            raise ReadOnlyDatasetViolationError(
+                f"RAW workspace root '{self._raw_workspace_root}' is unavailable.",
+                target_path=str(self._raw_workspace_root),
+            ) from exc
+        if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+            raise ReadOnlyDatasetViolationError(
+                f"RAW workspace root '{self._raw_workspace_root}' must be a real non-symlink directory.",
+                target_path=str(self._raw_workspace_root),
+            )
+        return self._raw_workspace_root.resolve(strict=True)
+
+    def _verify_confined_raw_target(
+        self,
+        raw_path: Path,
+        *,
+        resolved_root: Optional[Path],
+        dataset_id: str,
+        expect_dir: bool,
+    ) -> Tuple[Path, os.stat_result]:
+        """
+        Verify via `os.lstat` (and `workspace_root` confinement when configured) that `raw_path`
+        exists, contains zero symlinks, does not reside inside `.deleting`/`.staging`, and matches
+        the required POSIX read-only mode (`0o555` for directories, `0o444` for regular files).
+        """
+        expanded = raw_path.expanduser()
+        if resolved_root is not None:
+            confined = self._verify_confined_nonsymlink_path(expanded, resolved_root)
+            if confined is None:
+                raise ReadOnlyDatasetViolationError(
+                    f"RAW dataset path '{expanded}' (dataset '{dataset_id}') is missing, symlinked, "
+                    f"or escapes workspace root '{resolved_root}'.",
+                    target_path=str(expanded),
+                    dataset_id=dataset_id,
+                )
+            rel_parts = confined.relative_to(resolved_root).parts
+            if not rel_parts or rel_parts[0] in (".deleting", ".staging"):
+                raise ReadOnlyDatasetViolationError(
+                    f"RAW dataset path '{expanded}' (dataset '{dataset_id}') resolves into staging/deletion space.",
+                    target_path=str(expanded),
+                    dataset_id=dataset_id,
+                )
+            resolved_target = confined
+        else:
+            resolved_target = expanded
+
+        try:
+            st = os.lstat(resolved_target)
+        except OSError as exc:
+            raise ReadOnlyDatasetViolationError(
+                f"RAW dataset path '{resolved_target}' (dataset '{dataset_id}') is missing on disk.",
+                target_path=str(resolved_target),
+                dataset_id=dataset_id,
+            ) from exc
+
+        if stat.S_ISLNK(st.st_mode):
+            raise ReadOnlyDatasetViolationError(
+                f"RAW dataset path '{resolved_target}' (dataset '{dataset_id}') must not be a symlink.",
+                target_path=str(resolved_target),
+                dataset_id=dataset_id,
+            )
+
+        actual_mode = stat.S_IMODE(st.st_mode)
+        if expect_dir:
+            if not stat.S_ISDIR(st.st_mode):
+                raise ReadOnlyDatasetViolationError(
+                    f"RAW dataset directory '{resolved_target}' (dataset '{dataset_id}') is not a directory.",
+                    target_path=str(resolved_target),
+                    dataset_id=dataset_id,
+                )
+            if actual_mode != RAW_DIR_READONLY_MODE:
+                raise ReadOnlyDatasetViolationError(
+                    f"RAW dataset directory '{resolved_target}' (dataset '{dataset_id}') has mode "
+                    f"{oct(actual_mode)} (expected read-only 0o555).",
+                    target_path=str(resolved_target),
+                    dataset_id=dataset_id,
+                )
+        else:
+            if not stat.S_ISREG(st.st_mode):
+                raise ReadOnlyDatasetViolationError(
+                    f"RAW dataset file '{resolved_target}' (dataset '{dataset_id}') is not a regular file.",
+                    target_path=str(resolved_target),
+                    dataset_id=dataset_id,
+                )
+            if actual_mode != RAW_FILE_READONLY_MODE:
+                raise ReadOnlyDatasetViolationError(
+                    f"RAW dataset file '{resolved_target}' (dataset '{dataset_id}') has mode "
+                    f"{oct(actual_mode)} (expected read-only 0o444).",
+                    target_path=str(resolved_target),
+                    dataset_id=dataset_id,
+                )
+
+        return resolved_target.resolve(strict=False), st
+
     def snapshot_raw_files(
         self,
         dataset_ids: Optional[Iterable[str]] = None,
+        *,
+        enforce_readonly_modes: bool = False,
     ) -> RawSnapshot:
         """
         Capture SHA-256 digests and folder file inventories for `RAW` datasets.
+        When `enforce_readonly_modes=True`, strictly validates `0o444` file modes, `0o555`
+        directory modes, non-symlink paths, and `workspace_root` confinement fail-closed.
         """
         allowed_ids = set(dataset_ids) if dataset_ids is not None else None
         digests: Dict[str, RawFileDigest] = {}
         folder_inventories: Dict[str, Tuple[str, Set[str]]] = {}
+        dir_modes: Dict[str, Tuple[str, int]] = {}
+        resolved_root = self._resolve_verified_workspace_root() if enforce_readonly_modes else None
 
         for ds in self.list_raw_datasets():
             if allowed_ids is not None and ds.id not in allowed_ids:
                 continue
 
             candidate_files: Set[Path] = set()
-            if ds.folder_path:
-                folder = Path(ds.folder_path).expanduser().resolve(strict=False)
-                if folder.exists() and folder.is_dir():
+            file_modes: Dict[str, int] = {}
+            folder_raw = (ds.folder_path or "").strip()
+
+            if enforce_readonly_modes:
+                if not folder_raw and (len(ds.files) > 0 or (ds.file_count or 0) > 0):
+                    raise ReadOnlyDatasetViolationError(
+                        f"RAW dataset '{ds.id}' is missing folder_path while files are registered.",
+                        dataset_id=ds.id,
+                    )
+                if (ds.file_count or 0) > 0 and len(ds.files) == 0:
+                    raise ReadOnlyDatasetViolationError(
+                        f"RAW dataset '{ds.id}' has file_count={ds.file_count} with zero file rows.",
+                        dataset_id=ds.id,
+                    )
+                if folder_raw:
+                    folder, folder_st = self._verify_confined_raw_target(
+                        Path(folder_raw),
+                        resolved_root=resolved_root,
+                        dataset_id=ds.id,
+                        expect_dir=True,
+                    )
+                    dir_modes[str(folder)] = (ds.id, stat.S_IMODE(folder_st.st_mode))
                     inventory: Set[str] = set()
-                    for child in folder.rglob("*"):
-                        if child.is_file():
-                            resolved_child = child.resolve(strict=False)
+                    for root_str, subdirs, files in os.walk(folder, topdown=True, followlinks=False):
+                        root_path = Path(root_str)
+                        for dname in subdirs:
+                            dpath = root_path / dname
+                            resolved_sub, sub_st = self._verify_confined_raw_target(
+                                dpath,
+                                resolved_root=resolved_root,
+                                dataset_id=ds.id,
+                                expect_dir=True,
+                            )
+                            dir_modes[str(resolved_sub)] = (ds.id, stat.S_IMODE(sub_st.st_mode))
+                        for fname in files:
+                            fpath = root_path / fname
+                            resolved_child, child_st = self._verify_confined_raw_target(
+                                fpath,
+                                resolved_root=resolved_root,
+                                dataset_id=ds.id,
+                                expect_dir=False,
+                            )
                             candidate_files.add(resolved_child)
                             inventory.add(str(resolved_child))
+                            file_modes[str(resolved_child)] = stat.S_IMODE(child_st.st_mode)
                     folder_inventories[str(folder)] = (ds.id, inventory)
 
-            for ds_file in ds.files:
-                if ds_file.file_path:
-                    resolved_file = Path(ds_file.file_path).expanduser().resolve(strict=False)
-                    if resolved_file.exists() and resolved_file.is_file():
-                        candidate_files.add(resolved_file)
+                for ds_file in ds.files:
+                    file_raw = (ds_file.file_path or "").strip()
+                    if not file_raw:
+                        raise ReadOnlyDatasetViolationError(
+                            f"RAW dataset '{ds.id}' has a DatasetFile record with empty file_path.",
+                            dataset_id=ds.id,
+                        )
+                    resolved_file, file_st = self._verify_confined_raw_target(
+                        Path(file_raw),
+                        resolved_root=resolved_root,
+                        dataset_id=ds.id,
+                        expect_dir=False,
+                    )
+                    parent_path = resolved_file.parent
+                    if resolved_root is None or parent_path != resolved_root:
+                        resolved_parent, parent_st = self._verify_confined_raw_target(
+                            parent_path,
+                            resolved_root=resolved_root,
+                            dataset_id=ds.id,
+                            expect_dir=True,
+                        )
+                        dir_modes[str(resolved_parent)] = (ds.id, stat.S_IMODE(parent_st.st_mode))
+                    candidate_files.add(resolved_file)
+                    file_modes[str(resolved_file)] = stat.S_IMODE(file_st.st_mode)
+            else:
+                if folder_raw:
+                    folder = Path(folder_raw).expanduser().resolve(strict=False)
+                    if folder.exists() and folder.is_dir():
+                        inventory = set()
+                        for child in folder.rglob("*"):
+                            if child.is_file():
+                                resolved_child = child.resolve(strict=False)
+                                candidate_files.add(resolved_child)
+                                inventory.add(str(resolved_child))
+                        folder_inventories[str(folder)] = (ds.id, inventory)
+
+                for ds_file in ds.files:
+                    if ds_file.file_path:
+                        resolved_file = Path(ds_file.file_path).expanduser().resolve(strict=False)
+                        if resolved_file.exists() and resolved_file.is_file():
+                            candidate_files.add(resolved_file)
 
             for file_path in sorted(candidate_files):
                 key = str(file_path)
+                st = os.lstat(file_path)
                 digests[key] = RawFileDigest(
                     dataset_id=ds.id,
                     file_path=key,
                     sha256=self.compute_sha256(file_path),
-                    size=file_path.stat().st_size,
+                    size=st.st_size,
+                    mode=file_modes.get(key, stat.S_IMODE(st.st_mode)),
                 )
 
-        return RawSnapshot(files=digests, folder_inventories=folder_inventories)
+        return RawSnapshot(
+            files=digests,
+            folder_inventories=folder_inventories,
+            dir_modes=dir_modes,
+            enforce_readonly_modes=enforce_readonly_modes,
+        )
 
     def verify_raw_files_unchanged(self, snapshot: RawSnapshot) -> bool:
         """
-        Verify that zero `RAW` files were modified, deleted, or injected since `snapshot`.
+        Verify that zero `RAW` files were modified, deleted, or injected since `snapshot`,
+        and (when `snapshot.enforce_readonly_modes` is enabled) that `0o444` file modes and
+        `0o555` directory modes remain intact with zero symlinks.
         Raises `ReadOnlyDatasetViolationError` on any discrepancy.
         """
+        resolved_root = (
+            self._resolve_verified_workspace_root() if snapshot.enforce_readonly_modes else None
+        )
+
+        if snapshot.enforce_readonly_modes:
+            for dir_key, (dataset_id, expected_dir_mode) in snapshot.dir_modes.items():
+                _, dir_st = self._verify_confined_raw_target(
+                    Path(dir_key),
+                    resolved_root=resolved_root,
+                    dataset_id=dataset_id,
+                    expect_dir=True,
+                )
+                actual_dir_mode = stat.S_IMODE(dir_st.st_mode)
+                if actual_dir_mode != expected_dir_mode:
+                    raise ReadOnlyDatasetViolationError(
+                        f"RAW dataset directory '{dir_key}' (dataset '{dataset_id}') mode drifted "
+                        f"(expected {oct(expected_dir_mode)}, got {oct(actual_dir_mode)}).",
+                        target_path=dir_key,
+                        dataset_id=dataset_id,
+                    )
+
         for file_key, expected in snapshot.files.items():
             path = Path(file_key)
-            if not path.exists() or not path.is_file():
-                raise ReadOnlyDatasetViolationError(
-                    f"RAW dataset file '{file_key}' (dataset '{expected.dataset_id}') was deleted!",
-                    target_path=file_key,
+            if snapshot.enforce_readonly_modes:
+                _, file_st = self._verify_confined_raw_target(
+                    path,
+                    resolved_root=resolved_root,
                     dataset_id=expected.dataset_id,
+                    expect_dir=False,
                 )
+                actual_mode = stat.S_IMODE(file_st.st_mode)
+                if expected.mode is not None and actual_mode != expected.mode:
+                    raise ReadOnlyDatasetViolationError(
+                        f"RAW dataset file '{file_key}' (dataset '{expected.dataset_id}') mode drifted "
+                        f"(expected {oct(expected.mode)}, got {oct(actual_mode)}).",
+                        target_path=file_key,
+                        dataset_id=expected.dataset_id,
+                    )
+                actual_size = file_st.st_size
+            else:
+                if not path.exists() or not path.is_file():
+                    raise ReadOnlyDatasetViolationError(
+                        f"RAW dataset file '{file_key}' (dataset '{expected.dataset_id}') was deleted!",
+                        target_path=file_key,
+                        dataset_id=expected.dataset_id,
+                    )
+                actual_size = path.stat().st_size
 
-            actual_size = path.stat().st_size
             actual_sha256 = self.compute_sha256(path)
             if actual_size != expected.size or actual_sha256 != expected.sha256:
                 raise ReadOnlyDatasetViolationError(
@@ -389,17 +627,52 @@ class WorkspaceGuard:
 
         for folder_str, (dataset_id, expected_inventory) in snapshot.folder_inventories.items():
             folder = Path(folder_str)
-            if not folder.exists():
-                raise ReadOnlyDatasetViolationError(
-                    f"RAW dataset folder '{folder_str}' (dataset '{dataset_id}') was removed!",
-                    target_path=folder_str,
+            if snapshot.enforce_readonly_modes:
+                self._verify_confined_raw_target(
+                    folder,
+                    resolved_root=resolved_root,
                     dataset_id=dataset_id,
+                    expect_dir=True,
                 )
-            current_inventory = {
-                str(child.resolve(strict=False))
-                for child in folder.rglob("*")
-                if child.is_file()
-            }
+                current_inventory: Set[str] = set()
+                for root_str, subdirs, files in os.walk(folder, topdown=True, followlinks=False):
+                    root_path = Path(root_str)
+                    for dname in subdirs:
+                        dpath = root_path / dname
+                        resolved_sub, _ = self._verify_confined_raw_target(
+                            dpath,
+                            resolved_root=resolved_root,
+                            dataset_id=dataset_id,
+                            expect_dir=True,
+                        )
+                        if str(resolved_sub) not in snapshot.dir_modes:
+                            raise ReadOnlyDatasetViolationError(
+                                f"Unexpected subdirectory '{resolved_sub}' injected into RAW dataset '{dataset_id}'.",
+                                target_path=str(resolved_sub),
+                                dataset_id=dataset_id,
+                            )
+                    for fname in files:
+                        fpath = root_path / fname
+                        resolved_child, _ = self._verify_confined_raw_target(
+                            fpath,
+                            resolved_root=resolved_root,
+                            dataset_id=dataset_id,
+                            expect_dir=False,
+                        )
+                        current_inventory.add(str(resolved_child))
+            else:
+                if not folder.exists():
+                    raise ReadOnlyDatasetViolationError(
+                        f"RAW dataset folder '{folder_str}' (dataset '{dataset_id}') was removed!",
+                        target_path=folder_str,
+                        dataset_id=dataset_id,
+                    )
+                current_inventory = {
+                    str(child.resolve(strict=False))
+                    for child in folder.rglob("*")
+                    if child.is_file()
+                }
+
             if current_inventory != expected_inventory:
                 added = current_inventory - expected_inventory
                 removed = expected_inventory - current_inventory

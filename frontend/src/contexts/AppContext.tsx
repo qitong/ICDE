@@ -3,6 +3,9 @@ import type { ReactNode } from 'react';
 import type {
   AppState,
   AppAction,
+  Dataset,
+  DatasetCatalogUpdateRequest,
+  DatasetTreeViewMode,
   TabType,
   MentionRef,
   MessageRetryPayload,
@@ -37,12 +40,17 @@ import {
   runSwitchProjectFlow,
 } from '../utils/workspaceAsyncFlows';
 import { readPersistedProjectConversationMap } from '../utils/sessionAudit';
+import {
+  DATASET_TREE_VIEW_MODE_STORAGE_KEY,
+  normalizeDatasetTreeViewMode,
+} from '../utils/studyLockCatalog';
 import { isTabularFileType } from '../utils/variablesCodebook';
 
 const STORAGE_KEYS = {
   CURRENT_PROJECT_ID: 'icde_current_project_id',
   SIDEBAR_WIDTH: 'icde_sidebar_width',
   ACTIVE_CONVERSATIONS_BY_PROJECT: 'icde_active_conversations_by_project',
+  DATASET_TREE_VIEW_MODE: DATASET_TREE_VIEW_MODE_STORAGE_KEY,
 };
 
 function getPersistedConversationForProject(projectId: string | null): string | null {
@@ -103,10 +111,23 @@ function getPersistedSidebarWidth(): number {
   return DEFAULT_SIDEBAR_WIDTH;
 }
 
-const initialState: AppState = createInitialAppState({
-  persistedProjectId: getPersistedProjectId(),
-  persistedSidebarWidth: getPersistedSidebarWidth(),
-});
+function getPersistedDatasetTreeViewMode(): DatasetTreeViewMode {
+  try {
+    return normalizeDatasetTreeViewMode(
+      localStorage.getItem(STORAGE_KEYS.DATASET_TREE_VIEW_MODE)
+    );
+  } catch {
+    return 'default';
+  }
+}
+
+function buildRuntimeInitialAppState(): AppState {
+  return createInitialAppState({
+    persistedProjectId: getPersistedProjectId(),
+    persistedSidebarWidth: getPersistedSidebarWidth(),
+    persistedDatasetTreeViewMode: getPersistedDatasetTreeViewMode(),
+  });
+}
 
 interface AppContextValue {
   state: AppState;
@@ -117,6 +138,7 @@ interface AppContextValue {
     expectedProjectId?: string | null
   ) => ScopedOperationHandle;
   selectFile: (id: string) => void;
+  setDatasetTreeViewMode: (mode: DatasetTreeViewMode) => void;
   toggleFolder: (id: string) => void;
   setSidebarSearchQuery: (query: string) => void;
   toggleSidebar: () => void;
@@ -142,6 +164,11 @@ interface AppContextValue {
   closeUploadModal: () => void;
   loadDatasets: (projectIdOverride?: string | null) => Promise<void>;
   refreshDatasets: () => Promise<void>;
+  updateDatasetCatalog: (
+    datasetId: string,
+    payload: DatasetCatalogUpdateRequest,
+    signal?: AbortSignal
+  ) => Promise<Dataset>;
   loadProjects: () => Promise<void>;
   switchProject: (projectId: string | null) => Promise<void>;
   renameProject: (projectId: string, newName: string) => Promise<void>;
@@ -170,10 +197,10 @@ interface AppContextValue {
 const AppContext = createContext<AppContextValue | null>(null);
 
 export function AppProvider({ children }: { children: ReactNode }) {
-  const [state, dispatch] = useReducer(appReducer, initialState);
+  const [state, dispatch] = useReducer(appReducer, undefined, buildRuntimeInitialAppState);
   const isMountedRef = useRef(true);
   const projectEpochRef = useRef(
-    new ProjectEpochCoordinator(initialState.currentProjectId)
+    new ProjectEpochCoordinator(state.currentProjectId)
   );
   const seedDemoInFlightRef = useRef<Promise<SeedSyntheticDemoResponse> | null>(null);
   const lineageDemoGuardRef = useRef<LineageDemoLoadGuardRefs>({
@@ -213,6 +240,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const selectFile = (id: string) => {
     dispatch({ type: 'SELECT_FILE', payload: id });
   };
+
+  const setDatasetTreeViewMode = useCallback((mode: DatasetTreeViewMode) => {
+    const normalized = normalizeDatasetTreeViewMode(mode);
+    dispatch({ type: 'SET_DATASET_TREE_VIEW_MODE', payload: normalized });
+    try {
+      localStorage.setItem(STORAGE_KEYS.DATASET_TREE_VIEW_MODE, normalized);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
 
   const toggleFolder = (id: string) => {
     dispatch({ type: 'TOGGLE_FOLDER', payload: id });
@@ -424,6 +461,37 @@ export function AppProvider({ children }: { children: ReactNode }) {
     refreshProjectsListOnly,
     state.currentProjectId,
   ]);
+
+  const updateDatasetCatalog = useCallback(
+    async (
+      datasetId: string,
+      payload: DatasetCatalogUpdateRequest,
+      signal?: AbortSignal
+    ): Promise<Dataset> => {
+      const targetProjectId = state.currentProjectId;
+      if (!targetProjectId) {
+        throw new Error('请先选择课题项目后再修订数据集编目信息');
+      }
+      const updated = await api.updateDatasetCatalog(
+        datasetId,
+        payload,
+        targetProjectId,
+        signal
+      );
+      if (
+        projectEpochRef.current.currentProjectId === targetProjectId &&
+        updated.project_id === targetProjectId
+      ) {
+        dispatch({ type: 'UPSERT_DATASET', payload: updated });
+        await Promise.all([
+          loadProjectTree(targetProjectId),
+          loadDatasets(targetProjectId),
+        ]);
+      }
+      return updated;
+    },
+    [loadDatasets, loadProjectTree, state.currentProjectId]
+  );
 
   const performSwitchProject = useCallback(async (projectId: string | null) => {
     if (isMountedRef.current) {
@@ -1067,6 +1135,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         projectEpochCoordinator: projectEpochRef.current,
         beginScopedOperation,
         selectFile,
+        setDatasetTreeViewMode,
         toggleFolder,
         setSidebarSearchQuery,
         toggleSidebar,
@@ -1088,6 +1157,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         closeUploadModal,
         loadDatasets,
         refreshDatasets,
+        updateDatasetCatalog,
         loadProjects,
         switchProject,
         renameProject,

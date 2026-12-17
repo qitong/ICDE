@@ -19,6 +19,11 @@ from ..schemas.dataset_variable import (
     DatasetVariablesListResponse,
 )
 from ..services.codebook_service import CodebookService, CodebookValidationError
+from ..services.dataset_concurrency import (
+    async_dataset_mutation_guard,
+    refresh_clean_read_snapshot,
+    revoke_ephemeral_upload_shell,
+)
 
 router = APIRouter(prefix="/api/datasets", tags=["dataset-variables"])
 
@@ -77,16 +82,20 @@ async def update_dataset_variables(
     db: Session = Depends(get_db),
 ):
     """Atomically validate and apply batch/single variable codebook updates (all-or-nothing HTTP 422)."""
-    dataset = _get_scoped_dataset(db, dataset_id, project_id=project_id)
-    try:
-        return CodebookService.apply_batch_updates(
-            db,
-            dataset,
-            payload.variables,
-            file_id=file_id,
-        )
-    except CodebookValidationError as exc:
-        return exc.to_json_response()
+    async with async_dataset_mutation_guard(dataset_id):
+        refresh_clean_read_snapshot(db)
+        dataset = _get_scoped_dataset(db, dataset_id, project_id=project_id)
+        try:
+            result = CodebookService.apply_batch_updates(
+                db,
+                dataset,
+                payload.variables,
+                file_id=file_id,
+            )
+            revoke_ephemeral_upload_shell(dataset_id)
+            return result
+        except CodebookValidationError as exc:
+            return exc.to_json_response()
 
 
 @router.post("/{dataset_id}/variables/reset", response_model=DatasetVariablesListResponse)
@@ -98,18 +107,22 @@ async def reset_dataset_variables(
     db: Session = Depends(get_db),
 ):
     """Reset specified columns (or all columns) back to initial `inferred_data_type`."""
-    dataset = _get_scoped_dataset(db, dataset_id, project_id=project_id)
-    req = payload or DatasetVariableResetRequest()
-    try:
-        return CodebookService.reset_variables(
-            db,
-            dataset,
-            column_names=req.column_names,
-            reset_type_only=req.reset_type_only,
-            file_id=file_id,
-        )
-    except CodebookValidationError as exc:
-        return exc.to_json_response()
+    async with async_dataset_mutation_guard(dataset_id):
+        refresh_clean_read_snapshot(db)
+        dataset = _get_scoped_dataset(db, dataset_id, project_id=project_id)
+        req = payload or DatasetVariableResetRequest()
+        try:
+            result = CodebookService.reset_variables(
+                db,
+                dataset,
+                column_names=req.column_names,
+                reset_type_only=req.reset_type_only,
+                file_id=file_id,
+            )
+            revoke_ephemeral_upload_shell(dataset_id)
+            return result
+        except CodebookValidationError as exc:
+            return exc.to_json_response()
 
 
 @router.post("/{dataset_id}/variables/import", response_model=DatasetVariablesListResponse)
@@ -201,12 +214,17 @@ async def import_dataset_variables(
                 detected_fmt = "csv"
 
         items = CodebookService.parse_import_payload(raw_text, fmt=detected_fmt)
-        return CodebookService.apply_batch_updates(
-            db,
-            dataset,
-            items,
-            file_id=file_id,
-        )
+        async with async_dataset_mutation_guard(dataset_id):
+            refresh_clean_read_snapshot(db)
+            dataset = _get_scoped_dataset(db, dataset_id, project_id=project_id)
+            result = CodebookService.apply_batch_updates(
+                db,
+                dataset,
+                items,
+                file_id=file_id,
+            )
+            revoke_ephemeral_upload_shell(dataset_id)
+            return result
     except CodebookValidationError as exc:
         return exc.to_json_response()
 

@@ -381,6 +381,32 @@ def migrate_sqlite_schema(target_engine: Optional[Engine] = None) -> bool:
                 )
             )
 
+        ds_exists = conn.execute(
+            text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='datasets'")
+        ).fetchone()
+        if ds_exists is not None:
+            ds_cols = {
+                row[1]
+                for row in conn.execute(text("PRAGMA table_info('datasets')")).fetchall()
+            }
+            for col_name, col_ddl in (
+                ("study_name", "VARCHAR(255)"),
+                ("version_name", "VARCHAR(100)"),
+                ("crf_version", "VARCHAR(50)"),
+                ("patient_id_column", "VARCHAR(100)"),
+            ):
+                if col_name not in ds_cols:
+                    conn.execute(
+                        text(f"ALTER TABLE datasets ADD COLUMN {col_name} {col_ddl}")
+                    )
+                    migrated = True
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_datasets_project_study_version "
+                    "ON datasets (project_id, study_name, version_name)"
+                )
+            )
+
         cm_exists = conn.execute(
             text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_messages'")
         ).fetchone()
