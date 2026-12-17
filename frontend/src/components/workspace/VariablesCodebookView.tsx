@@ -10,6 +10,7 @@ import {
   Loader2,
   Plus,
   RotateCcw,
+  ArrowRightLeft,
   Save,
   Search,
   ShieldCheck,
@@ -18,6 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext';
+import { compareCodebooks, type DiffStatus, type CodebookDiffItem } from '../../utils/codebookCompare';
 import { api } from '../../services/api';
 import type {
   ClinicalRole,
@@ -84,7 +86,13 @@ export function VariablesCodebookView() {
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [successBanner, setSuccessBanner] = useState<string | null>(null);
   const [missingCodeInputs, setMissingCodeInputs] = useState<Record<string, string>>({});
-  const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | null>(null);
+    const [compareMode, setCompareMode] = useState(false);
+  const [compareTargetDatasetId, setCompareTargetDatasetId] = useState<string>('');
+  const [compareCodebookData, setCompareCodebookData] = useState<DatasetVariablesResponse | null>(null);
+  const [diffFilter, setDiffFilter] = useState<DiffStatus | 'all'>('all');
+  const [diffs, setDiffs] = useState<CodebookDiffItem[] | null>(null);
+  const [compareLoading, setCompareLoading] = useState(false);
+const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | null>(null);
 
   const guardRef = useRef(new CodebookRequestGuard());
   const mountedRef = useRef(true);
@@ -220,7 +228,31 @@ export function VariablesCodebookView() {
     []
   );
 
-  const handleSaveChanges = async (onlyColumnName?: string) => {
+  
+  const handleRunCompare = async () => {
+    if (!compareTargetDatasetId || !effectiveScope.projectId || !codebookData) return;
+    setCompareLoading(true);
+    try {
+      const resp = await api.getDatasetVariables(compareTargetDatasetId, effectiveScope.projectId);
+      setCompareCodebookData(resp);
+      const results = compareCodebooks(resp.variables, codebookData.variables);
+      setDiffs(results);
+    } catch (e: unknown) {
+      setErrorBanner(e instanceof Error ? e.message : 'Failed to load comparison dictionary.');
+    } finally {
+      setCompareLoading(false);
+    }
+  };
+
+  const handleExitCompare = () => {
+    setCompareMode(false);
+    setCompareTargetDatasetId('');
+    setCompareCodebookData(null);
+    setDiffs(null);
+    setDiffFilter('all');
+  };
+
+const handleSaveChanges = async (onlyColumnName?: string) => {
     if (isScopeStaleOrLoading || !codebookData) return;
     const updates = buildDirtyUpdateItems(
       codebookData.variables,
@@ -510,6 +542,17 @@ export function VariablesCodebookView() {
               导入字典 (.json/.csv)
             </button>
 
+            
+            <button
+              type="button"
+              onClick={() => setCompareMode(m => !m)}
+              disabled={isScopeStaleOrLoading}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border transition-colors ${compareMode ? 'bg-primary text-white border-primary' : 'border-border bg-background text-foreground hover:bg-gray-50'}`}
+            >
+              <ArrowRightLeft size={13} />
+              Compare
+            </button>
+
             <button
               type="button"
               onClick={() => void handleExport('json')}
@@ -622,6 +665,52 @@ export function VariablesCodebookView() {
         )}
       </div>
 
+      {compareMode && (
+          <div className="flex items-center gap-3 p-3 mb-3 bg-gray-50 border border-gray-200 rounded-md">
+            <span className="text-xs font-medium text-gray-700">Compare with Dataset:</span>
+            <select
+              value={compareTargetDatasetId}
+              onChange={e => setCompareTargetDatasetId(e.target.value)}
+              className="text-xs border-gray-300 rounded px-2 py-1 max-w-[200px]"
+            >
+              <option value="">-- Select --</option>
+              {state.datasets.filter(d => d.id !== effectiveScope.datasetId).map(d => (
+                <option key={d.id} value={d.id}>{d.name}</option>
+              ))}
+            </select>
+            <button
+              onClick={() => { void handleRunCompare(); }}
+              disabled={!compareTargetDatasetId || compareLoading}
+              className="px-3 py-1 text-xs bg-primary text-white rounded disabled:opacity-50"
+            >
+              {compareLoading ? 'Loading...' : 'Run Compare'}
+            </button>
+            {diffs && (
+              <>
+                <div className="w-px h-4 bg-gray-300 mx-2" />
+                <span className="text-xs text-gray-600">Filter:</span>
+                <select
+                  value={diffFilter}
+                  onChange={e => setDiffFilter(e.target.value as DiffStatus | 'all')}
+                  className="text-xs border-gray-300 rounded px-2 py-1"
+                >
+                  <option value="all">All ({diffs.length})</option>
+                  <option value="added">Added ({diffs.filter(d => d.status === 'added').length})</option>
+                  <option value="removed">Removed ({diffs.filter(d => d.status === 'removed').length})</option>
+                  <option value="modified">Modified ({diffs.filter(d => d.status === 'modified').length})</option>
+                  <option value="identical">Identical ({diffs.filter(d => d.status === 'identical').length})</option>
+                </select>
+                <button
+                  onClick={handleExitCompare}
+                  className="px-2 py-1 text-xs text-gray-500 hover:text-gray-700 ml-auto"
+                >
+                  Close Compare
+                </button>
+              </>
+            )}
+          </div>
+        )}
+        
       {/* Variables Table */}
       <div className="flex-1 overflow-auto">
         {isScopeStaleOrLoading ? (
