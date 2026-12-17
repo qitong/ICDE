@@ -72,7 +72,7 @@
 2. **作用域、只读保护与原子回滚**：
    - 沿用 `_resolve_dual_project_scope` + `_get_scoped_dataset`：缺失 `project_id` 返回 `422 PROJECT_SCOPE_REQUIRED`；query 与 body `project_id` 不一致返回 `422 CROSS_PROJECT_CATALOG_FORBIDDEN`；跨项目访问、不存在的数据集或 `project_id IS NULL` 未归属数据集一律返回 `HTTP 404`。
    - 任何 `422` / `404` / `409` 校验失败均在事务提交前拦截，SQLite 原记录 100% 保持零变动。
-   - 对 `DatasetType.RAW` 数据集，更新前后通过 `WorkspaceGuard.snapshot_raw_files` + `verify_raw_files_unchanged` 强制校验磁盘物理文件权限（`0o444` / `0o555`）与 SHA-256 摘要零变动。
+   - 对 `DatasetType.RAW` 数据集，在提交前（`db.flush()` 后、`db.commit()` 前）通过 `WorkspaceGuard.snapshot_raw_files(..., enforce_readonly_modes=True)` + `verify_raw_files_unchanged` 强制防御性校验磁盘物理文件权限（文件 `0o444`、目录 `0o555`、无软链且严格收敛于 `UPLOAD_DIR`）与 SHA-256 摘要零变动；任何权限漂移或校验失败均 fail-closed 返回 `HTTP 409 RAW_READONLY_INTEGRITY_VIOLATION`（或回滚异常），保证 RAW 验证失败绝不提交编目元数据。
 3. **创建入口 `DatasetCreate` 同步加固**：
    - `POST /api/datasets` 同步拦截纯空白 `name`（`HTTP 422`）及复合主键表达式 `patient_id_column`（`HTTP 422 COMPOSITE_PRIMARY_KEY_UNSUPPORTED`），并对 `study_name`、`version_name`、`crf_version`、`description` 做去首尾空白与空串转 `None` 归一化。
 
@@ -85,7 +85,7 @@
    - `DatasetCatalogUpdateGuard`：绑定 `(projectId, datasetId, ticket)` + `AbortController` + `ProjectEpochCoordinator`，防止在并发点击保存、快速切换选中数据集或切换课题项目时发生跨数据集/跨项目状态串写。
 2. **`UploadModal.tsx` 上传编目录入**：
    - 在上传表单中提供 `Study ID`、`Lock Version / Cut`、`CRF Version`、`Subject Primary Key Column`（单列主键，默认占位 `SUBJID`）与 `Description` 输入栏。
-   - 在 `runDatasetUploadFlow` 中：先以编目信息创建数据集并流式上传解析文件；若研究者在上传弹窗显式填写了非空 `patientIdColumn`，在文件表头解析完成后立即调用 `PATCH /api/datasets/{id}` 做服务端表头存在性确认——若列名不存在触发 `422`，自动清理由本次失败上传产生的临时数据集并将结构化错误回显至上传弹窗，杜绝脏主键入库或半成品残留。
+   - 在 `runDatasetUploadFlow` 与后端 `POST /api/datasets/{id}/files?patient_id_column=...` 中：上传解析表头并在 `db.commit()` 前校验显式指定的 `patientIdColumn`——若列名不存在触发 `422`，服务端在提交前回滚文件事务并复用 `DeletionCoordinator` 清理空壳数据集；若网络或清理接口异常导致前端 `deleteDataset` 清理未完成，显式回显清理失败告警并提供一键「重试清理残留数据集」及重试上传前自动清理恢复机制，绝不静默留下半成品。
 3. **`DatasetMetaPanel.tsx` & `LineageView.tsx` 就地编目编辑**：
    - 右侧详情面板「Clinical Catalog & Basic Information」区块完整展示 `Study`、`Lock Version`、`CRF Version`、`Patient ID Column` 与 `Description`（未编目字段清晰显示 `Uncategorized` / `Default`）。
    - 点击「编辑编目（Edit Catalog）」展开就地编辑表单，支持从当前数据集已解析列名列表（`<datalist>` 候选）选择或输入单列主键、修改名称/研究/锁库分期/CRF 版本/描述并一键保存；`422` 校验错误在面板内以结构化告警横幅即时展示且不污染原展示值；保存成功后同步刷新 `datasets`、`projectTree` 与当前 `metadataData`，侧边栏三级目录树与版本对比弹窗即时联动更新。

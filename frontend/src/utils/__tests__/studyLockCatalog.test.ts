@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 
 import type { Dataset, ProjectTree } from '../../types';
 import {
+  buildCatalogCollapsedMarker,
   buildCatalogDatasetFolderId,
   buildDatasetCatalogPatchPayload,
   buildLockVersionFolderId,
@@ -12,10 +13,15 @@ import {
   DatasetCatalogUpdateGuard,
   DEFAULT_LOCK_VERSION_LABEL,
   extractDatasetHeaderColumns,
+  isCatalogFolderExpanded,
   normalizeDatasetTreeViewMode,
   parseCatalogUpdateError,
   UNCATEGORIZED_STUDY_LABEL,
 } from '../studyLockCatalog';
+import {
+  runDatasetUploadFlow,
+  type PendingUploadCleanupState,
+} from '../workspaceAsyncFlows';
 import {
   appReducer,
   createInitialAppState,
@@ -421,5 +427,234 @@ describe('PIS-F21 Study > Lock Version > Dataset catalog tree & async guard', ()
     const elapsedMs = performance.now() - t0;
     assert.equal(benchRes.totalDatasets, 1);
     assert.ok(elapsedMs < 100, `Expected 1000-node catalog filter < 100ms, took ${elapsedMs}ms`);
+  });
+
+  it('toggles both Study and Lock Version catalog folders on the very first click and alternates continuously across clicks and search restoration', () => {
+    let state = createInitialAppState({
+      persistedProjectId: 'syn-proj-f21',
+      persistedDatasetTreeViewMode: 'study_lock',
+    });
+
+    const studyFolderId = buildStudyFolderId('SYNTH-NSCLC-301');
+    const versionFolderId = buildLockVersionFolderId('SYNTH-NSCLC-301', 'IA1-Cut');
+    const studyCollapsedMarker = buildCatalogCollapsedMarker(studyFolderId);
+    const versionCollapsedMarker = buildCatalogCollapsedMarker(versionFolderId);
+
+    // Initial state: both levels start expanded (`true`)
+    assert.equal(isCatalogFolderExpanded(studyFolderId, state.expandedFolders, false), true);
+    assert.equal(isCatalogFolderExpanded(versionFolderId, state.expandedFolders, false), true);
+
+    // 6 consecutive clicks on Lock Version level: false -> true -> false -> true -> false -> true
+    const expectedSequence = [false, true, false, true, false, true];
+    for (const expected of expectedSequence) {
+      state = appReducer(state, { type: 'TOGGLE_FOLDER', payload: versionCollapsedMarker });
+      assert.equal(
+        isCatalogFolderExpanded(versionFolderId, state.expandedFolders, false),
+        expected
+      );
+      // Parent study folder unaffected
+      assert.equal(isCatalogFolderExpanded(studyFolderId, state.expandedFolders, false), true);
+    }
+
+    // 6 consecutive clicks on Study level: false -> true -> false -> true -> false -> true
+    for (const expected of expectedSequence) {
+      state = appReducer(state, { type: 'TOGGLE_FOLDER', payload: studyCollapsedMarker });
+      assert.equal(
+        isCatalogFolderExpanded(studyFolderId, state.expandedFolders, false),
+        expected
+      );
+    }
+
+    // Collapse Study once (`false`), run active search (auto-expands to `true`), then clear search (restores `false`)
+    state = appReducer(state, { type: 'TOGGLE_FOLDER', payload: studyCollapsedMarker });
+    assert.equal(isCatalogFolderExpanded(studyFolderId, state.expandedFolders, false), false);
+
+    state = appReducer(state, { type: 'SET_SIDEBAR_SEARCH_QUERY', payload: 'ADSL' });
+    const searchTree = buildStudyLockCatalogTree({
+      datasets: [
+        makeSynDataset({
+          id: 'syn-1',
+          name: 'SYNTH_ADSL',
+          study_name: 'SYNTH-NSCLC-301',
+          version_name: 'IA1-Cut',
+        }),
+      ],
+      projectTree: null,
+      currentProjectId: 'syn-proj-f21',
+      rawQuery: state.sidebarSearchQuery,
+      baseExpandedFolders: state.expandedFolders,
+    });
+    assert.equal(
+      isCatalogFolderExpanded(
+        studyFolderId,
+        searchTree.effectiveExpandedFolders,
+        searchTree.isSearching
+      ),
+      true
+    );
+
+    state = appReducer(state, { type: 'SET_SIDEBAR_SEARCH_QUERY', payload: '' });
+    assert.equal(isCatalogFolderExpanded(studyFolderId, state.expandedFolders, false), false);
+    // Next click expands back to `true` immediately
+    state = appReducer(state, { type: 'TOGGLE_FOLDER', payload: studyCollapsedMarker });
+    assert.equal(isCatalogFolderExpanded(studyFolderId, state.expandedFolders, false), true);
+  });
+
+  it('surfaces explicit cleanup-failure feedback when invalid upload PK rollback deleteDataset fails and recovers cleanly without piling up orphan shells', async () => {
+    const coordinator = new ProjectEpochCoordinator('syn-proj-f21');
+    const createdIds: string[] = [];
+    const deletedIds: string[] = [];
+    let failDeleteCount = 2;
+    let step: 'input' | 'uploading' | 'preview' = 'input';
+    let lastError: string | null = null;
+    let pendingCleanup: PendingUploadCleanupState | null = null;
+    let previewDataset: Dataset | null = null;
+
+    const mockApi = {
+      createDataset: async (opts: { name: string; project_id: string }) => {
+        const nextId = `syn-shell-${createdIds.length + 1}`;
+        createdIds.push(nextId);
+        return makeSynDataset({
+          id: nextId,
+          name: opts.name,
+          project_id: opts.project_id,
+        });
+      },
+      uploadFiles: async (dsId: string) =>
+        makeSynDataset({ id: dsId, name: 'SYNTH_ADSL' }).files!,
+      updateDatasetCatalog: async (dsId: string, payload: { patient_id_column?: string | null }) => {
+        if (payload.patient_id_column === 'BAD_PK_COL') {
+          throw new Error("PATIENT_ID_COLUMN_NOT_FOUND: Column 'BAD_PK_COL' not in header");
+        }
+        return makeSynDataset({
+          id: dsId,
+          name: 'SYNTH_ADSL',
+          patient_id_column: payload.patient_id_column ?? 'USUBJID',
+        });
+      },
+      deleteDataset: async (id: string) => {
+        if (failDeleteCount > 0) {
+          failDeleteCount -= 1;
+          throw new Error('SYN simulated transient 503 cleanup failure');
+        }
+        deletedIds.push(id);
+      },
+      getFilePreview: async () => ({
+        file_id: 'syn-f-1',
+        file_name: 'SYNTH_ADSL.csv',
+        row_count: 10,
+        column_count: 2,
+        columns: [],
+        sample_rows: [],
+      }),
+      getDataset: async (id: string) =>
+        makeSynDataset({
+          id,
+          name: 'SYNTH_ADSL',
+          patient_id_column: 'USUBJID',
+        }),
+    };
+
+    // Attempt 1: BAD_PK_COL fails 422 AND deleteDataset fails (#1) -> never silent; records pendingCleanup
+    const attempt1 = await runDatasetUploadFlow({
+      activeProjectId: 'syn-proj-f21',
+      datasetName: 'SYNTH_ADSL',
+      description: 'SYN upload cleanup test',
+      studyName: 'SYNTH-NSCLC-301',
+      versionName: 'IA1-Cut',
+      patientIdColumn: 'BAD_PK_COL',
+      files: [{ file: { name: 'SYNTH_ADSL.csv' } }],
+      coordinator,
+      api: mockApi,
+      onStep: (s) => {
+        step = s;
+      },
+      onProgress: () => {},
+      onError: (err) => {
+        lastError = err;
+      },
+      onCleanupFailure: (next) => {
+        pendingCleanup = next;
+      },
+      onPreviewReady: ({ dataset }) => {
+        previewDataset = dataset;
+      },
+    });
+
+    assert.equal(attempt1.committed, false);
+    assert.equal(attempt1.cleanupFailedDatasetId, 'syn-shell-1');
+    assert.equal(step, 'input');
+    const errAfterAttempt1 = String(lastError ?? '');
+    assert.ok(errAfterAttempt1.includes('PATIENT_ID_COLUMN_NOT_FOUND'));
+    assert.ok(errAfterAttempt1.includes('SYN simulated transient 503 cleanup failure'));
+    assert.ok(pendingCleanup !== null);
+    assert.equal((pendingCleanup as PendingUploadCleanupState).datasetId, 'syn-shell-1');
+    assert.deepEqual(createdIds, ['syn-shell-1']);
+
+    // Attempt 2: Retry upload while deleteDataset STILL fails (#2) -> blocks createDataset (still only 1 shell!)
+    const attempt2 = await runDatasetUploadFlow({
+      activeProjectId: 'syn-proj-f21',
+      datasetName: 'SYNTH_ADSL',
+      description: 'SYN upload cleanup test',
+      studyName: 'SYNTH-NSCLC-301',
+      versionName: 'IA1-Cut',
+      patientIdColumn: 'USUBJID',
+      pendingCleanupDatasetId: (pendingCleanup as PendingUploadCleanupState).datasetId,
+      files: [{ file: { name: 'SYNTH_ADSL.csv' } }],
+      coordinator,
+      api: mockApi,
+      onStep: (s) => {
+        step = s;
+      },
+      onProgress: () => {},
+      onError: (err) => {
+        lastError = err;
+      },
+      onCleanupFailure: (next) => {
+        pendingCleanup = next;
+      },
+      onPreviewReady: ({ dataset }) => {
+        previewDataset = dataset;
+      },
+    });
+
+    assert.equal(attempt2.committed, false);
+    assert.equal(attempt2.cleanupFailedDatasetId, 'syn-shell-1');
+    assert.deepEqual(createdIds, ['syn-shell-1']); // Zero new orphan shell created!
+
+    // Attempt 3: Retry upload after deleteDataset recovers -> deletes syn-shell-1 first, then creates syn-shell-2 & commits!
+    const attempt3 = await runDatasetUploadFlow({
+      activeProjectId: 'syn-proj-f21',
+      datasetName: 'SYNTH_ADSL',
+      description: 'SYN upload cleanup test',
+      studyName: 'SYNTH-NSCLC-301',
+      versionName: 'IA1-Cut',
+      patientIdColumn: 'USUBJID',
+      pendingCleanupDatasetId: (pendingCleanup as PendingUploadCleanupState).datasetId,
+      files: [{ file: { name: 'SYNTH_ADSL.csv' } }],
+      coordinator,
+      api: mockApi,
+      onStep: (s) => {
+        step = s;
+      },
+      onProgress: () => {},
+      onError: (err) => {
+        lastError = err;
+      },
+      onCleanupFailure: (next) => {
+        pendingCleanup = next;
+      },
+      onPreviewReady: ({ dataset }) => {
+        previewDataset = dataset;
+      },
+    });
+
+    assert.equal(attempt3.committed, true);
+    assert.equal(step, 'preview');
+    assert.equal(pendingCleanup, null);
+    assert.deepEqual(deletedIds, ['syn-shell-1']);
+    assert.deepEqual(createdIds, ['syn-shell-1', 'syn-shell-2']);
+    assert.equal((previewDataset as Dataset | null)?.id, 'syn-shell-2');
+    assert.equal((previewDataset as Dataset | null)?.patient_id_column, 'USUBJID');
   });
 });

@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 from urllib.parse import quote
 import uuid
 
@@ -161,25 +161,38 @@ async def create_dataset(
         version_name=dataset_in.version_name,
     )
 
-    db.add(dataset)
-    db.flush()
+    try:
+        db.add(dataset)
+        db.flush()
 
-    if parent is not None:
-        sync_dataset_relationship_lineage(
-            db,
-            dataset_id=dataset.id,
-            relationship_type="version",
-            parent_id=parent.id,
-        )
-        propagate_stale_on_new_version(
-            db,
-            parent_version=parent,
-            new_version=dataset,
-            bound_project_id=required_project_id,
-        )
+        if parent is not None:
+            sync_dataset_relationship_lineage(
+                db,
+                dataset_id=dataset.id,
+                relationship_type="version",
+                parent_id=parent.id,
+            )
+            propagate_stale_on_new_version(
+                db,
+                parent_version=parent,
+                new_version=dataset,
+                bound_project_id=required_project_id,
+            )
 
-    db.commit()
-    db.refresh(dataset)
+        if dataset_type == DatasetType.RAW:
+            os.chmod(folder_path, 0o555)
+
+        db.commit()
+        db.refresh(dataset)
+    except Exception:
+        db.rollback()
+        try:
+            if folder_path.exists() and not folder_path.is_symlink():
+                os.chmod(folder_path, 0o755)
+                folder_path.rmdir()
+        except OSError:
+            pass
+        raise
 
     return dataset
 
@@ -452,17 +465,41 @@ async def upload_files(
     dataset_id: str,
     files: List[UploadFile] = File(...),
     project_id: Optional[str] = Query(None),
+    patient_id_column: Optional[str] = Query(None),
     db: Session = Depends(get_db),
 ):
     """
     Upload `.csv`, `.xlsx`, `.xls`, `.sas7bdat`, `.xpt`, or `.parquet` files to a dataset
     using bounded 1 MB chunked streaming into a request-scoped staging directory (zero full-payload
     `list[bytes]` buffering in RAM, enforcing per-file, file-count, and aggregate request byte caps).
+    When `patient_id_column` is supplied, validates it against the parsed tabular header pre-commit
+    so invalid primary keys never leave committed half-finished `SUBJID`-fallback datasets.
     """
     dataset = _get_scoped_dataset(db, dataset_id, project_id=project_id)
     max_files_per_upload, max_per_file_bytes, max_total_upload_bytes = (
         _resolve_dataset_upload_limits()
     )
+
+    validated_upload_pk: Optional[str] = None
+    if patient_id_column is not None:
+        cand_upload_pk = patient_id_column.strip()
+        if not cand_upload_pk:
+            return _catalog_error_response(
+                422,
+                "EMPTY_PATIENT_ID_COLUMN",
+                "patient_id_column must not be empty or whitespace-only.",
+            )
+        if len(cand_upload_pk) > 100:
+            return _catalog_error_response(
+                422,
+                "CATALOG_FIELD_TOO_LONG",
+                "patient_id_column must not exceed 100 characters.",
+            )
+        try:
+            validate_single_column_pk_input(raw_key_column=cand_upload_pk, known_columns=None)
+        except DiffValidationError as exc:
+            return _catalog_error_response(422, exc.code, exc.message)
+        validated_upload_pk = cand_upload_pk
 
     # Step A: Validate file count and pre-validate all filenames & allowed extensions BEFORE touching disk
     if not files or len(files) < 1:
@@ -566,12 +603,30 @@ async def upload_files(
     dataset_folder = Path(dataset.folder_path)
     folder_existed_before = dataset_folder.exists()
     dataset_folder.mkdir(parents=True, exist_ok=True)
-    if dataset.type == DatasetType.RAW and dataset_folder.exists():
+    if dataset_folder.exists() and not dataset_folder.is_symlink():
         os.chmod(dataset_folder, 0o755)
 
     moved_final_paths: List[Path] = []
     uploaded_files: List[DatasetFile] = []
+    parsed_columns_by_file_id: Dict[str, List[str]] = {}
     committed = False
+    shell_deleted = False
+
+    def _rollback_promoted_upload_files() -> None:
+        db.rollback()
+        _cleanup_request_staging_dir(request_staging_dir, staging_root)
+        for fp in moved_final_paths:
+            try:
+                if fp.exists() and not fp.is_symlink():
+                    os.chmod(fp, 0o644)
+                fp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if not folder_existed_before and existing_count == 0:
+            try:
+                dataset_folder.rmdir()
+            except OSError:
+                pass
 
     try:
         promoted_items: List[Tuple[_StagedUploadFile, Path]] = []
@@ -613,6 +668,9 @@ async def upload_files(
                 dataset_file.column_info = column_info_json
                 dataset_file.parse_status = "parsed"
                 dataset_file.parse_error = None
+                parsed_columns_by_file_id[dataset_file.id] = [
+                    col.name if hasattr(col, "name") else str(col) for col in columns
+                ]
                 if dataset.row_count is None:
                     dataset.row_count = row_count
                 if dataset.column_count is None:
@@ -630,6 +688,81 @@ async def upload_files(
                 dataset_file.parse_error = str(e) or "Failed to parse dataset file"
 
             uploaded_files.append(dataset_file)
+
+        if validated_upload_pk is not None:
+            primary_header_cols: Optional[List[str]] = None
+            err_code: Optional[str] = None
+            err_detail: Optional[str] = None
+
+            canonical_parsed = [
+                f
+                for f in CodebookService.canonical_tabular_files(db, dataset)
+                if f.parse_status == "parsed"
+            ]
+            if canonical_parsed:
+                primary_f = canonical_parsed[0]
+                if primary_f.id in parsed_columns_by_file_id:
+                    primary_header_cols = parsed_columns_by_file_id[primary_f.id]
+                else:
+                    try:
+                        resolved_pf = _verify_confined_disk_file_or_404(primary_f.file_path)
+                        primary_header_cols = FileParser.read_header_columns(resolved_pf)
+                    except Exception:
+                        primary_header_cols = None
+
+            if not primary_header_cols:
+                err_code = "PATIENT_ID_COLUMN_UNVERIFIABLE"
+                err_detail = "Dataset has no parsed tabular file header to validate patient_id_column."
+            else:
+                header_set = set(primary_header_cols)
+                try:
+                    validate_single_column_pk_input(
+                        raw_key_column=validated_upload_pk,
+                        known_columns=header_set,
+                    )
+                except DiffValidationError as exc:
+                    err_code = exc.code
+                    err_detail = exc.message
+                if err_code is None and validated_upload_pk not in header_set:
+                    err_code = "PATIENT_ID_COLUMN_NOT_FOUND"
+                    err_detail = (
+                        f"Specified patient_id_column '{validated_upload_pk}' "
+                        f"does not exist in parsed dataset header."
+                    )
+
+            if err_code is not None:
+                _rollback_promoted_upload_files()
+                cleanup_meta: Dict[str, Union[bool, str]] = {"dataset_cleaned_up": False}
+                if existing_count == 0:
+                    shell_ds = db.query(Dataset).filter(Dataset.id == dataset_id).first()
+                    if shell_ds is not None:
+                        if shell_ds.type == DatasetType.RAW and dataset_folder.exists() and not dataset_folder.is_symlink():
+                            os.chmod(dataset_folder, 0o555)
+                        try:
+                            DeletionCoordinator(db, upload_dir=UPLOAD_DIR).delete_dataset(shell_ds)
+                            shell_deleted = True
+                            cleanup_meta = {"dataset_cleaned_up": True}
+                        except DeletionError as del_exc:
+                            db.rollback()
+                            cleanup_meta = {
+                                "dataset_cleaned_up": False,
+                                "cleanup_error_code": del_exc.code,
+                                "cleanup_error": del_exc.detail,
+                            }
+                        except Exception:
+                            db.rollback()
+                            cleanup_meta = {
+                                "dataset_cleaned_up": False,
+                                "cleanup_error": "Server failed to delete temporary dataset shell after primary-key validation error.",
+                            }
+                return _catalog_error_response(
+                    422,
+                    err_code,
+                    err_detail or "Invalid patient_id_column.",
+                    extra=cleanup_meta,
+                )
+
+            dataset.patient_id_column = validated_upload_pk
 
         dataset.file_count = existing_count + len(uploaded_files)
         dataset.total_size = sum(f.file_size for f in uploaded_files) + dataset.total_size
@@ -663,27 +796,20 @@ async def upload_files(
         for f in uploaded_files:
             db.refresh(f)
     except Exception:
-        db.rollback()
-        _cleanup_request_staging_dir(request_staging_dir, staging_root)
-        for fp in moved_final_paths:
-            try:
-                if fp.exists() and not fp.is_symlink():
-                    os.chmod(fp, 0o644)
-                fp.unlink(missing_ok=True)
-            except OSError:
-                pass
-        if not folder_existed_before and existing_count == 0:
-            try:
-                dataset_folder.rmdir()
-            except OSError:
-                pass
+        _rollback_promoted_upload_files()
         raise
     finally:
         _cleanup_request_staging_dir(request_staging_dir, staging_root)
-        if dataset.type == DatasetType.RAW and (committed or existing_count > 0):
-            from ..harness.workspace_guard import WorkspaceGuard
+        if not shell_deleted:
+            refreshed_ds = db.query(Dataset).filter(Dataset.id == dataset_id).first()
+            if (
+                refreshed_ds is not None
+                and refreshed_ds.type == DatasetType.RAW
+                and dataset_folder.exists()
+            ):
+                from ..harness.workspace_guard import WorkspaceGuard
 
-            WorkspaceGuard(db, workspace_root=UPLOAD_DIR).lock_raw_dataset_files(dataset.id)
+                WorkspaceGuard(db, workspace_root=UPLOAD_DIR).lock_raw_dataset_files(dataset_id)
 
     return uploaded_files
 
@@ -730,15 +856,20 @@ def _catalog_error_response(
     status_code: int,
     code: str,
     detail: str,
+    *,
+    extra: Optional[Dict[str, Union[bool, str]]] = None,
 ) -> JSONResponse:
     prefixed = detail if detail.startswith(f"{code}:") else f"{code}: {detail}"
+    content: Dict[str, Union[bool, str]] = {
+        "code": code,
+        "message": prefixed,
+        "detail": prefixed,
+    }
+    if extra:
+        content.update(extra)
     return JSONResponse(
         status_code=status_code,
-        content={
-            "code": code,
-            "message": prefixed,
-            "detail": prefixed,
-        },
+        content=content,
     )
 
 
@@ -806,7 +937,7 @@ async def update_dataset_catalog(
       the parsed tabular header with structured `HTTP 422` and zero SQLite mutation.
     - Guarantees `RAW 0o444` permissions and physical file `SHA-256` digests remain 100% unchanged.
     """
-    from ..harness.workspace_guard import WorkspaceGuard
+    from ..harness.workspace_guard import ReadOnlyDatasetViolationError, WorkspaceGuard
 
     required_pid = _resolve_dual_project_scope(
         project_id,
@@ -867,6 +998,7 @@ async def update_dataset_catalog(
     if "description" in fields_set:
         validated_desc = (payload.description or "").strip() or None
 
+    candidate_pk_to_verify: Optional[str] = None
     validated_pk: Optional[str] = dataset.patient_id_column
     if "patient_id_column" in fields_set:
         if payload.patient_id_column is None:
@@ -885,31 +1017,11 @@ async def update_dataset_catalog(
                     "CATALOG_FIELD_TOO_LONG",
                     "patient_id_column must not exceed 100 characters.",
                 )
-
-            header_cols, err_resp = _read_primary_parsed_header_columns_or_error(db, dataset)
-            if err_resp is not None:
-                try:
-                    validate_single_column_pk_input(raw_key_column=cand_pk, known_columns=None)
-                except DiffValidationError as exc:
-                    return _catalog_error_response(422, exc.code, exc.message)
-                return err_resp
-
-            header_cols_set = set(header_cols or [])
             try:
-                validate_single_column_pk_input(
-                    raw_key_column=cand_pk,
-                    known_columns=header_cols_set,
-                )
+                validate_single_column_pk_input(raw_key_column=cand_pk, known_columns=None)
             except DiffValidationError as exc:
                 return _catalog_error_response(422, exc.code, exc.message)
-
-            if cand_pk not in header_cols_set:
-                return _catalog_error_response(
-                    422,
-                    "PATIENT_ID_COLUMN_NOT_FOUND",
-                    f"Specified patient_id_column '{cand_pk}' does not exist in parsed dataset header.",
-                )
-            validated_pk = cand_pk
+            candidate_pk_to_verify = cand_pk
 
     target_project = db.query(Project).filter(Project.id == required_pid).first()
     if target_project is not None and is_verified_official_synthetic_lineage_demo_project(
@@ -924,32 +1036,81 @@ async def update_dataset_catalog(
             ),
         )
 
-    guard = WorkspaceGuard(db, workspace_root=UPLOAD_DIR)
-    raw_snapshot = (
-        guard.snapshot_raw_files([dataset.id])
-        if dataset.type == DatasetType.RAW
-        else None
+    raw_readonly_violation_detail = (
+        "RAW dataset read-only permission (0o444 file / 0o555 directory) "
+        "or physical file integrity verification failed; catalog metadata update rejected."
     )
+    guard = WorkspaceGuard(db, workspace_root=UPLOAD_DIR)
+    raw_snapshot = None
+    if dataset.type == DatasetType.RAW:
+        try:
+            raw_snapshot = guard.snapshot_raw_files(
+                [dataset.id],
+                enforce_readonly_modes=True,
+            )
+        except ReadOnlyDatasetViolationError:
+            db.rollback()
+            return _catalog_error_response(
+                409,
+                "RAW_READONLY_INTEGRITY_VIOLATION",
+                raw_readonly_violation_detail,
+            )
 
-    if fields_set:
-        if "name" in fields_set:
-            dataset.name = validated_name
-        if "description" in fields_set:
-            dataset.description = validated_desc
-        if "study_name" in fields_set:
-            dataset.study_name = validated_study
-        if "version_name" in fields_set:
-            dataset.version_name = validated_version
-        if "crf_version" in fields_set:
-            dataset.crf_version = validated_crf
-        if "patient_id_column" in fields_set:
-            dataset.patient_id_column = validated_pk
-        dataset.updated_at = datetime.utcnow()
-        db.commit()
-        db.refresh(dataset)
+    if candidate_pk_to_verify is not None:
+        header_cols, err_resp = _read_primary_parsed_header_columns_or_error(db, dataset)
+        if err_resp is not None:
+            return err_resp
 
-    if raw_snapshot is not None:
-        guard.verify_raw_files_unchanged(raw_snapshot)
+        header_cols_set = set(header_cols or [])
+        try:
+            validate_single_column_pk_input(
+                raw_key_column=candidate_pk_to_verify,
+                known_columns=header_cols_set,
+            )
+        except DiffValidationError as exc:
+            return _catalog_error_response(422, exc.code, exc.message)
+
+        if candidate_pk_to_verify not in header_cols_set:
+            return _catalog_error_response(
+                422,
+                "PATIENT_ID_COLUMN_NOT_FOUND",
+                f"Specified patient_id_column '{candidate_pk_to_verify}' does not exist in parsed dataset header.",
+            )
+        validated_pk = candidate_pk_to_verify
+
+    try:
+        if fields_set:
+            if "name" in fields_set:
+                dataset.name = validated_name
+            if "description" in fields_set:
+                dataset.description = validated_desc
+            if "study_name" in fields_set:
+                dataset.study_name = validated_study
+            if "version_name" in fields_set:
+                dataset.version_name = validated_version
+            if "crf_version" in fields_set:
+                dataset.crf_version = validated_crf
+            if "patient_id_column" in fields_set:
+                dataset.patient_id_column = validated_pk
+            dataset.updated_at = datetime.utcnow()
+            db.flush()
+
+        if raw_snapshot is not None:
+            guard.verify_raw_files_unchanged(raw_snapshot)
+
+        if fields_set:
+            db.commit()
+            db.refresh(dataset)
+    except ReadOnlyDatasetViolationError:
+        db.rollback()
+        return _catalog_error_response(
+            409,
+            "RAW_READONLY_INTEGRITY_VIOLATION",
+            raw_readonly_violation_detail,
+        )
+    except Exception:
+        db.rollback()
+        raise
 
     return dataset
 

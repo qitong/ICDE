@@ -362,7 +362,8 @@ export const api = {
     datasetId: string,
     files: File[],
     projectId: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: { patientIdColumn?: string }
   ): Promise<DatasetFile[]> {
     const scopedId = requireClientProjectScope(projectId, 'uploadFiles');
     const formData = new FormData();
@@ -370,8 +371,14 @@ export const api = {
       formData.append('files', file);
     });
 
+    const query = new URLSearchParams({ project_id: scopedId });
+    const trimmedPk = (options?.patientIdColumn ?? '').trim();
+    if (trimmedPk) {
+      query.set('patient_id_column', trimmedPk);
+    }
+
     const response = await authenticatedFetch(
-      `${API_BASE_URL}/api/datasets/${datasetId}/files?project_id=${encodeURIComponent(scopedId)}`,
+      `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/files?${query.toString()}`,
       {
         method: 'POST',
         body: formData,

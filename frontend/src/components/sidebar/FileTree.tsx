@@ -30,7 +30,9 @@ import {
   validateClientReferenceFilename,
 } from '../../utils/referenceLibrary';
 import {
+  buildCatalogCollapsedMarker,
   buildStudyLockCatalogTree,
+  isCatalogFolderExpanded,
   type CatalogDatasetEntry,
   type CatalogLockVersionGroup,
   type CatalogStudyGroup,
@@ -54,6 +56,8 @@ interface TreeItemProps {
   isStale?: boolean;
   staleReason?: string | null;
   staleTestId?: string;
+  dataTestId?: string;
+  chevronTestId?: string;
   onClick?: () => void;
   onToggle?: () => void;
   hasChildren?: boolean;
@@ -70,6 +74,8 @@ function TreeItem({
   isStale = false,
   staleReason,
   staleTestId,
+  dataTestId,
+  chevronTestId,
   onClick,
   onToggle,
   hasChildren = true,
@@ -79,6 +85,9 @@ function TreeItem({
 
   return (
     <button
+      type="button"
+      data-testid={dataTestId}
+      aria-expanded={hasChildren && isExpanded !== undefined ? isExpanded : undefined}
       onClick={onClick}
       title={isStale && staleReason ? `${label} — Stale: ${staleReason}` : label}
       className={`w-full flex items-center gap-2 px-2 py-1.5 text-left text-sm
@@ -92,6 +101,7 @@ function TreeItem({
     >
       {hasChildren ? (
         <span
+          data-testid={chevronTestId}
           className="w-4 h-4 flex items-center justify-center text-muted"
           onClick={(e) => {
             e.stopPropagation();
@@ -761,17 +771,12 @@ function CatalogLockVersionFolder({
 }: CatalogLockVersionFolderProps) {
   const { toggleFolder } = useApp();
   const { folderId, versionName, isDefault, datasets, hasStaleDataset } = versionGroup;
-  const collapsedMarker = `${folderId}-collapsed`;
-  const isExpanded = isSearching
-    ? effectiveExpandedFolders.has(folderId)
-    : effectiveExpandedFolders.has(folderId) || !effectiveExpandedFolders.has(collapsedMarker);
+  const collapsedMarker = buildCatalogCollapsedMarker(folderId);
+  const isExpanded = isCatalogFolderExpanded(folderId, effectiveExpandedFolders, isSearching);
 
   const handleToggle = () => {
     if (isSearching) return;
-    toggleFolder(folderId);
-    if (!effectiveExpandedFolders.has(folderId)) {
-      toggleFolder(collapsedMarker);
-    }
+    toggleFolder(collapsedMarker);
   };
 
   return (
@@ -779,6 +784,8 @@ function CatalogLockVersionFolder({
       <TreeItem
         depth={depth}
         isExpanded={isExpanded}
+        dataTestId={`catalog-version-toggle-${studyName}::${versionName}`}
+        chevronTestId={`catalog-version-chevron-${studyName}::${versionName}`}
         icon={
           <Layers
             size={15}
@@ -831,17 +838,12 @@ function CatalogStudyFolder({
   const { toggleFolder } = useApp();
   const { folderId, studyName, isUncategorized, datasetCount, versions, hasStaleDataset } =
     studyGroup;
-  const collapsedMarker = `${folderId}-collapsed`;
-  const isExpanded = isSearching
-    ? effectiveExpandedFolders.has(folderId)
-    : effectiveExpandedFolders.has(folderId) || !effectiveExpandedFolders.has(collapsedMarker);
+  const collapsedMarker = buildCatalogCollapsedMarker(folderId);
+  const isExpanded = isCatalogFolderExpanded(folderId, effectiveExpandedFolders, isSearching);
 
   const handleToggle = () => {
     if (isSearching) return;
-    toggleFolder(folderId);
-    if (!effectiveExpandedFolders.has(folderId)) {
-      toggleFolder(collapsedMarker);
-    }
+    toggleFolder(collapsedMarker);
   };
 
   return (
@@ -849,6 +851,8 @@ function CatalogStudyFolder({
       <TreeItem
         depth={depth}
         isExpanded={isExpanded}
+        dataTestId={`catalog-study-toggle-${studyName}`}
+        chevronTestId={`catalog-study-chevron-${studyName}`}
         icon={
           isExpanded ? (
             <FolderOpen

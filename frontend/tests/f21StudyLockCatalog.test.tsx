@@ -348,6 +348,87 @@ describe('PIS-F21 Study > Lock Version > Dataset Tree, UploadModal Catalog & Dat
       container.querySelector('[data-testid="catalog-version-folder-Uncategorized::Default"]')
     ).not.toBeNull();
 
+    // Verify BOTH Lock Version and Study folders toggle immediately on the VERY FIRST click and alternate continuously
+    const ia1ToggleBtn = container.querySelector(
+      '[data-testid="catalog-version-toggle-SYNTH-NSCLC-301::IA1-Cut"]'
+    ) as HTMLButtonElement;
+    const ia1Chevron = container.querySelector(
+      '[data-testid="catalog-version-chevron-SYNTH-NSCLC-301::IA1-Cut"]'
+    ) as HTMLElement;
+    expect(ia1ToggleBtn.getAttribute('aria-expanded')).toBe('true');
+    expect(container.querySelector('[data-testid="catalog-dataset-item-syn-adsl-1"]')).not.toBeNull();
+
+    // Click 1 on Lock Version -> collapses immediately
+    await act(async () => {
+      ia1ToggleBtn.click();
+    });
+    expect(ia1ToggleBtn.getAttribute('aria-expanded')).toBe('false');
+    expect(container.querySelector('[data-testid="catalog-dataset-item-syn-adsl-1"]')).toBeNull();
+
+    // Click 2 on Lock Version -> expands immediately
+    await act(async () => {
+      ia1ToggleBtn.click();
+    });
+    expect(ia1ToggleBtn.getAttribute('aria-expanded')).toBe('true');
+    expect(container.querySelector('[data-testid="catalog-dataset-item-syn-adsl-1"]')).not.toBeNull();
+
+    // Click 3 & Click 4 via Lock Version chevron -> collapses then expands cleanly
+    await act(async () => {
+      ia1Chevron.click();
+    });
+    expect(ia1ToggleBtn.getAttribute('aria-expanded')).toBe('false');
+    expect(container.querySelector('[data-testid="catalog-dataset-item-syn-adsl-1"]')).toBeNull();
+
+    await act(async () => {
+      ia1Chevron.click();
+    });
+    expect(ia1ToggleBtn.getAttribute('aria-expanded')).toBe('true');
+    expect(container.querySelector('[data-testid="catalog-dataset-item-syn-adsl-1"]')).not.toBeNull();
+
+    // Now test Study folder 4-click continuous alternation (`true -> false -> true -> false -> true`)
+    const studyToggleBtn = container.querySelector(
+      '[data-testid="catalog-study-toggle-SYNTH-NSCLC-301"]'
+    ) as HTMLButtonElement;
+    const studyChevron = container.querySelector(
+      '[data-testid="catalog-study-chevron-SYNTH-NSCLC-301"]'
+    ) as HTMLElement;
+    expect(studyToggleBtn.getAttribute('aria-expanded')).toBe('true');
+
+    // Click 1 on Study -> collapses immediately
+    await act(async () => {
+      studyToggleBtn.click();
+    });
+    expect(studyToggleBtn.getAttribute('aria-expanded')).toBe('false');
+    expect(
+      container.querySelector('[data-testid="catalog-version-folder-SYNTH-NSCLC-301::IA1-Cut"]')
+    ).toBeNull();
+
+    // Click 2 on Study -> expands immediately
+    await act(async () => {
+      studyToggleBtn.click();
+    });
+    expect(studyToggleBtn.getAttribute('aria-expanded')).toBe('true');
+    expect(
+      container.querySelector('[data-testid="catalog-version-folder-SYNTH-NSCLC-301::IA1-Cut"]')
+    ).not.toBeNull();
+
+    // Click 3 & Click 4 via Study chevron -> collapses then expands cleanly
+    await act(async () => {
+      studyChevron.click();
+    });
+    expect(studyToggleBtn.getAttribute('aria-expanded')).toBe('false');
+    expect(
+      container.querySelector('[data-testid="catalog-version-folder-SYNTH-NSCLC-301::IA1-Cut"]')
+    ).toBeNull();
+
+    await act(async () => {
+      studyChevron.click();
+    });
+    expect(studyToggleBtn.getAttribute('aria-expanded')).toBe('true');
+    expect(
+      container.querySelector('[data-testid="catalog-version-folder-SYNTH-NSCLC-301::IA1-Cut"]')
+    ).not.toBeNull();
+
     // 1. Open inline catalog editor on SYNTH_ADSL and test 422 non-existent PK error banner
     const editBtn = container.querySelector(
       '[data-testid="toggle-catalog-edit-btn"]'
@@ -614,5 +695,170 @@ describe('PIS-F21 Study > Lock Version > Dataset Tree, UploadModal Catalog & Dat
     expect(summaryText).toContain('IA1-Cut');
     expect(summaryText).toContain('CRF v1.0');
     expect(summaryText).toContain('USUBJID');
+  });
+
+  it('explicitly warns and provides one-click recoverable cleanup when invalid upload PK rollback deleteDataset fails', async () => {
+    vi.spyOn(api, 'listProjects').mockResolvedValue([buildSynProject()]);
+    vi.spyOn(api, 'listDatasets').mockResolvedValue([]);
+    vi.spyOn(api, 'listScripts').mockResolvedValue([]);
+    vi.spyOn(api, 'listReferences').mockResolvedValue([]);
+    vi.spyOn(api, 'listConversations').mockResolvedValue([]);
+    vi.spyOn(api, 'listUnassignedAssets').mockResolvedValue({
+      dataset_count: 0,
+      script_count: 0,
+      datasets: [],
+      scripts: [],
+    });
+    vi.spyOn(api, 'getProjectTree').mockResolvedValue({
+      project_id: SYN_PROJECT_ID,
+      project_name: 'SYN-ONCO-F21-WORKSPACE',
+      studies: [],
+    });
+
+    let createCount = 0;
+    const createSpy = vi.spyOn(api, 'createDataset').mockImplementation(async (opts) => {
+      createCount += 1;
+      return buildSynDataset({
+        id: `syn-cleanup-shell-${createCount}`,
+        name: opts.name,
+        study_name: opts.study_name ?? 'SYNTH-NSCLC-301',
+        version_name: opts.version_name ?? 'IA1-Cut',
+      });
+    });
+    vi.spyOn(api, 'uploadFiles').mockImplementation(
+      async (dsId) => buildSynDataset({ id: dsId, name: 'SYNTH_ADSL' }).files!
+    );
+    vi.spyOn(api, 'getFilePreview').mockResolvedValue({
+      dataset_id: 'syn-cleanup-shell-2',
+      file_id: 'syn-cleanup-shell-2-file',
+      file_name: 'SYNTH_ADSL.csv',
+      file_type: 'csv',
+      parse_status: 'parsed',
+      row_count: 80,
+      column_count: 4,
+      columns: [],
+      sample_rows: [],
+    });
+
+    let failDeleteOnce = true;
+    const deleteSpy = vi.spyOn(api, 'deleteDataset').mockImplementation(async () => {
+      if (failDeleteOnce) {
+        failDeleteOnce = false;
+        throw new ApiError(503, 'SYN simulated deleteDataset network failure', {
+          code: 'CLEANUP_UNAVAILABLE',
+        });
+      }
+    });
+
+    vi.spyOn(api, 'updateDatasetCatalog').mockImplementation(async (dsId, payload) => {
+      if (payload.patient_id_column === 'BAD_PK_COL') {
+        throw new ApiError(
+          422,
+          "PATIENT_ID_COLUMN_NOT_FOUND: Column 'BAD_PK_COL' does not exist",
+          { code: 'PATIENT_ID_COLUMN_NOT_FOUND' }
+        );
+      }
+      return buildSynDataset({
+        id: dsId,
+        name: 'SYNTH_ADSL_RECOVERY',
+        patient_id_column: payload.patient_id_column ?? 'USUBJID',
+      });
+    });
+    vi.spyOn(api, 'getDataset').mockImplementation(async (dsId) =>
+      buildSynDataset({
+        id: dsId,
+        name: 'SYNTH_ADSL_RECOVERY',
+        patient_id_column: 'USUBJID',
+      })
+    );
+
+    await act(async () => {
+      root!.render(
+        <AppProvider>
+          <UploadModal isOpen={true} onClose={() => {}} onUploadComplete={() => {}} />
+        </AppProvider>
+      );
+    });
+    await flushMicrotasks();
+
+    const nameIn = container.querySelector(
+      '[data-testid="upload-dataset-name-input"]'
+    ) as HTMLInputElement;
+    const pkIn = container.querySelector(
+      '[data-testid="upload-patient-id-column-input"]'
+    ) as HTMLInputElement;
+    const fileIn = container.querySelector(
+      '[data-testid="dataset-upload-file-input"]'
+    ) as HTMLInputElement;
+
+    const synFile = new File(['SUBJID,USUBJID\n001,SYN-001\n'], 'SYNTH_ADSL.csv', {
+      type: 'text/csv',
+    });
+    Object.defineProperty(fileIn, 'files', {
+      value: [synFile],
+      configurable: true,
+    });
+
+    await act(async () => {
+      setNativeInputValue(nameIn, 'SYNTH_ADSL_RECOVERY');
+      setNativeInputValue(pkIn, 'BAD_PK_COL');
+      fileIn.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    const uploadBtn = container.querySelector(
+      '[data-testid="upload-submit-btn"]'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      uploadBtn.click();
+    });
+    await flushMicrotasks();
+
+    // Error banner is NOT silent about cleanup failure, and dedicated recovery banner + button appear
+    const errText = container.querySelector('[data-testid="upload-error-banner"]')?.textContent ?? '';
+    expect(errText).toContain('PATIENT_ID_COLUMN_NOT_FOUND');
+    expect(errText).toContain('SYN simulated deleteDataset network failure');
+
+    const recoveryBanner = container.querySelector(
+      '[data-testid="upload-cleanup-recovery-banner"]'
+    );
+    expect(recoveryBanner).not.toBeNull();
+    expect(recoveryBanner?.textContent).toContain('syn-cleanup-shell-1');
+
+    // Click one-click "重试清理残留数据集" recovery button
+    const retryCleanupBtn = container.querySelector(
+      '[data-testid="upload-retry-cleanup-btn"]'
+    ) as HTMLButtonElement;
+    expect(retryCleanupBtn).not.toBeNull();
+    await act(async () => {
+      retryCleanupBtn.click();
+    });
+    await flushMicrotasks();
+
+    expect(deleteSpy).toHaveBeenCalledTimes(2);
+    expect(deleteSpy).toHaveBeenLastCalledWith('syn-cleanup-shell-1', SYN_PROJECT_ID);
+    expect(container.querySelector('[data-testid="upload-cleanup-recovery-banner"]')).toBeNull();
+    expect(
+      container.querySelector('[data-testid="upload-cleanup-recovered-banner"]')?.textContent
+    ).toContain('已成功清理残留的临时数据集');
+
+    // Now correct PK to USUBJID and complete upload
+    const retryPkIn = container.querySelector(
+      '[data-testid="upload-patient-id-column-input"]'
+    ) as HTMLInputElement;
+    const retrySubmitBtn = container.querySelector(
+      '[data-testid="upload-submit-btn"]'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      setNativeInputValue(retryPkIn, 'USUBJID');
+    });
+    await act(async () => {
+      retrySubmitBtn.click();
+    });
+    await flushMicrotasks();
+
+    expect(createSpy).toHaveBeenCalledTimes(2);
+    expect(
+      container.querySelector('[data-testid="upload-catalog-summary"]')?.textContent
+    ).toContain('USUBJID');
   });
 });

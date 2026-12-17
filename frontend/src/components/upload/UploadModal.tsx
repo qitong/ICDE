@@ -1,5 +1,5 @@
 import React, { useState, useRef, useCallback, useEffect } from 'react';
-import { X, Upload, FileSpreadsheet, AlertCircle, CheckCircle2, Loader2, FolderOpen } from 'lucide-react';
+import { X, Upload, FileSpreadsheet, AlertCircle, CheckCircle2, Loader2, FolderOpen, RotateCcw } from 'lucide-react';
 import { api } from '../../services/api';
 import { TablePreview } from './TablePreview';
 import { DatasetRelationModal } from '../modals';
@@ -13,7 +13,11 @@ import {
   resolveCatalogStudyLabel,
   resolveCatalogVersionLabel,
 } from '../../utils/studyLockCatalog';
-import { runDatasetUploadFlow, type UploadFileDraft } from '../../utils/workspaceAsyncFlows';
+import {
+  runDatasetUploadFlow,
+  type PendingUploadCleanupState,
+  type UploadFileDraft,
+} from '../../utils/workspaceAsyncFlows';
 import type { Dataset } from '../../types';
 
 interface UploadModalProps {
@@ -27,7 +31,7 @@ type FileWithPreview = UploadFileDraft<File>;
 type UploadStep = 'input' | 'uploading' | 'preview';
 
 export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalProps) {
-  const { state, projectEpochCoordinator } = useApp();
+  const { state, projectEpochCoordinator, refreshDatasets, loadProjectTree } = useApp();
   const [step, setStep] = useState<UploadStep>('input');
   const [datasetName, setDatasetName] = useState('');
   const [studyName, setStudyName] = useState('');
@@ -37,6 +41,9 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
   const [description, setDescription] = useState('');
   const [files, setFiles] = useState<FileWithPreview[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [pendingCleanup, setPendingCleanup] = useState<PendingUploadCleanupState | null>(null);
+  const [retryingCleanup, setRetryingCleanup] = useState(false);
+  const [cleanupRecoveredNotice, setCleanupRecoveredNotice] = useState<string | null>(null);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [createdDataset, setCreatedDataset] = useState<Dataset | null>(null);
   const [showRelationModal, setShowRelationModal] = useState(false);
@@ -53,6 +60,9 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
     setDescription('');
     setFiles([]);
     setError(null);
+    setPendingCleanup(null);
+    setRetryingCleanup(false);
+    setCleanupRecoveredNotice(null);
     setUploadProgress(0);
     setCreatedDataset(null);
     setShowRelationModal(false);
@@ -122,6 +132,7 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
   };
 
   const handleUpload = async () => {
+    setCleanupRecoveredNotice(null);
     await runDatasetUploadFlow({
       activeProjectId: state.currentProjectId,
       datasetName,
@@ -129,6 +140,10 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
       versionName,
       crfVersion,
       patientIdColumn,
+      pendingCleanupDatasetId:
+        pendingCleanup && pendingCleanup.projectId === state.currentProjectId
+          ? pendingCleanup.datasetId
+          : null,
       description,
       files,
       coordinator: projectEpochCoordinator,
@@ -136,11 +151,62 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
       onStep: setStep,
       onProgress: setUploadProgress,
       onError: setError,
+      onCleanupFailure: (nextCleanupState) => {
+        setPendingCleanup(nextCleanupState);
+        if (nextCleanupState) {
+          setCleanupRecoveredNotice(null);
+        }
+      },
       onPreviewReady: ({ dataset, files: updatedFiles }) => {
         setCreatedDataset(dataset);
         setFiles(updatedFiles);
       },
     });
+  };
+
+  const handleRetryCleanup = async () => {
+    if (!pendingCleanup || retryingCleanup) return;
+    const target = pendingCleanup;
+    setRetryingCleanup(true);
+    setCleanupRecoveredNotice(null);
+    try {
+      await api.deleteDataset(target.datasetId, target.projectId);
+      setPendingCleanup(null);
+      setError(target.primaryError);
+      setCleanupRecoveredNotice(
+        `已成功清理残留的临时数据集「${target.datasetName}」，请修正受试者主键列名后重新上传。`
+      );
+      if (state.currentProjectId === target.projectId) {
+        await Promise.all([refreshDatasets(), loadProjectTree()]);
+      }
+    } catch (cleanupErr) {
+      const status =
+        cleanupErr && typeof cleanupErr === 'object' && 'status' in cleanupErr
+          ? (cleanupErr as { status?: unknown }).status
+          : undefined;
+      if (status === 404) {
+        setPendingCleanup(null);
+        setError(target.primaryError);
+        setCleanupRecoveredNotice(
+          `残留临时数据集「${target.datasetName}」已不存在（无需重复清理），请修正受试者主键列名后重新上传。`
+        );
+        if (state.currentProjectId === target.projectId) {
+          await Promise.all([refreshDatasets(), loadProjectTree()]);
+        }
+      } else {
+        const nextCleanupMsg =
+          cleanupErr instanceof Error ? cleanupErr.message : 'Failed to delete temporary dataset';
+        setPendingCleanup({
+          ...target,
+          cleanupError: nextCleanupMsg,
+        });
+        setError(
+          `${target.primaryError}（清理失败警告：未能自动删除临时数据集「${target.datasetName}」[${target.datasetId}]：${nextCleanupMsg}。请重试清理后再上传。）`
+        );
+      }
+    } finally {
+      setRetryingCleanup(false);
+    }
   };
 
   const handleClose = () => {
@@ -151,6 +217,9 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
       createdDataset.project_id === state.currentProjectId
     ) {
       onUploadComplete();
+    } else if (pendingCleanup && pendingCleanup.projectId === state.currentProjectId) {
+      void refreshDatasets();
+      void loadProjectTree();
     }
     resetLocalModalState();
     onClose();
@@ -344,10 +413,51 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
                 <div
                   role="alert"
                   data-testid="upload-error-banner"
-                  className="flex items-center gap-2 px-4 py-3 bg-error/10 text-error rounded-lg"
+                  className="flex items-start gap-2 px-4 py-3 bg-error/10 text-error rounded-lg"
                 >
-                  <AlertCircle size={18} />
-                  <span className="text-sm">{error}</span>
+                  <AlertCircle size={18} className="shrink-0 mt-0.5" />
+                  <span className="text-sm break-words">{error}</span>
+                </div>
+              )}
+
+              {/* Recoverable cleanup failure banner when temporary dataset deletion failed */}
+              {pendingCleanup && (
+                <div
+                  role="status"
+                  data-testid="upload-cleanup-recovery-banner"
+                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3 rounded-lg bg-amber-50 border border-amber-300 text-amber-900 text-xs"
+                >
+                  <div className="space-y-1">
+                    <p className="font-semibold">
+                      临时数据集「{pendingCleanup.datasetName}」（ID:{' '}
+                      <code className="font-mono">{pendingCleanup.datasetId}</code>）清理未完成
+                    </p>
+                    <p className="text-amber-800">
+                      失败原因：{pendingCleanup.cleanupError}。可点击右侧按钮重试删除，或修正主键后直接点击
+                      Upload（系统会先清理残留项再重建，不会叠加半成品）。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="upload-retry-cleanup-btn"
+                    disabled={retryingCleanup}
+                    onClick={() => void handleRetryCleanup()}
+                    className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-amber-800 text-white hover:bg-amber-900 disabled:opacity-50 font-medium transition-colors cursor-pointer"
+                  >
+                    <RotateCcw size={13} className={retryingCleanup ? 'animate-spin' : ''} />
+                    <span>{retryingCleanup ? '清理中...' : '重试清理残留数据集'}</span>
+                  </button>
+                </div>
+              )}
+
+              {cleanupRecoveredNotice && !pendingCleanup && (
+                <div
+                  role="status"
+                  data-testid="upload-cleanup-recovered-banner"
+                  className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs"
+                >
+                  <CheckCircle2 size={15} className="shrink-0" />
+                  <span>{cleanupRecoveredNotice}</span>
                 </div>
               )}
 

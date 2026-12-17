@@ -934,3 +934,261 @@ def test_f21_5_cross_card_cdisc_preview_download_lineage_script_rev_and_version_
     assert post_diff.json()["key_column"] == "USUBJID"
     assert _sha256_file(ia1_disk) == ia1_sha
     assert _sha256_file(final_disk) == final_sha
+
+
+def test_f21_6_patch_rejects_anomalous_raw_permissions_and_never_commits_on_raw_verify_failure(
+    f21_env,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """
+    [F21-6 Review Regressions P1 + P2]
+    1. Pre-commit defensive RAW permission guard: if a RAW dataset's physical file (`0o444`) or
+       directory (`0o555`) has anomalous/writable permissions (e.g. `0o644` file, `0o755` dir, or
+       both), `PATCH /api/datasets/{id}` rejects fail-closed (`HTTP 409 RAW_READONLY_INTEGRITY_VIOLATION`)
+       with zero host-path leakage and zero SQLite catalog mutation.
+    2. Pre-commit RAW verification atomicity: if `WorkspaceGuard.verify_raw_files_unchanged` fails
+       (whether raising `ReadOnlyDatasetViolationError` or an injected `RuntimeError`), SQLite is
+       rolled back BEFORE commit so catalog metadata is NEVER persisted on verification failure.
+    """
+    from app.harness.workspace_guard import ReadOnlyDatasetViolationError, WorkspaceGuard
+
+    client: TestClient = f21_env["client"]
+    SessionFactory = f21_env["SessionFactory"]
+    upload_dir: Path = f21_env["upload_dir"]
+
+    proj = _create_project(client, "SYN-F21-RAW-MODE-GUARD")
+    pid = proj["id"]
+
+    raw_bytes = b"SUBJID,USUBJID,AVAL\n0001,SYN-RAW-0001,42.5\n"
+    expected_sha = _sha256_bytes(raw_bytes)
+    ds, uploaded = _create_and_upload_dataset(
+        client,
+        project_id=pid,
+        name="SYNTH_RAW_MODE_GUARD",
+        filename="SYNTH_RAW_MODE_GUARD.csv",
+        payload_bytes=raw_bytes,
+        study_name="SYNTH-GUARD-301",
+        version_name="IA1-Cut",
+        description="SYN baseline locked description",
+    )
+    ds_id = ds["id"]
+
+    with SessionFactory() as db:
+        file_row = db.query(DatasetFile).filter(DatasetFile.id == uploaded["id"]).one()
+        file_path = Path(file_row.file_path)
+        folder_path = file_path.parent
+
+    assert stat.S_IMODE(file_path.stat().st_mode) == 0o444
+    assert stat.S_IMODE(folder_path.stat().st_mode) == 0o555
+
+    # Case 1a: Both directory (`0o755`) and file (`0o644`) writable -> fail-closed 409, zero commit
+    os.chmod(folder_path, 0o755)
+    os.chmod(file_path, 0o644)
+    r_both = client.patch(
+        f"/api/datasets/{ds_id}?project_id={pid}",
+        json={"description": "SYN unlocked both probe", "version_name": "TAMPER-CUT"},
+    )
+    assert r_both.status_code == 409, r_both.text
+    assert r_both.json()["code"] == "RAW_READONLY_INTEGRITY_VIOLATION"
+    assert str(upload_dir) not in r_both.text
+
+    # Case 1b: Directory locked (`0o555`) while file alone is writable (`0o644`) -> fail-closed 409
+    os.chmod(folder_path, 0o555)
+    r_file_only = client.patch(
+        f"/api/datasets/{ds_id}?project_id={pid}",
+        json={"description": "SYN unlocked file probe"},
+    )
+    assert r_file_only.status_code == 409, r_file_only.text
+    assert r_file_only.json()["code"] == "RAW_READONLY_INTEGRITY_VIOLATION"
+
+    # Case 1c: File locked (`0o444`) while directory alone is writable (`0o755`) -> fail-closed 409
+    os.chmod(folder_path, 0o755)
+    os.chmod(file_path, 0o444)
+    r_dir_only = client.patch(
+        f"/api/datasets/{ds_id}?project_id={pid}",
+        json={"description": "SYN unlocked dir probe"},
+    )
+    assert r_dir_only.status_code == 409, r_dir_only.text
+    assert r_dir_only.json()["code"] == "RAW_READONLY_INTEGRITY_VIOLATION"
+
+    with SessionFactory() as db:
+        stored_after_mode_rejects = db.query(Dataset).filter(Dataset.id == ds_id).one()
+        assert stored_after_mode_rejects.description == "SYN baseline locked description"
+        assert stored_after_mode_rejects.version_name == "IA1-Cut"
+
+    # Restore strict `0o555` dir & `0o444` file -> verify normal PATCH works again
+    os.chmod(file_path, 0o444)
+    os.chmod(folder_path, 0o555)
+
+    # Case 2a: `verify_raw_files_unchanged` raises `ReadOnlyDatasetViolationError` pre-commit -> 409 & zero commit
+    def _fail_verify_violation(_self, _snapshot):
+        raise ReadOnlyDatasetViolationError(
+            "SYN injected RAW drift during pre-commit verification",
+            dataset_id=ds_id,
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(WorkspaceGuard, "verify_raw_files_unchanged", _fail_verify_violation)
+        r_verify_409 = client.patch(
+            f"/api/datasets/{ds_id}?project_id={pid}",
+            json={"description": "SYN should rollback on violation", "version_name": "DRIFT-CUT"},
+        )
+        assert r_verify_409.status_code == 409, r_verify_409.text
+        assert r_verify_409.json()["code"] == "RAW_READONLY_INTEGRITY_VIOLATION"
+
+    with SessionFactory() as db:
+        stored_after_violation = db.query(Dataset).filter(Dataset.id == ds_id).one()
+        assert stored_after_violation.description == "SYN baseline locked description"
+        assert stored_after_violation.version_name == "IA1-Cut"
+
+    # Case 2b: `verify_raw_files_unchanged` raises unexpected `RuntimeError` -> rolls back BEFORE commit
+    def _fail_verify_runtime(_self, _snapshot):
+        raise RuntimeError("SYN injected post-flush pre-commit RAW verification failure")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(WorkspaceGuard, "verify_raw_files_unchanged", _fail_verify_runtime)
+        with pytest.raises(RuntimeError, match="SYN injected"):
+            client.patch(
+                f"/api/datasets/{ds_id}?project_id={pid}",
+                json={"description": "SYN post-commit metadata must never persist"},
+            )
+
+    with SessionFactory() as db:
+        stored_after_runtime_err = db.query(Dataset).filter(Dataset.id == ds_id).one()
+        assert stored_after_runtime_err.description == "SYN baseline locked description"
+        assert stored_after_runtime_err.version_name == "IA1-Cut"
+
+    # Case 2c: Healthy RAW permissions + passing verify commits normally while keeping 0o444/0o555 & SHA-256
+    r_ok = client.patch(
+        f"/api/datasets/{ds_id}?project_id={pid}",
+        json={"description": "SYN verified safe update", "version_name": "IA2-Cut"},
+    )
+    assert r_ok.status_code == 200, r_ok.text
+    assert r_ok.json()["description"] == "SYN verified safe update"
+    assert r_ok.json()["version_name"] == "IA2-Cut"
+    assert stat.S_IMODE(file_path.stat().st_mode) == 0o444
+    assert stat.S_IMODE(folder_path.stat().st_mode) == 0o555
+    assert _sha256_file(file_path) == expected_sha
+
+
+def test_f21_7_upload_files_precommit_pk_validation_and_server_cleanup_compensation(
+    f21_env,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """
+    [F21-2 Review Regression P2 #4]
+    1. When `POST /api/datasets/{id}/files?project_id=...&patient_id_column=BAD_PK_COL` fails header
+       PK validation, the server rolls back `DatasetFile` + `DatasetVariable` + disk files BEFORE
+       `db.commit()` and deletes the temporary empty `Dataset` shell via `DeletionCoordinator`
+       (`dataset_cleaned_up == True`), never leaving a half-baked `SUBJID` dataset behind.
+    2. If `DeletionCoordinator.delete_dataset` itself fails during shell cleanup, uploaded files
+       STILL remain rolled back (`file_count == 0`, zero committed RAW files) and the structured
+       `422` response reports `dataset_cleaned_up == False` + `cleanup_error` so the client surfaces
+       explicit recoverable cleanup UI.
+    3. Valid `patient_id_column=USUBJID` passed to `upload_files` commits atomically with `0o444`/`0o555`.
+    """
+    from app.services.deletion_coordinator import DeletionCoordinator, DeletionError
+
+    client: TestClient = f21_env["client"]
+    SessionFactory = f21_env["SessionFactory"]
+    upload_dir: Path = f21_env["upload_dir"]
+
+    proj = _create_project(client, "SYN-F21-ATOMIC-UPLOAD-PK")
+    pid = proj["id"]
+    csv_payload = b"SUBJID,USUBJID,AVAL\n0001,SYN-UP-0001,10.5\n0002,SYN-UP-0002,14.0\n"
+
+    # 1. Invalid `patient_id_column` during `upload_files` -> 422 + full rollback & shell deletion
+    shell_1 = client.post(
+        "/api/datasets",
+        json={
+            "name": "SYNTH_BAD_PK_UPLOAD",
+            "project_id": pid,
+            "study_name": "SYNTH-NSCLC-301",
+            "version_name": "IA1-Cut",
+        },
+    )
+    assert shell_1.status_code == 201, shell_1.text
+    shell_1_id = shell_1.json()["id"]
+    assert stat.S_IMODE((upload_dir / shell_1_id).stat().st_mode) == 0o555
+
+    bad_up = client.post(
+        f"/api/datasets/{shell_1_id}/files?project_id={pid}&patient_id_column=NON_EXISTENT_PK",
+        files=[("files", ("SYNTH_BAD_PK.csv", csv_payload, "text/csv"))],
+    )
+    assert bad_up.status_code == 422, bad_up.text
+    bad_body = bad_up.json()
+    assert bad_body["code"] == "PATIENT_ID_COLUMN_NOT_FOUND"
+    assert bad_body["dataset_cleaned_up"] is True
+    assert client.get(f"/api/datasets/{shell_1_id}?project_id={pid}").status_code == 404
+    assert not (upload_dir / shell_1_id).exists()
+
+    # 2. Fault injection: `DeletionCoordinator.delete_dataset` fails during `upload_files` 422 cleanup
+    shell_2 = client.post(
+        "/api/datasets",
+        json={
+            "name": "SYNTH_CLEANUP_FAIL_SHELL",
+            "project_id": pid,
+            "study_name": "SYNTH-NSCLC-301",
+            "version_name": "IA1-Cut",
+        },
+    )
+    assert shell_2.status_code == 201
+    shell_2_id = shell_2.json()["id"]
+
+    def _fail_shell_delete(_self, _dataset):
+        raise DeletionError(
+            status_code=409,
+            code="SYN_SIMULATED_CLEANUP_CONFLICT",
+            detail="SYN_SIMULATED_CLEANUP_CONFLICT: Simulated transient lock during shell cleanup",
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(DeletionCoordinator, "delete_dataset", _fail_shell_delete)
+        bad_up_2 = client.post(
+            f"/api/datasets/{shell_2_id}/files?project_id={pid}&patient_id_column=NON_EXISTENT_PK",
+            files=[("files", ("SYNTH_BAD_PK_2.csv", csv_payload, "text/csv"))],
+        )
+        assert bad_up_2.status_code == 422, bad_up_2.text
+        bad_body_2 = bad_up_2.json()
+        assert bad_body_2["code"] == "PATIENT_ID_COLUMN_NOT_FOUND"
+        assert bad_body_2["dataset_cleaned_up"] is False
+        assert bad_body_2["cleanup_error_code"] == "SYN_SIMULATED_CLEANUP_CONFLICT"
+
+    # Even when shell deletion failed, ZERO uploaded files were committed!
+    with SessionFactory() as db:
+        file_count = db.query(DatasetFile).filter(DatasetFile.dataset_id == shell_2_id).count()
+        assert file_count == 0
+    assert list((upload_dir / shell_2_id).iterdir()) == []
+
+    # Client retry cleanup via `DELETE /api/datasets/{id}?project_id=...` recovers cleanly (204)
+    retry_del = client.delete(f"/api/datasets/{shell_2_id}?project_id={pid}")
+    assert retry_del.status_code == 204
+    assert client.get(f"/api/datasets/{shell_2_id}?project_id={pid}").status_code == 404
+
+    # 3. Valid `patient_id_column=USUBJID` in `upload_files` commits atomically with `0o444`/`0o555`
+    shell_3 = client.post(
+        "/api/datasets",
+        json={
+            "name": "SYNTH_VALID_PK_UPLOAD",
+            "project_id": pid,
+            "study_name": "SYNTH-NSCLC-301",
+            "version_name": "Final-DBL",
+        },
+    )
+    assert shell_3.status_code == 201
+    shell_3_id = shell_3.json()["id"]
+
+    ok_up = client.post(
+        f"/api/datasets/{shell_3_id}/files?project_id={pid}&patient_id_column=USUBJID",
+        files=[("files", ("SYNTH_VALID_PK.csv", csv_payload, "text/csv"))],
+    )
+    assert ok_up.status_code == 200, ok_up.text
+    fetched_ok = client.get(f"/api/datasets/{shell_3_id}?project_id={pid}").json()
+    assert fetched_ok["patient_id_column"] == "USUBJID"
+    assert fetched_ok["file_count"] == 1
+    with SessionFactory() as db:
+        ok_f = db.query(DatasetFile).filter(DatasetFile.dataset_id == shell_3_id).one()
+        ok_disk = Path(ok_f.file_path)
+    assert stat.S_IMODE(ok_disk.stat().st_mode) == 0o444
+    assert stat.S_IMODE(ok_disk.parent.stat().st_mode) == 0o555
+    assert _sha256_file(ok_disk) == _sha256_bytes(csv_payload)

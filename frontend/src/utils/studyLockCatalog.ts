@@ -92,6 +92,27 @@ export function buildCatalogDatasetFolderId(datasetId: string): string {
   return `catalog-dataset::${datasetId}`;
 }
 
+export function buildCatalogCollapsedMarker(folderId: string): string {
+  return `${folderId}-collapsed`;
+}
+
+/**
+ * Compute whether a default-expanded catalog folder (`Study` or `Lock Version`) is expanded.
+ * - During active search (`isSearching === true`), expansion is driven solely by `autoExpanded` (`folderId`).
+ * - Outside search (`isSearching === false`), folders start expanded and toggle strictly on the single
+ *   `${folderId}-collapsed` marker so every click alternates deterministically (`true -> false -> true -> false`).
+ */
+export function isCatalogFolderExpanded(
+  folderId: string,
+  effectiveExpandedFolders: ReadonlySet<string>,
+  isSearching: boolean
+): boolean {
+  if (isSearching) {
+    return effectiveExpandedFolders.has(folderId);
+  }
+  return !effectiveExpandedFolders.has(buildCatalogCollapsedMarker(folderId));
+}
+
 /**
  * Extract deduplicated parsed header column names available on a `Dataset` record
  * (via `dataset.column_labels`, primary/parsed `DatasetFile.column_labels`, or optional preview columns).
