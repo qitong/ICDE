@@ -28,6 +28,7 @@
     "src/utils/clientAuth.ts",
     "src/utils/datasetPreviewPagination.ts",
     "src/utils/studyLockCatalog.ts",
+    "src/utils/lockInventoryCompare.ts",
     "src/utils/__tests__/**/*.test.ts"
   ]
 }
