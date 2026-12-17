@@ -1108,4 +1108,134 @@ describe('PIS-F21 Study > Lock Version > Dataset Tree, UploadModal Catalog & Dat
     expect(summaryText).toContain('IA2-Cut');
     expect(summaryText).toContain('USUBJID');
   });
+
+  it('never calls deleteDataset or prompts delete-retry when uploadFiles encounters post-commit 500 or ambiguous network failure', async () => {
+    vi.spyOn(api, 'listProjects').mockResolvedValue([buildSynProject()]);
+    vi.spyOn(api, 'listDatasets').mockResolvedValue([]);
+    vi.spyOn(api, 'listScripts').mockResolvedValue([]);
+    vi.spyOn(api, 'listReferences').mockResolvedValue([]);
+    vi.spyOn(api, 'listConversations').mockResolvedValue([]);
+    vi.spyOn(api, 'listUnassignedAssets').mockResolvedValue({
+      dataset_count: 0,
+      script_count: 0,
+      datasets: [],
+      scripts: [],
+    });
+    vi.spyOn(api, 'getProjectTree').mockResolvedValue(buildTreeFromDatasets(SYN_PROJECT_ID, []));
+
+    let createSeq = 0;
+    vi.spyOn(api, 'createDataset').mockImplementation(async (opts) => {
+      createSeq += 1;
+      return {
+        ...buildSynDataset({
+          id: `syn-uncertain-ui-${createSeq}`,
+          name: opts.name,
+          study_name: opts.study_name ?? 'SYNTH-NSCLC-301',
+          version_name: opts.version_name ?? 'IA2-Cut',
+          file_count: 0,
+          files: [],
+        }),
+        upload_cleanup_token: `syn-tok-ui-${createSeq}`,
+      };
+    });
+
+    vi.spyOn(api, 'uploadFiles').mockRejectedValue(
+      new ApiError(500, 'SYN post-commit response failure', { code: 'INTERNAL_ERROR' })
+    );
+
+    let probeShouldSucceedAsCommitted = false;
+    vi.spyOn(api, 'getDataset').mockImplementation(async (dsId) => {
+      if (!probeShouldSucceedAsCommitted) {
+        throw new ApiError(503, 'SYN probe temporarily unreachable', { code: 'PROBE_UNAVAILABLE' });
+      }
+      return buildSynDataset({
+        id: dsId,
+        name: 'SYNTH_UNCERTAIN_ADSL',
+        study_name: 'SYNTH-NSCLC-301',
+        version_name: 'IA2-Cut',
+        patient_id_column: 'USUBJID',
+        file_count: 1,
+      });
+    });
+
+    vi.spyOn(api, 'getFilePreview').mockResolvedValue({
+      dataset_id: 'syn-uncertain-ui-2',
+      file_id: 'syn-uncertain-ui-2-file',
+      file_name: 'SYNTH_UNCERTAIN_ADSL.csv',
+      file_type: 'csv',
+      parse_status: 'parsed',
+      row_count: 30,
+      column_count: 2,
+      columns: [],
+      sample_rows: [],
+    });
+    const deleteSpy = vi.spyOn(api, 'deleteDataset').mockResolvedValue();
+
+    await act(async () => {
+      root!.render(
+        <AppProvider>
+          <UploadModal isOpen={true} onClose={() => {}} onUploadComplete={() => {}} />
+        </AppProvider>
+      );
+    });
+    await flushMicrotasks();
+
+    const nameIn = container.querySelector(
+      '[data-testid="upload-dataset-name-input"]'
+    ) as HTMLInputElement;
+    const pkIn = container.querySelector(
+      '[data-testid="upload-patient-id-column-input"]'
+    ) as HTMLInputElement;
+    const fileIn = container.querySelector(
+      '[data-testid="dataset-upload-file-input"]'
+    ) as HTMLInputElement;
+    const synFile = new File(['SUBJID,USUBJID\n001,SYN-001\n'], 'SYNTH_UNCERTAIN_ADSL.csv', {
+      type: 'text/csv',
+    });
+    Object.defineProperty(fileIn, 'files', {
+      value: [synFile],
+      configurable: true,
+    });
+
+    await act(async () => {
+      setNativeInputValue(nameIn, 'SYNTH_UNCERTAIN_ADSL');
+      setNativeInputValue(pkIn, 'USUBJID');
+      fileIn.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    // Attempt 1: uploadFiles -> 500 AND getDataset -> 503 (true response uncertainty):
+    // MUST NOT call deleteDataset and MUST NOT render `upload-cleanup-recovery-banner`!
+    const uploadBtn = container.querySelector(
+      '[data-testid="upload-submit-btn"]'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      uploadBtn.click();
+    });
+    await flushMicrotasks();
+
+    expect(deleteSpy).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-testid="upload-cleanup-recovery-banner"]')).toBeNull();
+    expect(container.querySelector('[data-testid="upload-retry-cleanup-btn"]')).toBeNull();
+    expect(container.querySelector('[data-testid="upload-error-banner"]')?.textContent).toContain(
+      '未执行自动删除'
+    );
+
+    // Attempt 2: uploadFiles -> 500 (post-commit refresh failure) while getDataset -> 200 (file_count: 1):
+    // Automatically recovers into preview without calling deleteDataset!
+    probeShouldSucceedAsCommitted = true;
+    const retryUploadBtn = container.querySelector(
+      '[data-testid="upload-submit-btn"]'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      retryUploadBtn.click();
+    });
+    await flushMicrotasks();
+
+    expect(deleteSpy).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-testid="upload-cleanup-recovery-banner"]')).toBeNull();
+    const summary =
+      container.querySelector('[data-testid="upload-catalog-summary"]')?.textContent ?? '';
+    expect(summary).toContain('IA2-Cut');
+    expect(summary).toContain('USUBJID');
+  });
 });

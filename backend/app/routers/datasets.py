@@ -184,6 +184,7 @@ async def create_dataset(
             version_name=dataset_in.version_name,
         )
 
+        create_committed = False
         try:
             db.add(dataset)
             db.flush()
@@ -206,25 +207,39 @@ async def create_dataset(
                 os.chmod(folder_path, 0o555)
 
             db.commit()
-            db.refresh(dataset)
+            create_committed = True
         except Exception:
-            db.rollback()
-            try:
-                if folder_path.exists() and not folder_path.is_symlink():
-                    os.chmod(folder_path, 0o755)
-                    folder_path.rmdir()
-            except OSError:
-                pass
+            if not create_committed:
+                db.rollback()
+                try:
+                    if folder_path.exists() and not folder_path.is_symlink():
+                        os.chmod(folder_path, 0o755)
+                        folder_path.rmdir()
+                except OSError:
+                    pass
             raise
 
         if parent is not None:
             _revoke_ephemeral_upload_shell(parent.id)
 
+        minted_cleanup_token: Optional[str] = None
         if dataset_in.ephemeral_upload_shell:
-            dataset.upload_cleanup_token = _mint_and_register_ephemeral_upload_shell(
+            minted_cleanup_token = _mint_and_register_ephemeral_upload_shell(
                 dataset_id=dataset.id,
                 project_id=required_project_id,
             )
+
+        try:
+            db.refresh(dataset)
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            raise
+
+        if minted_cleanup_token is not None:
+            dataset.upload_cleanup_token = minted_cleanup_token
 
         return dataset
 
@@ -517,6 +532,50 @@ def _cleanup_request_staging_dir(request_staging_dir: Path, staging_root: Path) 
         pass
 
 
+def _enforce_raw_folder_readonly_modes_on_disk(folder: Path) -> None:
+    """
+    Enforce OS-level read-only permissions (`0o444` on regular files, `0o555` on directories)
+    across `folder` directly via `os.lstat` / `os.chmod` without relying on a live SQLAlchemy
+    read query, so post-commit read/refresh failures never leave committed `RAW` files writable.
+    """
+    if not os.path.lexists(folder) or os.path.islink(folder) or not folder.is_dir():
+        return
+    file_mode = stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH  # 0o444
+    dir_mode = (
+        stat.S_IRUSR
+        | stat.S_IXUSR
+        | stat.S_IRGRP
+        | stat.S_IXGRP
+        | stat.S_IROTH
+        | stat.S_IXOTH
+    )  # 0o555
+    dir_paths: List[Path] = []
+    for root_str, subdirs, files_in_dir in os.walk(folder, topdown=False, followlinks=False):
+        root_p = Path(root_str)
+        for fname in files_in_dir:
+            fp = root_p / fname
+            try:
+                fst = os.lstat(fp)
+                if not stat.S_ISLNK(fst.st_mode) and stat.S_ISREG(fst.st_mode):
+                    os.chmod(fp, file_mode)
+            except OSError:
+                pass
+        for dname in subdirs:
+            dp = root_p / dname
+            try:
+                dst = os.lstat(dp)
+                if not stat.S_ISLNK(dst.st_mode) and stat.S_ISDIR(dst.st_mode):
+                    dir_paths.append(dp)
+            except OSError:
+                pass
+    dir_paths.append(folder)
+    for dp in dir_paths:
+        try:
+            os.chmod(dp, dir_mode)
+        except OSError:
+            pass
+
+
 @router.post("/{dataset_id}/files", response_model=List[DatasetFileResponse])
 async def upload_files(
     dataset_id: str,
@@ -669,6 +728,7 @@ async def upload_files(
             _cleanup_request_staging_dir(request_staging_dir, staging_root)
             raise
 
+        is_raw_dataset = dataset.type == DatasetType.RAW
         existing_count = db.query(DatasetFile).filter(DatasetFile.dataset_id == dataset_id).count()
         dataset_folder = Path(dataset.folder_path)
         folder_existed_before = dataset_folder.exists()
@@ -679,14 +739,32 @@ async def upload_files(
         moved_final_paths: List[Path] = []
         uploaded_files: List[DatasetFile] = []
         parsed_columns_by_file_id: Dict[str, List[str]] = {}
+        db_committed = False
         shell_deleted = False
 
-        def _rollback_promoted_upload_files() -> None:
+        def _rollback_precommit_promoted_files() -> None:
+            """
+            Roll back uncommitted SQLite mutations and unlink ONLY files promoted during THIS
+            request strictly prior to `db.commit()` (`db_committed is False`). Never touches
+            files once `db.commit()` succeeds, and restores read-only modes on any remaining
+            `RAW` directory.
+            """
+            if db_committed:
+                return
             db.rollback()
             _cleanup_request_staging_dir(request_staging_dir, staging_root)
+            if (
+                moved_final_paths
+                and os.path.lexists(dataset_folder)
+                and not os.path.islink(dataset_folder)
+            ):
+                try:
+                    os.chmod(dataset_folder, 0o755)
+                except OSError:
+                    pass
             for fp in moved_final_paths:
                 try:
-                    if fp.exists() and not fp.is_symlink():
+                    if os.path.lexists(fp) and not os.path.islink(fp):
                         os.chmod(fp, 0o644)
                     fp.unlink(missing_ok=True)
                 except OSError:
@@ -696,202 +774,216 @@ async def upload_files(
                     dataset_folder.rmdir()
                 except OSError:
                     pass
+            elif is_raw_dataset and dataset_folder.exists():
+                _enforce_raw_folder_readonly_modes_on_disk(dataset_folder)
 
         try:
-            promoted_items: List[Tuple[_StagedUploadFile, Path]] = []
-            for item in staged_items:
-                final_path = dataset_folder / item.file_name
-                os.replace(item.staged_path, final_path)
-                moved_final_paths.append(final_path)
-                promoted_items.append((item, final_path))
+            try:
+                promoted_items: List[Tuple[_StagedUploadFile, Path]] = []
+                for item in staged_items:
+                    final_path = dataset_folder / item.file_name
+                    os.replace(item.staged_path, final_path)
+                    moved_final_paths.append(final_path)
+                    promoted_items.append((item, final_path))
 
-            _cleanup_request_staging_dir(request_staging_dir, staging_root)
+                _cleanup_request_staging_dir(request_staging_dir, staging_root)
 
-            for item, final_path in promoted_items:
-                dataset_file = DatasetFile(
-                    id=item.file_id,
-                    dataset_id=dataset_id,
-                    file_name=item.file_name,
-                    original_name=item.safe_original_name,
-                    file_path=str(final_path),
-                    file_type=item.ext.lstrip("."),
-                    file_size=item.byte_size,
-                    parse_status="pending",
-                )
-                db.add(dataset_file)
-                db.flush()
-
-                try:
-                    if item.ext == ".csv" and item.has_nul_bytes:
-                        raise ValueError("Malformed CSV file: binary NUL bytes detected.")
-
-                    (
-                        row_count,
-                        column_count,
-                        columns,
-                        column_info_json,
-                        column_labels,
-                    ) = FileParser.parse_file_with_labels(final_path)
-                    dataset_file.row_count = row_count
-                    dataset_file.column_count = column_count
-                    dataset_file.column_info = column_info_json
-                    dataset_file.parse_status = "parsed"
-                    dataset_file.parse_error = None
-                    parsed_columns_by_file_id[dataset_file.id] = [
-                        col.name if hasattr(col, "name") else str(col) for col in columns
-                    ]
-                    if dataset.row_count is None:
-                        dataset.row_count = row_count
-                    if dataset.column_count is None:
-                        dataset.column_count = column_count
-
-                    CodebookService.seed_extracted_variable_labels(
-                        db,
-                        dataset=dataset,
-                        ds_file=dataset_file,
-                        columns=columns,
-                        column_labels=column_labels,
-                    )
-                except Exception as e:
-                    dataset_file.parse_status = "error"
-                    dataset_file.parse_error = str(e) or "Failed to parse dataset file"
-
-                uploaded_files.append(dataset_file)
-
-            if validated_upload_pk is not None:
-                primary_header_cols: Optional[List[str]] = None
-                err_code: Optional[str] = None
-                err_detail: Optional[str] = None
-
-                canonical_parsed = [
-                    f
-                    for f in CodebookService.canonical_tabular_files(db, dataset)
-                    if f.parse_status == "parsed"
-                ]
-                if canonical_parsed:
-                    primary_f = canonical_parsed[0]
-                    if primary_f.id in parsed_columns_by_file_id:
-                        primary_header_cols = parsed_columns_by_file_id[primary_f.id]
-                    else:
-                        try:
-                            resolved_pf = _verify_confined_disk_file_or_404(primary_f.file_path)
-                            primary_header_cols = FileParser.read_header_columns(resolved_pf)
-                        except Exception:
-                            primary_header_cols = None
-
-                if not primary_header_cols:
-                    err_code = "PATIENT_ID_COLUMN_UNVERIFIABLE"
-                    err_detail = "Dataset has no parsed tabular file header to validate patient_id_column."
-                else:
-                    header_set = set(primary_header_cols)
-                    try:
-                        validate_single_column_pk_input(
-                            raw_key_column=validated_upload_pk,
-                            known_columns=header_set,
-                        )
-                    except DiffValidationError as exc:
-                        err_code = exc.code
-                        err_detail = exc.message
-                    if err_code is None and validated_upload_pk not in header_set:
-                        err_code = "PATIENT_ID_COLUMN_NOT_FOUND"
-                        err_detail = (
-                            f"Specified patient_id_column '{validated_upload_pk}' "
-                            f"does not exist in parsed dataset header."
-                        )
-
-                if err_code is not None:
-                    _rollback_promoted_upload_files()
-                    cleanup_meta: Dict[str, Union[bool, str]] = {"dataset_cleaned_up": False}
-                    # Eligibility check and DeletionCoordinator execution share THIS same per-dataset lock.
-                    # Token revocation occurs ONLY after `DeletionCoordinator.delete_dataset` succeeds.
-                    if _is_authorized_ephemeral_upload_shell_cleanup(
-                        db,
+                for item, final_path in promoted_items:
+                    dataset_file = DatasetFile(
+                        id=item.file_id,
                         dataset_id=dataset_id,
-                        project_id=dataset.project_id,
-                        raw_token=x_icde_upload_cleanup_token,
-                        existing_count=existing_count,
-                    ):
-                        shell_ds = db.query(Dataset).filter(Dataset.id == dataset_id).first()
-                        if shell_ds is not None:
-                            if (
-                                shell_ds.type == DatasetType.RAW
-                                and dataset_folder.exists()
-                                and not dataset_folder.is_symlink()
-                            ):
-                                os.chmod(dataset_folder, 0o555)
-                            try:
-                                DeletionCoordinator(db, upload_dir=UPLOAD_DIR).delete_dataset(shell_ds)
-                                _revoke_ephemeral_upload_shell(dataset_id)
-                                shell_deleted = True
-                                cleanup_meta = {"dataset_cleaned_up": True}
-                            except DeletionError as del_exc:
-                                db.rollback()
-                                cleanup_meta = {
-                                    "dataset_cleaned_up": False,
-                                    "cleanup_error_code": del_exc.code,
-                                    "cleanup_error": del_exc.detail,
-                                }
-                            except Exception:
-                                db.rollback()
-                                cleanup_meta = {
-                                    "dataset_cleaned_up": False,
-                                    "cleanup_error": "Server failed to delete temporary dataset shell after primary-key validation error.",
-                                }
-                    return _catalog_error_response(
-                        422,
-                        err_code,
-                        err_detail or "Invalid patient_id_column.",
-                        extra=cleanup_meta,
+                        file_name=item.file_name,
+                        original_name=item.safe_original_name,
+                        file_path=str(final_path),
+                        file_type=item.ext.lstrip("."),
+                        file_size=item.byte_size,
+                        parse_status="pending",
                     )
+                    db.add(dataset_file)
+                    db.flush()
 
-                dataset.patient_id_column = validated_upload_pk
+                    try:
+                        if item.ext == ".csv" and item.has_nul_bytes:
+                            raise ValueError("Malformed CSV file: binary NUL bytes detected.")
 
-            dataset.file_count = existing_count + len(uploaded_files)
-            dataset.total_size = sum(f.file_size for f in uploaded_files) + dataset.total_size
+                        (
+                            row_count,
+                            column_count,
+                            columns,
+                            column_info_json,
+                            column_labels,
+                        ) = FileParser.parse_file_with_labels(final_path)
+                        dataset_file.row_count = row_count
+                        dataset_file.column_count = column_count
+                        dataset_file.column_info = column_info_json
+                        dataset_file.parse_status = "parsed"
+                        dataset_file.parse_error = None
+                        parsed_columns_by_file_id[dataset_file.id] = [
+                            col.name if hasattr(col, "name") else str(col) for col in columns
+                        ]
+                        if dataset.row_count is None:
+                            dataset.row_count = row_count
+                        if dataset.column_count is None:
+                            dataset.column_count = column_count
 
-            if dataset.project_id:
-                if dataset.parent_dataset_id:
-                    parent_ver = (
-                        db.query(Dataset)
-                        .filter(
-                            Dataset.id == dataset.parent_dataset_id,
-                            Dataset.project_id == dataset.project_id,
-                        )
-                        .first()
-                    )
-                    if parent_ver is not None:
-                        propagate_stale_on_new_version(
+                        CodebookService.seed_extracted_variable_labels(
                             db,
-                            parent_version=parent_ver,
-                            new_version=dataset,
-                            bound_project_id=dataset.project_id,
+                            dataset=dataset,
+                            ds_file=dataset_file,
+                            columns=columns,
+                            column_labels=column_labels,
                         )
-                propagate_stale_downstream_of_dataset(
-                    db,
-                    refreshed_dataset=dataset,
-                    bound_project_id=dataset.project_id,
-                )
+                    except Exception as e:
+                        dataset_file.parse_status = "error"
+                        dataset_file.parse_error = str(e) or "Failed to parse dataset file"
 
-            db.commit()
-            _revoke_ephemeral_upload_shell(dataset_id)
+                    uploaded_files.append(dataset_file)
 
-            for f in uploaded_files:
-                db.refresh(f)
-        except Exception:
-            _rollback_promoted_upload_files()
-            raise
+                if validated_upload_pk is not None:
+                    primary_header_cols: Optional[List[str]] = None
+                    err_code: Optional[str] = None
+                    err_detail: Optional[str] = None
+
+                    canonical_parsed = [
+                        f
+                        for f in CodebookService.canonical_tabular_files(db, dataset)
+                        if f.parse_status == "parsed"
+                    ]
+                    if canonical_parsed:
+                        primary_f = canonical_parsed[0]
+                        if primary_f.id in parsed_columns_by_file_id:
+                            primary_header_cols = parsed_columns_by_file_id[primary_f.id]
+                        else:
+                            try:
+                                resolved_pf = _verify_confined_disk_file_or_404(primary_f.file_path)
+                                primary_header_cols = FileParser.read_header_columns(resolved_pf)
+                            except Exception:
+                                primary_header_cols = None
+
+                    if not primary_header_cols:
+                        err_code = "PATIENT_ID_COLUMN_UNVERIFIABLE"
+                        err_detail = "Dataset has no parsed tabular file header to validate patient_id_column."
+                    else:
+                        header_set = set(primary_header_cols)
+                        try:
+                            validate_single_column_pk_input(
+                                raw_key_column=validated_upload_pk,
+                                known_columns=header_set,
+                            )
+                        except DiffValidationError as exc:
+                            err_code = exc.code
+                            err_detail = exc.message
+                        if err_code is None and validated_upload_pk not in header_set:
+                            err_code = "PATIENT_ID_COLUMN_NOT_FOUND"
+                            err_detail = (
+                                f"Specified patient_id_column '{validated_upload_pk}' "
+                                f"does not exist in parsed dataset header."
+                            )
+
+                    if err_code is not None:
+                        _rollback_precommit_promoted_files()
+                        cleanup_meta: Dict[str, Union[bool, str]] = {"dataset_cleaned_up": False}
+                        # Eligibility check and DeletionCoordinator execution share THIS same per-dataset lock.
+                        # Token revocation occurs ONLY after `DeletionCoordinator.delete_dataset` succeeds.
+                        if _is_authorized_ephemeral_upload_shell_cleanup(
+                            db,
+                            dataset_id=dataset_id,
+                            project_id=dataset.project_id,
+                            raw_token=x_icde_upload_cleanup_token,
+                            existing_count=existing_count,
+                        ):
+                            shell_ds = db.query(Dataset).filter(Dataset.id == dataset_id).first()
+                            if shell_ds is not None:
+                                if (
+                                    shell_ds.type == DatasetType.RAW
+                                    and dataset_folder.exists()
+                                    and not dataset_folder.is_symlink()
+                                ):
+                                    os.chmod(dataset_folder, 0o555)
+                                try:
+                                    DeletionCoordinator(db, upload_dir=UPLOAD_DIR).delete_dataset(
+                                        shell_ds
+                                    )
+                                    _revoke_ephemeral_upload_shell(dataset_id)
+                                    shell_deleted = True
+                                    cleanup_meta = {"dataset_cleaned_up": True}
+                                except DeletionError as del_exc:
+                                    db.rollback()
+                                    cleanup_meta = {
+                                        "dataset_cleaned_up": False,
+                                        "cleanup_error_code": del_exc.code,
+                                        "cleanup_error": del_exc.detail,
+                                    }
+                                except Exception:
+                                    db.rollback()
+                                    cleanup_meta = {
+                                        "dataset_cleaned_up": False,
+                                        "cleanup_error": "Server failed to delete temporary dataset shell after primary-key validation error.",
+                                    }
+                        return _catalog_error_response(
+                            422,
+                            err_code,
+                            err_detail or "Invalid patient_id_column.",
+                            extra=cleanup_meta,
+                        )
+
+                    dataset.patient_id_column = validated_upload_pk
+
+                dataset.file_count = existing_count + len(uploaded_files)
+                dataset.total_size = sum(f.file_size for f in uploaded_files) + dataset.total_size
+
+                if dataset.project_id:
+                    if dataset.parent_dataset_id:
+                        parent_ver = (
+                            db.query(Dataset)
+                            .filter(
+                                Dataset.id == dataset.parent_dataset_id,
+                                Dataset.project_id == dataset.project_id,
+                            )
+                            .first()
+                        )
+                        if parent_ver is not None:
+                            propagate_stale_on_new_version(
+                                db,
+                                parent_version=parent_ver,
+                                new_version=dataset,
+                                bound_project_id=dataset.project_id,
+                            )
+                    propagate_stale_downstream_of_dataset(
+                        db,
+                        refreshed_dataset=dataset,
+                        bound_project_id=dataset.project_id,
+                    )
+
+                db.flush()
+                if is_raw_dataset and dataset_folder.exists():
+                    _enforce_raw_folder_readonly_modes_on_disk(dataset_folder)
+
+                db.commit()
+                db_committed = True
+                _revoke_ephemeral_upload_shell(dataset_id)
+            except Exception:
+                if not db_committed:
+                    _rollback_precommit_promoted_files()
+                raise
+
+            # Post-commit read/refresh phase: SQLite rows, RAW `0o444`/`0o555` disk permissions, and
+            # ephemeral upload-shell revocation are now permanently finalized. Any failure during
+            # post-commit refresh/read/serialization MUST NOT unlink committed files or re-enable
+            # compensation deletion eligibility.
+            try:
+                for f in uploaded_files:
+                    db.refresh(f)
+            except Exception:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                raise
         finally:
             _cleanup_request_staging_dir(request_staging_dir, staging_root)
-            if not shell_deleted:
-                refreshed_ds = db.query(Dataset).filter(Dataset.id == dataset_id).first()
-                if (
-                    refreshed_ds is not None
-                    and refreshed_ds.type == DatasetType.RAW
-                    and dataset_folder.exists()
-                ):
-                    from ..harness.workspace_guard import WorkspaceGuard
-
-                    WorkspaceGuard(db, workspace_root=UPLOAD_DIR).lock_raw_dataset_files(dataset_id)
+            if not shell_deleted and is_raw_dataset and dataset_folder.exists():
+                _enforce_raw_folder_readonly_modes_on_disk(dataset_folder)
 
         return uploaded_files
 
@@ -1163,6 +1255,7 @@ async def update_dataset_catalog(
                 )
             validated_pk = candidate_pk_to_verify
 
+        patch_committed = False
         try:
             if fields_set:
                 if "name" in fields_set:
@@ -1185,18 +1278,30 @@ async def update_dataset_catalog(
 
             if fields_set:
                 db.commit()
-                db.refresh(dataset)
+                patch_committed = True
                 _revoke_ephemeral_upload_shell(dataset.id)
         except ReadOnlyDatasetViolationError:
-            db.rollback()
+            if not patch_committed:
+                db.rollback()
             return _catalog_error_response(
                 409,
                 "RAW_READONLY_INTEGRITY_VIOLATION",
                 raw_readonly_violation_detail,
             )
         except Exception:
-            db.rollback()
+            if not patch_committed:
+                db.rollback()
             raise
+
+        if fields_set:
+            try:
+                db.refresh(dataset)
+            except Exception:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                raise
 
         return dataset
 

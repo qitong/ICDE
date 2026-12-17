@@ -958,6 +958,8 @@ export interface DatasetUploadFlowOutcome {
   cleanupError?: string | null;
   catalogUpdateFailed?: boolean;
   catalogUpdateError?: string | null;
+  uploadResponseUncertain?: boolean;
+  recoveredFromUncertainResponse?: boolean;
 }
 
 const _OWNED_UPLOAD_FLOW_SHELLS = new Map<string, string | null>();
@@ -1044,6 +1046,26 @@ function isEphemeralOwnershipRefusedError(error: unknown): boolean {
   return false;
 }
 
+function isDeterministicPreCommitUploadRejection(error: unknown): boolean {
+  if (!isPlainObjectRecord(error) || typeof error.status !== 'number') {
+    return false;
+  }
+  return (
+    error.status === 400 ||
+    error.status === 413 ||
+    error.status === 415 ||
+    error.status === 422
+  );
+}
+
+function hasCommittedDatasetFiles(dataset: Dataset | null | undefined): boolean {
+  if (!dataset) return false;
+  if (typeof dataset.file_count === 'number' && dataset.file_count > 0) {
+    return true;
+  }
+  return Array.isArray(dataset.files) && dataset.files.length > 0;
+}
+
 async function deleteOwnedTemporaryShell(
   api: DatasetUploadApi<unknown>,
   datasetId: string,
@@ -1087,6 +1109,7 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
   onError: (error: string | null) => void;
   onCleanupFailure?: (state: PendingUploadCleanupState | null) => void;
   onCatalogRecovery?: (state: PostCommitCatalogRecoveryState | null) => void;
+  onUncertainResponse?: () => void;
   onPreviewReady: (result: {
     dataset: Dataset;
     files: UploadFileDraft<TFile>[];
@@ -1109,6 +1132,7 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
     onError,
     onCleanupFailure,
     onCatalogRecovery,
+    onUncertainResponse,
     onPreviewReady,
   } = params;
 
@@ -1143,6 +1167,9 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
   let ownedCleanupToken: string | null = null;
   let requiresCompensationCleanup = false;
   let filesPersisted = false;
+  let uploadResponseUncertain = false;
+  let recoveredFromUncertainResponse = false;
+  let probedCommittedDataset: Dataset | null = null;
 
   try {
     // Only clean `pendingCleanup` if it is verifiably an uncommitted shell created and owned
@@ -1253,7 +1280,7 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
     }
     onProgress(20);
 
-    let uploadedFiles: DatasetFile[];
+    let uploadedFiles: DatasetFile[] = [];
     try {
       const hasUploadOpts = Boolean(trimmedPk || ownedCleanupToken);
       uploadedFiles = hasUploadOpts
@@ -1274,13 +1301,72 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
             op.signal
           );
     } catch (uploadErr) {
-      // Pre-commit failure ("上传尚未提交"): files have NOT landed on disk/DB.
-      if (wasDatasetCleanedOnServer(uploadErr) && ownedShellId) {
-        revokeOwnedTemporaryUploadShell(activeProjectId, ownedShellId);
-      } else if (op.isCurrent() && !isAbortError(uploadErr) && ownedShellId) {
-        requiresCompensationCleanup = true;
+      if (!op.isCurrent() || isAbortError(uploadErr)) {
+        throw uploadErr;
       }
-      throw uploadErr;
+      if (wasDatasetCleanedOnServer(uploadErr)) {
+        if (ownedShellId) {
+          revokeOwnedTemporaryUploadShell(activeProjectId, ownedShellId);
+        }
+        throw uploadErr;
+      }
+
+      if (isDeterministicPreCommitUploadRejection(uploadErr)) {
+        // Explicit pre-commit 400/413/415/422 validation rejection prior to DB commit.
+        if (ownedShellId) {
+          requiresCompensationCleanup = true;
+        }
+        throw uploadErr;
+      }
+
+      // Ambiguous / uncertain upload response (e.g. HTTP 500 post-commit read/refresh failure,
+      // 502/503/504 gateway error, or network drop mid-response): probe authoritative dataset state
+      // BEFORE deciding whether cleanup is safe, so committed datasets are NEVER deleted or
+      // offered a delete-retry prompt!
+      try {
+        const probed = await api.getDataset(dataset.id, activeProjectId, op.signal);
+        if (!op.isCurrent()) {
+          return { committed: false };
+        }
+        if (hasCommittedDatasetFiles(probed)) {
+          // Server already committed the uploaded files before the response failed!
+          probedCommittedDataset = probed;
+          uploadedFiles = Array.isArray(probed.files) ? probed.files : [];
+          recoveredFromUncertainResponse = true;
+          onUncertainResponse?.();
+        } else {
+          // Confirmed `file_count === 0` (pre-commit failure rolled back cleanly on server):
+          // safe to clean the owned uncommitted temporary shell.
+          if (ownedShellId) {
+            requiresCompensationCleanup = true;
+          }
+          throw uploadErr;
+        }
+      } catch (probeErr) {
+        if (probeErr === uploadErr) {
+          throw uploadErr;
+        }
+        if (!op.isCurrent() || isAbortError(probeErr)) {
+          return { committed: false };
+        }
+        if (isHttpNotFoundError(probeErr)) {
+          if (ownedShellId) {
+            revokeOwnedTemporaryUploadShell(activeProjectId, ownedShellId);
+          }
+          requiresCompensationCleanup = false;
+          throw uploadErr;
+        }
+        // `getDataset` probe also failed: commit status is genuinely uncertain.
+        // Never attempt compensation delete and never prompt the user to delete potentially committed data!
+        uploadResponseUncertain = true;
+        requiresCompensationCleanup = false;
+        if (ownedShellId) {
+          revokeOwnedTemporaryUploadShell(activeProjectId, ownedShellId);
+        }
+        onCleanupFailure?.(null);
+        onUncertainResponse?.();
+        throw uploadErr;
+      }
     }
 
     // Files are now durably persisted and locked RAW read-only ("文件已落库")!
@@ -1302,7 +1388,15 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
     // If PATCH fails after files are already persisted, retain the committed dataset & files
     // and transition to preview with actionable catalog recovery instead of deleting data.
     let postCommitCatalogError: string | null = null;
-    if (trimmedPk && typeof api.updateDatasetCatalog === 'function') {
+    const pkAlreadyConfirmedOnProbe =
+      probedCommittedDataset !== null &&
+      trimmedPk !== undefined &&
+      probedCommittedDataset.patient_id_column === trimmedPk;
+    if (
+      trimmedPk &&
+      !pkAlreadyConfirmedOnProbe &&
+      typeof api.updateDatasetCatalog === 'function'
+    ) {
       try {
         await api.updateDatasetCatalog(
           dataset.id,
@@ -1351,8 +1445,9 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
         }
       }
 
+      const draftSourceFile = (files[i] ?? files[0]).file;
       updatedFiles.push({
-        file: files[i].file,
+        file: draftSourceFile,
         uploaded: uploadedFile,
         columns,
       });
@@ -1360,22 +1455,25 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
       onProgress(70 + ((i + 1) / uploadedFiles.length) * 30);
     }
 
-    let refreshedDataset: Dataset = {
-      ...dataset,
-      file_count: uploadedFiles.length,
-      files: uploadedFiles,
-    };
-    try {
-      refreshedDataset = await api.getDataset(
-        dataset.id,
-        activeProjectId,
-        op.signal
-      );
-    } catch (refreshErr) {
-      if (!op.isCurrent() || isAbortError(refreshErr)) {
-        return { committed: false };
+    let refreshedDataset: Dataset =
+      probedCommittedDataset ?? {
+        ...dataset,
+        file_count: uploadedFiles.length,
+        files: uploadedFiles,
+      };
+    if (!probedCommittedDataset || (trimmedPk && !postCommitCatalogError)) {
+      try {
+        refreshedDataset = await api.getDataset(
+          dataset.id,
+          activeProjectId,
+          op.signal
+        );
+      } catch (refreshErr) {
+        if (!op.isCurrent() || isAbortError(refreshErr)) {
+          return { committed: false };
+        }
+        // Keep fallback committed dataset record so persisted files remain accessible
       }
-      // Keep fallback committed dataset record so persisted files remain accessible
     }
 
     if (
@@ -1421,6 +1519,7 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
         committed: true,
         catalogUpdateFailed: true,
         catalogUpdateError: postCommitCatalogError,
+        recoveredFromUncertainResponse,
       };
     }
 
@@ -1430,6 +1529,7 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
       committed: true,
       catalogUpdateFailed: false,
       catalogUpdateError: null,
+      recoveredFromUncertainResponse,
     };
   } catch (err) {
     const primaryMessage = err instanceof Error ? err.message : 'Upload failed';
@@ -1501,6 +1601,18 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
         committed: false,
         cleanupFailedDatasetId: ownedShellId,
         cleanupError: cleanupFailureMessage,
+      };
+    }
+
+    if (uploadResponseUncertain) {
+      onCleanupFailure?.(null);
+      onError(
+        `${primaryMessage}（上传响应中断，服务端可能已完成数据落库；为保护可能已提交的数据，系统未执行自动删除，请先在侧边栏核对数据集「${trimmedName}」状态后再继续操作。）`
+      );
+      onStep('input');
+      return {
+        committed: false,
+        uploadResponseUncertain: true,
       };
     }
 

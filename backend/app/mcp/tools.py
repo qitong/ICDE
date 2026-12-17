@@ -854,6 +854,7 @@ class ICDEMCPTools:
         )
 
         with dataset_mutation_guard(source.id):
+            derived_committed = False
             try:
                 derived_dataset = Dataset(
                     id=derived_id,
@@ -904,12 +905,19 @@ class ICDEMCPTools:
                 script.last_used_at = datetime.utcnow()
 
                 self.db.commit()
+                derived_committed = True
                 revoke_ephemeral_upload_shell(source.id)
                 self.db.refresh(derived_dataset)
                 self.db.refresh(derived_file)
             except Exception:
-                self.db.rollback()
-                shutil.rmtree(derived_dir, ignore_errors=True)
+                if not derived_committed:
+                    self.db.rollback()
+                    shutil.rmtree(derived_dir, ignore_errors=True)
+                else:
+                    try:
+                        self.db.rollback()
+                    except Exception:
+                        pass
                 raise
 
         # 5. Final cryptographic verification of RAW source datasets

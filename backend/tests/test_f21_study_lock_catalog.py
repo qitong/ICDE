@@ -1629,3 +1629,297 @@ async def test_f21_8_concurrent_commit_and_compensation_cleanup_atomic_preservat
     assert not (upload_dir / ".staging").exists()
     assert not (upload_dir / ".deleting").exists()
     assert active_dataset_lock_count() == 0
+
+
+def test_f21_9_upload_storage_integrity_precommit_recoverable_vs_postcommit_read_failure_preservation(
+    f21_env: Dict[str, Any],
+):
+    """
+    F21-2 Round 4 (Storage Integrity across Pre-Commit vs Post-Commit Read/Response Boundary):
+    1. Pre-commit failure (prior to `db.commit()` completion): promoted staging files & DB mutations
+       roll back cleanly without leaving orphan disk files, `0o555` directory lock is restored, and
+       the dataset shell remains recoverable for retry upload or token-authenticated compensation cleanup.
+    2. Post-commit read/response failure (`db.commit()` succeeded, then `db.refresh` raises an error):
+       - Committed physical files on disk are NEVER unlinked by pre-commit rollback (`SHA-256` intact);
+       - SQLite `Dataset`, `DatasetFile`, and `#17` `DatasetVariable` rows remain committed and consistent
+         with `project_id` ownership;
+       - `RAW` file (`0o444`) and directory (`0o555`) read-only permissions are intact even when the
+         request session failed during post-commit `db.refresh`;
+       - Ephemeral upload-shell deletion eligibility remains permanently revoked (`DELETE` with
+         `X-ICDE-Upload-Cleanup-Token` fails closed `HTTP 409 EPHEMERAL_UPLOAD_OWNERSHIP_REQUIRED`);
+       - Subsequent `GET /api/datasets/{id}`, `GET /api/projects/{id}/tree`, `/preview`, `/download`,
+         and `PATCH /api/datasets/{id}` immediately re-read, preview, download (exact `SHA-256`), and
+         update catalog metadata without error.
+    3. `create_dataset` post-commit `db.refresh` failure: never deletes the already-committed `0o555`
+       dataset directory and permanently revokes any parent shell's ephemeral deletion eligibility.
+    """
+    from app.models.dataset_variable import DatasetVariable
+    from app.services.dataset_concurrency import _EPHEMERAL_UPLOAD_SHELLS
+
+    app = f21_env["app"]
+    client: TestClient = f21_env["client"]
+    SessionFactory = f21_env["SessionFactory"]
+    upload_dir: Path = f21_env["upload_dir"]
+
+    proj = client.post(
+        "/api/projects",
+        json={
+            "name": "SYN-F21-POSTCOMMIT-STORAGE-INTEGRITY",
+            "description": "[SYNTHETIC] Pre-commit rollback vs post-commit read failure preservation",
+        },
+    ).json()
+    pid = proj["id"]
+
+    syn_df = _build_syn_cdisc_df(subject_count=16)
+    syn_labels = {
+        "STUDYID": "Study Identifier",
+        "USUBJID": "Unique Subject Identifier",
+        "SUBJID": "Subject Identifier for the Study",
+        "AGE": "Age (Years)",
+        "ARM": "Description of Planned Arm",
+        "AVAL": "Primary Analysis Value",
+    }
+    parquet_bytes = _generate_syn_parquet_bytes(syn_df, syn_labels, row_group_size=8)
+    parquet_sha = _sha256_bytes(parquet_bytes)
+
+    orig_override = app.dependency_overrides[get_db]
+
+    # 1. Pre-commit failure (`db.commit()` raises): rolls back promoted disk files cleanly and
+    #    allows immediate recovery by uploading to the preserved shell (or deleting with token).
+    pre_shell = client.post(
+        "/api/datasets",
+        json={
+            "name": "SYNTH_PRECOMMIT_FAIL_RECOVERABLE",
+            "project_id": pid,
+            "study_name": "SYNTH-NSCLC-301",
+            "version_name": "IA1-Cut",
+            "crf_version": "CRF v1.0",
+            "ephemeral_upload_shell": True,
+        },
+    )
+    assert pre_shell.status_code == 201, pre_shell.text
+    pre_id = pre_shell.json()["id"]
+    pre_token = pre_shell.json()["upload_cleanup_token"]
+
+    def _precommit_fail_db():
+        db = SessionFactory()
+        real_commit = db.commit
+
+        def _boom_before_commit():
+            raise RuntimeError("SYN simulated pre-commit SQLite commit failure")
+
+        db.commit = _boom_before_commit  # type: ignore[method-assign]
+        try:
+            yield db
+        finally:
+            db.commit = real_commit  # type: ignore[method-assign]
+            db.close()
+
+    app.dependency_overrides[get_db] = _precommit_fail_db
+    try:
+        with TestClient(app, raise_server_exceptions=False) as err_client:
+            pre_fail_resp = err_client.post(
+                f"/api/datasets/{pre_id}/files?project_id={pid}&patient_id_column=USUBJID",
+                headers={"X-ICDE-Upload-Cleanup-Token": pre_token},
+                files=[
+                    (
+                        "files",
+                        ("SYNTH_ADSL_PRE.parquet", parquet_bytes, "application/octet-stream"),
+                    )
+                ],
+            )
+            assert pre_fail_resp.status_code == 500
+    finally:
+        app.dependency_overrides[get_db] = orig_override
+
+    with SessionFactory() as db:
+        assert db.query(DatasetFile).filter(DatasetFile.dataset_id == pre_id).count() == 0
+    assert list((upload_dir / pre_id).iterdir()) == []
+    assert stat.S_IMODE((upload_dir / pre_id).stat().st_mode) == 0o555
+    assert pre_id in _EPHEMERAL_UPLOAD_SHELLS
+
+    # Recover cleanly on the same shell once transient pre-commit error clears:
+    pre_recover_resp = client.post(
+        f"/api/datasets/{pre_id}/files?project_id={pid}&patient_id_column=USUBJID",
+        headers={"X-ICDE-Upload-Cleanup-Token": pre_token},
+        files=[
+            (
+                "files",
+                ("SYNTH_ADSL_PRE.parquet", parquet_bytes, "application/octet-stream"),
+            )
+        ],
+    )
+    assert pre_recover_resp.status_code == 200, pre_recover_resp.text
+    assert pre_id not in _EPHEMERAL_UPLOAD_SHELLS
+
+    # 2. Post-commit read/refresh failure (`db.commit()` SUCCEEDS, then `db.refresh` raises!):
+    #    Committed file, DB records, project ownership, and `RAW 0o444`/`0o555` modes MUST remain
+    #    100% consistent and intact, deletion eligibility MUST stay permanently revoked, and
+    #    re-read / preview / download MUST succeed byte-for-byte!
+    post_shell = client.post(
+        "/api/datasets",
+        json={
+            "name": "SYNTH_POSTCOMMIT_READ_FAIL_PRESERVED",
+            "project_id": pid,
+            "study_name": "SYNTH-NSCLC-301",
+            "version_name": "IA2-Cut",
+            "crf_version": "CRF v2.0",
+            "ephemeral_upload_shell": True,
+        },
+    )
+    assert post_shell.status_code == 201, post_shell.text
+    post_id = post_shell.json()["id"]
+    post_token = post_shell.json()["upload_cleanup_token"]
+    assert post_id in _EPHEMERAL_UPLOAD_SHELLS
+
+    def _postcommit_refresh_fail_db():
+        db = SessionFactory()
+        real_commit = db.commit
+        real_refresh = db.refresh
+        state = {"committed": False}
+
+        def _commit_and_mark():
+            real_commit()
+            state["committed"] = True
+
+        def _fail_refresh_after_commit(instance, *args, **kwargs):
+            if state["committed"]:
+                raise RuntimeError("SYN simulated post-commit db.refresh read failure")
+            return real_refresh(instance, *args, **kwargs)
+
+        db.commit = _commit_and_mark  # type: ignore[method-assign]
+        db.refresh = _fail_refresh_after_commit  # type: ignore[method-assign]
+        try:
+            yield db
+        finally:
+            db.commit = real_commit  # type: ignore[method-assign]
+            db.refresh = real_refresh  # type: ignore[method-assign]
+            db.close()
+
+    app.dependency_overrides[get_db] = _postcommit_refresh_fail_db
+    try:
+        with TestClient(app, raise_server_exceptions=False) as err_client:
+            post_fail_resp = err_client.post(
+                f"/api/datasets/{post_id}/files?project_id={pid}&patient_id_column=USUBJID",
+                headers={"X-ICDE-Upload-Cleanup-Token": post_token},
+                files=[
+                    (
+                        "files",
+                        ("SYNTH_ADSL_POST.parquet", parquet_bytes, "application/octet-stream"),
+                    )
+                ],
+            )
+            assert post_fail_resp.status_code == 500
+    finally:
+        app.dependency_overrides[get_db] = orig_override
+
+    # 2a. Ephemeral deletion eligibility is PERMANENTLY revoked (never re-enabled after commit)
+    assert post_id not in _EPHEMERAL_UPLOAD_SHELLS
+    comp_del_after_postcommit_err = client.delete(
+        f"/api/datasets/{post_id}?project_id={pid}",
+        headers={"X-ICDE-Upload-Cleanup-Token": post_token},
+    )
+    assert comp_del_after_postcommit_err.status_code == 409, comp_del_after_postcommit_err.text
+    assert comp_del_after_postcommit_err.json()["code"] == "EPHEMERAL_UPLOAD_OWNERSHIP_REQUIRED"
+
+    # 2b. Physical disk file, `0o444`/`0o555` read-only permissions, and SQLite rows are 100% consistent
+    with SessionFactory() as db:
+        ds_row = db.query(Dataset).filter(Dataset.id == post_id).one()
+        assert ds_row.project_id == pid
+        assert ds_row.file_count == 1
+        assert ds_row.total_size == len(parquet_bytes)
+        assert ds_row.patient_id_column == "USUBJID"
+        file_rows = db.query(DatasetFile).filter(DatasetFile.dataset_id == post_id).all()
+        assert len(file_rows) == 1
+        disk_file = Path(file_rows[0].file_path)
+        var_count = db.query(DatasetVariable).filter(DatasetVariable.dataset_id == post_id).count()
+        assert var_count == 6
+
+    assert disk_file.exists(), "Committed file MUST NOT be unlinked when post-commit read fails!"
+    assert not (upload_dir / ".staging").exists()
+    assert stat.S_IMODE(disk_file.stat().st_mode) == 0o444
+    assert stat.S_IMODE(disk_file.parent.stat().st_mode) == 0o555
+    assert _sha256_file(disk_file) == parquet_sha
+
+    # 2c. Re-read (`GET /api/datasets/{id}` & `/tree`), preview (`/preview`), download (`/download`),
+    #     and catalog `PATCH` (`enforce_readonly_modes=True`) all succeed seamlessly!
+    reread_resp = client.get(f"/api/datasets/{post_id}?project_id={pid}")
+    assert reread_resp.status_code == 200, reread_resp.text
+    reread_ds = reread_resp.json()
+    assert reread_ds["id"] == post_id
+    assert reread_ds["project_id"] == pid
+    assert reread_ds["file_count"] == 1
+    assert reread_ds["row_count"] == 16
+    assert reread_ds["column_count"] == 6
+    assert reread_ds["patient_id_column"] == "USUBJID"
+    assert reread_ds["column_labels"]["USUBJID"] == "Unique Subject Identifier"
+    assert len(reread_ds["files"]) == 1
+
+    tree_resp = client.get(f"/api/projects/{pid}/tree")
+    assert tree_resp.status_code == 200
+    ia2_ids = [
+        d["id"]
+        for s in tree_resp.json()["studies"]
+        if s["name"] == "SYNTH-NSCLC-301"
+        for v in s["versions"]
+        if v["name"] == "IA2-Cut"
+        for d in v["datasets"]
+    ]
+    assert post_id in ia2_ids
+
+    preview_resp = client.get(f"/api/datasets/{post_id}/preview?project_id={pid}&offset=0&limit=10")
+    assert preview_resp.status_code == 200, preview_resp.text
+    preview_body = preview_resp.json()
+    assert preview_body["total_rows"] == 16
+    assert preview_body["column_labels"]["AVAL"] == "Primary Analysis Value"
+    assert len(preview_body["rows"]) == 10
+
+    dl_resp = client.get(f"/api/datasets/{post_id}/download?project_id={pid}")
+    assert dl_resp.status_code == 200
+    assert _sha256_bytes(dl_resp.content) == parquet_sha
+
+    patch_resp = client.patch(
+        f"/api/datasets/{post_id}?project_id={pid}",
+        json={"version_name": "Final-DBL", "description": "SYN verified post-commit preserved"},
+    )
+    assert patch_resp.status_code == 200, patch_resp.text
+    assert patch_resp.json()["version_name"] == "Final-DBL"
+
+    # 3. `create_dataset` post-commit `db.refresh` failure: preserves committed `0o555` folder and
+    #    revokes parent shell's ephemeral cleanup token.
+    parent_shell = client.post(
+        "/api/datasets",
+        json={
+            "name": "SYNTH_PARENT_SHELL_FOR_CREATE",
+            "project_id": pid,
+            "ephemeral_upload_shell": True,
+        },
+    ).json()
+    parent_shell_id = parent_shell["id"]
+    assert parent_shell_id in _EPHEMERAL_UPLOAD_SHELLS
+
+    app.dependency_overrides[get_db] = _postcommit_refresh_fail_db
+    try:
+        with TestClient(app, raise_server_exceptions=False) as err_client:
+            create_refresh_err = err_client.post(
+                "/api/datasets",
+                json={
+                    "name": "SYNTH_CHILD_CREATED_REFRESH_FAIL",
+                    "project_id": pid,
+                    "parent_dataset_id": parent_shell_id,
+                },
+            )
+            assert create_refresh_err.status_code == 500
+    finally:
+        app.dependency_overrides[get_db] = orig_override
+
+    assert parent_shell_id not in _EPHEMERAL_UPLOAD_SHELLS
+    with SessionFactory() as db:
+        child_row = (
+            db.query(Dataset)
+            .filter(Dataset.name == "SYNTH_CHILD_CREATED_REFRESH_FAIL")
+            .one()
+        )
+        child_folder = Path(child_row.folder_path)
+    assert child_folder.exists()
+    assert stat.S_IMODE(child_folder.stat().st_mode) == 0o555

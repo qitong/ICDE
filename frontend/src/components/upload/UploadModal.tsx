@@ -199,6 +199,10 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
           }
         }
       },
+      onUncertainResponse: () => {
+        void refreshDatasets();
+        void loadProjectTree();
+      },
       onPreviewReady: ({ dataset, files: updatedFiles }) => {
         setCreatedDataset(dataset);
         setFiles(updatedFiles);
@@ -285,6 +289,18 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
           uploadCleanupToken: token,
         });
       } else {
+        const latest = await api.getDataset(target.datasetId, target.projectId);
+        if ((latest.file_count ?? 0) > 0 || (latest.files?.length ?? 0) > 0) {
+          revokeOwnedTemporaryUploadShell(target.projectId, target.datasetId);
+          setPendingCleanup(null);
+          setCleanupRecoveredNotice(
+            `数据集「${target.datasetName}」已完成数据落库提交，系统已自动保全该数据集且未执行删除。`
+          );
+          if (state.currentProjectId === target.projectId) {
+            await Promise.all([refreshDatasets(), loadProjectTree()]);
+          }
+          return;
+        }
         await api.deleteDataset(target.datasetId, target.projectId);
       }
       revokeOwnedTemporaryUploadShell(target.projectId, target.datasetId);

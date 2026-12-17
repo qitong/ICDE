@@ -859,4 +859,173 @@ describe('PIS-F21 Study > Lock Version > Dataset catalog tree & async guard', ()
     assert.equal(recovery.attemptedCatalog.patient_id_column, 'USUBJID');
     assert.deepEqual(recovery.availableColumns, ['SUBJID', 'USUBJID', 'AGE']);
   });
+
+  it('handles uploadFiles 500/network response uncertainty safely: recovers committed datasets via getDataset probe and suppresses delete prompts when commit state cannot be verified', async () => {
+    const coordinator = new ProjectEpochCoordinator('syn-proj-f21');
+
+    // Case 1: Server committed files before post-commit 500 response error -> `getDataset` probe finds
+    // `file_count: 1`, revokes deletion ownership, calls `deleteDataset` 0 times, and transitions to `preview`!
+    const deletedCase1: string[] = [];
+    let step1: 'input' | 'uploading' | 'preview' = 'input';
+    let pending1: PendingUploadCleanupState | null = null;
+    let preview1: Dataset | null = null;
+    let uncertainHookCount1 = 0;
+
+    const outcome1 = await runDatasetUploadFlow({
+      activeProjectId: 'syn-proj-f21',
+      datasetName: 'SYNTH_POSTCOMMIT_500_RECOVERED',
+      description: 'SYN post-commit read failure recovery',
+      studyName: 'SYNTH-NSCLC-301',
+      versionName: 'IA2-Cut',
+      patientIdColumn: 'USUBJID',
+      files: [{ file: { name: 'SYNTH_ADSL.csv' } }],
+      coordinator,
+      api: {
+        createDataset: async (opts) => ({
+          ...makeSynDataset({
+            id: 'syn-uncertain-committed-1',
+            name: opts.name,
+            project_id: opts.project_id,
+            file_count: 0,
+            files: [],
+          }),
+          upload_cleanup_token: 'syn-tok-uncertain-1',
+        }),
+        uploadFiles: async () => {
+          throw Object.assign(new Error('Internal Server Error during post-commit refresh'), {
+            status: 500,
+          });
+        },
+        getDataset: async (id) =>
+          makeSynDataset({
+            id,
+            name: 'SYNTH_POSTCOMMIT_500_RECOVERED',
+            study_name: 'SYNTH-NSCLC-301',
+            version_name: 'IA2-Cut',
+            patient_id_column: 'USUBJID',
+            file_count: 1,
+          }),
+        getFilePreview: async () => ({
+          file_id: 'syn-uncertain-committed-1-file',
+          file_name: 'SYNTH_ADSL.csv',
+          row_count: 20,
+          column_count: 2,
+          columns: [
+            {
+              name: 'SUBJID',
+              data_type: 'text' as const,
+              non_null_count: 20,
+              unique_count: 20,
+              sample_values: [],
+            },
+            {
+              name: 'USUBJID',
+              data_type: 'text' as const,
+              non_null_count: 20,
+              unique_count: 20,
+              sample_values: [],
+            },
+          ],
+          sample_rows: [],
+        }),
+        updateDatasetCatalog: async (id) =>
+          makeSynDataset({
+            id,
+            name: 'SYNTH_POSTCOMMIT_500_RECOVERED',
+            patient_id_column: 'USUBJID',
+          }),
+        deleteDataset: async (id) => {
+          deletedCase1.push(id);
+        },
+      },
+      onStep: (s) => {
+        step1 = s;
+      },
+      onProgress: () => {},
+      onError: () => {},
+      onCleanupFailure: (next) => {
+        pending1 = next;
+      },
+      onUncertainResponse: () => {
+        uncertainHookCount1 += 1;
+      },
+      onPreviewReady: ({ dataset }) => {
+        preview1 = dataset;
+      },
+    });
+
+    assert.equal(outcome1.committed, true);
+    assert.equal(outcome1.recoveredFromUncertainResponse, true);
+    assert.deepEqual(deletedCase1, []);
+    assert.equal(isOwnedTemporaryUploadShell('syn-proj-f21', 'syn-uncertain-committed-1'), false);
+    assert.equal(pending1, null);
+    assert.equal(step1, 'preview');
+    assert.equal(uncertainHookCount1, 1);
+    assert.equal((preview1 as Dataset | null)?.id, 'syn-uncertain-committed-1');
+
+    // Case 2: Total response uncertainty (`uploadFiles` -> network/500 error AND `getDataset` -> 503):
+    // MUST NEVER call `deleteDataset` and MUST NEVER set `pendingCleanup` (no delete prompt for maybe-committed data!).
+    const deletedCase2: string[] = [];
+    let pending2: PendingUploadCleanupState | null = null;
+    let error2: string | null = null;
+    let uncertainHookCount2 = 0;
+
+    const outcome2 = await runDatasetUploadFlow({
+      activeProjectId: 'syn-proj-f21',
+      datasetName: 'SYNTH_TOTAL_UNCERTAINTY',
+      description: 'SYN total response uncertainty',
+      patientIdColumn: 'USUBJID',
+      files: [{ file: { name: 'SYNTH_ADSL.csv' } }],
+      coordinator,
+      api: {
+        createDataset: async (opts) => ({
+          ...makeSynDataset({
+            id: 'syn-uncertain-unknown-2',
+            name: opts.name,
+            project_id: opts.project_id,
+            file_count: 0,
+            files: [],
+          }),
+          upload_cleanup_token: 'syn-tok-uncertain-2',
+        }),
+        uploadFiles: async () => {
+          throw new TypeError('Failed to fetch');
+        },
+        getDataset: async () => {
+          throw Object.assign(new Error('Service Unavailable'), { status: 503 });
+        },
+        getFilePreview: async () => ({
+          file_id: 'unused',
+          file_name: 'SYNTH_ADSL.csv',
+          row_count: 0,
+          column_count: 0,
+          columns: [],
+          sample_rows: [],
+        }),
+        deleteDataset: async (id) => {
+          deletedCase2.push(id);
+        },
+      },
+      onStep: () => {},
+      onProgress: () => {},
+      onError: (err) => {
+        error2 = err;
+      },
+      onCleanupFailure: (next) => {
+        pending2 = next;
+      },
+      onUncertainResponse: () => {
+        uncertainHookCount2 += 1;
+      },
+      onPreviewReady: () => {},
+    });
+
+    assert.equal(outcome2.committed, false);
+    assert.equal(outcome2.uploadResponseUncertain, true);
+    assert.deepEqual(deletedCase2, []);
+    assert.equal(isOwnedTemporaryUploadShell('syn-proj-f21', 'syn-uncertain-unknown-2'), false);
+    assert.equal(pending2, null);
+    assert.equal(uncertainHookCount2, 1);
+    assert.ok(String(error2 ?? '').includes('未执行自动删除'));
+  });
 });
