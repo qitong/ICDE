@@ -159,6 +159,7 @@ describe('PIS-F37 Codebook Compare UI', () => {
   const variablesApi = vi.mocked(api.getDatasetVariables);
 
   beforeEach(() => {
+    localStorage.removeItem('icde_current_project_id');
     vi.clearAllMocks();
     variablesApi.mockReset();
     variablesApi.mockResolvedValue(codebook({ variables: [profile({ label: 'New Age' })] }));
@@ -168,6 +169,7 @@ describe('PIS-F37 Codebook Compare UI', () => {
   });
 
   afterEach(() => {
+    localStorage.removeItem('icde_current_project_id');
     act(() => {
       root?.unmount();
     });
