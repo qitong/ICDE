@@ -1066,6 +1066,28 @@ function hasCommittedDatasetFiles(dataset: Dataset | null | undefined): boolean 
   return Array.isArray(dataset.files) && dataset.files.length > 0;
 }
 
+function wasUploadCommitIndeterminateOnServer(error: unknown): boolean {
+  if (!isPlainObjectRecord(error)) return false;
+  if (
+    error.code === 'UPLOAD_COMMIT_OUTCOME_INDETERMINATE' ||
+    error.commit_status === 'indeterminate' ||
+    error.files_preserved === true
+  ) {
+    return true;
+  }
+  if (isPlainObjectRecord(error.details)) {
+    const details = error.details;
+    if (
+      details.code === 'UPLOAD_COMMIT_OUTCOME_INDETERMINATE' ||
+      details.commit_status === 'indeterminate' ||
+      details.files_preserved === true
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function deleteOwnedTemporaryShell(
   api: DatasetUploadApi<unknown>,
   datasetId: string,
@@ -1334,6 +1356,17 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
           uploadedFiles = Array.isArray(probed.files) ? probed.files : [];
           recoveredFromUncertainResponse = true;
           onUncertainResponse?.();
+        } else if (wasUploadCommitIndeterminateOnServer(uploadErr)) {
+          // Server explicitly reported indeterminate commit outcome and preserved files on disk
+          // while revoking automated cleanup eligibility: do NOT auto-delete; refresh & guide user.
+          uploadResponseUncertain = true;
+          requiresCompensationCleanup = false;
+          if (ownedShellId) {
+            revokeOwnedTemporaryUploadShell(activeProjectId, ownedShellId);
+          }
+          onCleanupFailure?.(null);
+          onUncertainResponse?.();
+          throw uploadErr;
         } else {
           // Confirmed `file_count === 0` (pre-commit failure rolled back cleanly on server):
           // safe to clean the owned uncommitted temporary shell.

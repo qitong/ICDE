@@ -1923,3 +1923,326 @@ def test_f21_9_upload_storage_integrity_precommit_recoverable_vs_postcommit_read
         child_folder = Path(child_row.folder_path)
     assert child_folder.exists()
     assert stat.S_IMODE(child_folder.stat().st_mode) == 0o555
+
+
+def test_f21_10_raw_permission_faults_and_sqlite_commit_uncertainty_contracts(
+    f21_env: Dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """
+    F21-2 Round 5 (P1 + P2 Isolated Synthetic Fault-Injection Recovery Contracts):
+    1. P1 — Fail-closed pre-commit `RAW 0o444/0o555` verification without swallowing `os.walk`
+       (`onerror`), `os.lstat`, or `os.chmod` failures, plus actual post-chmod POSIX mode check:
+       - `os.chmod` raising `PermissionError` on a new file uploaded into an EXISTING dataset with
+         a pre-existing `0o444` file fails pre-commit (`500 RAW_UPLOAD_PERMISSION_VERIFICATION_FAILED`),
+         unlinks ONLY the uncommitted new file, preserves 100% of the pre-existing `0o444` file +
+         `0o555` directory + SHA-256, and recovers cleanly once the fault clears.
+       - Silent `os.chmod` no-op (file remains `0o644` without raising), `os.lstat` `PermissionError`,
+         and `os.walk` `onerror` traversal `PermissionError` are all caught pre-commit, rolling back
+         uncommitted files/DB rows while keeping temporary shells recoverable.
+    2. P2 — SQLite `db.commit()` outcome verification & uncertainty preservation:
+       - When `db.commit()` raises an exception AFTER SQLite actually persisted the transaction,
+         independent persistent-state verification (`_verify_persisted_upload_commit_state`) detects
+         `"committed"`, preserves the `0o444` file & `0o555` directory, permanently revokes automated
+         temporary-shell deletion (`409`), and returns the persisted file metadata (`200`).
+       - When `db.commit()` raises an exception AND persistent-state verification cannot prove
+         non-commit (`"indeterminate"`), the server NEVER deletes files that may be linked to
+         persisted records, revokes automated temporary-shell deletion (`409`), and returns structured
+         `500 UPLOAD_COMMIT_OUTCOME_INDETERMINATE` recovery guidance.
+    """
+    import app.routers.datasets as datasets_router
+    from app.services.dataset_concurrency import _EPHEMERAL_UPLOAD_SHELLS
+
+    app = f21_env["app"]
+    client: TestClient = f21_env["client"]
+    SessionFactory = f21_env["SessionFactory"]
+    upload_dir: Path = f21_env["upload_dir"]
+
+    proj = client.post(
+        "/api/projects",
+        json={
+            "name": "SYN-F21-RAW-PERM-AND-COMMIT-UNCERTAINTY",
+            "description": "[SYNTHETIC] P1 RAW permission faults & P2 SQLite commit uncertainty",
+        },
+    ).json()
+    pid = proj["id"]
+
+    csv_f1 = b"SUBJID,USUBJID,AGE\n001,SYN-P1-001,49\n002,SYN-P1-002,57\n"
+    csv_f2 = b"SUBJID,USUBJID,AGE\n003,SYN-P1-003,63\n"
+    sha_f1 = _sha256_bytes(csv_f1)
+    sha_f2 = _sha256_bytes(csv_f2)
+
+    # --- P1-A: Upload into dataset that ALREADY has committed file F1; `os.chmod` fails on new file F2 ---
+    existing_ds = client.post(
+        "/api/datasets",
+        json={
+            "name": "SYNTH_EXISTING_MULTI_FILE_RAW",
+            "project_id": pid,
+            "study_name": "SYNTH-NSCLC-301",
+            "version_name": "IA1-Cut",
+        },
+    ).json()
+    existing_ds_id = existing_ds["id"]
+
+    up_f1 = client.post(
+        f"/api/datasets/{existing_ds_id}/files?project_id={pid}&patient_id_column=USUBJID",
+        files=[("files", ("SYNTH_BASE_F1.csv", csv_f1, "text/csv"))],
+    )
+    assert up_f1.status_code == 200, up_f1.text
+    f1_id = up_f1.json()[0]["id"]
+    with SessionFactory() as db:
+        f1_row = db.query(DatasetFile).filter(DatasetFile.id == f1_id).one()
+        f1_disk = Path(f1_row.file_path)
+    assert stat.S_IMODE(f1_disk.stat().st_mode) == 0o444
+    assert stat.S_IMODE(f1_disk.parent.stat().st_mode) == 0o555
+
+    real_chmod = os.chmod
+
+    def _chmod_fail_on_new_f2(target, mode, *args, **kwargs):
+        target_str = os.fspath(target)
+        if (
+            str(existing_ds_id) in target_str
+            and target_str != str(f1_disk)
+            and target_str != str(f1_disk.parent)
+            and mode == 0o444
+        ):
+            raise PermissionError("SYN simulated chmod 0o444 failure on new RAW file")
+        return real_chmod(target, mode, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "chmod", _chmod_fail_on_new_f2)
+        fail_f2 = client.post(
+            f"/api/datasets/{existing_ds_id}/files?project_id={pid}",
+            files=[("files", ("SYNTH_NEW_F2.csv", csv_f2, "text/csv"))],
+        )
+        assert fail_f2.status_code == 500, fail_f2.text
+        fail_f2_body = fail_f2.json()
+        assert fail_f2_body["code"] == "RAW_UPLOAD_PERMISSION_VERIFICATION_FAILED"
+        assert fail_f2_body["commit_status"] == "uncommitted"
+        assert str(upload_dir) not in json.dumps(fail_f2_body)
+
+    # Pre-existing F1 is 100% preserved (`0o444`, SHA-256 identical, folder `0o555`, 1 file only)!
+    assert list(f1_disk.parent.iterdir()) == [f1_disk]
+    assert stat.S_IMODE(f1_disk.stat().st_mode) == 0o444
+    assert stat.S_IMODE(f1_disk.parent.stat().st_mode) == 0o555
+    assert _sha256_file(f1_disk) == sha_f1
+    assert client.get(f"/api/datasets/{existing_ds_id}?project_id={pid}").json()["file_count"] == 1
+
+    # Once chmod fault clears, retrying F2 upload recovers cleanly!
+    recover_f2 = client.post(
+        f"/api/datasets/{existing_ds_id}/files?project_id={pid}",
+        files=[("files", ("SYNTH_NEW_F2.csv", csv_f2, "text/csv"))],
+    )
+    assert recover_f2.status_code == 200, recover_f2.text
+    assert client.get(f"/api/datasets/{existing_ds_id}?project_id={pid}").json()["file_count"] == 2
+
+    # --- P1-B: Silent `chmod` no-op, `lstat` failure, and `os.walk` `onerror` traversal failure ---
+    perm_shell = client.post(
+        "/api/datasets",
+        json={
+            "name": "SYNTH_PERM_FAULT_RECOVERABLE_SHELL",
+            "project_id": pid,
+            "study_name": "SYNTH-NSCLC-301",
+            "version_name": "IA2-Cut",
+            "ephemeral_upload_shell": True,
+        },
+    ).json()
+    perm_shell_id = perm_shell["id"]
+    perm_shell_tok = perm_shell["upload_cleanup_token"]
+
+    # 1) Silent `os.chmod` no-op (file stays `0o644` without raising -> post-chmod `lstat` catches!)
+    def _silent_noop_file_chmod(target, mode, *args, **kwargs):
+        target_str = os.fspath(target)
+        if str(perm_shell_id) in target_str and mode == 0o444:
+            return None
+        return real_chmod(target, mode, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "chmod", _silent_noop_file_chmod)
+        noop_resp = client.post(
+            f"/api/datasets/{perm_shell_id}/files?project_id={pid}&patient_id_column=USUBJID",
+            headers={"X-ICDE-Upload-Cleanup-Token": perm_shell_tok},
+            files=[("files", ("SYNTH_NOOP.csv", csv_f1, "text/csv"))],
+        )
+        assert noop_resp.status_code == 500
+        assert noop_resp.json()["code"] == "RAW_UPLOAD_PERMISSION_VERIFICATION_FAILED"
+
+    assert list((upload_dir / perm_shell_id).iterdir()) == []
+    assert perm_shell_id in _EPHEMERAL_UPLOAD_SHELLS
+
+    # 2) `os.walk` `onerror` traversal failure is NOT swallowed!
+    real_walk = os.walk
+
+    def _walk_with_traversal_fault(top, *args, **kwargs):
+        onerror_cb = kwargs.get("onerror")
+        if str(perm_shell_id) in os.fspath(top) and onerror_cb is not None:
+            onerror_cb(PermissionError("SYN simulated os.walk traversal permission error"))
+            return
+        yield from real_walk(top, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "walk", _walk_with_traversal_fault)
+        walk_resp = client.post(
+            f"/api/datasets/{perm_shell_id}/files?project_id={pid}&patient_id_column=USUBJID",
+            headers={"X-ICDE-Upload-Cleanup-Token": perm_shell_tok},
+            files=[("files", ("SYNTH_WALK_ERR.csv", csv_f1, "text/csv"))],
+        )
+        assert walk_resp.status_code == 500
+        assert walk_resp.json()["code"] == "RAW_UPLOAD_PERMISSION_VERIFICATION_FAILED"
+
+    assert list((upload_dir / perm_shell_id).iterdir()) == []
+    assert perm_shell_id in _EPHEMERAL_UPLOAD_SHELLS
+
+    # 3) `os.lstat` failure during RAW permission verification is NOT swallowed!
+    real_lstat = os.lstat
+
+    def _lstat_fault_on_shell_file(target, *args, **kwargs):
+        target_str = os.fspath(target)
+        if str(perm_shell_id) in target_str and target_str.endswith(".csv"):
+            raise PermissionError("SYN simulated os.lstat EACCES on promoted RAW file")
+        return real_lstat(target, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "lstat", _lstat_fault_on_shell_file)
+        lstat_resp = client.post(
+            f"/api/datasets/{perm_shell_id}/files?project_id={pid}&patient_id_column=USUBJID",
+            headers={"X-ICDE-Upload-Cleanup-Token": perm_shell_tok},
+            files=[("files", ("SYNTH_LSTAT_ERR.csv", csv_f1, "text/csv"))],
+        )
+        assert lstat_resp.status_code == 500
+        assert lstat_resp.json()["code"] == "RAW_UPLOAD_PERMISSION_VERIFICATION_FAILED"
+
+    assert list((upload_dir / perm_shell_id).iterdir()) == []
+    assert stat.S_IMODE((upload_dir / perm_shell_id).stat().st_mode) == 0o555
+    assert perm_shell_id in _EPHEMERAL_UPLOAD_SHELLS
+
+    # Recover cleanly on `perm_shell_id` once faults clear!
+    perm_recover = client.post(
+        f"/api/datasets/{perm_shell_id}/files?project_id={pid}&patient_id_column=USUBJID",
+        headers={"X-ICDE-Upload-Cleanup-Token": perm_shell_tok},
+        files=[("files", ("SYNTH_RECOVERED.csv", csv_f1, "text/csv"))],
+    )
+    assert perm_recover.status_code == 200, perm_recover.text
+    assert perm_shell_id not in _EPHEMERAL_UPLOAD_SHELLS
+
+    # --- P2-A: `db.commit()` raises AFTER SQLite actually persisted the transaction ---
+    orig_override = app.dependency_overrides[get_db]
+    persisted_shell = client.post(
+        "/api/datasets",
+        json={
+            "name": "SYNTH_COMMIT_THROW_AFTER_PERSIST",
+            "project_id": pid,
+            "study_name": "SYNTH-NSCLC-301",
+            "version_name": "Final-DBL",
+            "ephemeral_upload_shell": True,
+        },
+    ).json()
+    persisted_id = persisted_shell["id"]
+    persisted_tok = persisted_shell["upload_cleanup_token"]
+
+    def _commit_persists_then_raises_db():
+        db = SessionFactory()
+        real_commit = db.commit
+
+        def _persist_then_throw():
+            real_commit()
+            raise RuntimeError("SYN simulated post-persistence exception inside db.commit()")
+
+        db.commit = _persist_then_throw  # type: ignore[method-assign]
+        try:
+            yield db
+        finally:
+            db.commit = real_commit  # type: ignore[method-assign]
+            db.close()
+
+    app.dependency_overrides[get_db] = _commit_persists_then_raises_db
+    try:
+        persisted_up = client.post(
+            f"/api/datasets/{persisted_id}/files?project_id={pid}&patient_id_column=USUBJID",
+            headers={"X-ICDE-Upload-Cleanup-Token": persisted_tok},
+            files=[("files", ("SYNTH_PERSISTED_ON_COMMIT_ERR.csv", csv_f2, "text/csv"))],
+        )
+        assert persisted_up.status_code == 200, persisted_up.text
+        assert len(persisted_up.json()) == 1
+    finally:
+        app.dependency_overrides[get_db] = orig_override
+
+    assert persisted_id not in _EPHEMERAL_UPLOAD_SHELLS
+    assert (
+        client.delete(
+            f"/api/datasets/{persisted_id}?project_id={pid}",
+            headers={"X-ICDE-Upload-Cleanup-Token": persisted_tok},
+        ).status_code
+        == 409
+    )
+    dl_persisted = client.get(f"/api/datasets/{persisted_id}/download?project_id={pid}")
+    assert dl_persisted.status_code == 200
+    assert _sha256_bytes(dl_persisted.content) == sha_f2
+
+    # --- P2-B: `db.commit()` raises AND persistent-state verification is indeterminate ---
+    indet_shell = client.post(
+        "/api/datasets",
+        json={
+            "name": "SYNTH_COMMIT_INDETERMINATE_PRESERVED",
+            "project_id": pid,
+            "study_name": "SYNTH-NSCLC-301",
+            "version_name": "Final-DBL",
+            "ephemeral_upload_shell": True,
+        },
+    ).json()
+    indet_id = indet_shell["id"]
+    indet_tok = indet_shell["upload_cleanup_token"]
+
+    def _ambiguous_commit_fail_db():
+        db = SessionFactory()
+        real_commit = db.commit
+
+        def _ambiguous_commit():
+            raise RuntimeError("SYN simulated ambiguous SQLite I/O error during commit")
+
+        db.commit = _ambiguous_commit  # type: ignore[method-assign]
+        try:
+            yield db
+        finally:
+            db.commit = real_commit  # type: ignore[method-assign]
+            db.close()
+
+    app.dependency_overrides[get_db] = _ambiguous_commit_fail_db
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                datasets_router,
+                "_verify_persisted_upload_commit_state",
+                lambda *_a, **_kw: ("indeterminate", None),
+            )
+            indet_resp = client.post(
+                f"/api/datasets/{indet_id}/files?project_id={pid}&patient_id_column=USUBJID",
+                headers={"X-ICDE-Upload-Cleanup-Token": indet_tok},
+                files=[("files", ("SYNTH_INDETERMINATE.csv", csv_f1, "text/csv"))],
+            )
+            assert indet_resp.status_code == 500, indet_resp.text
+            indet_body = indet_resp.json()
+            assert indet_body["code"] == "UPLOAD_COMMIT_OUTCOME_INDETERMINATE"
+            assert indet_body["commit_status"] == "indeterminate"
+            assert indet_body["files_preserved"] is True
+            assert indet_body["dataset_cleaned_up"] is False
+            assert "recovery_hint" in indet_body
+    finally:
+        app.dependency_overrides[get_db] = orig_override
+
+    # File MUST be preserved in `0o444`/`0o555` read-only mode on disk (never deleted when non-commit wasn't proven!),
+    # and automated temporary-shell deletion token MUST be revoked (`409`)!
+    indet_folder = upload_dir / indet_id
+    indet_files = list(indet_folder.iterdir())
+    assert len(indet_files) == 1
+    assert stat.S_IMODE(indet_folder.stat().st_mode) == 0o555
+    assert stat.S_IMODE(indet_files[0].stat().st_mode) == 0o444
+    assert _sha256_file(indet_files[0]) == sha_f1
+    assert indet_id not in _EPHEMERAL_UPLOAD_SHELLS
+    assert (
+        client.delete(
+            f"/api/datasets/{indet_id}?project_id={pid}",
+            headers={"X-ICDE-Upload-Cleanup-Token": indet_tok},
+        ).status_code
+        == 409
+    )

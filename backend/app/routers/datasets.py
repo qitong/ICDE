@@ -10,7 +10,7 @@ import secrets
 import shutil
 import stat
 import threading
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, Iterable, List, Optional, Set, Tuple, Union
 from urllib.parse import quote
 import uuid
 
@@ -205,6 +205,13 @@ async def create_dataset(
 
             if dataset_type == DatasetType.RAW:
                 os.chmod(folder_path, 0o555)
+                folder_st = os.lstat(folder_path)
+                if (
+                    stat.S_ISLNK(folder_st.st_mode)
+                    or not stat.S_ISDIR(folder_st.st_mode)
+                    or stat.S_IMODE(folder_st.st_mode) != 0o555
+                ):
+                    raise OSError("Failed to verify read-only 0o555 permission on RAW dataset directory")
 
             db.commit()
             create_committed = True
@@ -532,11 +539,148 @@ def _cleanup_request_staging_dir(request_staging_dir: Path, staging_root: Path) 
         pass
 
 
-def _enforce_raw_folder_readonly_modes_on_disk(folder: Path) -> None:
+class _RawUploadPermissionVerificationError(OSError):
+    """Raised pre-commit when `RAW` dataset files or directories fail `0o444`/`0o555` locking or verification."""
+
+
+def _lock_and_verify_raw_upload_tree_or_raise(
+    folder: Path,
+    *,
+    required_files: Iterable[Path] = (),
+) -> None:
     """
-    Enforce OS-level read-only permissions (`0o444` on regular files, `0o555` on directories)
-    across `folder` directly via `os.lstat` / `os.chmod` without relying on a live SQLAlchemy
-    read query, so post-commit read/refresh failures never leave committed `RAW` files writable.
+    Strictly lock and verify POSIX read-only permissions (`0o444` on all regular files, `0o555`
+    on all directories) across `folder` BEFORE `db.commit()` on the upload path.
+
+    Never swallows directory traversal (`os.walk(..., onerror=...)`), `os.lstat`, or `os.chmod`
+    failures, rejects symlinks or irregular filesystem entries, and re-verifies via fresh
+    `os.lstat` that `folder`, every subdirectory, every discovered file, and every path in
+    `required_files` actually holds `0o444` / `0o555` on disk.
+    """
+    try:
+        root_st = os.lstat(folder)
+    except OSError as exc:
+        raise _RawUploadPermissionVerificationError(
+            "Unable to lstat RAW dataset directory prior to commit."
+        ) from exc
+
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+        raise _RawUploadPermissionVerificationError(
+            "RAW dataset folder path is not a regular non-symlink directory."
+        )
+
+    file_mode = stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH  # 0o444
+    dir_mode = (
+        stat.S_IRUSR
+        | stat.S_IXUSR
+        | stat.S_IRGRP
+        | stat.S_IXGRP
+        | stat.S_IROTH
+        | stat.S_IXOTH
+    )  # 0o555
+
+    def _raise_walk_error(walk_err: OSError) -> None:
+        raise _RawUploadPermissionVerificationError(
+            "Directory traversal failed while locking RAW dataset files."
+        ) from walk_err
+
+    discovered_files: List[Path] = []
+    discovered_file_keys: Set[str] = set()
+    dir_paths: List[Path] = []
+
+    try:
+        for root_str, subdirs, files_in_dir in os.walk(
+            folder,
+            topdown=False,
+            followlinks=False,
+            onerror=_raise_walk_error,
+        ):
+            root_p = Path(root_str)
+            for fname in files_in_dir:
+                fp = root_p / fname
+                fst = os.lstat(fp)
+                if stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode):
+                    raise _RawUploadPermissionVerificationError(
+                        "RAW dataset directory contains a symlink or non-regular file entry."
+                    )
+                if stat.S_IMODE(fst.st_mode) != file_mode:
+                    os.chmod(fp, file_mode)
+                discovered_files.append(fp)
+                discovered_file_keys.add(os.path.abspath(os.fspath(fp)))
+
+            for dname in subdirs:
+                dp = root_p / dname
+                dst = os.lstat(dp)
+                if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
+                    raise _RawUploadPermissionVerificationError(
+                        "RAW dataset directory contains a symlink or non-directory child entry."
+                    )
+                dir_paths.append(dp)
+
+        dir_paths.append(folder)
+        for dp in dir_paths:
+            dst = os.lstat(dp)
+            if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
+                raise _RawUploadPermissionVerificationError(
+                    "RAW dataset directory entry became invalid during permission locking."
+                )
+            if stat.S_IMODE(dst.st_mode) != dir_mode:
+                os.chmod(dp, dir_mode)
+
+        # Post-chmod verification pass: confirm actual POSIX modes on disk via fresh `os.lstat`
+        files_to_verify: List[Path] = list(discovered_files)
+        for req_fp in required_files:
+            req_key = os.path.abspath(os.fspath(req_fp))
+            if req_key not in discovered_file_keys:
+                raise _RawUploadPermissionVerificationError(
+                    "Promoted RAW dataset file is missing from dataset directory prior to commit."
+                )
+                # (Unreachable after raise, kept explicit)
+            files_to_verify.append(req_fp)
+
+        seen_verified_files: Set[str] = set()
+        for fp in files_to_verify:
+            fkey = os.path.abspath(os.fspath(fp))
+            if fkey in seen_verified_files:
+                continue
+            seen_verified_files.add(fkey)
+            vf_st = os.lstat(fp)
+            if (
+                stat.S_ISLNK(vf_st.st_mode)
+                or not stat.S_ISREG(vf_st.st_mode)
+                or stat.S_IMODE(vf_st.st_mode) != file_mode
+            ):
+                raise _RawUploadPermissionVerificationError(
+                    f"RAW dataset file failed read-only 0o444 verification (actual mode {oct(stat.S_IMODE(vf_st.st_mode))})."
+                )
+
+        seen_verified_dirs: Set[str] = set()
+        for dp in dir_paths:
+            dkey = os.path.abspath(os.fspath(dp))
+            if dkey in seen_verified_dirs:
+                continue
+            seen_verified_dirs.add(dkey)
+            vd_st = os.lstat(dp)
+            if (
+                stat.S_ISLNK(vd_st.st_mode)
+                or not stat.S_ISDIR(vd_st.st_mode)
+                or stat.S_IMODE(vd_st.st_mode) != dir_mode
+            ):
+                raise _RawUploadPermissionVerificationError(
+                    f"RAW dataset directory failed read-only 0o555 verification (actual mode {oct(stat.S_IMODE(vd_st.st_mode))})."
+                )
+    except _RawUploadPermissionVerificationError:
+        raise
+    except OSError as exc:
+        raise _RawUploadPermissionVerificationError(
+            "Filesystem permission locking or verification failed on RAW dataset upload."
+        ) from exc
+
+
+def _best_effort_restore_raw_modes_after_rollback(folder: Path) -> None:
+    """
+    Best-effort helper used ONLY during pre-commit rollback recovery to restore `0o444`/`0o555`
+    on any pre-existing `RAW` files and directory remaining after newly promoted files were unlinked.
     """
     if not os.path.lexists(folder) or os.path.islink(folder) or not folder.is_dir():
         return
@@ -557,7 +701,8 @@ def _enforce_raw_folder_readonly_modes_on_disk(folder: Path) -> None:
             try:
                 fst = os.lstat(fp)
                 if not stat.S_ISLNK(fst.st_mode) and stat.S_ISREG(fst.st_mode):
-                    os.chmod(fp, file_mode)
+                    if stat.S_IMODE(fst.st_mode) != file_mode:
+                        os.chmod(fp, file_mode)
             except OSError:
                 pass
         for dname in subdirs:
@@ -574,6 +719,75 @@ def _enforce_raw_folder_readonly_modes_on_disk(folder: Path) -> None:
             os.chmod(dp, dir_mode)
         except OSError:
             pass
+
+
+def _verify_persisted_upload_commit_state(
+    db: Session,
+    *,
+    dataset_id: str,
+    promoted_file_ids: List[str],
+) -> Tuple[str, Optional[List[DatasetFileResponse]]]:
+    """
+    Inspect authoritative persistent SQLite state via an independent connection/session on
+    `db.get_bind()` when `db.commit()` raises an ambiguous exception during `upload_files`.
+
+    Returns `(outcome, persisted_responses)`:
+    - `("committed", [...])`: All `promoted_file_ids` are durably persisted in `dataset_files` for
+      `dataset_id` (serialized into `DatasetFileResponse` snapshots if readable).
+    - `("uncommitted", None)`: Query succeeded and proved `0` of `promoted_file_ids` exist in
+      persistent `dataset_files` storage.
+    - `("indeterminate", None)`: Bind unavailable, query failed, or partial count observed —
+      non-commit CANNOT be proven, so promoted files must be preserved rather than deleted.
+    """
+    if not promoted_file_ids:
+        return "uncommitted", None
+    try:
+        bind = db.get_bind()
+        if bind is None:
+            return "indeterminate", None
+        from sqlalchemy import bindparam, text
+
+        count_stmt = (
+            text(
+                "SELECT COUNT(*) FROM dataset_files "
+                "WHERE dataset_id = :dataset_id AND id IN :file_ids"
+            ).bindparams(bindparam("file_ids", expanding=True))
+        )
+        with bind.connect() as probe_conn:
+            persisted_count = int(
+                probe_conn.execute(
+                    count_stmt,
+                    {"dataset_id": dataset_id, "file_ids": list(promoted_file_ids)},
+                ).scalar_one()
+            )
+        if persisted_count == 0:
+            return "uncommitted", None
+        if persisted_count != len(promoted_file_ids):
+            return "indeterminate", None
+
+        # Persisted state is proven `"committed"`; attempt to build response models via a clean session
+        snapshots: Optional[List[DatasetFileResponse]] = None
+        try:
+            with Session(bind=bind) as probe_session:
+                rows = (
+                    probe_session.query(DatasetFile)
+                    .filter(
+                        DatasetFile.dataset_id == dataset_id,
+                        DatasetFile.id.in_(promoted_file_ids),
+                    )
+                    .all()
+                )
+                by_id = {r.id: r for r in rows}
+                if len(by_id) == len(promoted_file_ids):
+                    snapshots = [
+                        DatasetFileResponse.model_validate(by_id[fid])
+                        for fid in promoted_file_ids
+                    ]
+        except Exception:
+            snapshots = None
+        return "committed", snapshots
+    except Exception:
+        return "indeterminate", None
 
 
 @router.post("/{dataset_id}/files", response_model=List[DatasetFileResponse])
@@ -737,21 +951,30 @@ async def upload_files(
             os.chmod(dataset_folder, 0o755)
 
         moved_final_paths: List[Path] = []
+        promoted_file_ids: List[str] = [item.file_id for item in staged_items]
         uploaded_files: List[DatasetFile] = []
         parsed_columns_by_file_id: Dict[str, List[str]] = {}
         db_committed = False
+        commit_indeterminate = False
+        rollback_executed = False
         shell_deleted = False
+        recovered_persisted_responses: Optional[List[DatasetFileResponse]] = None
 
         def _rollback_precommit_promoted_files() -> None:
             """
             Roll back uncommitted SQLite mutations and unlink ONLY files promoted during THIS
-            request strictly prior to `db.commit()` (`db_committed is False`). Never touches
-            files once `db.commit()` succeeds, and restores read-only modes on any remaining
-            `RAW` directory.
+            request strictly when non-commit is proven (`db_committed` and `commit_indeterminate`
+            are both `False`). Preserves all pre-existing files in `dataset_folder` and restores
+            read-only modes on any remaining `RAW` directory.
             """
-            if db_committed:
+            nonlocal rollback_executed
+            if db_committed or commit_indeterminate or rollback_executed:
                 return
-            db.rollback()
+            rollback_executed = True
+            try:
+                db.rollback()
+            except Exception:
+                pass
             _cleanup_request_staging_dir(request_staging_dir, staging_root)
             if (
                 moved_final_paths
@@ -763,9 +986,12 @@ async def upload_files(
                 except OSError:
                     pass
             for fp in moved_final_paths:
-                try:
-                    if os.path.lexists(fp) and not os.path.islink(fp):
+                if os.path.lexists(fp) and not os.path.islink(fp):
+                    try:
                         os.chmod(fp, 0o644)
+                    except OSError:
+                        pass
+                try:
                     fp.unlink(missing_ok=True)
                 except OSError:
                     pass
@@ -775,7 +1001,7 @@ async def upload_files(
                 except OSError:
                     pass
             elif is_raw_dataset and dataset_folder.exists():
-                _enforce_raw_folder_readonly_modes_on_disk(dataset_folder)
+                _best_effort_restore_raw_modes_after_rollback(dataset_folder)
 
         try:
             try:
@@ -956,16 +1182,90 @@ async def upload_files(
                     )
 
                 db.flush()
-                if is_raw_dataset and dataset_folder.exists():
-                    _enforce_raw_folder_readonly_modes_on_disk(dataset_folder)
+                if is_raw_dataset:
+                    _lock_and_verify_raw_upload_tree_or_raise(
+                        dataset_folder,
+                        required_files=moved_final_paths,
+                    )
 
-                db.commit()
-                db_committed = True
-                _revoke_ephemeral_upload_shell(dataset_id)
+                try:
+                    db.commit()
+                    db_committed = True
+                    _revoke_ephemeral_upload_shell(dataset_id)
+                except BaseException as commit_exc:
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+
+                    commit_outcome, persisted_snapshots = _verify_persisted_upload_commit_state(
+                        db,
+                        dataset_id=dataset_id,
+                        promoted_file_ids=promoted_file_ids,
+                    )
+                    if commit_outcome == "committed":
+                        # Persistent SQLite storage confirmed all `DatasetFile` rows committed!
+                        # Preserve promoted read-only files and permanently revoke cleanup eligibility.
+                        db_committed = True
+                        _revoke_ephemeral_upload_shell(dataset_id)
+                        recovered_persisted_responses = persisted_snapshots
+                        if not isinstance(commit_exc, Exception):
+                            raise
+                        if recovered_persisted_responses is None:
+                            raise
+                    elif commit_outcome == "uncommitted":
+                        # Persistent SQLite storage confirmed zero `promoted_file_ids` committed.
+                        _rollback_precommit_promoted_files()
+                        raise
+                    else:
+                        # `commit_outcome == "indeterminate"`: non-commit CANNOT be proven.
+                        # Never delete files that may be linked to persisted records; preserve
+                        # read-only files, revoke automated shell cleanup, and return recovery guidance.
+                        commit_indeterminate = True
+                        _revoke_ephemeral_upload_shell(dataset_id)
+                        if not isinstance(commit_exc, Exception):
+                            raise
+                        return _catalog_error_response(
+                            500,
+                            "UPLOAD_COMMIT_OUTCOME_INDETERMINATE",
+                            (
+                                "Database commit outcome could not be verified after a commit error; "
+                                "uploaded files were preserved in read-only mode without deletion. "
+                                "Refresh or query GET /api/datasets/{id} once storage recovers to "
+                                "confirm dataset state before retrying or cleaning up."
+                            ),
+                            extra={
+                                "commit_status": "indeterminate",
+                                "files_preserved": True,
+                                "dataset_cleaned_up": False,
+                                "recovery_hint": (
+                                    "Refresh dataset state via GET /api/datasets/{id} once storage "
+                                    "recovers; do not delete preserved files until persistence state is verified."
+                                ),
+                            },
+                        )
+            except _RawUploadPermissionVerificationError:
+                _rollback_precommit_promoted_files()
+                return _catalog_error_response(
+                    500,
+                    "RAW_UPLOAD_PERMISSION_VERIFICATION_FAILED",
+                    (
+                        "Failed to enforce or verify read-only (0o444 file / 0o555 directory) "
+                        "permissions on uploaded RAW dataset files prior to commit; "
+                        "uncommitted upload rolled back cleanly while preserving existing files."
+                    ),
+                    extra={
+                        "commit_status": "uncommitted",
+                        "dataset_cleaned_up": False,
+                    },
+                )
             except Exception:
-                if not db_committed:
+                if not db_committed and not commit_indeterminate:
                     _rollback_precommit_promoted_files()
                 raise
+
+            if recovered_persisted_responses is not None:
+                return recovered_persisted_responses
 
             # Post-commit read/refresh phase: SQLite rows, RAW `0o444`/`0o555` disk permissions, and
             # ephemeral upload-shell revocation are now permanently finalized. Any failure during
@@ -982,8 +1282,14 @@ async def upload_files(
                 raise
         finally:
             _cleanup_request_staging_dir(request_staging_dir, staging_root)
-            if not shell_deleted and is_raw_dataset and dataset_folder.exists():
-                _enforce_raw_folder_readonly_modes_on_disk(dataset_folder)
+            if (
+                not shell_deleted
+                and not db_committed
+                and not commit_indeterminate
+                and is_raw_dataset
+                and dataset_folder.exists()
+            ):
+                _best_effort_restore_raw_modes_after_rollback(dataset_folder)
 
         return uploaded_files
 

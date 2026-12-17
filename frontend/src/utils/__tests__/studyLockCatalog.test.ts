@@ -1027,5 +1027,80 @@ describe('PIS-F21 Study > Lock Version > Dataset catalog tree & async guard', ()
     assert.equal(pending2, null);
     assert.equal(uncertainHookCount2, 1);
     assert.ok(String(error2 ?? '').includes('未执行自动删除'));
+
+    // Case 3: Server explicitly returned `UPLOAD_COMMIT_OUTCOME_INDETERMINATE` (`files_preserved: true`)
+    // and `getDataset` probe returns `file_count: 0`: MUST NOT auto-delete preserved indeterminate files!
+    const deletedCase3: string[] = [];
+    let pending3: PendingUploadCleanupState | null = null;
+    let error3: string | null = null;
+
+    const outcome3 = await runDatasetUploadFlow({
+      activeProjectId: 'syn-proj-f21',
+      datasetName: 'SYNTH_SERVER_INDETERMINATE',
+      description: 'SYN server indeterminate commit preservation',
+      patientIdColumn: 'USUBJID',
+      files: [{ file: { name: 'SYNTH_ADSL.csv' } }],
+      coordinator,
+      api: {
+        createDataset: async (opts) => ({
+          ...makeSynDataset({
+            id: 'syn-indeterminate-3',
+            name: opts.name,
+            project_id: opts.project_id,
+            file_count: 0,
+            files: [],
+          }),
+          upload_cleanup_token: 'syn-tok-indeterminate-3',
+        }),
+        uploadFiles: async () => {
+          throw Object.assign(
+            new Error('UPLOAD_COMMIT_OUTCOME_INDETERMINATE: Commit outcome could not be verified'),
+            {
+              status: 500,
+              code: 'UPLOAD_COMMIT_OUTCOME_INDETERMINATE',
+              details: {
+                code: 'UPLOAD_COMMIT_OUTCOME_INDETERMINATE',
+                commit_status: 'indeterminate',
+                files_preserved: true,
+              },
+            }
+          );
+        },
+        getDataset: async (id) =>
+          makeSynDataset({
+            id,
+            name: 'SYNTH_SERVER_INDETERMINATE',
+            file_count: 0,
+            files: [],
+          }),
+        getFilePreview: async () => ({
+          file_id: 'unused',
+          file_name: 'SYNTH_ADSL.csv',
+          row_count: 0,
+          column_count: 0,
+          columns: [],
+          sample_rows: [],
+        }),
+        deleteDataset: async (id) => {
+          deletedCase3.push(id);
+        },
+      },
+      onStep: () => {},
+      onProgress: () => {},
+      onError: (err) => {
+        error3 = err;
+      },
+      onCleanupFailure: (next) => {
+        pending3 = next;
+      },
+      onPreviewReady: () => {},
+    });
+
+    assert.equal(outcome3.committed, false);
+    assert.equal(outcome3.uploadResponseUncertain, true);
+    assert.deepEqual(deletedCase3, []);
+    assert.equal(isOwnedTemporaryUploadShell('syn-proj-f21', 'syn-indeterminate-3'), false);
+    assert.equal(pending3, null);
+    assert.ok(String(error3 ?? '').includes('未执行自动删除'));
   });
 });
