@@ -88,7 +88,7 @@ export function VariablesCodebookView() {
   const [missingCodeInputs, setMissingCodeInputs] = useState<Record<string, string>>({});
     const [compareMode, setCompareMode] = useState(false);
   const [compareTargetDatasetId, setCompareTargetDatasetId] = useState<string>('');
-  const [compareCodebookData, setCompareCodebookData] = useState<DatasetVariablesResponse | null>(null);
+  
   const [diffFilter, setDiffFilter] = useState<DiffStatus | 'all'>('all');
   const [diffs, setDiffs] = useState<CodebookDiffItem[] | null>(null);
   const [compareLoading, setCompareLoading] = useState(false);
@@ -234,7 +234,7 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
     setCompareLoading(true);
     try {
       const resp = await api.getDatasetVariables(compareTargetDatasetId, effectiveScope.projectId);
-      setCompareCodebookData(resp);
+      
       const results = compareCodebooks(resp.variables, codebookData.variables);
       setDiffs(results);
     } catch (e: unknown) {
@@ -247,7 +247,7 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
   const handleExitCompare = () => {
     setCompareMode(false);
     setCompareTargetDatasetId('');
-    setCompareCodebookData(null);
+    
     setDiffs(null);
     setDiffFilter('all');
   };

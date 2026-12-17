@@ -11,21 +11,25 @@ export interface CodebookDiffItem {
 }
 
 // Order-agnostic deep compare for sets
-function isStringArrayEqualUnordered(a: string[], b: string[]) {
-  if (a.length !== b.length) return false;
-  const setB = new Set(b);
-  return a.every((item) => setB.has(item));
+function isStringArrayEqualUnordered(a: string[] | null | undefined, b: string[] | null | undefined) {
+  const arrA = a || [];
+  const arrB = b || [];
+  if (arrA.length !== arrB.length) return false;
+  const setB = new Set(arrB);
+  return arrA.every((item) => setB.has(item));
 }
 
-// Compare value labels ignoring order
+// Compare value labels as Record<string, string>
 function isValueLabelsEqual(
-  a: Array<{ code: string; meaning: string }>,
-  b: Array<{ code: string; meaning: string }>
+  a: Record<string, string> | null | undefined,
+  b: Record<string, string> | null | undefined
 ) {
-  if (a.length !== b.length) return false;
-  // map to code::meaning
-  const bSet = new Set(b.map(x => `${x.code}::${x.meaning}`));
-  return a.every(x => bSet.has(`${x.code}::${x.meaning}`));
+  const objA = a || {};
+  const objB = b || {};
+  const keysA = Object.keys(objA);
+  const keysB = Object.keys(objB);
+  if (keysA.length !== keysB.length) return false;
+  return keysA.every(k => objA[k] === objB[k]);
 }
 
 export function compareCodebooks(
@@ -59,12 +63,12 @@ export function compareCodebooks(
     } else if (baseProfile && currentProfile) {
       const changes: string[] = [];
       if (baseProfile.label !== currentProfile.label) changes.push('label');
-      if (baseProfile.data_type !== currentProfile.data_type) changes.push('data_type');
+      if (baseProfile.effective_data_type !== currentProfile.effective_data_type) changes.push('effective_data_type');
       if (baseProfile.unit !== currentProfile.unit) changes.push('unit');
       if (baseProfile.clinical_role !== currentProfile.clinical_role) changes.push('clinical_role');
 
-      if (!isStringArrayEqualUnordered(baseProfile.explicit_missing_codes, currentProfile.explicit_missing_codes)) {
-        changes.push('explicit_missing_codes');
+      if (!isStringArrayEqualUnordered(baseProfile.missing_codes, currentProfile.missing_codes)) {
+        changes.push('missing_codes');
       }
 
       if (!isValueLabelsEqual(baseProfile.value_labels, currentProfile.value_labels)) {
@@ -82,7 +86,6 @@ export function compareCodebooks(
   }
 
   // Preserve stable column order:
-  // Base columns in original order, then any new current columns not in base
   const orderedDiffs: CodebookDiffItem[] = [];
   const processed = new Set<string>();
 
