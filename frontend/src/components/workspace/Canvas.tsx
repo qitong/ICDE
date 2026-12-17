@@ -1,6 +1,6 @@
 import { BookOpen, ListFilter, MousePointer, FileText } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext';
-import { CohortConsortView } from '../cohort';
+import { CohortWorkspace } from '../timeline/CohortWorkspace';
 import { MetadataView } from '../lineage';
 import { isCohortTabAvailable } from '../../utils/cohortConsort';
 import { isVariablesTabAvailable } from '../../utils/variablesCodebook';
@@ -50,7 +50,7 @@ export function Canvas() {
         selectedFilePreview?.datasetId ?? selectedDatasetId ?? '',
         selectedFilePreview?.fileId ?? '',
       ].join('::');
-      return <CohortConsortView key={cohortInstanceKey} />;
+      return <CohortWorkspace key={cohortInstanceKey} />;
     }
 
     return (

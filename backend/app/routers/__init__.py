@@ -1,5 +1,6 @@
 from .cohorts import router as cohorts_router
 from .datasets import router as datasets_router
+from .event_timeline import router as event_timelines_router
 from .dataset_variables import router as dataset_variables_router
 from .projects import router as projects_router
 from .references import router as references_router
@@ -11,6 +12,7 @@ from .harness import router as harness_router
 __all__ = [
     "cohorts_router",
     "datasets_router",
+    "event_timelines_router",
     "dataset_variables_router",
     "projects_router",
     "references_router",
