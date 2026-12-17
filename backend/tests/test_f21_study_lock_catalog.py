@@ -1371,3 +1371,261 @@ def test_f21_7_upload_files_precommit_pk_validation_and_server_cleanup_compensat
     assert stat.S_IMODE(ok_disk.stat().st_mode) == 0o444
     assert stat.S_IMODE(ok_disk.parent.stat().st_mode) == 0o555
     assert _sha256_file(ok_disk) == _sha256_bytes(csv_payload)
+
+
+@pytest.mark.asyncio
+async def test_f21_8_concurrent_commit_and_compensation_cleanup_atomic_preservation_and_rollback_contract(
+    f21_env: Dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """
+    F21-2 Round 3:
+    1. Cleanup-eligibility verification and `DeletionCoordinator.delete_dataset` share the same
+       per-dataset atomic guard as dataset commit endpoints (`upload_files`, `PATCH /api/datasets/{id}`,
+       `PUT /relationship`, etc.), so a dataset completing commit concurrently with compensation
+       cleanup is NEVER deleted (compensation receives `HTTP 409 EPHEMERAL_UPLOAD_OWNERSHIP_REQUIRED`
+       and `RAW 0o444` files + metadata remain 100% intact).
+    2. Normal concurrent request pairs across multiple shells preserve strict mutual consistency:
+       either upload commits (`200` + delete `409` with full data preserved) or delete cleans the
+       uncommitted shell prior to Step D (`204` + upload `404` with zero orphan disk residue),
+       and idle per-dataset lock refcounts return to `0`.
+    3. Commit/rollback & `DeletionCoordinator` contract preservation:
+       - If `db.commit()` fails during `upload_files`, promoted files & DB rows roll back cleanly
+         without revoking `upload_cleanup_token`, so compensation `DELETE` remains retryable (`204`).
+       - If `DeletionCoordinator.delete_dataset` fails and rolls back (e.g. `DeletionError`),
+         `upload_cleanup_token` is NOT revoked, so retry compensation `DELETE` succeeds (`204`).
+    """
+    import asyncio
+    import threading
+    import httpx
+    from app.services.dataset_concurrency import active_dataset_lock_count
+    from app.services.deletion_coordinator import DeletionCoordinator, DeletionError
+    from app.services.file_parser import FileParser
+
+    app = f21_env["app"]
+    client: TestClient = f21_env["client"]
+    SessionFactory = f21_env["SessionFactory"]
+    upload_dir: Path = f21_env["upload_dir"]
+
+    proj = client.post(
+        "/api/projects",
+        json={
+            "name": "SYN-F21-CONCURRENCY-ATOMIC-PROJ",
+            "description": "[SYNTHETIC] Atomic concurrency & rollback contract suite",
+        },
+    ).json()
+    pid = proj["id"]
+
+    csv_payload = (
+        b"SUBJID,USUBJID,AGE,ARMCD\n"
+        b"001,SYN-CONC-001,55,SYN_EXP\n"
+        b"002,SYN-CONC-002,62,SYN_CTRL\n"
+    )
+    expected_sha = _sha256_bytes(csv_payload)
+
+    # 1. Deterministic concurrent interleaving: `upload_files` is actively inside Step D committing
+    #    when compensation `DELETE` arrives; shared per-dataset guard serializes `DELETE` after
+    #    `upload_files` commits, returning `409` and preserving 100% of committed data & `0o444` RAW lock.
+    shell_det = client.post(
+        "/api/datasets",
+        json={
+            "name": "SYNTH_CONCURRENT_COMMIT_PRESERVED",
+            "project_id": pid,
+            "study_name": "SYNTH-NSCLC-301",
+            "version_name": "IA1-Cut",
+            "crf_version": "CRF v1.0",
+            "ephemeral_upload_shell": True,
+        },
+    )
+    assert shell_det.status_code == 201, shell_det.text
+    det_id = shell_det.json()["id"]
+    det_token = shell_det.json()["upload_cleanup_token"]
+
+    entered_step_d = asyncio.Event()
+    allow_commit_continue = threading.Event()
+    orig_parse = FileParser.parse_file_with_labels
+
+    def _coordinated_parse(file_path: Path):
+        if str(det_id) in str(file_path):
+            entered_step_d.set()
+            allow_commit_continue.wait(timeout=3.0)
+        return orig_parse(file_path)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as async_client:
+        with monkeypatch.context() as mp:
+            mp.setattr(FileParser, "parse_file_with_labels", staticmethod(_coordinated_parse))
+
+            async def _run_commit_upload():
+                return await async_client.post(
+                    f"/api/datasets/{det_id}/files",
+                    params={"project_id": pid, "patient_id_column": "USUBJID"},
+                    headers={"X-ICDE-Upload-Cleanup-Token": det_token},
+                    files=[("files", ("SYNTH_CONC_ADSL.csv", csv_payload, "text/csv"))],
+                )
+
+            async def _run_concurrent_compensation_delete():
+                await asyncio.wait_for(entered_step_d.wait(), timeout=3.0)
+                # Issue compensation DELETE while upload_files holds the shared per-dataset lock
+                delete_task = asyncio.create_task(
+                    async_client.delete(
+                        f"/api/datasets/{det_id}",
+                        params={"project_id": pid},
+                        headers={"X-ICDE-Upload-Cleanup-Token": det_token},
+                    )
+                )
+                await asyncio.sleep(0.03)
+                allow_commit_continue.set()
+                return await delete_task
+
+            up_resp, del_resp = await asyncio.gather(
+                _run_commit_upload(),
+                _run_concurrent_compensation_delete(),
+            )
+
+        assert up_resp.status_code == 200, up_resp.text
+        assert del_resp.status_code == 409, del_resp.text
+        assert del_resp.json()["code"] == "EPHEMERAL_UPLOAD_OWNERSHIP_REQUIRED"
+
+        preserved_ds = (
+            await async_client.get(f"/api/datasets/{det_id}", params={"project_id": pid})
+        )
+        assert preserved_ds.status_code == 200, preserved_ds.text
+        preserved_body = preserved_ds.json()
+        assert preserved_body["file_count"] == 1
+        assert preserved_body["patient_id_column"] == "USUBJID"
+        assert preserved_body["study_name"] == "SYNTH-NSCLC-301"
+        assert preserved_body["version_name"] == "IA1-Cut"
+
+        with SessionFactory() as db:
+            det_file = db.query(DatasetFile).filter(DatasetFile.dataset_id == det_id).one()
+            det_disk = Path(det_file.file_path)
+        assert det_disk.exists()
+        assert stat.S_IMODE(det_disk.stat().st_mode) == 0o444
+        assert stat.S_IMODE(det_disk.parent.stat().st_mode) == 0o555
+        assert _sha256_file(det_disk) == expected_sha
+
+        # 2. Unscripted concurrent upload vs compensation DELETE pairs across multiple shells:
+        #    never allows (upload=200, delete=204) data loss or orphan filesystem directories.
+        for idx in range(6):
+            sh_resp = await async_client.post(
+                "/api/datasets",
+                json={
+                    "name": f"SYNTH_BURST_SHELL_{idx}",
+                    "project_id": pid,
+                    "study_name": "SYNTH-NSCLC-301",
+                    "version_name": "IA2-Cut",
+                    "ephemeral_upload_shell": True,
+                },
+            )
+            assert sh_resp.status_code == 201
+            sh_id = sh_resp.json()["id"]
+            sh_tok = sh_resp.json()["upload_cleanup_token"]
+
+            u_res, d_res = await asyncio.gather(
+                async_client.post(
+                    f"/api/datasets/{sh_id}/files",
+                    params={"project_id": pid, "patient_id_column": "USUBJID"},
+                    headers={"X-ICDE-Upload-Cleanup-Token": sh_tok},
+                    files=[("files", (f"SYNTH_BURST_{idx}.csv", csv_payload, "text/csv"))],
+                ),
+                async_client.delete(
+                    f"/api/datasets/{sh_id}",
+                    params={"project_id": pid},
+                    headers={"X-ICDE-Upload-Cleanup-Token": sh_tok},
+                ),
+            )
+
+            if u_res.status_code == 200:
+                assert d_res.status_code == 409, (u_res.status_code, d_res.status_code, d_res.text)
+                check = await async_client.get(f"/api/datasets/{sh_id}", params={"project_id": pid})
+                assert check.status_code == 200
+                assert check.json()["file_count"] == 1
+                with SessionFactory() as db:
+                    bf = db.query(DatasetFile).filter(DatasetFile.dataset_id == sh_id).one()
+                    bp = Path(bf.file_path)
+                assert bp.exists() and _sha256_file(bp) == expected_sha
+                assert stat.S_IMODE(bp.stat().st_mode) == 0o444
+            else:
+                assert d_res.status_code == 204, (u_res.status_code, d_res.status_code, u_res.text)
+                assert u_res.status_code == 404, u_res.text
+                check = await async_client.get(f"/api/datasets/{sh_id}", params={"project_id": pid})
+                assert check.status_code == 404
+                assert not (upload_dir / sh_id).exists()
+
+    # 3. Rollback contract A: simulated `db.commit()` failure in `upload_files` rolls back promoted
+    #    files & DB rows WITHOUT revoking `upload_cleanup_token`, keeping compensation DELETE retryable.
+    shell_rb = client.post(
+        "/api/datasets",
+        json={
+            "name": "SYNTH_ROLLBACK_CONTRACT_SHELL",
+            "project_id": pid,
+            "study_name": "SYNTH-NSCLC-301",
+            "version_name": "Final-DBL",
+            "ephemeral_upload_shell": True,
+        },
+    )
+    assert shell_rb.status_code == 201
+    rb_id = shell_rb.json()["id"]
+    rb_tok = shell_rb.json()["upload_cleanup_token"]
+
+    def _faulty_get_db():
+        db = SessionFactory()
+        real_commit = db.commit
+
+        def _fail_commit():
+            raise RuntimeError("SYN simulated SQLite commit failure during upload_files")
+
+        db.commit = _fail_commit  # type: ignore[method-assign]
+        try:
+            yield db
+        finally:
+            db.commit = real_commit  # type: ignore[method-assign]
+            db.close()
+
+    orig_override = app.dependency_overrides[get_db]
+    app.dependency_overrides[get_db] = _faulty_get_db
+    try:
+        with TestClient(app, raise_server_exceptions=False) as err_client:
+            failed_up = err_client.post(
+                f"/api/datasets/{rb_id}/files?project_id={pid}&patient_id_column=USUBJID",
+                headers={"X-ICDE-Upload-Cleanup-Token": rb_tok},
+                files=[("files", ("SYNTH_RB.csv", csv_payload, "text/csv"))],
+            )
+            assert failed_up.status_code == 500
+    finally:
+        app.dependency_overrides[get_db] = orig_override
+
+    with SessionFactory() as db:
+        assert db.query(DatasetFile).filter(DatasetFile.dataset_id == rb_id).count() == 0
+    assert list((upload_dir / rb_id).iterdir()) == []
+    assert stat.S_IMODE((upload_dir / rb_id).stat().st_mode) == 0o555
+
+    # Rollback contract B: simulated `DeletionError` during compensation DELETE also preserves token
+    def _transient_del_err(_self, _ds):
+        raise DeletionError(
+            status_code=503,
+            code="SYN_TRANSIENT_DELETE_ROLLBACK",
+            detail="SYN_TRANSIENT_DELETE_ROLLBACK: Simulated transient DeletionCoordinator rollback",
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(DeletionCoordinator, "delete_dataset", _transient_del_err)
+        failed_comp_del = client.delete(
+            f"/api/datasets/{rb_id}?project_id={pid}",
+            headers={"X-ICDE-Upload-Cleanup-Token": rb_tok},
+        )
+        assert failed_comp_del.status_code == 503
+        assert failed_comp_del.json()["code"] == "SYN_TRANSIENT_DELETE_ROLLBACK"
+
+    # Retry compensation DELETE with the exact same `rb_tok` succeeds (`204`) cleanly!
+    recovered_comp_del = client.delete(
+        f"/api/datasets/{rb_id}?project_id={pid}",
+        headers={"X-ICDE-Upload-Cleanup-Token": rb_tok},
+    )
+    assert recovered_comp_del.status_code == 204, recovered_comp_del.text
+    assert client.get(f"/api/datasets/{rb_id}?project_id={pid}").status_code == 404
+    assert not (upload_dir / rb_id).exists()
+    assert not (upload_dir / ".staging").exists()
+    assert not (upload_dir / ".deleting").exists()
+    assert active_dataset_lock_count() == 0

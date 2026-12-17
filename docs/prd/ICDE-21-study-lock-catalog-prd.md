@@ -85,7 +85,11 @@
    - `DatasetCatalogUpdateGuard`：绑定 `(projectId, datasetId, ticket)` + `AbortController` + `ProjectEpochCoordinator`，防止在并发点击保存、快速切换选中数据集或切换课题项目时发生跨数据集/跨项目状态串写。
 2. **`UploadModal.tsx` 上传编目录入**：
    - 在上传表单中提供 `Study ID`、`Lock Version / Cut`、`CRF Version`、`Subject Primary Key Column`（单列主键，默认占位 `SUBJID`）与 `Description` 输入栏。
-   - 在 `runDatasetUploadFlow` 与后端 `POST /api/datasets`（`ephemeral_upload_shell=true` 签发一次性 `upload_cleanup_token`）+ `POST /api/datasets/{id}/files?patient_id_column=...`（校验 `X-ICDE-Upload-Cleanup-Token`）中：上传解析表头并在 `db.commit()` 前校验显式指定的 `patientIdColumn`——仅对当前上传流程显式创建并持有合法所有权令牌的未提交临时空壳调用 `DeletionCoordinator` 清理，严禁依据 `file_count == 0` 误删任何既有空数据集或既有文件/元数据/血缘；若清理异常，前端基于 `_OWNED_UPLOAD_FLOW_SHELLS` 所有权登记回显告警并提供一键「重试清理残留数据集」及重试前自动清理恢复。
+   - 在 `runDatasetUploadFlow` 与后端 `POST /api/datasets`（`ephemeral_upload_shell=true` 签发一次性 `upload_cleanup_token`）、`POST /api/datasets/{id}/files?patient_id_column=...` 与 `DELETE /api/datasets/{id}`（校验 `X-ICDE-Upload-Cleanup-Token`）中：
+     1. **共享单数据集原子并发保护与提交/回滚契约（`backend/app/services/dataset_concurrency.py`）**：清理资格检查（`is_authorized_ephemeral_upload_shell_cleanup` 纯谓词）与 `DeletionCoordinator.delete_dataset` 三阶段删除动作，同所有数据集落库/变更提交（`upload_files`、`PATCH /api/datasets/{id}`、`PUT /relationship`、项目归属、变量字典更新、派生落库）共享同一按 `dataset_id` 字典序加锁的原子临界区，使刚完成提交的数据集在并发竞争下绝无可能被失败补偿删除；临时壳所有权令牌仅在 `db.commit()` 或 `DeletionCoordinator` 删除真正成功后才予以吊销（任何事务回滚或删除协调器异常回滚均保留可重试状态）。
+     2. **前端严格区分「上传尚未提交」与「文件已落库但编目更新失败」**：
+        - **上传尚未提交**（`uploadFiles` 落库前失败）：仅对当前上传流程显式创建并持有所有权证明的未提交临时空壳执行补偿清理；若清理异常，回显告警并提供一键「重试清理残留数据集」恢复（收到 `409 EPHEMERAL_UPLOAD_OWNERSHIP_REQUIRED` 时自动撤销本地临时壳标记以保全并发已提交数据）。
+        - **文件已落库但编目更新失败**（`uploadFiles` 已成功落库并加锁 `RAW 0o444/0o555`，后续 `PATCH /api/datasets/{id}` 编目更新失败）：立即吊销前端临时壳清理资格、**严禁调用 `deleteDataset`**，完整保留已落库数据集与物理文件，并在预览步展示专属编目恢复提示横幅（支持点选已解析表头列芯片就地「重试保存编目」或一键「前往详情面板编辑编目」）。
 3. **`DatasetMetaPanel.tsx` & `LineageView.tsx` 就地编目编辑**：
    - 右侧详情面板「Clinical Catalog & Basic Information」区块完整展示 `Study`、`Lock Version`、`CRF Version`、`Patient ID Column` 与 `Description`（未编目字段清晰显示 `Uncategorized` / `Default`）。
    - 点击「编辑编目（Edit Catalog）」展开就地编辑表单，支持从当前数据集已解析列名列表（`<datalist>` 候选）选择或输入单列主键、修改名称/研究/锁库分期/CRF 版本/描述并一键保存；`422` 校验错误在面板内以结构化告警横幅即时展示且不污染原展示值；保存成功后同步刷新 `datasets`、`projectTree` 与当前 `metadataData`，侧边栏三级目录树与版本对比弹窗即时联动更新。

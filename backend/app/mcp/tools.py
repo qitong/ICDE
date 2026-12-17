@@ -848,62 +848,69 @@ class ICDEMCPTools:
         frozen_code_sha256 = script.code_sha256 or latest_rev.code_sha256
 
         # 4. Atomic SQLite persistence: Dataset (DERIVED) + DatasetFile + DatasetLineage + Script stats
-        try:
-            derived_dataset = Dataset(
-                id=derived_id,
-                name=output_name.strip(),
-                description=f"Derived from {source.name} via script {script.display_name or script.name}",
-                type=DatasetType.DERIVED,
-                project_id=source.project_id,
-                study_name=source.study_name,
-                version_name=source.version_name,
-                source_dataset_id=source.id,
-                script_id=script.id,
-                patient_id_column=source.patient_id_column or "SUBJID",
-                row_count=row_count,
-                column_count=column_count,
-                folder_path=str(derived_dir),
-                file_count=1,
-                total_size=csv_size,
-            )
-            self.db.add(derived_dataset)
+        from ..services.dataset_concurrency import (
+            dataset_mutation_guard,
+            revoke_ephemeral_upload_shell,
+        )
 
-            derived_file = DatasetFile(
-                id=str(uuid.uuid4()),
-                dataset_id=derived_id,
-                file_name=csv_filename,
-                original_name=f"{output_name.strip()}.csv",
-                file_path=str(csv_path),
-                file_type="csv",
-                file_size=csv_size,
-                row_count=row_count,
-                column_count=column_count,
-                column_info=column_info_json,
-                parse_status="parsed",
-            )
-            self.db.add(derived_file)
+        with dataset_mutation_guard(source.id):
+            try:
+                derived_dataset = Dataset(
+                    id=derived_id,
+                    name=output_name.strip(),
+                    description=f"Derived from {source.name} via script {script.display_name or script.name}",
+                    type=DatasetType.DERIVED,
+                    project_id=source.project_id,
+                    study_name=source.study_name,
+                    version_name=source.version_name,
+                    source_dataset_id=source.id,
+                    script_id=script.id,
+                    patient_id_column=source.patient_id_column or "SUBJID",
+                    row_count=row_count,
+                    column_count=column_count,
+                    folder_path=str(derived_dir),
+                    file_count=1,
+                    total_size=csv_size,
+                )
+                self.db.add(derived_dataset)
 
-            lineage_record = DatasetLineage(
-                id=str(uuid.uuid4()),
-                parent_id=source.id,
-                child_id=derived_id,
-                relationship="DERIVED_FROM",
-                script_id=script.id,
-                script_revision_number=frozen_revision_number,
-                script_code_sha256=frozen_code_sha256,
-            )
-            self.db.add(lineage_record)
+                derived_file = DatasetFile(
+                    id=str(uuid.uuid4()),
+                    dataset_id=derived_id,
+                    file_name=csv_filename,
+                    original_name=f"{output_name.strip()}.csv",
+                    file_path=str(csv_path),
+                    file_type="csv",
+                    file_size=csv_size,
+                    row_count=row_count,
+                    column_count=column_count,
+                    column_info=column_info_json,
+                    parse_status="parsed",
+                )
+                self.db.add(derived_file)
 
-            script.usage_count = (script.usage_count or 0) + 1
-            script.last_used_at = datetime.utcnow()
+                lineage_record = DatasetLineage(
+                    id=str(uuid.uuid4()),
+                    parent_id=source.id,
+                    child_id=derived_id,
+                    relationship="DERIVED_FROM",
+                    script_id=script.id,
+                    script_revision_number=frozen_revision_number,
+                    script_code_sha256=frozen_code_sha256,
+                )
+                self.db.add(lineage_record)
 
-            self.db.commit()
-            self.db.refresh(derived_dataset)
-            self.db.refresh(derived_file)
-        except Exception:
-            self.db.rollback()
-            shutil.rmtree(derived_dir, ignore_errors=True)
-            raise
+                script.usage_count = (script.usage_count or 0) + 1
+                script.last_used_at = datetime.utcnow()
+
+                self.db.commit()
+                revoke_ephemeral_upload_shell(source.id)
+                self.db.refresh(derived_dataset)
+                self.db.refresh(derived_file)
+            except Exception:
+                self.db.rollback()
+                shutil.rmtree(derived_dir, ignore_errors=True)
+                raise
 
         # 5. Final cryptographic verification of RAW source datasets
         self.guard.verify_raw_files_unchanged(raw_snapshot)

@@ -943,10 +943,21 @@ export interface PendingUploadCleanupState {
   readonly ownedByUploadFlow: true;
 }
 
+export interface PostCommitCatalogRecoveryState {
+  readonly datasetId: string;
+  readonly projectId: string;
+  readonly datasetName: string;
+  readonly attemptedCatalog: DatasetCatalogUpdateRequest;
+  readonly catalogError: string;
+  readonly availableColumns: readonly string[];
+}
+
 export interface DatasetUploadFlowOutcome {
   committed: boolean;
   cleanupFailedDatasetId?: string | null;
   cleanupError?: string | null;
+  catalogUpdateFailed?: boolean;
+  catalogUpdateError?: string | null;
 }
 
 const _OWNED_UPLOAD_FLOW_SHELLS = new Map<string, string | null>();
@@ -1021,6 +1032,18 @@ function isHttpNotFoundError(error: unknown): boolean {
   return isPlainObjectRecord(error) && error.status === 404;
 }
 
+function isEphemeralOwnershipRefusedError(error: unknown): boolean {
+  if (!isPlainObjectRecord(error) || error.status !== 409) return false;
+  if (error.code === 'EPHEMERAL_UPLOAD_OWNERSHIP_REQUIRED') return true;
+  if (
+    isPlainObjectRecord(error.details) &&
+    error.details.code === 'EPHEMERAL_UPLOAD_OWNERSHIP_REQUIRED'
+  ) {
+    return true;
+  }
+  return false;
+}
+
 async function deleteOwnedTemporaryShell(
   api: DatasetUploadApi<unknown>,
   datasetId: string,
@@ -1063,6 +1086,7 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
   onProgress: (progress: number) => void;
   onError: (error: string | null) => void;
   onCleanupFailure?: (state: PendingUploadCleanupState | null) => void;
+  onCatalogRecovery?: (state: PostCommitCatalogRecoveryState | null) => void;
   onPreviewReady: (result: {
     dataset: Dataset;
     files: UploadFileDraft<TFile>[];
@@ -1084,6 +1108,7 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
     onProgress,
     onError,
     onCleanupFailure,
+    onCatalogRecovery,
     onPreviewReady,
   } = params;
 
@@ -1105,16 +1130,19 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
 
   onStep('uploading');
   onError(null);
+  onCatalogRecovery?.(null);
   onProgress(0);
 
   const trimmedStudy = (studyName ?? '').trim() || undefined;
   const trimmedVersion = (versionName ?? '').trim() || undefined;
   const trimmedCrf = (crfVersion ?? '').trim() || undefined;
   const trimmedPk = (patientIdColumn ?? '').trim() || undefined;
+  const trimmedDesc = description.trim() || undefined;
 
   let ownedShellId: string | null = null;
   let ownedCleanupToken: string | null = null;
   let requiresCompensationCleanup = false;
+  let filesPersisted = false;
 
   try {
     // Only clean `pendingCleanup` if it is verifiably an uncommitted shell created and owned
@@ -1166,7 +1194,10 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
           }
           onCleanupFailure?.(null);
         } catch (priorCleanupErr) {
-          if (isHttpNotFoundError(priorCleanupErr)) {
+          if (
+            isHttpNotFoundError(priorCleanupErr) ||
+            isEphemeralOwnershipRefusedError(priorCleanupErr)
+          ) {
             revokeOwnedTemporaryUploadShell(activeProjectId, pendingId);
             onCleanupFailure?.(null);
           } else {
@@ -1203,7 +1234,7 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
     const dataset = await api.createDataset(
       {
         name: trimmedName,
-        description: description.trim() || undefined,
+        description: trimmedDesc,
         ...(trimmedStudy ? { study_name: trimmedStudy } : {}),
         ...(trimmedVersion ? { version_name: trimmedVersion } : {}),
         ...(trimmedCrf ? { crf_version: trimmedCrf } : {}),
@@ -1243,6 +1274,7 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
             op.signal
           );
     } catch (uploadErr) {
+      // Pre-commit failure ("上传尚未提交"): files have NOT landed on disk/DB.
       if (wasDatasetCleanedOnServer(uploadErr) && ownedShellId) {
         revokeOwnedTemporaryUploadShell(activeProjectId, ownedShellId);
       } else if (op.isCurrent() && !isAbortError(uploadErr) && ownedShellId) {
@@ -1250,13 +1282,26 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
       }
       throw uploadErr;
     }
+
+    // Files are now durably persisted and locked RAW read-only ("文件已落库")!
+    // Immediately revoke temporary-shell deletion ownership so NO post-commit failure
+    // (catalog PATCH, preview fetch, dataset refresh) can ever delete the committed dataset.
+    filesPersisted = true;
+    requiresCompensationCleanup = false;
+    if (ownedShellId) {
+      revokeOwnedTemporaryUploadShell(activeProjectId, ownedShellId);
+    }
+    onCleanupFailure?.(null);
+
     if (!op.isCurrent()) {
       return { committed: false };
     }
     onProgress(60);
 
-    // When the researcher explicitly entered a subject primary-key column during upload,
-    // verify/confirm it against the parsed tabular header via PATCH /api/datasets/{id} (`422` guard).
+    // Post-commit catalog metadata confirmation via PATCH /api/datasets/{id}.
+    // If PATCH fails after files are already persisted, retain the committed dataset & files
+    // and transition to preview with actionable catalog recovery instead of deleting data.
+    let postCommitCatalogError: string | null = null;
     if (trimmedPk && typeof api.updateDatasetCatalog === 'function') {
       try {
         await api.updateDatasetCatalog(
@@ -1266,10 +1311,11 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
           op.signal
         );
       } catch (pkErr) {
-        if (op.isCurrent() && !isAbortError(pkErr) && !wasDatasetCleanedOnServer(pkErr) && ownedShellId) {
-          requiresCompensationCleanup = true;
+        if (!op.isCurrent() || isAbortError(pkErr)) {
+          return { committed: false };
         }
-        throw pkErr;
+        postCommitCatalogError =
+          pkErr instanceof Error ? pkErr.message : 'Catalog metadata update failed';
       }
       if (!op.isCurrent()) {
         return { committed: false };
@@ -1314,11 +1360,24 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
       onProgress(70 + ((i + 1) / uploadedFiles.length) * 30);
     }
 
-    const refreshedDataset = await api.getDataset(
-      dataset.id,
-      activeProjectId,
-      op.signal
-    );
+    let refreshedDataset: Dataset = {
+      ...dataset,
+      file_count: uploadedFiles.length,
+      files: uploadedFiles,
+    };
+    try {
+      refreshedDataset = await api.getDataset(
+        dataset.id,
+        activeProjectId,
+        op.signal
+      );
+    } catch (refreshErr) {
+      if (!op.isCurrent() || isAbortError(refreshErr)) {
+        return { committed: false };
+      }
+      // Keep fallback committed dataset record so persisted files remain accessible
+    }
+
     if (
       !op.isCurrent() ||
       (refreshedDataset.project_id && refreshedDataset.project_id !== activeProjectId)
@@ -1326,16 +1385,52 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
       return { committed: false };
     }
 
-    if (ownedShellId) {
-      revokeOwnedTemporaryUploadShell(activeProjectId, ownedShellId);
-    }
-    onCleanupFailure?.(null);
+    const availableColumns = Array.from(
+      new Set(
+        updatedFiles.flatMap((uf) =>
+          (uf.columns ?? [])
+            .map((c) => (c?.name ?? '').trim())
+            .filter((colName) => colName.length > 0)
+        )
+      )
+    );
+
     onPreviewReady({
       dataset: refreshedDataset,
       files: updatedFiles,
     });
+
+    if (postCommitCatalogError) {
+      onCatalogRecovery?.({
+        datasetId: refreshedDataset.id,
+        projectId: activeProjectId,
+        datasetName: refreshedDataset.name || trimmedName,
+        attemptedCatalog: {
+          study_name: trimmedStudy ?? null,
+          version_name: trimmedVersion ?? null,
+          crf_version: trimmedCrf ?? null,
+          patient_id_column: trimmedPk ?? null,
+          description: trimmedDesc ?? null,
+        },
+        catalogError: postCommitCatalogError,
+        availableColumns,
+      });
+      onError(null);
+      onStep('preview');
+      return {
+        committed: true,
+        catalogUpdateFailed: true,
+        catalogUpdateError: postCommitCatalogError,
+      };
+    }
+
+    onCatalogRecovery?.(null);
     onStep('preview');
-    return { committed: true };
+    return {
+      committed: true,
+      catalogUpdateFailed: false,
+      catalogUpdateError: null,
+    };
   } catch (err) {
     const primaryMessage = err instanceof Error ? err.message : 'Upload failed';
     let cleanupFailureMessage: string | null = null;
@@ -1346,6 +1441,7 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
       }
       onCleanupFailure?.(null);
     } else if (
+      !filesPersisted &&
       requiresCompensationCleanup &&
       ownedShellId &&
       isOwnedTemporaryUploadShell(activeProjectId, ownedShellId)
@@ -1361,7 +1457,10 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
           revokeOwnedTemporaryUploadShell(activeProjectId, ownedShellId);
           onCleanupFailure?.(null);
         } catch (cleanupErr) {
-          if (isHttpNotFoundError(cleanupErr)) {
+          if (
+            isHttpNotFoundError(cleanupErr) ||
+            isEphemeralOwnershipRefusedError(cleanupErr)
+          ) {
             revokeOwnedTemporaryUploadShell(activeProjectId, ownedShellId);
             onCleanupFailure?.(null);
           } else {

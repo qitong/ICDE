@@ -30,6 +30,11 @@ from ..schemas.project import (
     UnassignedAssetsResponse,
 )
 from ..schemas.script import ScriptResponse
+from ..services.dataset_concurrency import (
+    async_multi_dataset_mutation_guard,
+    refresh_clean_read_snapshot,
+    revoke_ephemeral_upload_shell,
+)
 from ..services.deletion_coordinator import DeletionCoordinator, DeletionError
 from ..services.synthetic_demo_seeder import (
     SYN_DEMO_BADGE,
@@ -266,17 +271,43 @@ async def update_project(
 @router.delete("/{project_id}", status_code=204)
 async def delete_project(project_id: str, db: Session = Depends(get_db)):
     """Delete a project and all its scoped assets via unified 3-phase crash-safe deletion."""
-    project = db.query(Project).filter(Project.id == project_id).first()
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found")
+    while True:
+        project = db.query(Project).filter(Project.id == project_id).first()
+        if not project:
+            raise HTTPException(status_code=404, detail="Project not found")
 
-    coordinator = DeletionCoordinator(db, upload_dir=_resolve_active_upload_dir())
-    try:
-        coordinator.delete_project(project)
-    except DeletionError as exc:
-        return exc.to_json_response()
+        scoped_dataset_ids = sorted(
+            {
+                row[0]
+                for row in db.query(Dataset.id).filter(Dataset.project_id == project_id).all()
+                if row and row[0]
+            }
+        )
+        async with async_multi_dataset_mutation_guard(scoped_dataset_ids):
+            refresh_clean_read_snapshot(db)
+            project = db.query(Project).filter(Project.id == project_id).first()
+            if not project:
+                raise HTTPException(status_code=404, detail="Project not found")
 
-    return Response(status_code=204)
+            current_dataset_ids = sorted(
+                {
+                    row[0]
+                    for row in db.query(Dataset.id).filter(Dataset.project_id == project_id).all()
+                    if row and row[0]
+                }
+            )
+            if set(current_dataset_ids) - set(scoped_dataset_ids):
+                continue
+
+            coordinator = DeletionCoordinator(db, upload_dir=_resolve_active_upload_dir())
+            try:
+                coordinator.delete_project(project)
+            except DeletionError as exc:
+                return exc.to_json_response()
+
+            for did in current_dataset_ids:
+                revoke_ephemeral_upload_shell(did)
+            return Response(status_code=204)
 
 
 @router.get("/{project_id}/tree", response_model=ProjectTree)

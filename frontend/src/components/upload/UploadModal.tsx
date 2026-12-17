@@ -19,9 +19,10 @@ import {
   revokeOwnedTemporaryUploadShell,
   runDatasetUploadFlow,
   type PendingUploadCleanupState,
+  type PostCommitCatalogRecoveryState,
   type UploadFileDraft,
 } from '../../utils/workspaceAsyncFlows';
-import type { Dataset } from '../../types';
+import type { Dataset, DatasetCatalogUpdateRequest } from '../../types';
 
 interface UploadModalProps {
   isOpen: boolean;
@@ -34,7 +35,13 @@ type FileWithPreview = UploadFileDraft<File>;
 type UploadStep = 'input' | 'uploading' | 'preview';
 
 export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalProps) {
-  const { state, projectEpochCoordinator, refreshDatasets, loadProjectTree } = useApp();
+  const {
+    state,
+    projectEpochCoordinator,
+    refreshDatasets,
+    loadProjectTree,
+    viewDatasetMetadata,
+  } = useApp();
   const [step, setStep] = useState<UploadStep>('input');
   const [datasetName, setDatasetName] = useState('');
   const [studyName, setStudyName] = useState('');
@@ -47,6 +54,14 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
   const [pendingCleanup, setPendingCleanup] = useState<PendingUploadCleanupState | null>(null);
   const [retryingCleanup, setRetryingCleanup] = useState(false);
   const [cleanupRecoveredNotice, setCleanupRecoveredNotice] = useState<string | null>(null);
+  const [postCommitCatalogRecovery, setPostCommitCatalogRecovery] =
+    useState<PostCommitCatalogRecoveryState | null>(null);
+  const [recoveryStudyInput, setRecoveryStudyInput] = useState('');
+  const [recoveryVersionInput, setRecoveryVersionInput] = useState('');
+  const [recoveryCrfInput, setRecoveryCrfInput] = useState('');
+  const [recoveryPkInput, setRecoveryPkInput] = useState('');
+  const [retryingCatalog, setRetryingCatalog] = useState(false);
+  const [catalogRecoveredNotice, setCatalogRecoveredNotice] = useState<string | null>(null);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [createdDataset, setCreatedDataset] = useState<Dataset | null>(null);
   const [showRelationModal, setShowRelationModal] = useState(false);
@@ -66,6 +81,13 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
     setPendingCleanup(null);
     setRetryingCleanup(false);
     setCleanupRecoveredNotice(null);
+    setPostCommitCatalogRecovery(null);
+    setRecoveryStudyInput('');
+    setRecoveryVersionInput('');
+    setRecoveryCrfInput('');
+    setRecoveryPkInput('');
+    setRetryingCatalog(false);
+    setCatalogRecoveredNotice(null);
     setUploadProgress(0);
     setCreatedDataset(null);
     setShowRelationModal(false);
@@ -136,6 +158,7 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
 
   const handleUpload = async () => {
     setCleanupRecoveredNotice(null);
+    setCatalogRecoveredNotice(null);
     await runDatasetUploadFlow({
       activeProjectId: state.currentProjectId,
       datasetName,
@@ -162,11 +185,80 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
           setCleanupRecoveredNotice(null);
         }
       },
+      onCatalogRecovery: (nextCatalogRecovery) => {
+        setPostCommitCatalogRecovery(nextCatalogRecovery);
+        if (nextCatalogRecovery) {
+          setRecoveryStudyInput(nextCatalogRecovery.attemptedCatalog.study_name ?? '');
+          setRecoveryVersionInput(nextCatalogRecovery.attemptedCatalog.version_name ?? '');
+          setRecoveryCrfInput(nextCatalogRecovery.attemptedCatalog.crf_version ?? '');
+          setRecoveryPkInput(nextCatalogRecovery.attemptedCatalog.patient_id_column ?? '');
+          setCatalogRecoveredNotice(null);
+          if (state.currentProjectId === nextCatalogRecovery.projectId) {
+            void refreshDatasets();
+            void loadProjectTree();
+          }
+        }
+      },
       onPreviewReady: ({ dataset, files: updatedFiles }) => {
         setCreatedDataset(dataset);
         setFiles(updatedFiles);
       },
     });
+  };
+
+  const handleRetryCatalogUpdate = async () => {
+    if (!postCommitCatalogRecovery || retryingCatalog) return;
+    const target = postCommitCatalogRecovery;
+    if (target.projectId !== state.currentProjectId) {
+      setPostCommitCatalogRecovery(null);
+      return;
+    }
+
+    const payload: DatasetCatalogUpdateRequest = {
+      study_name: recoveryStudyInput.trim() || null,
+      version_name: recoveryVersionInput.trim() || null,
+      crf_version: recoveryCrfInput.trim() || null,
+      patient_id_column: recoveryPkInput.trim() || null,
+      ...(target.attemptedCatalog.description !== undefined
+        ? { description: target.attemptedCatalog.description }
+        : {}),
+    };
+
+    setRetryingCatalog(true);
+    setCatalogRecoveredNotice(null);
+    try {
+      const updated = await api.updateDatasetCatalog(target.datasetId, payload, target.projectId);
+      if (state.currentProjectId !== target.projectId) {
+        return;
+      }
+      setCreatedDataset(updated);
+      setPostCommitCatalogRecovery(null);
+      setCatalogRecoveredNotice('编目元数据已成功恢复并保存，已落库数据文件完好保留。');
+      await Promise.all([refreshDatasets(), loadProjectTree()]);
+    } catch (catalogErr) {
+      const nextMsg =
+        catalogErr instanceof Error ? catalogErr.message : 'Failed to update dataset catalog';
+      setPostCommitCatalogRecovery({
+        ...target,
+        attemptedCatalog: payload,
+        catalogError: nextMsg,
+      });
+    } finally {
+      setRetryingCatalog(false);
+    }
+  };
+
+  const handleOpenMetaEditor = () => {
+    const targetDatasetId = createdDataset?.id ?? postCommitCatalogRecovery?.datasetId ?? null;
+    const targetProjectId =
+      createdDataset?.project_id ?? postCommitCatalogRecovery?.projectId ?? null;
+    if (!targetDatasetId || targetProjectId !== state.currentProjectId) {
+      return;
+    }
+    onUploadComplete();
+    void viewDatasetMetadata(targetDatasetId);
+    resetLocalModalState();
+    onClose();
   };
 
   const handleRetryCleanup = async () => {
@@ -209,12 +301,32 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
         cleanupErr && typeof cleanupErr === 'object' && 'status' in cleanupErr
           ? (cleanupErr as { status?: unknown }).status
           : undefined;
+      const errCode =
+        cleanupErr && typeof cleanupErr === 'object' && 'code' in cleanupErr
+          ? (cleanupErr as { code?: unknown }).code
+          : cleanupErr &&
+              typeof cleanupErr === 'object' &&
+              'details' in cleanupErr &&
+              cleanupErr.details &&
+              typeof cleanupErr.details === 'object' &&
+              'code' in cleanupErr.details
+            ? (cleanupErr.details as { code?: unknown }).code
+            : undefined;
       if (status === 404) {
         revokeOwnedTemporaryUploadShell(target.projectId, target.datasetId);
         setPendingCleanup(null);
         setError(target.primaryError);
         setCleanupRecoveredNotice(
           `残留临时数据集「${target.datasetName}」已不存在（无需重复清理），请修正受试者主键列名后重新上传。`
+        );
+        if (state.currentProjectId === target.projectId) {
+          await Promise.all([refreshDatasets(), loadProjectTree()]);
+        }
+      } else if (status === 409 && errCode === 'EPHEMERAL_UPLOAD_OWNERSHIP_REQUIRED') {
+        revokeOwnedTemporaryUploadShell(target.projectId, target.datasetId);
+        setPendingCleanup(null);
+        setCleanupRecoveredNotice(
+          `数据集「${target.datasetName}」已完成数据落库提交，系统已自动保全该数据集且未执行删除。`
         );
         if (state.currentProjectId === target.projectId) {
           await Promise.all([refreshDatasets(), loadProjectTree()]);
@@ -541,7 +653,137 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
 
           {step === 'preview' && (
             <div className="space-y-4">
-              {files.every((f) => f.uploaded?.parse_status === 'error') ? (
+              {postCommitCatalogRecovery ? (
+                <div
+                  role="alert"
+                  data-testid="upload-postcommit-catalog-recovery-banner"
+                  className="p-4 rounded-lg bg-amber-50 border border-amber-300 text-amber-950 space-y-3"
+                >
+                  <div className="flex items-start gap-2.5">
+                    <AlertCircle size={18} className="shrink-0 mt-0.5 text-amber-700" />
+                    <div className="space-y-1 text-xs">
+                      <p className="font-semibold text-sm text-amber-950">
+                        数据文件已安全落库并锁定只读（未执行删除），但编目元数据更新失败
+                      </p>
+                      <p className="text-amber-900 break-words">
+                        失败原因：{postCommitCatalogRecovery.catalogError}
+                      </p>
+                      <p className="text-amber-800">
+                        系统已完整保留数据集「{postCommitCatalogRecovery.datasetName}」（ID:{' '}
+                        <code className="font-mono">{postCommitCatalogRecovery.datasetId}</code>
+                        ）。您可在下方直接修正并重试保存编目，或前往数据集详情面板继续编辑编目。
+                      </p>
+                    </div>
+                  </div>
+
+                  {postCommitCatalogRecovery.availableColumns.length > 0 && (
+                    <div className="text-xs space-y-1">
+                      <span className="text-amber-900 font-medium">
+                        已解析表头列（点击可快速填入受试者主键）：
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {postCommitCatalogRecovery.availableColumns.slice(0, 16).map((col) => (
+                          <button
+                            key={col}
+                            type="button"
+                            data-testid={`upload-postcommit-column-chip-${col}`}
+                            onClick={() => setRecoveryPkInput(col)}
+                            className={`px-2 py-0.5 rounded font-mono text-[11px] border transition-colors cursor-pointer ${
+                              recoveryPkInput.trim() === col
+                                ? 'bg-amber-800 text-white border-amber-900'
+                                : 'bg-white text-amber-950 border-amber-300 hover:bg-amber-100'
+                            }`}
+                          >
+                            {col}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                    <div>
+                      <label className="block text-[11px] font-medium text-amber-900 mb-1">
+                        Study ID
+                      </label>
+                      <input
+                        type="text"
+                        data-testid="upload-postcommit-study-input"
+                        value={recoveryStudyInput}
+                        onChange={(e) => setRecoveryStudyInput(e.target.value)}
+                        placeholder="e.g., SYNTH-NSCLC-301"
+                        className="w-full h-8 px-2.5 text-xs bg-white text-gray-900 border border-amber-300 rounded focus:outline-none focus:border-amber-700"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-amber-900 mb-1">
+                        Lock Version / Cut
+                      </label>
+                      <input
+                        type="text"
+                        data-testid="upload-postcommit-version-input"
+                        value={recoveryVersionInput}
+                        onChange={(e) => setRecoveryVersionInput(e.target.value)}
+                        placeholder="e.g., IA1-Cut"
+                        className="w-full h-8 px-2.5 text-xs bg-white text-gray-900 border border-amber-300 rounded focus:outline-none focus:border-amber-700"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-amber-900 mb-1">
+                        CRF Version
+                      </label>
+                      <input
+                        type="text"
+                        data-testid="upload-postcommit-crf-input"
+                        value={recoveryCrfInput}
+                        onChange={(e) => setRecoveryCrfInput(e.target.value)}
+                        placeholder="e.g., CRF v1.0"
+                        className="w-full h-8 px-2.5 text-xs bg-white text-gray-900 border border-amber-300 rounded focus:outline-none focus:border-amber-700"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-amber-900 mb-1">
+                        Subject Primary Key (单列主键)
+                      </label>
+                      <input
+                        type="text"
+                        list="upload-postcommit-pk-datalist"
+                        data-testid="upload-postcommit-pk-input"
+                        value={recoveryPkInput}
+                        onChange={(e) => setRecoveryPkInput(e.target.value)}
+                        placeholder="SUBJID"
+                        className="w-full h-8 px-2.5 text-xs font-mono bg-white text-gray-900 border border-amber-300 rounded focus:outline-none focus:border-amber-700"
+                      />
+                      <datalist id="upload-postcommit-pk-datalist">
+                        {postCommitCatalogRecovery.availableColumns.map((col) => (
+                          <option key={col} value={col} />
+                        ))}
+                      </datalist>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                    <button
+                      type="button"
+                      data-testid="upload-open-meta-editor-btn"
+                      onClick={handleOpenMetaEditor}
+                      className="px-3 py-1.5 rounded-md text-xs font-medium bg-white text-amber-950 border border-amber-400 hover:bg-amber-100 transition-colors cursor-pointer"
+                    >
+                      前往详情面板编辑编目
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="upload-retry-catalog-btn"
+                      disabled={retryingCatalog}
+                      onClick={() => void handleRetryCatalogUpdate()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-amber-800 text-white hover:bg-amber-900 disabled:opacity-50 transition-colors cursor-pointer"
+                    >
+                      <RotateCcw size={13} className={retryingCatalog ? 'animate-spin' : ''} />
+                      <span>{retryingCatalog ? '保存中...' : '重试保存编目'}</span>
+                    </button>
+                  </div>
+                </div>
+              ) : files.every((f) => f.uploaded?.parse_status === 'error') ? (
                 <div
                   data-testid="upload-parse-error-summary"
                   className="flex items-center gap-2 text-amber-700 bg-amber-50 border border-amber-200 px-4 py-3 rounded-lg mb-4"
@@ -555,6 +797,17 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
                 <div className="flex items-center gap-2 text-success mb-4">
                   <CheckCircle2 size={20} />
                   <span className="font-medium">Dataset uploaded successfully!</span>
+                </div>
+              )}
+
+              {catalogRecoveredNotice && !postCommitCatalogRecovery && (
+                <div
+                  role="status"
+                  data-testid="upload-postcommit-catalog-recovered-banner"
+                  className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs"
+                >
+                  <CheckCircle2 size={15} className="shrink-0" />
+                  <span>{catalogRecoveredNotice}</span>
                 </div>
               )}
 

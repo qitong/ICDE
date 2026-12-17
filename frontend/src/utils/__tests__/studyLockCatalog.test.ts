@@ -22,6 +22,7 @@ import {
   isOwnedTemporaryUploadShell,
   runDatasetUploadFlow,
   type PendingUploadCleanupState,
+  type PostCommitCatalogRecoveryState,
 } from '../workspaceAsyncFlows';
 import {
   appReducer,
@@ -501,7 +502,7 @@ describe('PIS-F21 Study > Lock Version > Dataset catalog tree & async guard', ()
     assert.equal(isCatalogFolderExpanded(studyFolderId, state.expandedFolders, false), true);
   });
 
-  it('surfaces explicit cleanup-failure feedback when invalid upload PK rollback deleteDataset fails, recovers cleanly, and NEVER deletes unowned pre-existing empty datasets', async () => {
+  it('surfaces explicit cleanup-failure feedback when pre-commit uploadFiles 422 rollback deleteDataset fails, recovers cleanly, and NEVER deletes unowned pre-existing empty datasets', async () => {
     const coordinator = new ProjectEpochCoordinator('syn-proj-f21');
     const createdIds: string[] = [];
     const deletedCalls: Array<{ id: string; token?: string | null }> = [];
@@ -509,6 +510,7 @@ describe('PIS-F21 Study > Lock Version > Dataset catalog tree & async guard', ()
     let step: 'input' | 'uploading' | 'preview' = 'input';
     let lastError: string | null = null;
     let pendingCleanup: PendingUploadCleanupState | null = null;
+    let catalogRecovery: PostCommitCatalogRecoveryState | null = null;
     let previewDataset: Dataset | null = null;
 
     const mockApi = {
@@ -539,18 +541,25 @@ describe('PIS-F21 Study > Lock Version > Dataset catalog tree & async guard', ()
         options?: { patientIdColumn?: string; uploadCleanupToken?: string | null }
       ) => {
         assert.equal(options?.uploadCleanupToken, `syn-tok-${dsId}`);
+        if (options?.patientIdColumn === 'BAD_PK_COL') {
+          const preCommitErr = Object.assign(
+            new Error("PATIENT_ID_COLUMN_NOT_FOUND: Column 'BAD_PK_COL' not in header"),
+            {
+              status: 422,
+              code: 'PATIENT_ID_COLUMN_NOT_FOUND',
+              dataset_cleaned_up: false,
+            }
+          );
+          throw preCommitErr;
+        }
         return makeSynDataset({ id: dsId, name: 'SYNTH_ADSL' }).files!;
       },
-      updateDatasetCatalog: async (dsId: string, payload: { patient_id_column?: string | null }) => {
-        if (payload.patient_id_column === 'BAD_PK_COL') {
-          throw new Error("PATIENT_ID_COLUMN_NOT_FOUND: Column 'BAD_PK_COL' not in header");
-        }
-        return makeSynDataset({
+      updateDatasetCatalog: async (dsId: string, payload: { patient_id_column?: string | null }) =>
+        makeSynDataset({
           id: dsId,
           name: 'SYNTH_ADSL',
           patient_id_column: payload.patient_id_column ?? 'USUBJID',
-        });
-      },
+        }),
       deleteDataset: async (
         id: string,
         _projectId: string,
@@ -567,7 +576,22 @@ describe('PIS-F21 Study > Lock Version > Dataset catalog tree & async guard', ()
         file_name: 'SYNTH_ADSL.csv',
         row_count: 10,
         column_count: 2,
-        columns: [],
+        columns: [
+          {
+            name: 'SUBJID',
+            data_type: 'text' as const,
+            non_null_count: 10,
+            unique_count: 10,
+            sample_values: [],
+          },
+          {
+            name: 'USUBJID',
+            data_type: 'text' as const,
+            non_null_count: 10,
+            unique_count: 10,
+            sample_values: [],
+          },
+        ],
         sample_rows: [],
       }),
       getDataset: async (id: string) =>
@@ -592,7 +616,7 @@ describe('PIS-F21 Study > Lock Version > Dataset catalog tree & async guard', ()
     };
 
     // Attempt 1: Forged pendingCleanup is ignored (`syn-preexisting-empty-0` untouched!),
-    // while newly created `syn-shell-1` fails PK 422 AND deleteDataset fails (#1) -> records owned pendingCleanup
+    // while newly created `syn-shell-1` fails pre-commit uploadFiles 422 AND deleteDataset fails (#1)
     const attempt1 = await runDatasetUploadFlow({
       activeProjectId: 'syn-proj-f21',
       datasetName: 'SYNTH_ADSL',
@@ -614,6 +638,9 @@ describe('PIS-F21 Study > Lock Version > Dataset catalog tree & async guard', ()
       onCleanupFailure: (next) => {
         pendingCleanup = next;
       },
+      onCatalogRecovery: (next) => {
+        catalogRecovery = next;
+      },
       onPreviewReady: ({ dataset }) => {
         previewDataset = dataset;
       },
@@ -622,6 +649,7 @@ describe('PIS-F21 Study > Lock Version > Dataset catalog tree & async guard', ()
     assert.equal(attempt1.committed, false);
     assert.equal(attempt1.cleanupFailedDatasetId, 'syn-shell-1');
     assert.equal(step, 'input');
+    assert.equal(catalogRecovery, null);
     const errAfterAttempt1 = String(lastError ?? '');
     assert.ok(errAfterAttempt1.includes('PATIENT_ID_COLUMN_NOT_FOUND'));
     assert.ok(errAfterAttempt1.includes('SYN simulated transient 503 cleanup failure'));
@@ -657,6 +685,9 @@ describe('PIS-F21 Study > Lock Version > Dataset catalog tree & async guard', ()
       onCleanupFailure: (next) => {
         pendingCleanup = next;
       },
+      onCatalogRecovery: (next) => {
+        catalogRecovery = next;
+      },
       onPreviewReady: ({ dataset }) => {
         previewDataset = dataset;
       },
@@ -667,7 +698,7 @@ describe('PIS-F21 Study > Lock Version > Dataset catalog tree & async guard', ()
     assert.deepEqual(createdIds, ['syn-shell-1']); // Zero new orphan shell created!
 
     // Attempt 3: Retry upload after deleteDataset recovers -> deletes ONLY owned `syn-shell-1` with its token,
-    // revokes temporary ownership once `syn-shell-2` commits, and never touches `syn-preexisting-empty-0`!
+    // revokes temporary ownership once `syn-shell-2` uploadFiles commits, and never touches `syn-preexisting-empty-0`!
     const attempt3 = await runDatasetUploadFlow({
       activeProjectId: 'syn-proj-f21',
       datasetName: 'SYNTH_ADSL',
@@ -689,19 +720,143 @@ describe('PIS-F21 Study > Lock Version > Dataset catalog tree & async guard', ()
       onCleanupFailure: (next) => {
         pendingCleanup = next;
       },
+      onCatalogRecovery: (next) => {
+        catalogRecovery = next;
+      },
       onPreviewReady: ({ dataset }) => {
         previewDataset = dataset;
       },
     });
 
     assert.equal(attempt3.committed, true);
+    assert.equal(attempt3.catalogUpdateFailed, false);
     assert.equal(step, 'preview');
     assert.equal(pendingCleanup, null);
+    assert.equal(catalogRecovery, null);
     assert.deepEqual(deletedCalls, [{ id: 'syn-shell-1', token: 'syn-tok-syn-shell-1' }]);
     assert.equal(isOwnedTemporaryUploadShell('syn-proj-f21', 'syn-shell-1'), false);
     assert.equal(isOwnedTemporaryUploadShell('syn-proj-f21', 'syn-shell-2'), false);
     assert.deepEqual(createdIds, ['syn-shell-1', 'syn-shell-2']);
     assert.equal((previewDataset as Dataset | null)?.id, 'syn-shell-2');
     assert.equal((previewDataset as Dataset | null)?.patient_id_column, 'USUBJID');
+  });
+
+  it('preserves persisted dataset & files without calling deleteDataset when post-commit catalog PATCH fails, surfacing actionable catalog recovery', async () => {
+    const coordinator = new ProjectEpochCoordinator('syn-proj-f21');
+    const deletedCalls: string[] = [];
+    let step: 'input' | 'uploading' | 'preview' = 'input';
+    let lastError: string | null = null;
+    let pendingCleanup: PendingUploadCleanupState | null = null;
+    let catalogRecovery: PostCommitCatalogRecoveryState | null = null;
+    let previewDataset: Dataset | null = null;
+
+    const postCommitApi = {
+      createDataset: async (opts: { name: string; project_id: string }) => ({
+        ...makeSynDataset({
+          id: 'syn-postcommit-ds-1',
+          name: opts.name,
+          project_id: opts.project_id,
+          study_name: 'SYNTH-NSCLC-301',
+          version_name: 'IA2-Cut',
+          crf_version: 'CRF v2.0',
+          patient_id_column: 'SUBJID',
+        }),
+        upload_cleanup_token: 'syn-tok-postcommit-1',
+      }),
+      uploadFiles: async (dsId: string) =>
+        makeSynDataset({ id: dsId, name: 'SYNTH_POSTCOMMIT_ADSL' }).files!,
+      updateDatasetCatalog: async () => {
+        throw Object.assign(
+          new Error('SYN simulated post-commit 503 catalog PATCH failure after files persisted'),
+          { status: 503, code: 'CATALOG_UPDATE_UNAVAILABLE' }
+        );
+      },
+      deleteDataset: async (id: string) => {
+        deletedCalls.push(id);
+      },
+      getFilePreview: async () => ({
+        file_id: 'syn-postcommit-f-1',
+        file_name: 'SYNTH_POSTCOMMIT_ADSL.csv',
+        row_count: 25,
+        column_count: 3,
+        columns: [
+          {
+            name: 'SUBJID',
+            data_type: 'text' as const,
+            non_null_count: 25,
+            unique_count: 25,
+            sample_values: [],
+          },
+          {
+            name: 'USUBJID',
+            data_type: 'text' as const,
+            non_null_count: 25,
+            unique_count: 25,
+            sample_values: [],
+          },
+          {
+            name: 'AGE',
+            data_type: 'numeric' as const,
+            non_null_count: 25,
+            unique_count: 18,
+            sample_values: [],
+          },
+        ],
+        sample_rows: [],
+      }),
+      getDataset: async (id: string) =>
+        makeSynDataset({
+          id,
+          name: 'SYNTH_POSTCOMMIT_ADSL',
+          study_name: 'SYNTH-NSCLC-301',
+          version_name: 'IA2-Cut',
+          crf_version: 'CRF v2.0',
+          patient_id_column: 'SUBJID',
+        }),
+    };
+
+    const outcome = await runDatasetUploadFlow({
+      activeProjectId: 'syn-proj-f21',
+      datasetName: 'SYNTH_POSTCOMMIT_ADSL',
+      description: 'SYN persisted dataset with catalog PATCH failure',
+      studyName: 'SYNTH-NSCLC-301',
+      versionName: 'IA2-Cut',
+      crfVersion: 'CRF v2.0',
+      patientIdColumn: 'USUBJID',
+      files: [{ file: { name: 'SYNTH_POSTCOMMIT_ADSL.csv' } }],
+      coordinator,
+      api: postCommitApi,
+      onStep: (s) => {
+        step = s;
+      },
+      onProgress: () => {},
+      onError: (err) => {
+        lastError = err;
+      },
+      onCleanupFailure: (next) => {
+        pendingCleanup = next;
+      },
+      onCatalogRecovery: (next) => {
+        catalogRecovery = next;
+      },
+      onPreviewReady: ({ dataset }) => {
+        previewDataset = dataset;
+      },
+    });
+
+    assert.equal(outcome.committed, true);
+    assert.equal(outcome.catalogUpdateFailed, true);
+    assert.ok(String(outcome.catalogUpdateError ?? '').includes('503 catalog PATCH failure'));
+    assert.deepEqual(deletedCalls, []); // MUST NEVER delete once uploadFiles succeeded!
+    assert.equal(isOwnedTemporaryUploadShell('syn-proj-f21', 'syn-postcommit-ds-1'), false);
+    assert.equal(step, 'preview');
+    assert.equal(lastError, null);
+    assert.equal(pendingCleanup, null);
+    assert.equal((previewDataset as Dataset | null)?.id, 'syn-postcommit-ds-1');
+    assert.ok(catalogRecovery !== null);
+    const recovery = catalogRecovery as PostCommitCatalogRecoveryState;
+    assert.equal(recovery.datasetId, 'syn-postcommit-ds-1');
+    assert.equal(recovery.attemptedCatalog.patient_id_column, 'USUBJID');
+    assert.deepEqual(recovery.availableColumns, ['SUBJID', 'USUBJID', 'AGE']);
   });
 });

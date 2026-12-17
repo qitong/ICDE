@@ -563,7 +563,16 @@ describe('PIS-F21 Study > Lock Version > Dataset Tree, UploadModal Catalog & Dat
     });
 
     const createSpy = vi.spyOn(api, 'createDataset').mockResolvedValue(createdShell);
-    vi.spyOn(api, 'uploadFiles').mockResolvedValue(createdShell.files!);
+    vi.spyOn(api, 'uploadFiles').mockImplementation(async (_dsId, _files, _pid, _sig, opts) => {
+      if (opts?.patientIdColumn === 'BAD_PK_COL') {
+        throw new ApiError(
+          422,
+          "PATIENT_ID_COLUMN_NOT_FOUND: Column 'BAD_PK_COL' does not exist",
+          { code: 'PATIENT_ID_COLUMN_NOT_FOUND', dataset_cleaned_up: false }
+        );
+      }
+      return createdShell.files!;
+    });
     vi.spyOn(api, 'getFilePreview').mockResolvedValue({
       dataset_id: createdShell.id,
       file_id: createdShell.files![0].id,
@@ -737,9 +746,16 @@ describe('PIS-F21 Study > Lock Version > Dataset Tree, UploadModal Catalog & Dat
         upload_cleanup_token: `syn-token-${shellId}`,
       };
     });
-    vi.spyOn(api, 'uploadFiles').mockImplementation(
-      async (dsId) => buildSynDataset({ id: dsId, name: 'SYNTH_ADSL' }).files!
-    );
+    vi.spyOn(api, 'uploadFiles').mockImplementation(async (dsId, _files, _pid, _sig, opts) => {
+      if (opts?.patientIdColumn === 'BAD_PK_COL') {
+        throw new ApiError(
+          422,
+          "PATIENT_ID_COLUMN_NOT_FOUND: Column 'BAD_PK_COL' does not exist in parsed header",
+          { code: 'PATIENT_ID_COLUMN_NOT_FOUND', dataset_cleaned_up: false }
+        );
+      }
+      return buildSynDataset({ id: dsId, name: 'SYNTH_ADSL' }).files!;
+    });
     vi.spyOn(api, 'getFilePreview').mockResolvedValue({
       dataset_id: 'syn-cleanup-shell-2',
       file_id: 'syn-cleanup-shell-2-file',
@@ -875,5 +891,221 @@ describe('PIS-F21 Study > Lock Version > Dataset Tree, UploadModal Catalog & Dat
     expect(
       container.querySelector('[data-testid="upload-catalog-summary"]')?.textContent
     ).toContain('USUBJID');
+  });
+
+  it('retains persisted dataset & files without calling deleteDataset when post-commit catalog PATCH fails, and recovers catalog metadata in place via UploadModal recovery UI', async () => {
+    vi.spyOn(api, 'listProjects').mockResolvedValue([buildSynProject()]);
+    vi.spyOn(api, 'listDatasets').mockResolvedValue([]);
+    vi.spyOn(api, 'listScripts').mockResolvedValue([]);
+    vi.spyOn(api, 'listReferences').mockResolvedValue([]);
+    vi.spyOn(api, 'listConversations').mockResolvedValue([]);
+    vi.spyOn(api, 'listUnassignedAssets').mockResolvedValue({
+      dataset_count: 0,
+      script_count: 0,
+      datasets: [],
+      scripts: [],
+    });
+    vi.spyOn(api, 'getProjectTree').mockResolvedValue(buildTreeFromDatasets(SYN_PROJECT_ID, []));
+
+    const createSpy = vi.spyOn(api, 'createDataset').mockImplementation(async (opts) => ({
+      ...buildSynDataset({
+        id: 'syn-persisted-ds-1',
+        name: opts.name,
+        study_name: opts.study_name ?? 'SYNTH-NSCLC-301',
+        version_name: opts.version_name ?? 'IA1-Cut',
+        crf_version: opts.crf_version ?? 'CRF v1.0',
+        patient_id_column: 'SUBJID',
+      }),
+      upload_cleanup_token: 'syn-tok-persisted-1',
+    }));
+
+    // Files land and lock successfully on the server (`200 OK`)!
+    vi.spyOn(api, 'uploadFiles').mockResolvedValue(
+      buildSynDataset({ id: 'syn-persisted-ds-1', name: 'SYNTH_PERSISTED_ADSL' }).files!
+    );
+    vi.spyOn(api, 'getFilePreview').mockResolvedValue({
+      dataset_id: 'syn-persisted-ds-1',
+      file_id: 'syn-persisted-ds-1-file',
+      file_name: 'SYNTH_PERSISTED_ADSL.csv',
+      file_type: 'csv',
+      parse_status: 'parsed',
+      row_count: 80,
+      column_count: 3,
+      columns: [
+        {
+          name: 'SUBJID',
+          data_type: 'text',
+          non_null_count: 80,
+          unique_count: 80,
+          sample_values: [],
+        },
+        {
+          name: 'USUBJID',
+          data_type: 'text',
+          non_null_count: 80,
+          unique_count: 80,
+          sample_values: [],
+        },
+        {
+          name: 'AGE',
+          data_type: 'numeric',
+          non_null_count: 80,
+          unique_count: 42,
+          sample_values: [],
+        },
+      ],
+      sample_rows: [],
+    });
+
+    const deleteSpy = vi.spyOn(api, 'deleteDataset').mockResolvedValue();
+
+    let patchAttempts = 0;
+    const patchSpy = vi
+      .spyOn(api, 'updateDatasetCatalog')
+      .mockImplementation(async (dsId, payload) => {
+        patchAttempts += 1;
+        if (patchAttempts === 1 || payload.patient_id_column === 'TYPO_PK_AFTER_COMMIT') {
+          throw new ApiError(
+            422,
+            "PATIENT_ID_COLUMN_NOT_FOUND: Column 'TYPO_PK_AFTER_COMMIT' does not exist",
+            { code: 'PATIENT_ID_COLUMN_NOT_FOUND' }
+          );
+        }
+        return buildSynDataset({
+          id: dsId,
+          name: 'SYNTH_PERSISTED_ADSL',
+          study_name: payload.study_name ?? 'SYNTH-NSCLC-301',
+          version_name: payload.version_name ?? 'IA2-Cut',
+          crf_version: payload.crf_version ?? 'CRF v2.0',
+          patient_id_column: payload.patient_id_column ?? 'USUBJID',
+        });
+      });
+
+    vi.spyOn(api, 'getDataset').mockResolvedValue(
+      buildSynDataset({
+        id: 'syn-persisted-ds-1',
+        name: 'SYNTH_PERSISTED_ADSL',
+        study_name: 'SYNTH-NSCLC-301',
+        version_name: 'IA1-Cut',
+        crf_version: 'CRF v1.0',
+        patient_id_column: 'SUBJID',
+      })
+    );
+
+    const onCloseSpy = vi.fn();
+    const onCompleteSpy = vi.fn();
+
+    await act(async () => {
+      root!.render(
+        <AppProvider>
+          <UploadModal isOpen={true} onClose={onCloseSpy} onUploadComplete={onCompleteSpy} />
+        </AppProvider>
+      );
+    });
+    await flushMicrotasks();
+
+    const nameIn = container.querySelector(
+      '[data-testid="upload-dataset-name-input"]'
+    ) as HTMLInputElement;
+    const studyIn = container.querySelector(
+      '[data-testid="upload-study-name-input"]'
+    ) as HTMLInputElement;
+    const verIn = container.querySelector(
+      '[data-testid="upload-version-name-input"]'
+    ) as HTMLInputElement;
+    const crfIn = container.querySelector(
+      '[data-testid="upload-crf-version-input"]'
+    ) as HTMLInputElement;
+    const pkIn = container.querySelector(
+      '[data-testid="upload-patient-id-column-input"]'
+    ) as HTMLInputElement;
+    const fileIn = container.querySelector(
+      '[data-testid="dataset-upload-file-input"]'
+    ) as HTMLInputElement;
+
+    const synFile = new File(['SUBJID,USUBJID,AGE\n001,SYN-001,55\n'], 'SYNTH_PERSISTED_ADSL.csv', {
+      type: 'text/csv',
+    });
+    Object.defineProperty(fileIn, 'files', {
+      value: [synFile],
+      configurable: true,
+    });
+
+    await act(async () => {
+      setNativeInputValue(nameIn, 'SYNTH_PERSISTED_ADSL');
+      setNativeInputValue(studyIn, 'SYNTH-NSCLC-301');
+      setNativeInputValue(verIn, 'IA1-Cut');
+      setNativeInputValue(crfIn, 'CRF v1.0');
+      setNativeInputValue(pkIn, 'TYPO_PK_AFTER_COMMIT');
+      fileIn.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    const uploadBtn = container.querySelector(
+      '[data-testid="upload-submit-btn"]'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      uploadBtn.click();
+    });
+    await flushMicrotasks();
+
+    // Critical invariant: files ALREADY landed -> deleteDataset MUST NEVER be called!
+    expect(deleteSpy).not.toHaveBeenCalled();
+    expect(createSpy).toHaveBeenCalledTimes(1);
+
+    // Post-commit catalog recovery banner renders in preview step (NOT pre-commit cleanup banner!)
+    expect(container.querySelector('[data-testid="upload-cleanup-recovery-banner"]')).toBeNull();
+    const postCommitBanner = container.querySelector(
+      '[data-testid="upload-postcommit-catalog-recovery-banner"]'
+    );
+    expect(postCommitBanner).not.toBeNull();
+    expect(postCommitBanner?.textContent).toContain('数据文件已安全落库并锁定只读（未执行删除）');
+    expect(postCommitBanner?.textContent).toContain('PATIENT_ID_COLUMN_NOT_FOUND');
+
+    // Click detected header column chip `USUBJID`, adjust Lock Version to `IA2-Cut`, and retry catalog PATCH in place!
+    const usubjidChip = container.querySelector(
+      '[data-testid="upload-postcommit-column-chip-USUBJID"]'
+    ) as HTMLButtonElement;
+    expect(usubjidChip).not.toBeNull();
+    const recVerIn = container.querySelector(
+      '[data-testid="upload-postcommit-version-input"]'
+    ) as HTMLInputElement;
+    await act(async () => {
+      usubjidChip.click();
+      setNativeInputValue(recVerIn, 'IA2-Cut');
+    });
+
+    const retryCatalogBtn = container.querySelector(
+      '[data-testid="upload-retry-catalog-btn"]'
+    ) as HTMLButtonElement;
+    expect(retryCatalogBtn).not.toBeNull();
+    await act(async () => {
+      retryCatalogBtn.click();
+    });
+    await flushMicrotasks();
+
+    expect(deleteSpy).not.toHaveBeenCalled();
+    expect(createSpy).toHaveBeenCalledTimes(1); // Recovered on the exact same dataset ID!
+    expect(patchSpy).toHaveBeenCalledTimes(2);
+    expect(patchSpy).toHaveBeenLastCalledWith(
+      'syn-persisted-ds-1',
+      expect.objectContaining({
+        study_name: 'SYNTH-NSCLC-301',
+        version_name: 'IA2-Cut',
+        crf_version: 'CRF v1.0',
+        patient_id_column: 'USUBJID',
+      }),
+      SYN_PROJECT_ID
+    );
+    expect(
+      container.querySelector('[data-testid="upload-postcommit-catalog-recovery-banner"]')
+    ).toBeNull();
+    expect(
+      container.querySelector('[data-testid="upload-postcommit-catalog-recovered-banner"]')
+        ?.textContent
+    ).toContain('编目元数据已成功恢复并保存');
+    const summaryText =
+      container.querySelector('[data-testid="upload-catalog-summary"]')?.textContent ?? '';
+    expect(summaryText).toContain('IA2-Cut');
+    expect(summaryText).toContain('USUBJID');
   });
 });

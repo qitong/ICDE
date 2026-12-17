@@ -48,6 +48,22 @@ from ..schemas.dataset import (
 )
 from ..schemas.script import DeriveDatasetRequest
 from ..services.codebook_service import CodebookService
+from ..services.dataset_concurrency import (
+    _EPHEMERAL_UPLOAD_HMAC_KEY,
+    _EPHEMERAL_UPLOAD_LOCK,
+    _EPHEMERAL_UPLOAD_REGISTRY_MAX,
+    _EPHEMERAL_UPLOAD_SHELLS,
+    active_dataset_lock_count,
+    async_dataset_mutation_guard,
+    async_multi_dataset_mutation_guard,
+    dataset_mutation_guard,
+    is_authorized_ephemeral_upload_shell_cleanup as _is_authorized_ephemeral_upload_shell_cleanup,
+    mint_and_register_ephemeral_upload_shell as _mint_and_register_ephemeral_upload_shell,
+    multi_dataset_mutation_guard,
+    refresh_clean_read_snapshot as _refresh_clean_read_snapshot,
+    revoke_ephemeral_upload_shell as _revoke_ephemeral_upload_shell,
+    sign_ephemeral_upload_nonce as _sign_ephemeral_upload_nonce,
+)
 from ..services.deletion_coordinator import DeletionCoordinator, DeletionError
 from ..services.diff_calculator import (
     DEFAULT_CELL_DIFF_LIMIT,
@@ -126,125 +142,91 @@ async def create_dataset(
 ):
     """Create a new dataset, requiring explicit `project_id` and validating ownership before touching disk."""
     required_project_id = _require_project_scope(dataset_in.project_id)
-    project = db.query(Project).filter(Project.id == required_project_id).first()
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found")
 
-    dataset_type = DatasetType.RAW
-    parent: Optional[Dataset] = None
-    if dataset_in.parent_dataset_id:
-        parent = db.query(Dataset).filter(Dataset.id == dataset_in.parent_dataset_id).first()
-        if not parent:
-            raise HTTPException(status_code=404, detail="Parent dataset not found")
-        if parent.project_id != required_project_id:
-            raise HTTPException(
-                status_code=422,
-                detail=(
-                    "CROSS_PROJECT_LINK_FORBIDDEN: Parent dataset and target dataset must "
-                    "belong to the exact same project_id"
-                ),
-            )
+    async with async_dataset_mutation_guard(dataset_in.parent_dataset_id):
+        _refresh_clean_read_snapshot(db)
+        project = db.query(Project).filter(Project.id == required_project_id).first()
+        if not project:
+            raise HTTPException(status_code=404, detail="Project not found")
 
-    dataset_id = str(uuid.uuid4())
-    folder_path = UPLOAD_DIR / dataset_id
-    folder_path.mkdir(parents=True, exist_ok=True)
+        dataset_type = DatasetType.RAW
+        parent: Optional[Dataset] = None
+        if dataset_in.parent_dataset_id:
+            parent = db.query(Dataset).filter(Dataset.id == dataset_in.parent_dataset_id).first()
+            if not parent:
+                raise HTTPException(status_code=404, detail="Parent dataset not found")
+            if parent.project_id != required_project_id:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "CROSS_PROJECT_LINK_FORBIDDEN: Parent dataset and target dataset must "
+                        "belong to the exact same project_id"
+                    ),
+                )
 
-    dataset = Dataset(
-        id=dataset_id,
-        name=dataset_in.name,
-        description=dataset_in.description,
-        folder_path=str(folder_path),
-        file_count=0,
-        total_size=0,
-        type=dataset_type,
-        parent_dataset_id=dataset_in.parent_dataset_id,
-        crf_version=dataset_in.crf_version,
-        patient_id_column=dataset_in.patient_id_column or "SUBJID",
-        project_id=required_project_id,
-        study_name=dataset_in.study_name,
-        version_name=dataset_in.version_name,
-    )
+        dataset_id = str(uuid.uuid4())
+        folder_path = UPLOAD_DIR / dataset_id
+        folder_path.mkdir(parents=True, exist_ok=True)
 
-    try:
-        db.add(dataset)
-        db.flush()
-
-        if parent is not None:
-            sync_dataset_relationship_lineage(
-                db,
-                dataset_id=dataset.id,
-                relationship_type="version",
-                parent_id=parent.id,
-            )
-            propagate_stale_on_new_version(
-                db,
-                parent_version=parent,
-                new_version=dataset,
-                bound_project_id=required_project_id,
-            )
-
-        if dataset_type == DatasetType.RAW:
-            os.chmod(folder_path, 0o555)
-
-        db.commit()
-        db.refresh(dataset)
-    except Exception:
-        db.rollback()
-        try:
-            if folder_path.exists() and not folder_path.is_symlink():
-                os.chmod(folder_path, 0o755)
-                folder_path.rmdir()
-        except OSError:
-            pass
-        raise
-
-    if parent is not None:
-        _revoke_ephemeral_upload_shell(parent.id)
-
-    if dataset_in.ephemeral_upload_shell:
-        dataset.upload_cleanup_token = _mint_and_register_ephemeral_upload_shell(
-            dataset_id=dataset.id,
+        dataset = Dataset(
+            id=dataset_id,
+            name=dataset_in.name,
+            description=dataset_in.description,
+            folder_path=str(folder_path),
+            file_count=0,
+            total_size=0,
+            type=dataset_type,
+            parent_dataset_id=dataset_in.parent_dataset_id,
+            crf_version=dataset_in.crf_version,
+            patient_id_column=dataset_in.patient_id_column or "SUBJID",
             project_id=required_project_id,
+            study_name=dataset_in.study_name,
+            version_name=dataset_in.version_name,
         )
 
-    return dataset
+        try:
+            db.add(dataset)
+            db.flush()
 
+            if parent is not None:
+                sync_dataset_relationship_lineage(
+                    db,
+                    dataset_id=dataset.id,
+                    relationship_type="version",
+                    parent_id=parent.id,
+                )
+                propagate_stale_on_new_version(
+                    db,
+                    parent_version=parent,
+                    new_version=dataset,
+                    bound_project_id=required_project_id,
+                )
 
-_EPHEMERAL_UPLOAD_HMAC_KEY: bytes = secrets.token_bytes(32)
-_EPHEMERAL_UPLOAD_REGISTRY_MAX: int = 4096
-_EPHEMERAL_UPLOAD_LOCK = threading.Lock()
-_EPHEMERAL_UPLOAD_SHELLS: "OrderedDict[str, Tuple[str, str]]" = OrderedDict()
+            if dataset_type == DatasetType.RAW:
+                os.chmod(folder_path, 0o555)
 
+            db.commit()
+            db.refresh(dataset)
+        except Exception:
+            db.rollback()
+            try:
+                if folder_path.exists() and not folder_path.is_symlink():
+                    os.chmod(folder_path, 0o755)
+                    folder_path.rmdir()
+            except OSError:
+                pass
+            raise
 
-def _sign_ephemeral_upload_nonce(dataset_id: str, project_id: str, nonce: str) -> str:
-    msg = f"{dataset_id}:{project_id}:{nonce}".encode("utf-8")
-    return hmac.new(_EPHEMERAL_UPLOAD_HMAC_KEY, msg, hashlib.sha256).hexdigest()
+        if parent is not None:
+            _revoke_ephemeral_upload_shell(parent.id)
 
+        if dataset_in.ephemeral_upload_shell:
+            dataset.upload_cleanup_token = _mint_and_register_ephemeral_upload_shell(
+                dataset_id=dataset.id,
+                project_id=required_project_id,
+            )
 
-def _mint_and_register_ephemeral_upload_shell(dataset_id: str, project_id: str) -> str:
-    """
-    Mint a one-time cryptographic ownership token proving `dataset_id` was explicitly
-    created as an ephemeral shell by the current multi-step upload flow.
-    """
-    nonce = secrets.token_urlsafe(24)
-    sig = _sign_ephemeral_upload_nonce(dataset_id, project_id, nonce)
-    token = f"{nonce}.{sig}"
-    token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
-    with _EPHEMERAL_UPLOAD_LOCK:
-        _EPHEMERAL_UPLOAD_SHELLS[dataset_id] = (project_id, token_digest)
-        _EPHEMERAL_UPLOAD_SHELLS.move_to_end(dataset_id)
-        while len(_EPHEMERAL_UPLOAD_SHELLS) > _EPHEMERAL_UPLOAD_REGISTRY_MAX:
-            _EPHEMERAL_UPLOAD_SHELLS.popitem(last=False)
-    return token
-
-
-def _revoke_ephemeral_upload_shell(dataset_id: Optional[str]) -> None:
-    """Revoke ephemeral upload-shell status once a dataset commits files, catalog edits, or lineage."""
-    cleaned = (dataset_id or "").strip()
-    if not cleaned:
-        return
-    with _EPHEMERAL_UPLOAD_LOCK:
-        _EPHEMERAL_UPLOAD_SHELLS.pop(cleaned, None)
+        return dataset
 
 
 def _dataset_has_downstream_lineage(db: Session, dataset_id: str) -> bool:
@@ -270,77 +252,6 @@ def _dataset_has_downstream_lineage(db: Session, dataset_id: str) -> bool:
     ):
         return True
     return False
-
-
-def _is_authorized_ephemeral_upload_shell_cleanup(
-    db: Session,
-    *,
-    dataset_id: str,
-    project_id: Optional[str],
-    raw_token: Optional[str],
-    existing_count: int,
-) -> bool:
-    """
-    Verify that `dataset_id` is an uncommitted temporary upload shell explicitly created and
-    owned by the caller holding `raw_token` (`X-ICDE-Upload-Cleanup-Token`).
-    Never authorizes deletion of pre-existing empty datasets, populated datasets, or datasets
-    with lineage edges.
-    """
-    token = (raw_token or "").strip()
-    scoped_pid = (project_id or "").strip()
-    if not token or not scoped_pid or "." not in token or existing_count > 0:
-        return False
-
-    nonce, _, presented_sig = token.partition(".")
-    if not nonce or not presented_sig:
-        return False
-
-    expected_sig = _sign_ephemeral_upload_nonce(dataset_id, scoped_pid, nonce)
-    if not hmac.compare_digest(presented_sig, expected_sig):
-        return False
-
-    presented_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
-    with _EPHEMERAL_UPLOAD_LOCK:
-        entry = _EPHEMERAL_UPLOAD_SHELLS.get(dataset_id)
-        if entry is None:
-            return False
-        reg_pid, reg_digest = entry
-        if reg_pid != scoped_pid or not hmac.compare_digest(presented_digest, reg_digest):
-            return False
-
-    if db.query(DatasetFile).filter(DatasetFile.dataset_id == dataset_id).count() > 0:
-        _revoke_ephemeral_upload_shell(dataset_id)
-        return False
-
-    shell_ds = db.query(Dataset).filter(Dataset.id == dataset_id).first()
-    if shell_ds is None:
-        _revoke_ephemeral_upload_shell(dataset_id)
-        return False
-
-    # Note: if `shell_ds.parent_dataset_id` was set during creation, `DatasetLineage` has a
-    # `child_id == dataset_id` row; however, any downstream child (`parent_id == dataset_id` or
-    # another dataset pointing to `dataset_id`) must block auto-purge.
-    if (
-        db.query(Dataset)
-        .filter(
-            (Dataset.parent_dataset_id == dataset_id)
-            | (Dataset.source_dataset_id == dataset_id)
-        )
-        .first()
-        is not None
-    ):
-        _revoke_ephemeral_upload_shell(dataset_id)
-        return False
-    if (
-        db.query(DatasetLineage)
-        .filter(DatasetLineage.parent_id == dataset_id)
-        .first()
-        is not None
-    ):
-        _revoke_ephemeral_upload_shell(dataset_id)
-        return False
-
-    return True
 
 
 def _sanitize_upload_filename(raw_filename: Optional[str]) -> Tuple[str, str]:
@@ -748,235 +659,241 @@ async def upload_files(
             detail="I/O error while streaming uploaded dataset files",
         ) from exc
 
-    # Step D: Atomically promote staged files into final dataset folder, extract metadata, lock RAW, commit DB
-    existing_count = db.query(DatasetFile).filter(DatasetFile.dataset_id == dataset_id).count()
-    dataset_folder = Path(dataset.folder_path)
-    folder_existed_before = dataset_folder.exists()
-    dataset_folder.mkdir(parents=True, exist_ok=True)
-    if dataset_folder.exists() and not dataset_folder.is_symlink():
-        os.chmod(dataset_folder, 0o755)
+    # Step D: Under the shared per-dataset atomic lock, refresh the read snapshot, promote staged
+    # files into final dataset folder, extract metadata, lock RAW, and commit DB (or safely compensate).
+    async with async_dataset_mutation_guard(dataset_id):
+        _refresh_clean_read_snapshot(db)
+        try:
+            dataset = _get_scoped_dataset(db, dataset_id, project_id=project_id)
+        except Exception:
+            _cleanup_request_staging_dir(request_staging_dir, staging_root)
+            raise
 
-    moved_final_paths: List[Path] = []
-    uploaded_files: List[DatasetFile] = []
-    parsed_columns_by_file_id: Dict[str, List[str]] = {}
-    committed = False
-    shell_deleted = False
+        existing_count = db.query(DatasetFile).filter(DatasetFile.dataset_id == dataset_id).count()
+        dataset_folder = Path(dataset.folder_path)
+        folder_existed_before = dataset_folder.exists()
+        dataset_folder.mkdir(parents=True, exist_ok=True)
+        if dataset_folder.exists() and not dataset_folder.is_symlink():
+            os.chmod(dataset_folder, 0o755)
 
-    def _rollback_promoted_upload_files() -> None:
-        db.rollback()
-        _cleanup_request_staging_dir(request_staging_dir, staging_root)
-        for fp in moved_final_paths:
-            try:
-                if fp.exists() and not fp.is_symlink():
-                    os.chmod(fp, 0o644)
-                fp.unlink(missing_ok=True)
-            except OSError:
-                pass
-        if not folder_existed_before and existing_count == 0:
-            try:
-                dataset_folder.rmdir()
-            except OSError:
-                pass
+        moved_final_paths: List[Path] = []
+        uploaded_files: List[DatasetFile] = []
+        parsed_columns_by_file_id: Dict[str, List[str]] = {}
+        shell_deleted = False
 
-    try:
-        promoted_items: List[Tuple[_StagedUploadFile, Path]] = []
-        for item in staged_items:
-            final_path = dataset_folder / item.file_name
-            os.replace(item.staged_path, final_path)
-            moved_final_paths.append(final_path)
-            promoted_items.append((item, final_path))
-
-        _cleanup_request_staging_dir(request_staging_dir, staging_root)
-
-        for item, final_path in promoted_items:
-            dataset_file = DatasetFile(
-                id=item.file_id,
-                dataset_id=dataset_id,
-                file_name=item.file_name,
-                original_name=item.safe_original_name,
-                file_path=str(final_path),
-                file_type=item.ext.lstrip("."),
-                file_size=item.byte_size,
-                parse_status="pending",
-            )
-            db.add(dataset_file)
-            db.flush()
-
-            try:
-                if item.ext == ".csv" and item.has_nul_bytes:
-                    raise ValueError("Malformed CSV file: binary NUL bytes detected.")
-
-                (
-                    row_count,
-                    column_count,
-                    columns,
-                    column_info_json,
-                    column_labels,
-                ) = FileParser.parse_file_with_labels(final_path)
-                dataset_file.row_count = row_count
-                dataset_file.column_count = column_count
-                dataset_file.column_info = column_info_json
-                dataset_file.parse_status = "parsed"
-                dataset_file.parse_error = None
-                parsed_columns_by_file_id[dataset_file.id] = [
-                    col.name if hasattr(col, "name") else str(col) for col in columns
-                ]
-                if dataset.row_count is None:
-                    dataset.row_count = row_count
-                if dataset.column_count is None:
-                    dataset.column_count = column_count
-
-                CodebookService.seed_extracted_variable_labels(
-                    db,
-                    dataset=dataset,
-                    ds_file=dataset_file,
-                    columns=columns,
-                    column_labels=column_labels,
-                )
-            except Exception as e:
-                dataset_file.parse_status = "error"
-                dataset_file.parse_error = str(e) or "Failed to parse dataset file"
-
-            uploaded_files.append(dataset_file)
-
-        if validated_upload_pk is not None:
-            primary_header_cols: Optional[List[str]] = None
-            err_code: Optional[str] = None
-            err_detail: Optional[str] = None
-
-            canonical_parsed = [
-                f
-                for f in CodebookService.canonical_tabular_files(db, dataset)
-                if f.parse_status == "parsed"
-            ]
-            if canonical_parsed:
-                primary_f = canonical_parsed[0]
-                if primary_f.id in parsed_columns_by_file_id:
-                    primary_header_cols = parsed_columns_by_file_id[primary_f.id]
-                else:
-                    try:
-                        resolved_pf = _verify_confined_disk_file_or_404(primary_f.file_path)
-                        primary_header_cols = FileParser.read_header_columns(resolved_pf)
-                    except Exception:
-                        primary_header_cols = None
-
-            if not primary_header_cols:
-                err_code = "PATIENT_ID_COLUMN_UNVERIFIABLE"
-                err_detail = "Dataset has no parsed tabular file header to validate patient_id_column."
-            else:
-                header_set = set(primary_header_cols)
+        def _rollback_promoted_upload_files() -> None:
+            db.rollback()
+            _cleanup_request_staging_dir(request_staging_dir, staging_root)
+            for fp in moved_final_paths:
                 try:
-                    validate_single_column_pk_input(
-                        raw_key_column=validated_upload_pk,
-                        known_columns=header_set,
-                    )
-                except DiffValidationError as exc:
-                    err_code = exc.code
-                    err_detail = exc.message
-                if err_code is None and validated_upload_pk not in header_set:
-                    err_code = "PATIENT_ID_COLUMN_NOT_FOUND"
-                    err_detail = (
-                        f"Specified patient_id_column '{validated_upload_pk}' "
-                        f"does not exist in parsed dataset header."
-                    )
+                    if fp.exists() and not fp.is_symlink():
+                        os.chmod(fp, 0o644)
+                    fp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if not folder_existed_before and existing_count == 0:
+                try:
+                    dataset_folder.rmdir()
+                except OSError:
+                    pass
 
-            if err_code is not None:
-                _rollback_promoted_upload_files()
-                cleanup_meta: Dict[str, Union[bool, str]] = {"dataset_cleaned_up": False}
-                # Strictly purge ONLY when this dataset is cryptographically verified as an
-                # uncommitted ephemeral shell explicitly created & owned by the current upload flow.
-                # Pre-existing empty datasets (and datasets with files or downstream lineage) are NEVER deleted.
-                if _is_authorized_ephemeral_upload_shell_cleanup(
-                    db,
+        try:
+            promoted_items: List[Tuple[_StagedUploadFile, Path]] = []
+            for item in staged_items:
+                final_path = dataset_folder / item.file_name
+                os.replace(item.staged_path, final_path)
+                moved_final_paths.append(final_path)
+                promoted_items.append((item, final_path))
+
+            _cleanup_request_staging_dir(request_staging_dir, staging_root)
+
+            for item, final_path in promoted_items:
+                dataset_file = DatasetFile(
+                    id=item.file_id,
                     dataset_id=dataset_id,
-                    project_id=dataset.project_id,
-                    raw_token=x_icde_upload_cleanup_token,
-                    existing_count=existing_count,
-                ):
-                    shell_ds = db.query(Dataset).filter(Dataset.id == dataset_id).first()
-                    if shell_ds is not None:
-                        if (
-                            shell_ds.type == DatasetType.RAW
-                            and dataset_folder.exists()
-                            and not dataset_folder.is_symlink()
-                        ):
-                            os.chmod(dataset_folder, 0o555)
-                        try:
-                            DeletionCoordinator(db, upload_dir=UPLOAD_DIR).delete_dataset(shell_ds)
-                            _revoke_ephemeral_upload_shell(dataset_id)
-                            shell_deleted = True
-                            cleanup_meta = {"dataset_cleaned_up": True}
-                        except DeletionError as del_exc:
-                            db.rollback()
-                            cleanup_meta = {
-                                "dataset_cleaned_up": False,
-                                "cleanup_error_code": del_exc.code,
-                                "cleanup_error": del_exc.detail,
-                            }
-                        except Exception:
-                            db.rollback()
-                            cleanup_meta = {
-                                "dataset_cleaned_up": False,
-                                "cleanup_error": "Server failed to delete temporary dataset shell after primary-key validation error.",
-                            }
-                return _catalog_error_response(
-                    422,
-                    err_code,
-                    err_detail or "Invalid patient_id_column.",
-                    extra=cleanup_meta,
+                    file_name=item.file_name,
+                    original_name=item.safe_original_name,
+                    file_path=str(final_path),
+                    file_type=item.ext.lstrip("."),
+                    file_size=item.byte_size,
+                    parse_status="pending",
                 )
+                db.add(dataset_file)
+                db.flush()
 
-            dataset.patient_id_column = validated_upload_pk
+                try:
+                    if item.ext == ".csv" and item.has_nul_bytes:
+                        raise ValueError("Malformed CSV file: binary NUL bytes detected.")
 
-        dataset.file_count = existing_count + len(uploaded_files)
-        dataset.total_size = sum(f.file_size for f in uploaded_files) + dataset.total_size
+                    (
+                        row_count,
+                        column_count,
+                        columns,
+                        column_info_json,
+                        column_labels,
+                    ) = FileParser.parse_file_with_labels(final_path)
+                    dataset_file.row_count = row_count
+                    dataset_file.column_count = column_count
+                    dataset_file.column_info = column_info_json
+                    dataset_file.parse_status = "parsed"
+                    dataset_file.parse_error = None
+                    parsed_columns_by_file_id[dataset_file.id] = [
+                        col.name if hasattr(col, "name") else str(col) for col in columns
+                    ]
+                    if dataset.row_count is None:
+                        dataset.row_count = row_count
+                    if dataset.column_count is None:
+                        dataset.column_count = column_count
 
-        if dataset.project_id:
-            if dataset.parent_dataset_id:
-                parent_ver = (
-                    db.query(Dataset)
-                    .filter(
-                        Dataset.id == dataset.parent_dataset_id,
-                        Dataset.project_id == dataset.project_id,
-                    )
-                    .first()
-                )
-                if parent_ver is not None:
-                    propagate_stale_on_new_version(
+                    CodebookService.seed_extracted_variable_labels(
                         db,
-                        parent_version=parent_ver,
-                        new_version=dataset,
-                        bound_project_id=dataset.project_id,
+                        dataset=dataset,
+                        ds_file=dataset_file,
+                        columns=columns,
+                        column_labels=column_labels,
                     )
-            propagate_stale_downstream_of_dataset(
-                db,
-                refreshed_dataset=dataset,
-                bound_project_id=dataset.project_id,
-            )
+                except Exception as e:
+                    dataset_file.parse_status = "error"
+                    dataset_file.parse_error = str(e) or "Failed to parse dataset file"
 
-        db.commit()
-        committed = True
-        _revoke_ephemeral_upload_shell(dataset_id)
+                uploaded_files.append(dataset_file)
 
-        for f in uploaded_files:
-            db.refresh(f)
-    except Exception:
-        _rollback_promoted_upload_files()
-        raise
-    finally:
-        _cleanup_request_staging_dir(request_staging_dir, staging_root)
-        if not shell_deleted:
-            refreshed_ds = db.query(Dataset).filter(Dataset.id == dataset_id).first()
-            if (
-                refreshed_ds is not None
-                and refreshed_ds.type == DatasetType.RAW
-                and dataset_folder.exists()
-            ):
-                from ..harness.workspace_guard import WorkspaceGuard
+            if validated_upload_pk is not None:
+                primary_header_cols: Optional[List[str]] = None
+                err_code: Optional[str] = None
+                err_detail: Optional[str] = None
 
-                WorkspaceGuard(db, workspace_root=UPLOAD_DIR).lock_raw_dataset_files(dataset_id)
+                canonical_parsed = [
+                    f
+                    for f in CodebookService.canonical_tabular_files(db, dataset)
+                    if f.parse_status == "parsed"
+                ]
+                if canonical_parsed:
+                    primary_f = canonical_parsed[0]
+                    if primary_f.id in parsed_columns_by_file_id:
+                        primary_header_cols = parsed_columns_by_file_id[primary_f.id]
+                    else:
+                        try:
+                            resolved_pf = _verify_confined_disk_file_or_404(primary_f.file_path)
+                            primary_header_cols = FileParser.read_header_columns(resolved_pf)
+                        except Exception:
+                            primary_header_cols = None
 
-    return uploaded_files
+                if not primary_header_cols:
+                    err_code = "PATIENT_ID_COLUMN_UNVERIFIABLE"
+                    err_detail = "Dataset has no parsed tabular file header to validate patient_id_column."
+                else:
+                    header_set = set(primary_header_cols)
+                    try:
+                        validate_single_column_pk_input(
+                            raw_key_column=validated_upload_pk,
+                            known_columns=header_set,
+                        )
+                    except DiffValidationError as exc:
+                        err_code = exc.code
+                        err_detail = exc.message
+                    if err_code is None and validated_upload_pk not in header_set:
+                        err_code = "PATIENT_ID_COLUMN_NOT_FOUND"
+                        err_detail = (
+                            f"Specified patient_id_column '{validated_upload_pk}' "
+                            f"does not exist in parsed dataset header."
+                        )
+
+                if err_code is not None:
+                    _rollback_promoted_upload_files()
+                    cleanup_meta: Dict[str, Union[bool, str]] = {"dataset_cleaned_up": False}
+                    # Eligibility check and DeletionCoordinator execution share THIS same per-dataset lock.
+                    # Token revocation occurs ONLY after `DeletionCoordinator.delete_dataset` succeeds.
+                    if _is_authorized_ephemeral_upload_shell_cleanup(
+                        db,
+                        dataset_id=dataset_id,
+                        project_id=dataset.project_id,
+                        raw_token=x_icde_upload_cleanup_token,
+                        existing_count=existing_count,
+                    ):
+                        shell_ds = db.query(Dataset).filter(Dataset.id == dataset_id).first()
+                        if shell_ds is not None:
+                            if (
+                                shell_ds.type == DatasetType.RAW
+                                and dataset_folder.exists()
+                                and not dataset_folder.is_symlink()
+                            ):
+                                os.chmod(dataset_folder, 0o555)
+                            try:
+                                DeletionCoordinator(db, upload_dir=UPLOAD_DIR).delete_dataset(shell_ds)
+                                _revoke_ephemeral_upload_shell(dataset_id)
+                                shell_deleted = True
+                                cleanup_meta = {"dataset_cleaned_up": True}
+                            except DeletionError as del_exc:
+                                db.rollback()
+                                cleanup_meta = {
+                                    "dataset_cleaned_up": False,
+                                    "cleanup_error_code": del_exc.code,
+                                    "cleanup_error": del_exc.detail,
+                                }
+                            except Exception:
+                                db.rollback()
+                                cleanup_meta = {
+                                    "dataset_cleaned_up": False,
+                                    "cleanup_error": "Server failed to delete temporary dataset shell after primary-key validation error.",
+                                }
+                    return _catalog_error_response(
+                        422,
+                        err_code,
+                        err_detail or "Invalid patient_id_column.",
+                        extra=cleanup_meta,
+                    )
+
+                dataset.patient_id_column = validated_upload_pk
+
+            dataset.file_count = existing_count + len(uploaded_files)
+            dataset.total_size = sum(f.file_size for f in uploaded_files) + dataset.total_size
+
+            if dataset.project_id:
+                if dataset.parent_dataset_id:
+                    parent_ver = (
+                        db.query(Dataset)
+                        .filter(
+                            Dataset.id == dataset.parent_dataset_id,
+                            Dataset.project_id == dataset.project_id,
+                        )
+                        .first()
+                    )
+                    if parent_ver is not None:
+                        propagate_stale_on_new_version(
+                            db,
+                            parent_version=parent_ver,
+                            new_version=dataset,
+                            bound_project_id=dataset.project_id,
+                        )
+                propagate_stale_downstream_of_dataset(
+                    db,
+                    refreshed_dataset=dataset,
+                    bound_project_id=dataset.project_id,
+                )
+
+            db.commit()
+            _revoke_ephemeral_upload_shell(dataset_id)
+
+            for f in uploaded_files:
+                db.refresh(f)
+        except Exception:
+            _rollback_promoted_upload_files()
+            raise
+        finally:
+            _cleanup_request_staging_dir(request_staging_dir, staging_root)
+            if not shell_deleted:
+                refreshed_ds = db.query(Dataset).filter(Dataset.id == dataset_id).first()
+                if (
+                    refreshed_ds is not None
+                    and refreshed_ds.type == DatasetType.RAW
+                    and dataset_folder.exists()
+                ):
+                    from ..harness.workspace_guard import WorkspaceGuard
+
+                    WorkspaceGuard(db, workspace_root=UPLOAD_DIR).lock_raw_dataset_files(dataset_id)
+
+        return uploaded_files
 
 
 @router.get("", response_model=List[DatasetResponse])
@@ -1109,110 +1026,167 @@ async def update_dataset_catalog(
         payload.project_id,
         "CROSS_PROJECT_CATALOG_FORBIDDEN",
     )
-    dataset = _get_scoped_dataset(db, dataset_id, project_id=required_pid)
 
-    fields_set = set(payload.model_fields_set) - {"project_id"}
+    async with async_dataset_mutation_guard(dataset_id):
+        _refresh_clean_read_snapshot(db)
+        dataset = _get_scoped_dataset(db, dataset_id, project_id=required_pid)
 
-    validated_name: str = dataset.name
-    if "name" in fields_set:
-        if payload.name is None or not payload.name.strip():
-            return _catalog_error_response(
-                422,
-                "EMPTY_DATASET_NAME",
-                "Dataset name must not be empty or whitespace-only.",
-            )
-        validated_name = payload.name.strip()
-        if len(validated_name) > 255:
-            return _catalog_error_response(
-                422,
-                "DATASET_NAME_TOO_LONG",
-                "Dataset name must not exceed 255 characters.",
-            )
+        fields_set = set(payload.model_fields_set) - {"project_id"}
 
-    validated_study: Optional[str] = dataset.study_name
-    if "study_name" in fields_set:
-        validated_study = (payload.study_name or "").strip() or None
-        if validated_study is not None and len(validated_study) > 255:
-            return _catalog_error_response(
-                422,
-                "CATALOG_FIELD_TOO_LONG",
-                "study_name must not exceed 255 characters.",
-            )
-
-    validated_version: Optional[str] = dataset.version_name
-    if "version_name" in fields_set:
-        validated_version = (payload.version_name or "").strip() or None
-        if validated_version is not None and len(validated_version) > 100:
-            return _catalog_error_response(
-                422,
-                "CATALOG_FIELD_TOO_LONG",
-                "version_name must not exceed 100 characters.",
-            )
-
-    validated_crf: Optional[str] = dataset.crf_version
-    if "crf_version" in fields_set:
-        validated_crf = (payload.crf_version or "").strip() or None
-        if validated_crf is not None and len(validated_crf) > 50:
-            return _catalog_error_response(
-                422,
-                "CATALOG_FIELD_TOO_LONG",
-                "crf_version must not exceed 50 characters.",
-            )
-
-    validated_desc: Optional[str] = dataset.description
-    if "description" in fields_set:
-        validated_desc = (payload.description or "").strip() or None
-
-    candidate_pk_to_verify: Optional[str] = None
-    validated_pk: Optional[str] = dataset.patient_id_column
-    if "patient_id_column" in fields_set:
-        if payload.patient_id_column is None:
-            validated_pk = None
-        else:
-            cand_pk = payload.patient_id_column.strip()
-            if not cand_pk:
+        validated_name: str = dataset.name
+        if "name" in fields_set:
+            if payload.name is None or not payload.name.strip():
                 return _catalog_error_response(
                     422,
-                    "EMPTY_PATIENT_ID_COLUMN",
-                    "patient_id_column must not be empty or whitespace-only; pass null to clear.",
+                    "EMPTY_DATASET_NAME",
+                    "Dataset name must not be empty or whitespace-only.",
                 )
-            if len(cand_pk) > 100:
+            validated_name = payload.name.strip()
+            if len(validated_name) > 255:
+                return _catalog_error_response(
+                    422,
+                    "DATASET_NAME_TOO_LONG",
+                    "Dataset name must not exceed 255 characters.",
+                )
+
+        validated_study: Optional[str] = dataset.study_name
+        if "study_name" in fields_set:
+            validated_study = (payload.study_name or "").strip() or None
+            if validated_study is not None and len(validated_study) > 255:
                 return _catalog_error_response(
                     422,
                     "CATALOG_FIELD_TOO_LONG",
-                    "patient_id_column must not exceed 100 characters.",
+                    "study_name must not exceed 255 characters.",
                 )
+
+        validated_version: Optional[str] = dataset.version_name
+        if "version_name" in fields_set:
+            validated_version = (payload.version_name or "").strip() or None
+            if validated_version is not None and len(validated_version) > 100:
+                return _catalog_error_response(
+                    422,
+                    "CATALOG_FIELD_TOO_LONG",
+                    "version_name must not exceed 100 characters.",
+                )
+
+        validated_crf: Optional[str] = dataset.crf_version
+        if "crf_version" in fields_set:
+            validated_crf = (payload.crf_version or "").strip() or None
+            if validated_crf is not None and len(validated_crf) > 50:
+                return _catalog_error_response(
+                    422,
+                    "CATALOG_FIELD_TOO_LONG",
+                    "crf_version must not exceed 50 characters.",
+                )
+
+        validated_desc: Optional[str] = dataset.description
+        if "description" in fields_set:
+            validated_desc = (payload.description or "").strip() or None
+
+        candidate_pk_to_verify: Optional[str] = None
+        validated_pk: Optional[str] = dataset.patient_id_column
+        if "patient_id_column" in fields_set:
+            if payload.patient_id_column is None:
+                validated_pk = None
+            else:
+                cand_pk = payload.patient_id_column.strip()
+                if not cand_pk:
+                    return _catalog_error_response(
+                        422,
+                        "EMPTY_PATIENT_ID_COLUMN",
+                        "patient_id_column must not be empty or whitespace-only; pass null to clear.",
+                    )
+                if len(cand_pk) > 100:
+                    return _catalog_error_response(
+                        422,
+                        "CATALOG_FIELD_TOO_LONG",
+                        "patient_id_column must not exceed 100 characters.",
+                    )
+                try:
+                    validate_single_column_pk_input(raw_key_column=cand_pk, known_columns=None)
+                except DiffValidationError as exc:
+                    return _catalog_error_response(422, exc.code, exc.message)
+                candidate_pk_to_verify = cand_pk
+
+        target_project = db.query(Project).filter(Project.id == required_pid).first()
+        if target_project is not None and is_verified_official_synthetic_lineage_demo_project(
+            db, target_project, upload_dir=UPLOAD_DIR
+        ):
+            return _catalog_error_response(
+                409,
+                "DEMO_PROJECT_READ_ONLY",
+                (
+                    "SYN-LINEAGE-DEMO is a canonical verification baseline; "
+                    "duplicate or use a custom project to edit catalog metadata."
+                ),
+            )
+
+        raw_readonly_violation_detail = (
+            "RAW dataset read-only permission (0o444 file / 0o555 directory) "
+            "or physical file integrity verification failed; catalog metadata update rejected."
+        )
+        guard = WorkspaceGuard(db, workspace_root=UPLOAD_DIR)
+        raw_snapshot = None
+        if dataset.type == DatasetType.RAW:
             try:
-                validate_single_column_pk_input(raw_key_column=cand_pk, known_columns=None)
+                raw_snapshot = guard.snapshot_raw_files(
+                    [dataset.id],
+                    enforce_readonly_modes=True,
+                )
+            except ReadOnlyDatasetViolationError:
+                db.rollback()
+                return _catalog_error_response(
+                    409,
+                    "RAW_READONLY_INTEGRITY_VIOLATION",
+                    raw_readonly_violation_detail,
+                )
+
+        if candidate_pk_to_verify is not None:
+            header_cols, err_resp = _read_primary_parsed_header_columns_or_error(db, dataset)
+            if err_resp is not None:
+                return err_resp
+
+            header_cols_set = set(header_cols or [])
+            try:
+                validate_single_column_pk_input(
+                    raw_key_column=candidate_pk_to_verify,
+                    known_columns=header_cols_set,
+                )
             except DiffValidationError as exc:
                 return _catalog_error_response(422, exc.code, exc.message)
-            candidate_pk_to_verify = cand_pk
 
-    target_project = db.query(Project).filter(Project.id == required_pid).first()
-    if target_project is not None and is_verified_official_synthetic_lineage_demo_project(
-        db, target_project, upload_dir=UPLOAD_DIR
-    ):
-        return _catalog_error_response(
-            409,
-            "DEMO_PROJECT_READ_ONLY",
-            (
-                "SYN-LINEAGE-DEMO is a canonical verification baseline; "
-                "duplicate or use a custom project to edit catalog metadata."
-            ),
-        )
+            if candidate_pk_to_verify not in header_cols_set:
+                return _catalog_error_response(
+                    422,
+                    "PATIENT_ID_COLUMN_NOT_FOUND",
+                    f"Specified patient_id_column '{candidate_pk_to_verify}' does not exist in parsed dataset header.",
+                )
+            validated_pk = candidate_pk_to_verify
 
-    raw_readonly_violation_detail = (
-        "RAW dataset read-only permission (0o444 file / 0o555 directory) "
-        "or physical file integrity verification failed; catalog metadata update rejected."
-    )
-    guard = WorkspaceGuard(db, workspace_root=UPLOAD_DIR)
-    raw_snapshot = None
-    if dataset.type == DatasetType.RAW:
         try:
-            raw_snapshot = guard.snapshot_raw_files(
-                [dataset.id],
-                enforce_readonly_modes=True,
-            )
+            if fields_set:
+                if "name" in fields_set:
+                    dataset.name = validated_name
+                if "description" in fields_set:
+                    dataset.description = validated_desc
+                if "study_name" in fields_set:
+                    dataset.study_name = validated_study
+                if "version_name" in fields_set:
+                    dataset.version_name = validated_version
+                if "crf_version" in fields_set:
+                    dataset.crf_version = validated_crf
+                if "patient_id_column" in fields_set:
+                    dataset.patient_id_column = validated_pk
+                dataset.updated_at = datetime.utcnow()
+                db.flush()
+
+            if raw_snapshot is not None:
+                guard.verify_raw_files_unchanged(raw_snapshot)
+
+            if fields_set:
+                db.commit()
+                db.refresh(dataset)
+                _revoke_ephemeral_upload_shell(dataset.id)
         except ReadOnlyDatasetViolationError:
             db.rollback()
             return _catalog_error_response(
@@ -1220,65 +1194,11 @@ async def update_dataset_catalog(
                 "RAW_READONLY_INTEGRITY_VIOLATION",
                 raw_readonly_violation_detail,
             )
+        except Exception:
+            db.rollback()
+            raise
 
-    if candidate_pk_to_verify is not None:
-        header_cols, err_resp = _read_primary_parsed_header_columns_or_error(db, dataset)
-        if err_resp is not None:
-            return err_resp
-
-        header_cols_set = set(header_cols or [])
-        try:
-            validate_single_column_pk_input(
-                raw_key_column=candidate_pk_to_verify,
-                known_columns=header_cols_set,
-            )
-        except DiffValidationError as exc:
-            return _catalog_error_response(422, exc.code, exc.message)
-
-        if candidate_pk_to_verify not in header_cols_set:
-            return _catalog_error_response(
-                422,
-                "PATIENT_ID_COLUMN_NOT_FOUND",
-                f"Specified patient_id_column '{candidate_pk_to_verify}' does not exist in parsed dataset header.",
-            )
-        validated_pk = candidate_pk_to_verify
-
-    try:
-        if fields_set:
-            if "name" in fields_set:
-                dataset.name = validated_name
-            if "description" in fields_set:
-                dataset.description = validated_desc
-            if "study_name" in fields_set:
-                dataset.study_name = validated_study
-            if "version_name" in fields_set:
-                dataset.version_name = validated_version
-            if "crf_version" in fields_set:
-                dataset.crf_version = validated_crf
-            if "patient_id_column" in fields_set:
-                dataset.patient_id_column = validated_pk
-            dataset.updated_at = datetime.utcnow()
-            db.flush()
-
-        if raw_snapshot is not None:
-            guard.verify_raw_files_unchanged(raw_snapshot)
-
-        if fields_set:
-            db.commit()
-            db.refresh(dataset)
-            _revoke_ephemeral_upload_shell(dataset.id)
-    except ReadOnlyDatasetViolationError:
-        db.rollback()
-        return _catalog_error_response(
-            409,
-            "RAW_READONLY_INTEGRITY_VIOLATION",
-            raw_readonly_violation_detail,
-        )
-    except Exception:
-        db.rollback()
-        raise
-
-    return dataset
+        return dataset
 
 
 @router.post("/{dataset_id}/assign-project", response_model=DatasetResponse)
@@ -1292,104 +1212,107 @@ async def assign_dataset_to_project(
     Explicitly move a legacy unassigned (`project_id IS NULL`) dataset into a target project.
     Fails closed if target project does not exist (404) or if dataset already belongs to another project (409).
     """
-    dataset = db.query(Dataset).filter(Dataset.id == dataset_id).first()
-    if not dataset:
-        raise HTTPException(status_code=404, detail="Dataset not found")
-
-    target_pid = _require_project_scope(payload.project_id)
-    target_project = db.query(Project).filter(Project.id == target_pid).first()
-    if not target_project:
-        raise HTTPException(status_code=404, detail="Project not found")
-
-    if dataset.project_id is not None:
-        if dataset.project_id == target_project.id:
-            return dataset
-        raise HTTPException(
-            status_code=409,
-            detail="CROSS_PROJECT_REASSIGN_FORBIDDEN: Dataset is already assigned to another project",
-        )
-
     explicit_extra_ids = {
         cid.strip()
         for cid in (payload.explicit_linked_dataset_ids or [])
         if cid and cid.strip()
     }
-    candidate_ids = {dataset.id} | explicit_extra_ids
-    candidate_datasets: dict[str, Dataset] = {dataset.id: dataset}
+    async with async_multi_dataset_mutation_guard({dataset_id} | explicit_extra_ids):
+        _refresh_clean_read_snapshot(db)
+        dataset = db.query(Dataset).filter(Dataset.id == dataset_id).first()
+        if not dataset:
+            raise HTTPException(status_code=404, detail="Dataset not found")
 
-    for extra_id in sorted(explicit_extra_ids):
-        if extra_id == dataset.id:
-            continue
-        extra_ds = db.query(Dataset).filter(Dataset.id == extra_id).first()
-        if not extra_ds:
-            raise HTTPException(status_code=404, detail=f"Linked dataset not found: {extra_id}")
-        if extra_ds.project_id is not None and extra_ds.project_id != target_project.id:
+        target_pid = _require_project_scope(payload.project_id)
+        target_project = db.query(Project).filter(Project.id == target_pid).first()
+        if not target_project:
+            raise HTTPException(status_code=404, detail="Project not found")
+
+        if dataset.project_id is not None:
+            if dataset.project_id == target_project.id:
+                return dataset
             raise HTTPException(
                 status_code=409,
+                detail="CROSS_PROJECT_REASSIGN_FORBIDDEN: Dataset is already assigned to another project",
+            )
+
+        candidate_ids = {dataset.id} | explicit_extra_ids
+        candidate_datasets: dict[str, Dataset] = {dataset.id: dataset}
+
+        for extra_id in sorted(explicit_extra_ids):
+            if extra_id == dataset.id:
+                continue
+            extra_ds = db.query(Dataset).filter(Dataset.id == extra_id).first()
+            if not extra_ds:
+                raise HTTPException(status_code=404, detail=f"Linked dataset not found: {extra_id}")
+            if extra_ds.project_id is not None and extra_ds.project_id != target_project.id:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"CROSS_PROJECT_REASSIGN_FORBIDDEN: Linked dataset '{extra_id}' "
+                        f"is already assigned to project '{extra_ds.project_id}'"
+                    ),
+                )
+            candidate_datasets[extra_id] = extra_ds
+
+        # Check BOTH upstream AND downstream linked datasets across Dataset columns and DatasetLineage.
+        # Never silently pull linked children/parents into the project; reject partial assignment (422).
+        blocking_ids: set[str] = set()
+        blocking_details: List[str] = []
+
+        for member_id, member_ds in candidate_datasets.items():
+            neighbor_specs: List[tuple[str, str]] = []
+            if member_ds.parent_dataset_id:
+                neighbor_specs.append((member_ds.parent_dataset_id, "upstream_version_parent"))
+            if member_ds.source_dataset_id:
+                neighbor_specs.append((member_ds.source_dataset_id, "upstream_derivation_source"))
+
+            for lin_up in db.query(DatasetLineage).filter(DatasetLineage.child_id == member_id).all():
+                if lin_up.parent_id:
+                    neighbor_specs.append((lin_up.parent_id, "upstream_lineage"))
+
+            for child_ver in db.query(Dataset).filter(Dataset.parent_dataset_id == member_id).all():
+                neighbor_specs.append((child_ver.id, "downstream_version_child"))
+            for child_der in db.query(Dataset).filter(Dataset.source_dataset_id == member_id).all():
+                neighbor_specs.append((child_der.id, "downstream_derived"))
+
+            for lin_down in db.query(DatasetLineage).filter(DatasetLineage.parent_id == member_id).all():
+                if lin_down.child_id:
+                    neighbor_specs.append((lin_down.child_id, "downstream_lineage"))
+
+            seen_neighbors: set[str] = set()
+            for neighbor_id, relation_kind in neighbor_specs:
+                if neighbor_id in candidate_ids or neighbor_id in seen_neighbors:
+                    continue
+                seen_neighbors.add(neighbor_id)
+                linked = db.query(Dataset).filter(Dataset.id == neighbor_id).first()
+                if linked is None:
+                    continue
+                if linked.project_id != target_project.id:
+                    blocking_ids.add(linked.id)
+                    scope_label = linked.project_id if linked.project_id is not None else "NULL"
+                    blocking_details.append(f"{linked.id} ({relation_kind}, project_id={scope_label})")
+
+        if blocking_ids:
+            raise HTTPException(
+                status_code=422,
                 detail=(
-                    f"CROSS_PROJECT_REASSIGN_FORBIDDEN: Linked dataset '{extra_id}' "
-                    f"is already assigned to project '{extra_ds.project_id}'"
+                    "CROSS_PROJECT_LINK_FORBIDDEN (LINKED_DATASETS_SCOPE_MISMATCH): "
+                    f"Cannot partially assign dataset '{dataset.id}' to project '{target_project.id}' "
+                    f"because linked upstream/downstream datasets remain in another scope: "
+                    f"[{', '.join(sorted(blocking_ids))}] ({'; '.join(blocking_details)})"
                 ),
             )
-        candidate_datasets[extra_id] = extra_ds
 
-    # Check BOTH upstream AND downstream linked datasets across Dataset columns and DatasetLineage.
-    # Never silently pull linked children/parents into the project; reject partial assignment (422).
-    blocking_ids: set[str] = set()
-    blocking_details: List[str] = []
-
-    for member_id, member_ds in candidate_datasets.items():
-        neighbor_specs: List[tuple[str, str]] = []
-        if member_ds.parent_dataset_id:
-            neighbor_specs.append((member_ds.parent_dataset_id, "upstream_version_parent"))
-        if member_ds.source_dataset_id:
-            neighbor_specs.append((member_ds.source_dataset_id, "upstream_derivation_source"))
-
-        for lin_up in db.query(DatasetLineage).filter(DatasetLineage.child_id == member_id).all():
-            if lin_up.parent_id:
-                neighbor_specs.append((lin_up.parent_id, "upstream_lineage"))
-
-        for child_ver in db.query(Dataset).filter(Dataset.parent_dataset_id == member_id).all():
-            neighbor_specs.append((child_ver.id, "downstream_version_child"))
-        for child_der in db.query(Dataset).filter(Dataset.source_dataset_id == member_id).all():
-            neighbor_specs.append((child_der.id, "downstream_derived"))
-
-        for lin_down in db.query(DatasetLineage).filter(DatasetLineage.parent_id == member_id).all():
-            if lin_down.child_id:
-                neighbor_specs.append((lin_down.child_id, "downstream_lineage"))
-
-        seen_neighbors: set[str] = set()
-        for neighbor_id, relation_kind in neighbor_specs:
-            if neighbor_id in candidate_ids or neighbor_id in seen_neighbors:
-                continue
-            seen_neighbors.add(neighbor_id)
-            linked = db.query(Dataset).filter(Dataset.id == neighbor_id).first()
-            if linked is None:
-                continue
-            if linked.project_id != target_project.id:
-                blocking_ids.add(linked.id)
-                scope_label = linked.project_id if linked.project_id is not None else "NULL"
-                blocking_details.append(f"{linked.id} ({relation_kind}, project_id={scope_label})")
-
-    if blocking_ids:
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                "CROSS_PROJECT_LINK_FORBIDDEN (LINKED_DATASETS_SCOPE_MISMATCH): "
-                f"Cannot partially assign dataset '{dataset.id}' to project '{target_project.id}' "
-                f"because linked upstream/downstream datasets remain in another scope: "
-                f"[{', '.join(sorted(blocking_ids))}] ({'; '.join(blocking_details)})"
-            ),
-        )
-
-    for member_ds in candidate_datasets.values():
-        member_ds.project_id = target_project.id
-    db.commit()
-    db.refresh(dataset)
-    _revoke_ephemeral_upload_shell(dataset.id)
-    _revoke_ephemeral_upload_shell(dataset.parent_dataset_id)
-    _revoke_ephemeral_upload_shell(dataset.source_dataset_id)
-    return dataset
+        for member_ds in candidate_datasets.values():
+            member_ds.project_id = target_project.id
+        db.commit()
+        db.refresh(dataset)
+        for member_ds in candidate_datasets.values():
+            _revoke_ephemeral_upload_shell(member_ds.id)
+            _revoke_ephemeral_upload_shell(member_ds.parent_dataset_id)
+            _revoke_ephemeral_upload_shell(member_ds.source_dataset_id)
+        return dataset
 
 
 @router.get("/{dataset_id}/preview", response_model=FilePreview)
@@ -1497,66 +1420,11 @@ async def reparse_file(
     db: Session = Depends(get_db),
 ):
     """Re-parse a file that previously failed or needs updating."""
-    dataset = _get_scoped_dataset(db, dataset_id, project_id=project_id)
-    dataset_file = _resolve_scoped_dataset_file_or_404(db, dataset, file_id=file_id)
-    file_path = _verify_confined_disk_file_or_404(dataset_file.file_path)
-
-    try:
-        (
-            row_count,
-            column_count,
-            columns,
-            column_info_json,
-            column_labels,
-        ) = FileParser.parse_file_with_labels(file_path)
-        dataset_file.row_count = row_count
-        dataset_file.column_count = column_count
-        dataset_file.column_info = column_info_json
-        dataset_file.parse_status = "parsed"
-        dataset_file.parse_error = None
-        if dataset.row_count is None:
-            dataset.row_count = row_count
-        if dataset.column_count is None:
-            dataset.column_count = column_count
-        CodebookService.seed_extracted_variable_labels(
-            db,
-            dataset=dataset,
-            ds_file=dataset_file,
-            columns=columns,
-            column_labels=column_labels,
-        )
-    except Exception as e:
-        dataset_file.parse_status = "error"
-        dataset_file.parse_error = str(e)
-        db.commit()
-        raise HTTPException(status_code=400, detail=f"File parsing failed: {str(e)}")
-
-    db.commit()
-    db.refresh(dataset_file)
-
-    return dataset_file
-
-
-@router.post("/{dataset_id}/reparse-all", response_model=List[DatasetFileResponse])
-async def reparse_all_files(
-    dataset_id: str,
-    project_id: Optional[str] = Query(None),
-    db: Session = Depends(get_db),
-):
-    """Re-parse all files in a dataset."""
-    dataset = _get_scoped_dataset(db, dataset_id, project_id=project_id)
-
-    files = db.query(DatasetFile).filter(DatasetFile.dataset_id == dataset_id).all()
-
-    results = []
-    for dataset_file in files:
-        try:
-            file_path = _verify_confined_disk_file_or_404(dataset_file.file_path)
-        except HTTPException:
-            dataset_file.parse_status = "error"
-            dataset_file.parse_error = "File not found on disk"
-            results.append(dataset_file)
-            continue
+    async with async_dataset_mutation_guard(dataset_id):
+        _refresh_clean_read_snapshot(db)
+        dataset = _get_scoped_dataset(db, dataset_id, project_id=project_id)
+        dataset_file = _resolve_scoped_dataset_file_or_404(db, dataset, file_id=file_id)
+        file_path = _verify_confined_disk_file_or_404(dataset_file.file_path)
 
         try:
             (
@@ -1571,6 +1439,10 @@ async def reparse_all_files(
             dataset_file.column_info = column_info_json
             dataset_file.parse_status = "parsed"
             dataset_file.parse_error = None
+            if dataset.row_count is None:
+                dataset.row_count = row_count
+            if dataset.column_count is None:
+                dataset.column_count = column_count
             CodebookService.seed_extracted_variable_labels(
                 db,
                 dataset=dataset,
@@ -1581,14 +1453,73 @@ async def reparse_all_files(
         except Exception as e:
             dataset_file.parse_status = "error"
             dataset_file.parse_error = str(e)
+            db.commit()
+            _revoke_ephemeral_upload_shell(dataset_id)
+            raise HTTPException(status_code=400, detail=f"File parsing failed: {str(e)}")
 
-        results.append(dataset_file)
+        db.commit()
+        _revoke_ephemeral_upload_shell(dataset_id)
+        db.refresh(dataset_file)
 
-    db.commit()
-    for f in results:
-        db.refresh(f)
+        return dataset_file
 
-    return results
+
+@router.post("/{dataset_id}/reparse-all", response_model=List[DatasetFileResponse])
+async def reparse_all_files(
+    dataset_id: str,
+    project_id: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """Re-parse all files in a dataset."""
+    async with async_dataset_mutation_guard(dataset_id):
+        _refresh_clean_read_snapshot(db)
+        dataset = _get_scoped_dataset(db, dataset_id, project_id=project_id)
+
+        files = db.query(DatasetFile).filter(DatasetFile.dataset_id == dataset_id).all()
+
+        results = []
+        for dataset_file in files:
+            try:
+                file_path = _verify_confined_disk_file_or_404(dataset_file.file_path)
+            except HTTPException:
+                dataset_file.parse_status = "error"
+                dataset_file.parse_error = "File not found on disk"
+                results.append(dataset_file)
+                continue
+
+            try:
+                (
+                    row_count,
+                    column_count,
+                    columns,
+                    column_info_json,
+                    column_labels,
+                ) = FileParser.parse_file_with_labels(file_path)
+                dataset_file.row_count = row_count
+                dataset_file.column_count = column_count
+                dataset_file.column_info = column_info_json
+                dataset_file.parse_status = "parsed"
+                dataset_file.parse_error = None
+                CodebookService.seed_extracted_variable_labels(
+                    db,
+                    dataset=dataset,
+                    ds_file=dataset_file,
+                    columns=columns,
+                    column_labels=column_labels,
+                )
+            except Exception as e:
+                dataset_file.parse_status = "error"
+                dataset_file.parse_error = str(e)
+
+            results.append(dataset_file)
+
+        db.commit()
+        if results:
+            _revoke_ephemeral_upload_shell(dataset_id)
+        for f in results:
+            db.refresh(f)
+
+        return results
 
 
 @router.delete("/{dataset_id}", status_code=204)
@@ -1604,39 +1535,42 @@ async def delete_dataset(
     """
     Delete a dataset and all its files via unified 3-phase crash-safe deletion.
     When `X-ICDE-Upload-Cleanup-Token` is supplied (upload failure compensation cleanup),
-    strictly requires verified ephemeral-shell ownership so compensation requests can never
-    delete pre-existing empty or populated datasets.
+    eligibility verification and `DeletionCoordinator.delete_dataset` execute atomically inside
+    the shared per-dataset mutation lock so a dataset that just finished committing can never be
+    deleted by compensation cleanup, and failed/rolled-back deletions preserve retryable tokens.
     """
-    dataset = _get_scoped_dataset(db, dataset_id, project_id=project_id)
+    async with async_dataset_mutation_guard(dataset_id):
+        _refresh_clean_read_snapshot(db)
+        dataset = _get_scoped_dataset(db, dataset_id, project_id=project_id)
 
-    if x_icde_upload_cleanup_token is not None:
-        existing_file_count = (
-            db.query(DatasetFile).filter(DatasetFile.dataset_id == dataset.id).count()
-        )
-        if not _is_authorized_ephemeral_upload_shell_cleanup(
-            db,
-            dataset_id=dataset.id,
-            project_id=dataset.project_id,
-            raw_token=x_icde_upload_cleanup_token,
-            existing_count=existing_file_count,
-        ):
-            return _catalog_error_response(
-                409,
-                "EPHEMERAL_UPLOAD_OWNERSHIP_REQUIRED",
-                (
-                    "Upload compensation cleanup refused: target dataset is not an uncommitted "
-                    "temporary shell owned by the supplied upload cleanup token."
-                ),
+        if x_icde_upload_cleanup_token is not None:
+            existing_file_count = (
+                db.query(DatasetFile).filter(DatasetFile.dataset_id == dataset.id).count()
             )
+            if not _is_authorized_ephemeral_upload_shell_cleanup(
+                db,
+                dataset_id=dataset.id,
+                project_id=dataset.project_id,
+                raw_token=x_icde_upload_cleanup_token,
+                existing_count=existing_file_count,
+            ):
+                return _catalog_error_response(
+                    409,
+                    "EPHEMERAL_UPLOAD_OWNERSHIP_REQUIRED",
+                    (
+                        "Upload compensation cleanup refused: target dataset is not an uncommitted "
+                        "temporary shell owned by the supplied upload cleanup token."
+                    ),
+                )
 
-    coordinator = DeletionCoordinator(db, upload_dir=UPLOAD_DIR)
-    try:
-        coordinator.delete_dataset(dataset)
-    except DeletionError as exc:
-        return exc.to_json_response()
+        coordinator = DeletionCoordinator(db, upload_dir=UPLOAD_DIR)
+        try:
+            coordinator.delete_dataset(dataset)
+        except DeletionError as exc:
+            return exc.to_json_response()
 
-    _revoke_ephemeral_upload_shell(dataset_id)
-    return Response(status_code=204)
+        _revoke_ephemeral_upload_shell(dataset_id)
+        return Response(status_code=204)
 
 
 def _relationship_error_response(
@@ -1706,332 +1640,333 @@ async def set_dataset_relationship(
         )
 
     explicit_pid = q_pid if q_pid is not None else b_pid
-
-    dataset = db.query(Dataset).filter(Dataset.id == dataset_id).first()
-    if not dataset:
-        raise HTTPException(status_code=404, detail="Dataset not found")
-
-    if explicit_pid is not None:
-        if dataset.project_id is None:
-            return _relationship_error_response(
-                422,
-                "CROSS_PROJECT_RELATIONSHIP_FORBIDDEN",
-                "CROSS_PROJECT_LINK_FORBIDDEN: Target dataset does not belong to requested project_id",
-            )
-        if dataset.project_id != explicit_pid:
-            return _relationship_error_response(
-                404,
-                "CROSS_PROJECT_DATASET_ACCESS_DENIED",
-                "CROSS_PROJECT_DATASET_ACCESS_DENIED: Dataset does not belong to requested project_id",
-            )
-        effective_pid = explicit_pid
-    else:
-        if not dataset.project_id:
-            return _relationship_error_response(
-                422,
-                "PROJECT_SCOPE_REQUIRED",
-                (
-                    "PROJECT_SCOPE_REQUIRED: Target dataset must belong to an assigned project_id "
-                    "before configuring lineage relationships"
-                ),
-            )
-        effective_pid = dataset.project_id
-
     norm_source_id = (request.source_dataset_id or "").strip() or None
     norm_parent_id = (request.parent_dataset_id or "").strip() or None
     norm_script_id = (request.script_id or "").strip() or None
 
-    target_project = db.query(Project).filter(Project.id == effective_pid).first()
-    is_readonly_demo_project = (
-        target_project is not None
-        and is_verified_official_synthetic_lineage_demo_project(
-            db, target_project, upload_dir=UPLOAD_DIR
-        )
-    )
-    readonly_demo_detail = (
-        "DEMO_PROJECT_READ_ONLY: SYN-LINEAGE-DEMO is a canonical verification baseline; "
-        "duplicate or use a custom project to edit relationships"
-    )
+    async with async_multi_dataset_mutation_guard([dataset_id, norm_source_id, norm_parent_id]):
+        _refresh_clean_read_snapshot(db)
+        dataset = db.query(Dataset).filter(Dataset.id == dataset_id).first()
+        if not dataset:
+            raise HTTPException(status_code=404, detail="Dataset not found")
 
-    was_stale = bool(dataset.is_stale)
-    prev_stale_reason = dataset.stale_reason
-    existing_incoming_edges = (
-        db.query(DatasetLineage)
-        .filter(DatasetLineage.child_id == dataset.id)
-        .all()
-    )
-    prev_derived_provenance: set[
-        tuple[str, Optional[str], Optional[int], Optional[str]]
-    ] = {
-        (
-            edge.parent_id,
-            edge.script_id,
-            edge.script_revision_number,
-            edge.script_code_sha256,
+        if explicit_pid is not None:
+            if dataset.project_id is None:
+                return _relationship_error_response(
+                    422,
+                    "CROSS_PROJECT_RELATIONSHIP_FORBIDDEN",
+                    "CROSS_PROJECT_LINK_FORBIDDEN: Target dataset does not belong to requested project_id",
+                )
+            if dataset.project_id != explicit_pid:
+                return _relationship_error_response(
+                    404,
+                    "CROSS_PROJECT_DATASET_ACCESS_DENIED",
+                    "CROSS_PROJECT_DATASET_ACCESS_DENIED: Dataset does not belong to requested project_id",
+                )
+            effective_pid = explicit_pid
+        else:
+            if not dataset.project_id:
+                return _relationship_error_response(
+                    422,
+                    "PROJECT_SCOPE_REQUIRED",
+                    (
+                        "PROJECT_SCOPE_REQUIRED: Target dataset must belong to an assigned project_id "
+                        "before configuring lineage relationships"
+                    ),
+                )
+            effective_pid = dataset.project_id
+
+        target_project = db.query(Project).filter(Project.id == effective_pid).first()
+        is_readonly_demo_project = (
+            target_project is not None
+            and is_verified_official_synthetic_lineage_demo_project(
+                db, target_project, upload_dir=UPLOAD_DIR
+            )
         )
-        for edge in existing_incoming_edges
-        if (edge.relationship or "").strip().upper() == "DERIVED_FROM" and edge.parent_id
-    }
-    prev_derived_parent_ids = {prov[0] for prov in prev_derived_provenance}
-    if dataset.source_dataset_id and dataset.source_dataset_id not in prev_derived_parent_ids:
-        prev_derived_parent_ids.add(dataset.source_dataset_id)
-        prev_derived_provenance.add(
+        readonly_demo_detail = (
+            "DEMO_PROJECT_READ_ONLY: SYN-LINEAGE-DEMO is a canonical verification baseline; "
+            "duplicate or use a custom project to edit relationships"
+        )
+
+        was_stale = bool(dataset.is_stale)
+        prev_stale_reason = dataset.stale_reason
+        existing_incoming_edges = (
+            db.query(DatasetLineage)
+            .filter(DatasetLineage.child_id == dataset.id)
+            .all()
+        )
+        prev_derived_provenance: set[
+            tuple[str, Optional[str], Optional[int], Optional[str]]
+        ] = {
             (
-                dataset.source_dataset_id,
-                dataset.script_id,
-                None,
-                None,
+                edge.parent_id,
+                edge.script_id,
+                edge.script_revision_number,
+                edge.script_code_sha256,
             )
-        )
-
-    try:
-        version_parent_for_stale: Optional[Dataset] = None
-        if request.relationship_type == "none":
-            if is_readonly_demo_project:
-                return _relationship_error_response(
-                    409,
-                    "DEMO_PROJECT_READ_ONLY",
-                    readonly_demo_detail,
+            for edge in existing_incoming_edges
+            if (edge.relationship or "").strip().upper() == "DERIVED_FROM" and edge.parent_id
+        }
+        prev_derived_parent_ids = {prov[0] for prov in prev_derived_provenance}
+        if dataset.source_dataset_id and dataset.source_dataset_id not in prev_derived_parent_ids:
+            prev_derived_parent_ids.add(dataset.source_dataset_id)
+            prev_derived_provenance.add(
+                (
+                    dataset.source_dataset_id,
+                    dataset.script_id,
+                    None,
+                    None,
                 )
-            dataset.parent_dataset_id = None
-            dataset.source_dataset_id = None
-            dataset.script_id = None
-            dataset.is_manual = False
-            dataset.is_stale = False
-            dataset.stale_reason = None
-            dataset.type = DatasetType.RAW
-            sync_dataset_relationship_lineage(
-                db,
-                dataset_id=dataset.id,
-                relationship_type="none",
             )
 
-        elif request.relationship_type == "version":
-            if (
-                norm_source_id is not None
-                and norm_parent_id is not None
-                and norm_source_id != norm_parent_id
-            ):
-                return _relationship_error_response(
-                    422,
-                    "CONFLICTING_UPSTREAM_DATASET_ID",
-                    "Conflicting source_dataset_id and parent_dataset_id for version relationship",
-                )
-            upstream_id = norm_source_id or norm_parent_id
-            if not upstream_id:
-                return _relationship_error_response(
-                    422,
-                    "SOURCE_DATASET_REQUIRED",
-                    "source_dataset_id (or parent_dataset_id) is required for version relationship",
-                )
-
-            parent = db.query(Dataset).filter(Dataset.id == upstream_id).first()
-            if not parent:
-                if upstream_id == dataset.id:
-                    parent = dataset
-                else:
-                    raise HTTPException(status_code=404, detail="Parent dataset not found")
-            if parent.project_id != effective_pid:
-                return _relationship_error_response(
-                    422,
-                    "CROSS_PROJECT_RELATIONSHIP_FORBIDDEN",
-                    (
-                        "CROSS_PROJECT_LINK_FORBIDDEN (CROSS_PROJECT_RELATIONSHIP_FORBIDDEN): "
-                        "Parent dataset and target dataset must belong to the exact same project_id"
-                    ),
+        try:
+            version_parent_for_stale: Optional[Dataset] = None
+            if request.relationship_type == "none":
+                if is_readonly_demo_project:
+                    return _relationship_error_response(
+                        409,
+                        "DEMO_PROJECT_READ_ONLY",
+                        readonly_demo_detail,
+                    )
+                dataset.parent_dataset_id = None
+                dataset.source_dataset_id = None
+                dataset.script_id = None
+                dataset.is_manual = False
+                dataset.is_stale = False
+                dataset.stale_reason = None
+                dataset.type = DatasetType.RAW
+                sync_dataset_relationship_lineage(
+                    db,
+                    dataset_id=dataset.id,
+                    relationship_type="none",
                 )
 
-            cycle_hit = find_rebind_lineage_cycle(
-                db,
-                bound_project_id=effective_pid,
-                target_dataset=dataset,
-                upstream_dataset=parent,
-            )
-            if cycle_hit is not None:
-                cycle_path, cycle_display, has_derived_on_path = cycle_hit
-                used_legacy_parent_only = (
-                    norm_source_id is None and norm_parent_id is not None
-                )
-                err_code = (
-                    "VERSION_CYCLE_DETECTED"
-                    if (used_legacy_parent_only and not has_derived_on_path)
-                    else "LINEAGE_CYCLE_DETECTED"
-                )
-                raise StaleRederiveError(
-                    code=err_code,
-                    message=f"Detected lineage cycle: {cycle_display}",
-                    extra={
-                        "cycle_path": cycle_path,
-                        "cycle_display": cycle_display,
-                    },
-                )
+            elif request.relationship_type == "version":
+                if (
+                    norm_source_id is not None
+                    and norm_parent_id is not None
+                    and norm_source_id != norm_parent_id
+                ):
+                    return _relationship_error_response(
+                        422,
+                        "CONFLICTING_UPSTREAM_DATASET_ID",
+                        "Conflicting source_dataset_id and parent_dataset_id for version relationship",
+                    )
+                upstream_id = norm_source_id or norm_parent_id
+                if not upstream_id:
+                    return _relationship_error_response(
+                        422,
+                        "SOURCE_DATASET_REQUIRED",
+                        "source_dataset_id (or parent_dataset_id) is required for version relationship",
+                    )
 
-            if is_readonly_demo_project:
-                return _relationship_error_response(
-                    409,
-                    "DEMO_PROJECT_READ_ONLY",
-                    readonly_demo_detail,
-                )
-
-            dataset.parent_dataset_id = parent.id
-            dataset.source_dataset_id = None
-            dataset.script_id = None
-            dataset.is_manual = False
-            dataset.is_stale = False
-            dataset.stale_reason = None
-            dataset.type = DatasetType.RAW
-            if request.version_name:
-                dataset.version_name = request.version_name
-            sync_dataset_relationship_lineage(
-                db,
-                dataset_id=dataset.id,
-                relationship_type="version",
-                parent_id=parent.id,
-            )
-            version_parent_for_stale = parent
-
-        elif request.relationship_type == "derived":
-            upstream_id = norm_source_id
-            if not upstream_id:
-                return _relationship_error_response(
-                    422,
-                    "SOURCE_DATASET_REQUIRED",
-                    "source_dataset_id is required for derived relationship",
-                )
-
-            source = db.query(Dataset).filter(Dataset.id == upstream_id).first()
-            if not source:
-                if upstream_id == dataset.id:
-                    source = dataset
-                else:
-                    raise HTTPException(status_code=404, detail="Source dataset not found")
-            if source.project_id != effective_pid:
-                return _relationship_error_response(
-                    422,
-                    "CROSS_PROJECT_RELATIONSHIP_FORBIDDEN",
-                    (
-                        "CROSS_PROJECT_LINK_FORBIDDEN (CROSS_PROJECT_RELATIONSHIP_FORBIDDEN): "
-                        "Source dataset and target dataset must belong to the exact same project_id"
-                    ),
-                )
-
-            resolved_script: Optional[Script] = None
-            locked_rev_num: Optional[int] = None
-            locked_code_sha: Optional[str] = None
-            if norm_script_id is not None:
-                script_obj = db.query(Script).filter(Script.id == norm_script_id).first()
-                if not script_obj:
-                    raise HTTPException(status_code=404, detail="Script not found")
-                if script_obj.project_id != effective_pid:
+                parent = db.query(Dataset).filter(Dataset.id == upstream_id).first()
+                if not parent:
+                    if upstream_id == dataset.id:
+                        parent = dataset
+                    else:
+                        raise HTTPException(status_code=404, detail="Parent dataset not found")
+                if parent.project_id != effective_pid:
                     return _relationship_error_response(
                         422,
                         "CROSS_PROJECT_RELATIONSHIP_FORBIDDEN",
                         (
                             "CROSS_PROJECT_LINK_FORBIDDEN (CROSS_PROJECT_RELATIONSHIP_FORBIDDEN): "
-                            "Script and target dataset must belong to the exact same project_id"
+                            "Parent dataset and target dataset must belong to the exact same project_id"
                         ),
                     )
-                resolved_script = script_obj
 
-            cycle_hit = find_rebind_lineage_cycle(
-                db,
-                bound_project_id=effective_pid,
-                target_dataset=dataset,
-                upstream_dataset=source,
-            )
-            if cycle_hit is not None:
-                cycle_path, cycle_display, _ = cycle_hit
-                raise StaleRederiveError(
-                    code="LINEAGE_CYCLE_DETECTED",
-                    message=f"Detected lineage cycle: {cycle_display}",
-                    extra={
-                        "cycle_path": cycle_path,
-                        "cycle_display": cycle_display,
-                    },
+                cycle_hit = find_rebind_lineage_cycle(
+                    db,
+                    bound_project_id=effective_pid,
+                    target_dataset=dataset,
+                    upstream_dataset=parent,
+                )
+                if cycle_hit is not None:
+                    cycle_path, cycle_display, has_derived_on_path = cycle_hit
+                    used_legacy_parent_only = (
+                        norm_source_id is None and norm_parent_id is not None
+                    )
+                    err_code = (
+                        "VERSION_CYCLE_DETECTED"
+                        if (used_legacy_parent_only and not has_derived_on_path)
+                        else "LINEAGE_CYCLE_DETECTED"
+                    )
+                    raise StaleRederiveError(
+                        code=err_code,
+                        message=f"Detected lineage cycle: {cycle_display}",
+                        extra={
+                            "cycle_path": cycle_path,
+                            "cycle_display": cycle_display,
+                        },
+                    )
+
+                if is_readonly_demo_project:
+                    return _relationship_error_response(
+                        409,
+                        "DEMO_PROJECT_READ_ONLY",
+                        readonly_demo_detail,
+                    )
+
+                dataset.parent_dataset_id = parent.id
+                dataset.source_dataset_id = None
+                dataset.script_id = None
+                dataset.is_manual = False
+                dataset.is_stale = False
+                dataset.stale_reason = None
+                dataset.type = DatasetType.RAW
+                if request.version_name:
+                    dataset.version_name = request.version_name
+                sync_dataset_relationship_lineage(
+                    db,
+                    dataset_id=dataset.id,
+                    relationship_type="version",
+                    parent_id=parent.id,
+                )
+                version_parent_for_stale = parent
+
+            elif request.relationship_type == "derived":
+                upstream_id = norm_source_id
+                if not upstream_id:
+                    return _relationship_error_response(
+                        422,
+                        "SOURCE_DATASET_REQUIRED",
+                        "source_dataset_id is required for derived relationship",
+                    )
+
+                source = db.query(Dataset).filter(Dataset.id == upstream_id).first()
+                if not source:
+                    if upstream_id == dataset.id:
+                        source = dataset
+                    else:
+                        raise HTTPException(status_code=404, detail="Source dataset not found")
+                if source.project_id != effective_pid:
+                    return _relationship_error_response(
+                        422,
+                        "CROSS_PROJECT_RELATIONSHIP_FORBIDDEN",
+                        (
+                            "CROSS_PROJECT_LINK_FORBIDDEN (CROSS_PROJECT_RELATIONSHIP_FORBIDDEN): "
+                            "Source dataset and target dataset must belong to the exact same project_id"
+                        ),
+                    )
+
+                resolved_script: Optional[Script] = None
+                locked_rev_num: Optional[int] = None
+                locked_code_sha: Optional[str] = None
+                if norm_script_id is not None:
+                    script_obj = db.query(Script).filter(Script.id == norm_script_id).first()
+                    if not script_obj:
+                        raise HTTPException(status_code=404, detail="Script not found")
+                    if script_obj.project_id != effective_pid:
+                        return _relationship_error_response(
+                            422,
+                            "CROSS_PROJECT_RELATIONSHIP_FORBIDDEN",
+                            (
+                                "CROSS_PROJECT_LINK_FORBIDDEN (CROSS_PROJECT_RELATIONSHIP_FORBIDDEN): "
+                                "Script and target dataset must belong to the exact same project_id"
+                            ),
+                        )
+                    resolved_script = script_obj
+
+                cycle_hit = find_rebind_lineage_cycle(
+                    db,
+                    bound_project_id=effective_pid,
+                    target_dataset=dataset,
+                    upstream_dataset=source,
+                )
+                if cycle_hit is not None:
+                    cycle_path, cycle_display, _ = cycle_hit
+                    raise StaleRederiveError(
+                        code="LINEAGE_CYCLE_DETECTED",
+                        message=f"Detected lineage cycle: {cycle_display}",
+                        extra={
+                            "cycle_path": cycle_path,
+                            "cycle_display": cycle_display,
+                        },
+                    )
+
+                if is_readonly_demo_project:
+                    return _relationship_error_response(
+                        409,
+                        "DEMO_PROJECT_READ_ONLY",
+                        readonly_demo_detail,
+                    )
+
+                resolved_script_id = resolved_script.id if resolved_script is not None else None
+                if resolved_script is not None:
+                    latest_rev = ScriptRevisionService.ensure_initial_revision(db, resolved_script)
+                    locked_rev_num = (
+                        resolved_script.current_revision_number or latest_rev.revision_number
+                    )
+                    locked_code_sha = resolved_script.code_sha256 or latest_rev.code_sha256
+
+                new_derived_provenance: set[
+                    tuple[str, Optional[str], Optional[int], Optional[str]]
+                ] = {
+                    (
+                        source.id,
+                        resolved_script_id,
+                        locked_rev_num if resolved_script_id else None,
+                        locked_code_sha if resolved_script_id else None,
+                    )
+                }
+
+                dataset.source_dataset_id = source.id
+                dataset.parent_dataset_id = None
+                dataset.script_id = resolved_script_id
+                dataset.is_manual = bool(request.is_manual) if resolved_script is None else False
+                dataset.type = DatasetType.DERIVED
+                sync_dataset_relationship_lineage(
+                    db,
+                    dataset_id=dataset.id,
+                    relationship_type="derived",
+                    parent_id=source.id,
+                    script_id=resolved_script_id,
+                    script_revision_number=locked_rev_num,
+                    script_code_sha256=locked_code_sha,
+                )
+                evaluate_and_propagate_stale_on_derived_bind(
+                    db,
+                    target_dataset=dataset,
+                    source_dataset=source,
+                    bound_project_id=effective_pid,
+                    was_stale=was_stale,
+                    prev_stale_reason=prev_stale_reason,
+                    prev_derived_parent_ids=prev_derived_parent_ids,
+                    prev_derived_provenance=prev_derived_provenance,
+                    new_derived_provenance=new_derived_provenance,
                 )
 
-            if is_readonly_demo_project:
-                return _relationship_error_response(
-                    409,
-                    "DEMO_PROJECT_READ_ONLY",
-                    readonly_demo_detail,
+            if request.description:
+                dataset.description = request.description
+
+            if version_parent_for_stale is not None:
+                propagate_stale_on_new_version(
+                    db,
+                    parent_version=version_parent_for_stale,
+                    new_version=dataset,
+                    bound_project_id=effective_pid,
                 )
+        except StaleRederiveError as exc:
+            db.rollback()
+            return exc.to_json_response()
 
-            resolved_script_id = resolved_script.id if resolved_script is not None else None
-            if resolved_script is not None:
-                latest_rev = ScriptRevisionService.ensure_initial_revision(db, resolved_script)
-                locked_rev_num = (
-                    resolved_script.current_revision_number or latest_rev.revision_number
-                )
-                locked_code_sha = resolved_script.code_sha256 or latest_rev.code_sha256
+        db.commit()
+        db.refresh(dataset)
+        _revoke_ephemeral_upload_shell(dataset.id)
+        _revoke_ephemeral_upload_shell(dataset.parent_dataset_id)
+        _revoke_ephemeral_upload_shell(dataset.source_dataset_id)
 
-            new_derived_provenance: set[
-                tuple[str, Optional[str], Optional[int], Optional[str]]
-            ] = {
-                (
-                    source.id,
-                    resolved_script_id,
-                    locked_rev_num if resolved_script_id else None,
-                    locked_code_sha if resolved_script_id else None,
-                )
-            }
+        if (
+            dataset.type == DatasetType.RAW
+            and dataset.files
+            and _dataset_has_writable_disk_paths(dataset)
+        ):
+            from ..harness.workspace_guard import WorkspaceGuard
 
-            dataset.source_dataset_id = source.id
-            dataset.parent_dataset_id = None
-            dataset.script_id = resolved_script_id
-            dataset.is_manual = bool(request.is_manual) if resolved_script is None else False
-            dataset.type = DatasetType.DERIVED
-            sync_dataset_relationship_lineage(
-                db,
-                dataset_id=dataset.id,
-                relationship_type="derived",
-                parent_id=source.id,
-                script_id=resolved_script_id,
-                script_revision_number=locked_rev_num,
-                script_code_sha256=locked_code_sha,
-            )
-            evaluate_and_propagate_stale_on_derived_bind(
-                db,
-                target_dataset=dataset,
-                source_dataset=source,
-                bound_project_id=effective_pid,
-                was_stale=was_stale,
-                prev_stale_reason=prev_stale_reason,
-                prev_derived_parent_ids=prev_derived_parent_ids,
-                prev_derived_provenance=prev_derived_provenance,
-                new_derived_provenance=new_derived_provenance,
-            )
+            WorkspaceGuard(db, workspace_root=UPLOAD_DIR).lock_raw_dataset_files(dataset.id)
 
-        if request.description:
-            dataset.description = request.description
-
-        if version_parent_for_stale is not None:
-            propagate_stale_on_new_version(
-                db,
-                parent_version=version_parent_for_stale,
-                new_version=dataset,
-                bound_project_id=effective_pid,
-            )
-    except StaleRederiveError as exc:
-        db.rollback()
-        return exc.to_json_response()
-
-    db.commit()
-    db.refresh(dataset)
-    _revoke_ephemeral_upload_shell(dataset.id)
-    _revoke_ephemeral_upload_shell(dataset.parent_dataset_id)
-    _revoke_ephemeral_upload_shell(dataset.source_dataset_id)
-
-    if (
-        dataset.type == DatasetType.RAW
-        and dataset.files
-        and _dataset_has_writable_disk_paths(dataset)
-    ):
-        from ..harness.workspace_guard import WorkspaceGuard
-
-        WorkspaceGuard(db, workspace_root=UPLOAD_DIR).lock_raw_dataset_files(dataset.id)
-
-    return dataset
+        return dataset
 
 
 @router.get("/{dataset_id}/versions", response_model=List[DatasetResponse])
@@ -2269,32 +2204,37 @@ async def rederive_stale_dataset(
     explicit same-version-chain `source_dataset_id`) via the isolated `ScriptExecutor` subprocess.
     """
     req = rederive_request or ReDeriveDatasetRequest()
-    try:
-        required_pid = _resolve_f05_project_scope(
-            project_id,
-            req.project_id,
-            mismatch_code="CROSS_PROJECT_REDERIVE_FORBIDDEN",
-            error_cls=StaleRederiveError,
-        )
-        dataset = _get_f05_scoped_dataset(
-            db,
-            dataset_id,
-            required_project_id=required_pid,
-            cross_project_code="CROSS_PROJECT_REDERIVE_FORBIDDEN",
-            cross_project_status=422,
-            error_cls=StaleRederiveError,
-        )
-        return re_derive_dataset(
-            db,
-            target_dataset=dataset,
-            bound_project_id=required_pid,
-            upload_dir=UPLOAD_DIR,
-            explicit_source_dataset_id=req.source_dataset_id,
-            cascade_upstream=req.cascade_upstream,
-        )
-    except StaleRederiveError as exc:
-        db.rollback()
-        return exc.to_json_response()
+    async with async_multi_dataset_mutation_guard([dataset_id, req.source_dataset_id]):
+        _refresh_clean_read_snapshot(db)
+        try:
+            required_pid = _resolve_f05_project_scope(
+                project_id,
+                req.project_id,
+                mismatch_code="CROSS_PROJECT_REDERIVE_FORBIDDEN",
+                error_cls=StaleRederiveError,
+            )
+            dataset = _get_f05_scoped_dataset(
+                db,
+                dataset_id,
+                required_project_id=required_pid,
+                cross_project_code="CROSS_PROJECT_REDERIVE_FORBIDDEN",
+                cross_project_status=422,
+                error_cls=StaleRederiveError,
+            )
+            rederived = re_derive_dataset(
+                db,
+                target_dataset=dataset,
+                bound_project_id=required_pid,
+                upload_dir=UPLOAD_DIR,
+                explicit_source_dataset_id=req.source_dataset_id,
+                cascade_upstream=req.cascade_upstream,
+            )
+            _revoke_ephemeral_upload_shell(rederived.id)
+            _revoke_ephemeral_upload_shell(rederived.source_dataset_id)
+            return rederived
+        except StaleRederiveError as exc:
+            db.rollback()
+            return exc.to_json_response()
 
 
 @router.post("/{dataset_id}/derive", response_model=DatasetResponse, status_code=201)
@@ -2310,42 +2250,45 @@ async def derive_dataset(
         derive_request.project_id,
         "CROSS_PROJECT_SCRIPT_ACCESS_DENIED",
     )
-    source = db.query(Dataset).filter(Dataset.id == dataset_id).first()
-    if not source:
-        raise HTTPException(status_code=404, detail="Source dataset not found")
+    async with async_dataset_mutation_guard(dataset_id):
+        _refresh_clean_read_snapshot(db)
+        source = db.query(Dataset).filter(Dataset.id == dataset_id).first()
+        if not source:
+            raise HTTPException(status_code=404, detail="Source dataset not found")
 
-    if source.project_id != required_pid:
-        raise HTTPException(
-            status_code=422,
-            detail="CROSS_PROJECT_SCRIPT_ACCESS_DENIED: Source dataset does not belong to requested project_id",
+        if source.project_id != required_pid:
+            raise HTTPException(
+                status_code=422,
+                detail="CROSS_PROJECT_SCRIPT_ACCESS_DENIED: Source dataset does not belong to requested project_id",
+            )
+
+        script = db.query(Script).filter(Script.id == derive_request.script_id).first()
+        if not script:
+            raise HTTPException(status_code=404, detail="Script not found")
+
+        if script.project_id != required_pid or script.project_id != source.project_id:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "CROSS_PROJECT_SCRIPT_ACCESS_DENIED: Script project_id does not match "
+                    "source dataset project_id"
+                ),
+            )
+
+        executor = ScriptExecutor()
+        result = executor.execute_and_save(
+            script=script,
+            source_dataset=source,
+            output_name=derive_request.output_name,
+            output_dir=UPLOAD_DIR,
+            db=db,
         )
 
-    script = db.query(Script).filter(Script.id == derive_request.script_id).first()
-    if not script:
-        raise HTTPException(status_code=404, detail="Script not found")
+        if not result.success:
+            raise HTTPException(status_code=400, detail=result.error)
 
-    if script.project_id != required_pid or script.project_id != source.project_id:
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                "CROSS_PROJECT_SCRIPT_ACCESS_DENIED: Script project_id does not match "
-                "source dataset project_id"
-            ),
-        )
-
-    executor = ScriptExecutor()
-    result = executor.execute_and_save(
-        script=script,
-        source_dataset=source,
-        output_name=derive_request.output_name,
-        output_dir=UPLOAD_DIR,
-        db=db,
-    )
-
-    if not result.success:
-        raise HTTPException(status_code=400, detail=result.error)
-
-    return result.dataset
+        _revoke_ephemeral_upload_shell(dataset_id)
+        return result.dataset
 
 
 @router.get("/{dataset_id}/derived", response_model=List[DatasetResponse])
