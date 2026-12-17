@@ -55,6 +55,22 @@ interface ValueLabelModalState {
   entries: Array<{ code: string; meaning: string }>;
 }
 
+function comparedFieldText(profile: DatasetVariableProfile | undefined, field: string): string {
+  if (!profile) return '-';
+  switch (field) {
+    case 'label':
+      return profile.label ?? '-';
+    case 'effective_data_type':
+      return profile.effective_data_type;
+    case 'unit':
+      return profile.unit ?? '-';
+    case 'clinical_role':
+      return profile.clinical_role;
+    default:
+      return '-';
+  }
+}
+
 export function VariablesCodebookView() {
   const { state, projectEpochCoordinator, loadDatasets } = useApp();
   const target = useMemo(
@@ -120,17 +136,6 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
     }),
     [target.projectId, target.datasetId, selectedFileId]
   );
-
-    // If scope changes, exit compare
-  useEffect(() => {
-    handleExitCompare();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [effectiveScope.projectId, effectiveScope.datasetId, effectiveScope.fileId]);
-
-    // If scope changes, exit compare
-  useEffect(() => {
-    handleExitCompare();
-  }, [effectiveScope.projectId, effectiveScope.datasetId, effectiveScope.fileId]);
 
   const applyResolvedCodebook = useCallback(
     (resp: DatasetVariablesResponse, notice?: string) => {
@@ -244,9 +249,30 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
   );
 
 
+  const invalidateCompareRequest = useCallback(() => {
+    compareTicketRef.current += 1;
+    setDiffs(null);
+    setCompareLoading(false);
+    setErrorBanner(null);
+  }, []);
+
+  const handleExitCompare = useCallback(() => {
+    invalidateCompareRequest();
+    setCompareMode(false);
+    setCompareTargetDatasetId('');
+    setCompareTargetFileId('');
+    setCompareAvailableFiles([]);
+    setDiffFilter('all');
+  }, [invalidateCompareRequest]);
+
+  useEffect(() => {
+    handleExitCompare();
+  }, [effectiveScope.projectId, effectiveScope.datasetId, effectiveScope.fileId, handleExitCompare]);
+
   const handleRunCompare = async (datasetId: string, fileId?: string) => {
+    invalidateCompareRequest();
     if (!datasetId || !effectiveScope.projectId || !codebookData) return;
-    const ticket = ++compareTicketRef.current;
+    const ticket = compareTicketRef.current;
     setCompareLoading(true);
     try {
       const resp = await api.getDatasetVariables(datasetId, effectiveScope.projectId, fileId ? { fileId } : undefined);
@@ -256,9 +282,11 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
       setCompareTargetFileId(resp.file_id || '');
 
       const results = compareCodebooks(resp.variables, codebookData.variables);
+      if (ticket !== compareTicketRef.current) return;
       setDiffs(results);
     } catch (e: unknown) {
       if (ticket !== compareTicketRef.current) return;
+      setDiffs(null);
       setErrorBanner(e instanceof Error ? e.message : 'Failed to load comparison dictionary.');
     } finally {
       if (ticket === compareTicketRef.current) {
@@ -267,17 +295,7 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
     }
   };
 
-  const handleExitCompare = () => {
-    compareTicketRef.current++; // invalidate any ongoing compare
-    setCompareMode(false);
-    setCompareTargetDatasetId('');
-    setCompareTargetFileId('');
-    setCompareAvailableFiles([]);
-    setDiffs(null);
-    setDiffFilter('all');
-  };
-
-const handleSaveChanges = async (onlyColumnName?: string) => {
+  const handleSaveChanges = async (onlyColumnName?: string) => {
     if (isScopeStaleOrLoading || !codebookData) return;
     const updates = buildDirtyUpdateItems(
       codebookData.variables,
@@ -559,7 +577,13 @@ const handleSaveChanges = async (onlyColumnName?: string) => {
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => setCompareMode(m => !m)}
+              onClick={() => {
+                if (compareMode) {
+                  handleExitCompare();
+                } else {
+                  setCompareMode(true);
+                }
+              }}
               disabled={isScopeStaleOrLoading}
               className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border transition-colors ${compareMode ? 'bg-primary text-white border-primary' : 'border-border bg-background text-foreground hover:bg-gray-50'}`}
             >
@@ -706,7 +730,7 @@ const handleSaveChanges = async (onlyColumnName?: string) => {
                 if (newDs) {
                   void handleRunCompare(newDs, undefined);
                 } else {
-                  setDiffs(null);
+                  invalidateCompareRequest();
                 }
               }}
               className="text-xs border-gray-300 rounded px-2 py-1 max-w-[200px]"
@@ -725,6 +749,8 @@ const handleSaveChanges = async (onlyColumnName?: string) => {
                   setCompareTargetFileId(newFile);
                   if (newFile && compareTargetDatasetId) {
                     void handleRunCompare(compareTargetDatasetId, newFile);
+                  } else {
+                    invalidateCompareRequest();
                   }
                 }}
                 className="text-xs border-gray-300 rounded px-2 py-1 max-w-[200px]"
@@ -804,12 +830,12 @@ const handleSaveChanges = async (onlyColumnName?: string) => {
                             <span className="line-through text-red-500">
                               {c === 'value_labels' ? JSON.stringify(diff.baseProfile?.value_labels) :
                                c === 'missing_codes' ? JSON.stringify(diff.baseProfile?.missing_codes) :
-                               String((diff.baseProfile as Record<string, unknown>)?.[c] ?? '-')}
+                               comparedFieldText(diff.baseProfile, c)}
                             </span>
                             <span className="text-emerald-600">
                               {c === 'value_labels' ? JSON.stringify(diff.currentProfile?.value_labels) :
                                c === 'missing_codes' ? JSON.stringify(diff.currentProfile?.missing_codes) :
-                               String((diff.currentProfile as Record<string, unknown>)?.[c] ?? '-')}
+                               comparedFieldText(diff.currentProfile, c)}
                             </span>
                           </div>
                         ))
