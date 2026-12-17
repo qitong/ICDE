@@ -6,7 +6,12 @@ import {
   EventTimelineApiError,
   previewEventTimeline,
 } from '../../services/eventTimelineApi';
-import type { Dataset, DatasetVariableProfile, DatasetVariablesResponse } from '../../types';
+import type {
+  Dataset,
+  DatasetVariableProfile,
+  DatasetVariablesResponse,
+  TabularFileOption,
+} from '../../types';
 import {
   isFreeTextType,
   preferredDateColumn,
@@ -23,13 +28,42 @@ function columnNames(variables: DatasetVariableProfile[]): string[] {
 export function EventTimelineView() {
   const { state } = useApp();
   const projectId = state.currentProjectId;
+
+  return (
+    <div data-testid="event-timeline-view" className="flex-1 bg-surface overflow-y-auto">
+      <div className="max-w-5xl mx-auto px-6 py-5 space-y-5">
+        <header className="flex items-start gap-3">
+          <div className="w-9 h-9 rounded-lg bg-primary/10 text-primary flex items-center justify-center shrink-0">
+            <CalendarRange size={18} />
+          </div>
+          <div>
+            <h2 className="font-display font-semibold text-base text-foreground">跨表事件时序</h2>
+            <p className="text-xs text-muted mt-1 max-w-2xl">
+              选择同项目的基线表和事件表。连接键在基线表中必须唯一，事件表可以有多条。只比较已标明的结构化日期，事件必须严格晚于基线。
+            </p>
+          </div>
+        </header>
+        {!projectId ? (
+          <p className="text-sm text-muted">先在侧栏选择一个项目。</p>
+        ) : (
+          <EventTimelineEditor key={projectId} projectId={projectId} />
+        )}
+      </div>
+    </div>
+  );
+}
+
+function EventTimelineEditor({ projectId }: { projectId: string }) {
   const tablesGen = useRef(0);
   const baselineGen = useRef(0);
   const eventGen = useRef(0);
   const matchGen = useRef(0);
+  const matchAbort = useRef<AbortController | null>(null);
   const [datasets, setDatasets] = useState<Dataset[]>([]);
   const [baselineId, setBaselineId] = useState('');
   const [eventId, setEventId] = useState('');
+  const [baselineFileId, setBaselineFileId] = useState('');
+  const [eventFileId, setEventFileId] = useState('');
   const [baselineVars, setBaselineVars] = useState<DatasetVariablesResponse | null>(null);
   const [eventVars, setEventVars] = useState<DatasetVariablesResponse | null>(null);
   const [baselineKey, setBaselineKey] = useState('');
@@ -37,15 +71,30 @@ export function EventTimelineView() {
   const [baselineDate, setBaselineDate] = useState('');
   const [eventDate, setEventDate] = useState('');
   const [eventLabel, setEventLabel] = useState('');
-  const [loadingTables, setLoadingTables] = useState(Boolean(projectId));
+  const [loadingTables, setLoadingTables] = useState(true);
   const [matching, setMatching] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<EventTimelinePreview | null>(null);
 
+  const invalidateMatch = () => {
+    matchGen.current += 1;
+    matchAbort.current?.abort();
+    matchAbort.current = null;
+    setResult(null);
+    setError(null);
+    setMatching(false);
+  };
+
   useEffect(() => {
-    if (!projectId) {
-      return;
-    }
+    const abort = matchAbort;
+    const generation = matchGen;
+    return () => {
+      generation.current += 1;
+      abort.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
     const generation = ++tablesGen.current;
     void api
       .listDatasets({ projectId })
@@ -68,14 +117,22 @@ export function EventTimelineView() {
   }, [projectId]);
 
   useEffect(() => {
-    if (!projectId || !baselineId) {
+    if (!baselineId) {
       return;
     }
     const generation = ++baselineGen.current;
+    const requestedFileId = baselineFileId;
     void api
-      .getDatasetVariables(baselineId, projectId)
+      .getDatasetVariables(
+        baselineId,
+        projectId,
+        requestedFileId ? { fileId: requestedFileId } : undefined,
+      )
       .then((profile) => {
         if (generation !== baselineGen.current || profile.dataset_id !== baselineId) {
+          return;
+        }
+        if (requestedFileId && profile.file_id !== requestedFileId) {
           return;
         }
         setBaselineVars(profile);
@@ -89,17 +146,25 @@ export function EventTimelineView() {
         }
         setError(caught instanceof Error ? caught.message : '无法读取基线表字典');
       });
-  }, [projectId, baselineId]);
+  }, [projectId, baselineId, baselineFileId]);
 
   useEffect(() => {
-    if (!projectId || !eventId) {
+    if (!eventId) {
       return;
     }
     const generation = ++eventGen.current;
+    const requestedFileId = eventFileId;
     void api
-      .getDatasetVariables(eventId, projectId)
+      .getDatasetVariables(
+        eventId,
+        projectId,
+        requestedFileId ? { fileId: requestedFileId } : undefined,
+      )
       .then((profile) => {
         if (generation !== eventGen.current || profile.dataset_id !== eventId) {
+          return;
+        }
+        if (requestedFileId && profile.file_id !== requestedFileId) {
           return;
         }
         setEventVars(profile);
@@ -115,13 +180,14 @@ export function EventTimelineView() {
         }
         setError(caught instanceof Error ? caught.message : '无法读取事件表字典');
       });
-  }, [projectId, eventId]);
+  }, [projectId, eventId, eventFileId]);
 
   const baselineReady = baselineVars?.dataset_id === baselineId;
   const eventReady = eventVars?.dataset_id === eventId;
+  const selectedBaselineFile = baselineFileId || baselineVars?.file_id || '';
+  const selectedEventFile = eventFileId || eventVars?.file_id || '';
   const canMatch = Boolean(
-    projectId &&
-      baselineReady &&
+    baselineReady &&
       eventReady &&
       baselineKey &&
       eventKey &&
@@ -131,12 +197,16 @@ export function EventTimelineView() {
   );
 
   const onMatch = () => {
-    if (!projectId || !canMatch || !baselineReady || !eventReady || !baselineVars || !eventVars) {
+    if (!canMatch || !baselineVars || !eventVars) {
       return;
     }
     const generation = ++matchGen.current;
+    matchAbort.current?.abort();
+    const controller = new AbortController();
+    matchAbort.current = controller;
     setMatching(true);
     setError(null);
+    setResult(null);
     void previewEventTimeline(
       {
         project_id: projectId,
@@ -151,6 +221,7 @@ export function EventTimelineView() {
         event_label_column: eventLabel,
         relation: 'strictly_after',
       },
+      controller.signal,
     )
       .then((preview) => {
         if (generation !== matchGen.current) {
@@ -176,94 +247,137 @@ export function EventTimelineView() {
       });
   };
 
+  const changeBaselineDataset = (value: string) => {
+    if (value === baselineId) {
+      return;
+    }
+    invalidateMatch();
+    setBaselineId(value);
+    setBaselineFileId('');
+    setBaselineVars(null);
+    setBaselineKey('');
+    setBaselineDate('');
+  };
+
+  const changeEventDataset = (value: string) => {
+    if (value === eventId) {
+      return;
+    }
+    invalidateMatch();
+    setEventId(value);
+    setEventFileId('');
+    setEventVars(null);
+    setEventKey('');
+    setEventDate('');
+    setEventLabel('');
+  };
+
+  const changeBaselineFile = (value: string) => {
+    if (value === selectedBaselineFile) {
+      return;
+    }
+    invalidateMatch();
+    setBaselineFileId(value);
+    setBaselineVars(null);
+    setBaselineKey('');
+    setBaselineDate('');
+  };
+
+  const changeEventFile = (value: string) => {
+    if (value === selectedEventFile) {
+      return;
+    }
+    invalidateMatch();
+    setEventFileId(value);
+    setEventVars(null);
+    setEventKey('');
+    setEventDate('');
+    setEventLabel('');
+  };
+
+  const changeColumn = (current: string, value: string, assign: (next: string) => void) => {
+    if (value === current) {
+      return;
+    }
+    invalidateMatch();
+    assign(value);
+  };
+
   return (
-    <div data-testid="event-timeline-view" className="flex-1 bg-surface overflow-y-auto">
-      <div className="max-w-5xl mx-auto px-6 py-5 space-y-5">
-        <header className="flex items-start gap-3">
-          <div className="w-9 h-9 rounded-lg bg-primary/10 text-primary flex items-center justify-center shrink-0">
-            <CalendarRange size={18} />
-          </div>
-          <div>
-            <h2 className="font-display font-semibold text-base text-foreground">跨表事件时序</h2>
-            <p className="text-xs text-muted mt-1 max-w-2xl">
-              选择同项目的基线表和事件表。连接键在基线表中必须唯一，事件表可以有多条。只比较已标明的结构化日期，事件必须严格晚于基线。
-            </p>
-          </div>
-        </header>
-
-        {!projectId ? (
-          <p className="text-sm text-muted">先在侧栏选择一个项目。</p>
-        ) : (
-          <div className="bg-white border border-border rounded-xl p-4 space-y-4">
-            <div className="grid md:grid-cols-2 gap-4">
-              <TablePicker
-                label="基线表"
-                datasets={datasets}
-                datasetId={baselineId}
-                onDatasetId={(value) => {
-                  setBaselineId(value);
-                  setResult(null);
-                }}
-                variables={baselineVars?.variables ?? []}
-                keyColumn={baselineKey}
-                onKeyColumn={setBaselineKey}
-                dateColumn={baselineDate}
-                onDateColumn={setBaselineDate}
-              />
-              <TablePicker
-                label="事件表"
-                datasets={datasets}
-                datasetId={eventId}
-                onDatasetId={(value) => {
-                  setEventId(value);
-                  setResult(null);
-                }}
-                variables={eventVars?.variables ?? []}
-                keyColumn={eventKey}
-                onKeyColumn={setEventKey}
-                dateColumn={eventDate}
-                onDateColumn={setEventDate}
-                labelColumn={eventLabel}
-                onLabelColumn={setEventLabel}
-              />
-            </div>
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <p className="text-xs text-muted">条件已锁定：事件日期严格晚于基线日期。不完整日期保留原值。</p>
-              <button
-                type="button"
-                data-testid="timeline-match-button"
-                onClick={onMatch}
-                disabled={!canMatch || matching || loadingTables}
-                className="h-9 px-4 rounded-md bg-primary text-white text-sm disabled:opacity-50"
-              >
-                {matching ? '匹配中…' : '查看命中'}
-              </button>
-            </div>
-            {baselineDate === '' && baselineVars && (
-              <p className="text-xs text-amber-700">基线表还没有结构化日期列。请在变量字典中补列或把日期标为 date。</p>
-            )}
-            {eventLabel === '' && eventVars && (
-              <p className="text-xs text-amber-700">事件表还没有可匹配的结构化事件列。自由文本不能自动命中。</p>
-            )}
-          </div>
+    <>
+      <div className="bg-white border border-border rounded-xl p-4 space-y-4">
+        <div className="grid md:grid-cols-2 gap-4">
+          <TablePicker
+            label="基线表"
+            testIdPrefix="timeline-baseline"
+            datasets={datasets}
+            datasetId={baselineId}
+            onDatasetId={changeBaselineDataset}
+            files={baselineVars?.available_files}
+            fileId={selectedBaselineFile}
+            onFileId={changeBaselineFile}
+            variables={baselineVars?.variables ?? []}
+            keyColumn={baselineKey}
+            onKeyColumn={(value) => changeColumn(baselineKey, value, setBaselineKey)}
+            dateColumn={baselineDate}
+            onDateColumn={(value) => changeColumn(baselineDate, value, setBaselineDate)}
+          />
+          <TablePicker
+            label="事件表"
+            testIdPrefix="timeline-event"
+            datasets={datasets}
+            datasetId={eventId}
+            onDatasetId={changeEventDataset}
+            files={eventVars?.available_files}
+            fileId={selectedEventFile}
+            onFileId={changeEventFile}
+            variables={eventVars?.variables ?? []}
+            keyColumn={eventKey}
+            onKeyColumn={(value) => changeColumn(eventKey, value, setEventKey)}
+            dateColumn={eventDate}
+            onDateColumn={(value) => changeColumn(eventDate, value, setEventDate)}
+            labelColumn={eventLabel}
+            onLabelColumn={(value) => changeColumn(eventLabel, value, setEventLabel)}
+          />
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="text-xs text-muted">条件已锁定：事件日期严格晚于基线日期。不完整日期保留原值。</p>
+          <button
+            type="button"
+            data-testid="timeline-match-button"
+            onClick={onMatch}
+            disabled={!canMatch || matching || loadingTables}
+            className="h-9 px-4 rounded-md bg-primary text-white text-sm disabled:opacity-50"
+          >
+            {matching ? '匹配中…' : '查看命中'}
+          </button>
+        </div>
+        {baselineDate === '' && baselineVars && (
+          <p className="text-xs text-amber-700">基线表还没有结构化日期列。请在变量字典中补列或把日期标为 date。</p>
         )}
-
-        {error && (
-          <p data-testid="timeline-error" className="text-sm text-red-700 bg-white border border-border rounded-lg px-4 py-3">
-            {error}
-          </p>
+        {eventLabel === '' && eventVars && (
+          <p className="text-xs text-amber-700">事件表还没有可匹配的结构化事件列。自由文本不能自动命中。</p>
         )}
-        {result && <EventTimelineResults result={result} />}
       </div>
-    </div>
+      {error && (
+        <p data-testid="timeline-error" className="text-sm text-red-700 bg-white border border-border rounded-lg px-4 py-3">
+          {error}
+        </p>
+      )}
+      {result && <EventTimelineResults result={result} />}
+    </>
   );
 }
 
 function TablePicker({
   label,
+  testIdPrefix,
   datasets,
   datasetId,
   onDatasetId,
+  files,
+  fileId,
+  onFileId,
   variables,
   keyColumn,
   onKeyColumn,
@@ -273,9 +387,13 @@ function TablePicker({
   onLabelColumn,
 }: {
   label: string;
+  testIdPrefix: string;
   datasets: Dataset[];
   datasetId: string;
   onDatasetId: (value: string) => void;
+  files?: TabularFileOption[];
+  fileId?: string;
+  onFileId?: (value: string) => void;
   variables: DatasetVariableProfile[];
   keyColumn: string;
   onKeyColumn: (value: string) => void;
@@ -285,17 +403,27 @@ function TablePicker({
   onLabelColumn?: (value: string) => void;
 }) {
   const names = columnNames(variables);
+  const fileChoices = files ?? [];
   return (
     <fieldset className="space-y-2 min-w-0">
       <legend className="text-sm font-medium text-foreground">{label}</legend>
-      <Select label="数据表" value={datasetId} onChange={onDatasetId}>
+      <Select label="数据表" testId={`${testIdPrefix}-dataset`} value={datasetId} onChange={onDatasetId}>
         {datasets.map((dataset) => (
           <option key={dataset.id} value={dataset.id}>
             {dataset.name}
           </option>
         ))}
       </Select>
-      <Select label="连接键" value={keyColumn} onChange={onKeyColumn}>
+      {onFileId && fileChoices.length > 1 && (
+        <Select label="文件" testId={`${testIdPrefix}-file`} value={fileId ?? ''} onChange={onFileId}>
+          {fileChoices.map((file) => (
+            <option key={file.id} value={file.id}>
+              {file.original_name}
+            </option>
+          ))}
+        </Select>
+      )}
+      <Select label="连接键" testId={`${testIdPrefix}-key`} value={keyColumn} onChange={onKeyColumn}>
         {names.map((name) => {
           const variable = variables.find((item) => item.column_name === name);
           const freeText = variable ? isFreeTextType(variable.effective_data_type) : false;
@@ -307,7 +435,7 @@ function TablePicker({
           );
         })}
       </Select>
-      <Select label="日期列" value={dateColumn} onChange={onDateColumn}>
+      <Select label="日期列" testId={`${testIdPrefix}-date`} value={dateColumn} onChange={onDateColumn}>
         {variables
           .filter((variable) => variable.effective_data_type === 'date')
           .map((variable) => (
@@ -317,7 +445,12 @@ function TablePicker({
           ))}
       </Select>
       {onLabelColumn && (
-        <Select label="事件列" value={labelColumn ?? ''} onChange={onLabelColumn}>
+        <Select
+          label="事件列"
+          testId={`${testIdPrefix}-label`}
+          value={labelColumn ?? ''}
+          onChange={onLabelColumn}
+        >
           {variables.map((variable) => {
             const freeText = isFreeTextType(variable.effective_data_type);
             return (
@@ -335,11 +468,13 @@ function TablePicker({
 
 function Select({
   label,
+  testId,
   value,
   onChange,
   children,
 }: {
   label: string;
+  testId: string;
   value: string;
   onChange: (value: string) => void;
   children: ReactNode;
@@ -348,6 +483,7 @@ function Select({
     <label className="block">
       <span className="block text-[11px] text-muted mb-1">{label}</span>
       <select
+        data-testid={testId}
         value={value}
         onChange={(event) => onChange(event.target.value)}
         className="w-full h-8 px-2 rounded border border-border text-xs bg-white"
