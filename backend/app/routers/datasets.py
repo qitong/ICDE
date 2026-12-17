@@ -1,16 +1,20 @@
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
+import hmac
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import stat
+import threading
 from typing import Dict, List, Optional, Tuple, Union
 from urllib.parse import quote
 import uuid
 
-from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, Response, UploadFile
+from fastapi import APIRouter, Body, Depends, File, Header, HTTPException, Query, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy.orm import Session
 
@@ -194,7 +198,149 @@ async def create_dataset(
             pass
         raise
 
+    if parent is not None:
+        _revoke_ephemeral_upload_shell(parent.id)
+
+    if dataset_in.ephemeral_upload_shell:
+        dataset.upload_cleanup_token = _mint_and_register_ephemeral_upload_shell(
+            dataset_id=dataset.id,
+            project_id=required_project_id,
+        )
+
     return dataset
+
+
+_EPHEMERAL_UPLOAD_HMAC_KEY: bytes = secrets.token_bytes(32)
+_EPHEMERAL_UPLOAD_REGISTRY_MAX: int = 4096
+_EPHEMERAL_UPLOAD_LOCK = threading.Lock()
+_EPHEMERAL_UPLOAD_SHELLS: "OrderedDict[str, Tuple[str, str]]" = OrderedDict()
+
+
+def _sign_ephemeral_upload_nonce(dataset_id: str, project_id: str, nonce: str) -> str:
+    msg = f"{dataset_id}:{project_id}:{nonce}".encode("utf-8")
+    return hmac.new(_EPHEMERAL_UPLOAD_HMAC_KEY, msg, hashlib.sha256).hexdigest()
+
+
+def _mint_and_register_ephemeral_upload_shell(dataset_id: str, project_id: str) -> str:
+    """
+    Mint a one-time cryptographic ownership token proving `dataset_id` was explicitly
+    created as an ephemeral shell by the current multi-step upload flow.
+    """
+    nonce = secrets.token_urlsafe(24)
+    sig = _sign_ephemeral_upload_nonce(dataset_id, project_id, nonce)
+    token = f"{nonce}.{sig}"
+    token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    with _EPHEMERAL_UPLOAD_LOCK:
+        _EPHEMERAL_UPLOAD_SHELLS[dataset_id] = (project_id, token_digest)
+        _EPHEMERAL_UPLOAD_SHELLS.move_to_end(dataset_id)
+        while len(_EPHEMERAL_UPLOAD_SHELLS) > _EPHEMERAL_UPLOAD_REGISTRY_MAX:
+            _EPHEMERAL_UPLOAD_SHELLS.popitem(last=False)
+    return token
+
+
+def _revoke_ephemeral_upload_shell(dataset_id: Optional[str]) -> None:
+    """Revoke ephemeral upload-shell status once a dataset commits files, catalog edits, or lineage."""
+    cleaned = (dataset_id or "").strip()
+    if not cleaned:
+        return
+    with _EPHEMERAL_UPLOAD_LOCK:
+        _EPHEMERAL_UPLOAD_SHELLS.pop(cleaned, None)
+
+
+def _dataset_has_downstream_lineage(db: Session, dataset_id: str) -> bool:
+    """Return True when any dataset or lineage edge references `dataset_id`."""
+    if (
+        db.query(Dataset)
+        .filter(
+            (Dataset.parent_dataset_id == dataset_id)
+            | (Dataset.source_dataset_id == dataset_id)
+        )
+        .first()
+        is not None
+    ):
+        return True
+    if (
+        db.query(DatasetLineage)
+        .filter(
+            (DatasetLineage.parent_id == dataset_id)
+            | (DatasetLineage.child_id == dataset_id)
+        )
+        .first()
+        is not None
+    ):
+        return True
+    return False
+
+
+def _is_authorized_ephemeral_upload_shell_cleanup(
+    db: Session,
+    *,
+    dataset_id: str,
+    project_id: Optional[str],
+    raw_token: Optional[str],
+    existing_count: int,
+) -> bool:
+    """
+    Verify that `dataset_id` is an uncommitted temporary upload shell explicitly created and
+    owned by the caller holding `raw_token` (`X-ICDE-Upload-Cleanup-Token`).
+    Never authorizes deletion of pre-existing empty datasets, populated datasets, or datasets
+    with lineage edges.
+    """
+    token = (raw_token or "").strip()
+    scoped_pid = (project_id or "").strip()
+    if not token or not scoped_pid or "." not in token or existing_count > 0:
+        return False
+
+    nonce, _, presented_sig = token.partition(".")
+    if not nonce or not presented_sig:
+        return False
+
+    expected_sig = _sign_ephemeral_upload_nonce(dataset_id, scoped_pid, nonce)
+    if not hmac.compare_digest(presented_sig, expected_sig):
+        return False
+
+    presented_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    with _EPHEMERAL_UPLOAD_LOCK:
+        entry = _EPHEMERAL_UPLOAD_SHELLS.get(dataset_id)
+        if entry is None:
+            return False
+        reg_pid, reg_digest = entry
+        if reg_pid != scoped_pid or not hmac.compare_digest(presented_digest, reg_digest):
+            return False
+
+    if db.query(DatasetFile).filter(DatasetFile.dataset_id == dataset_id).count() > 0:
+        _revoke_ephemeral_upload_shell(dataset_id)
+        return False
+
+    shell_ds = db.query(Dataset).filter(Dataset.id == dataset_id).first()
+    if shell_ds is None:
+        _revoke_ephemeral_upload_shell(dataset_id)
+        return False
+
+    # Note: if `shell_ds.parent_dataset_id` was set during creation, `DatasetLineage` has a
+    # `child_id == dataset_id` row; however, any downstream child (`parent_id == dataset_id` or
+    # another dataset pointing to `dataset_id`) must block auto-purge.
+    if (
+        db.query(Dataset)
+        .filter(
+            (Dataset.parent_dataset_id == dataset_id)
+            | (Dataset.source_dataset_id == dataset_id)
+        )
+        .first()
+        is not None
+    ):
+        _revoke_ephemeral_upload_shell(dataset_id)
+        return False
+    if (
+        db.query(DatasetLineage)
+        .filter(DatasetLineage.parent_id == dataset_id)
+        .first()
+        is not None
+    ):
+        _revoke_ephemeral_upload_shell(dataset_id)
+        return False
+
+    return True
 
 
 def _sanitize_upload_filename(raw_filename: Optional[str]) -> Tuple[str, str]:
@@ -466,6 +612,10 @@ async def upload_files(
     files: List[UploadFile] = File(...),
     project_id: Optional[str] = Query(None),
     patient_id_column: Optional[str] = Query(None),
+    x_icde_upload_cleanup_token: Optional[str] = Header(
+        default=None,
+        alias="X-ICDE-Upload-Cleanup-Token",
+    ),
     db: Session = Depends(get_db),
 ):
     """
@@ -733,13 +883,27 @@ async def upload_files(
             if err_code is not None:
                 _rollback_promoted_upload_files()
                 cleanup_meta: Dict[str, Union[bool, str]] = {"dataset_cleaned_up": False}
-                if existing_count == 0:
+                # Strictly purge ONLY when this dataset is cryptographically verified as an
+                # uncommitted ephemeral shell explicitly created & owned by the current upload flow.
+                # Pre-existing empty datasets (and datasets with files or downstream lineage) are NEVER deleted.
+                if _is_authorized_ephemeral_upload_shell_cleanup(
+                    db,
+                    dataset_id=dataset_id,
+                    project_id=dataset.project_id,
+                    raw_token=x_icde_upload_cleanup_token,
+                    existing_count=existing_count,
+                ):
                     shell_ds = db.query(Dataset).filter(Dataset.id == dataset_id).first()
                     if shell_ds is not None:
-                        if shell_ds.type == DatasetType.RAW and dataset_folder.exists() and not dataset_folder.is_symlink():
+                        if (
+                            shell_ds.type == DatasetType.RAW
+                            and dataset_folder.exists()
+                            and not dataset_folder.is_symlink()
+                        ):
                             os.chmod(dataset_folder, 0o555)
                         try:
                             DeletionCoordinator(db, upload_dir=UPLOAD_DIR).delete_dataset(shell_ds)
+                            _revoke_ephemeral_upload_shell(dataset_id)
                             shell_deleted = True
                             cleanup_meta = {"dataset_cleaned_up": True}
                         except DeletionError as del_exc:
@@ -792,6 +956,7 @@ async def upload_files(
 
         db.commit()
         committed = True
+        _revoke_ephemeral_upload_shell(dataset_id)
 
         for f in uploaded_files:
             db.refresh(f)
@@ -1101,6 +1266,7 @@ async def update_dataset_catalog(
         if fields_set:
             db.commit()
             db.refresh(dataset)
+            _revoke_ephemeral_upload_shell(dataset.id)
     except ReadOnlyDatasetViolationError:
         db.rollback()
         return _catalog_error_response(
@@ -1220,6 +1386,9 @@ async def assign_dataset_to_project(
         member_ds.project_id = target_project.id
     db.commit()
     db.refresh(dataset)
+    _revoke_ephemeral_upload_shell(dataset.id)
+    _revoke_ephemeral_upload_shell(dataset.parent_dataset_id)
+    _revoke_ephemeral_upload_shell(dataset.source_dataset_id)
     return dataset
 
 
@@ -1426,10 +1595,39 @@ async def reparse_all_files(
 async def delete_dataset(
     dataset_id: str,
     project_id: Optional[str] = Query(None),
+    x_icde_upload_cleanup_token: Optional[str] = Header(
+        default=None,
+        alias="X-ICDE-Upload-Cleanup-Token",
+    ),
     db: Session = Depends(get_db),
 ):
-    """Delete a dataset and all its files via unified 3-phase crash-safe deletion."""
+    """
+    Delete a dataset and all its files via unified 3-phase crash-safe deletion.
+    When `X-ICDE-Upload-Cleanup-Token` is supplied (upload failure compensation cleanup),
+    strictly requires verified ephemeral-shell ownership so compensation requests can never
+    delete pre-existing empty or populated datasets.
+    """
     dataset = _get_scoped_dataset(db, dataset_id, project_id=project_id)
+
+    if x_icde_upload_cleanup_token is not None:
+        existing_file_count = (
+            db.query(DatasetFile).filter(DatasetFile.dataset_id == dataset.id).count()
+        )
+        if not _is_authorized_ephemeral_upload_shell_cleanup(
+            db,
+            dataset_id=dataset.id,
+            project_id=dataset.project_id,
+            raw_token=x_icde_upload_cleanup_token,
+            existing_count=existing_file_count,
+        ):
+            return _catalog_error_response(
+                409,
+                "EPHEMERAL_UPLOAD_OWNERSHIP_REQUIRED",
+                (
+                    "Upload compensation cleanup refused: target dataset is not an uncommitted "
+                    "temporary shell owned by the supplied upload cleanup token."
+                ),
+            )
 
     coordinator = DeletionCoordinator(db, upload_dir=UPLOAD_DIR)
     try:
@@ -1437,6 +1635,7 @@ async def delete_dataset(
     except DeletionError as exc:
         return exc.to_json_response()
 
+    _revoke_ephemeral_upload_shell(dataset_id)
     return Response(status_code=204)
 
 
@@ -1819,6 +2018,9 @@ async def set_dataset_relationship(
 
     db.commit()
     db.refresh(dataset)
+    _revoke_ephemeral_upload_shell(dataset.id)
+    _revoke_ephemeral_upload_shell(dataset.parent_dataset_id)
+    _revoke_ephemeral_upload_shell(dataset.source_dataset_id)
 
     if (
         dataset.type == DatasetType.RAW

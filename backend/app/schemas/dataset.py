@@ -12,6 +12,7 @@ class DatasetCreate(BaseModel):
     project_id: Optional[str] = None
     study_name: Optional[str] = Field(default=None, max_length=255)
     version_name: Optional[str] = Field(default=None, max_length=100)
+    ephemeral_upload_shell: bool = Field(default=False, exclude=True)
 
     @field_validator("name")
     @classmethod
@@ -111,6 +112,7 @@ class DatasetResponse(BaseModel):
     project_id: Optional[str] = None
     study_name: Optional[str] = None
     version_name: Optional[str] = None
+    upload_cleanup_token: Optional[str] = None
     created_at: datetime
     updated_at: datetime
 
@@ -144,6 +146,7 @@ class DatasetResponse(BaseModel):
             "project_id": obj.project_id,
             "study_name": obj.study_name,
             "version_name": obj.version_name,
+            "upload_cleanup_token": getattr(obj, "upload_cleanup_token", None),
             "created_at": obj.created_at,
             "updated_at": obj.updated_at,
         }

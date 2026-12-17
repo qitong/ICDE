@@ -85,7 +85,7 @@
    - `DatasetCatalogUpdateGuard`：绑定 `(projectId, datasetId, ticket)` + `AbortController` + `ProjectEpochCoordinator`，防止在并发点击保存、快速切换选中数据集或切换课题项目时发生跨数据集/跨项目状态串写。
 2. **`UploadModal.tsx` 上传编目录入**：
    - 在上传表单中提供 `Study ID`、`Lock Version / Cut`、`CRF Version`、`Subject Primary Key Column`（单列主键，默认占位 `SUBJID`）与 `Description` 输入栏。
-   - 在 `runDatasetUploadFlow` 与后端 `POST /api/datasets/{id}/files?patient_id_column=...` 中：上传解析表头并在 `db.commit()` 前校验显式指定的 `patientIdColumn`——若列名不存在触发 `422`，服务端在提交前回滚文件事务并复用 `DeletionCoordinator` 清理空壳数据集；若网络或清理接口异常导致前端 `deleteDataset` 清理未完成，显式回显清理失败告警并提供一键「重试清理残留数据集」及重试上传前自动清理恢复机制，绝不静默留下半成品。
+   - 在 `runDatasetUploadFlow` 与后端 `POST /api/datasets`（`ephemeral_upload_shell=true` 签发一次性 `upload_cleanup_token`）+ `POST /api/datasets/{id}/files?patient_id_column=...`（校验 `X-ICDE-Upload-Cleanup-Token`）中：上传解析表头并在 `db.commit()` 前校验显式指定的 `patientIdColumn`——仅对当前上传流程显式创建并持有合法所有权令牌的未提交临时空壳调用 `DeletionCoordinator` 清理，严禁依据 `file_count == 0` 误删任何既有空数据集或既有文件/元数据/血缘；若清理异常，前端基于 `_OWNED_UPLOAD_FLOW_SHELLS` 所有权登记回显告警并提供一键「重试清理残留数据集」及重试前自动清理恢复。
 3. **`DatasetMetaPanel.tsx` & `LineageView.tsx` 就地编目编辑**：
    - 右侧详情面板「Clinical Catalog & Basic Information」区块完整展示 `Study`、`Lock Version`、`CRF Version`、`Patient ID Column` 与 `Description`（未编目字段清晰显示 `Uncategorized` / `Default`）。
    - 点击「编辑编目（Edit Catalog）」展开就地编辑表单，支持从当前数据集已解析列名列表（`<datalist>` 候选）选择或输入单列主键、修改名称/研究/锁库分期/CRF 版本/描述并一键保存；`422` 校验错误在面板内以结构化告警横幅即时展示且不污染原展示值；保存成功后同步刷新 `datasets`、`projectTree` 与当前 `metadataData`，侧边栏三级目录树与版本对比弹窗即时联动更新。

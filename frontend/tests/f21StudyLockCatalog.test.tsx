@@ -697,9 +697,18 @@ describe('PIS-F21 Study > Lock Version > Dataset Tree, UploadModal Catalog & Dat
     expect(summaryText).toContain('USUBJID');
   });
 
-  it('explicitly warns and provides one-click recoverable cleanup when invalid upload PK rollback deleteDataset fails', async () => {
+  it('explicitly warns and provides one-click recoverable cleanup when invalid upload PK rollback deleteDataset fails while preserving pre-existing empty datasets', async () => {
+    const preexistingEmptyDataset = buildSynDataset({
+      id: 'syn-preexisting-empty-ds',
+      name: 'SYNTH_PREEXISTING_EMPTY',
+      study_name: 'SYNTH-NSCLC-301',
+      version_name: 'IA1-Cut',
+      file_count: 0,
+      files: [],
+    });
+
     vi.spyOn(api, 'listProjects').mockResolvedValue([buildSynProject()]);
-    vi.spyOn(api, 'listDatasets').mockResolvedValue([]);
+    vi.spyOn(api, 'listDatasets').mockResolvedValue([preexistingEmptyDataset]);
     vi.spyOn(api, 'listScripts').mockResolvedValue([]);
     vi.spyOn(api, 'listReferences').mockResolvedValue([]);
     vi.spyOn(api, 'listConversations').mockResolvedValue([]);
@@ -709,21 +718,24 @@ describe('PIS-F21 Study > Lock Version > Dataset Tree, UploadModal Catalog & Dat
       datasets: [],
       scripts: [],
     });
-    vi.spyOn(api, 'getProjectTree').mockResolvedValue({
-      project_id: SYN_PROJECT_ID,
-      project_name: 'SYN-ONCO-F21-WORKSPACE',
-      studies: [],
-    });
+    vi.spyOn(api, 'getProjectTree').mockResolvedValue(
+      buildTreeFromDatasets(SYN_PROJECT_ID, [preexistingEmptyDataset])
+    );
 
     let createCount = 0;
     const createSpy = vi.spyOn(api, 'createDataset').mockImplementation(async (opts) => {
+      expect(opts.ephemeral_upload_shell).toBe(true);
       createCount += 1;
-      return buildSynDataset({
-        id: `syn-cleanup-shell-${createCount}`,
-        name: opts.name,
-        study_name: opts.study_name ?? 'SYNTH-NSCLC-301',
-        version_name: opts.version_name ?? 'IA1-Cut',
-      });
+      const shellId = `syn-cleanup-shell-${createCount}`;
+      return {
+        ...buildSynDataset({
+          id: shellId,
+          name: opts.name,
+          study_name: opts.study_name ?? 'SYNTH-NSCLC-301',
+          version_name: opts.version_name ?? 'IA1-Cut',
+        }),
+        upload_cleanup_token: `syn-token-${shellId}`,
+      };
     });
     vi.spyOn(api, 'uploadFiles').mockImplementation(
       async (dsId) => buildSynDataset({ id: dsId, name: 'SYNTH_ADSL' }).files!
@@ -741,7 +753,8 @@ describe('PIS-F21 Study > Lock Version > Dataset Tree, UploadModal Catalog & Dat
     });
 
     let failDeleteOnce = true;
-    const deleteSpy = vi.spyOn(api, 'deleteDataset').mockImplementation(async () => {
+    const deleteSpy = vi.spyOn(api, 'deleteDataset').mockImplementation(async (targetId) => {
+      expect(targetId).not.toBe('syn-preexisting-empty-ds');
       if (failDeleteOnce) {
         failDeleteOnce = false;
         throw new ApiError(503, 'SYN simulated deleteDataset network failure', {
@@ -835,7 +848,9 @@ describe('PIS-F21 Study > Lock Version > Dataset Tree, UploadModal Catalog & Dat
     await flushMicrotasks();
 
     expect(deleteSpy).toHaveBeenCalledTimes(2);
-    expect(deleteSpy).toHaveBeenLastCalledWith('syn-cleanup-shell-1', SYN_PROJECT_ID);
+    expect(deleteSpy).toHaveBeenLastCalledWith('syn-cleanup-shell-1', SYN_PROJECT_ID, {
+      uploadCleanupToken: 'syn-token-syn-cleanup-shell-1',
+    });
     expect(container.querySelector('[data-testid="upload-cleanup-recovery-banner"]')).toBeNull();
     expect(
       container.querySelector('[data-testid="upload-cleanup-recovered-banner"]')?.textContent

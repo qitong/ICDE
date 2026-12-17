@@ -19,6 +19,7 @@ import {
   UNCATEGORIZED_STUDY_LABEL,
 } from '../studyLockCatalog';
 import {
+  isOwnedTemporaryUploadShell,
   runDatasetUploadFlow,
   type PendingUploadCleanupState,
 } from '../workspaceAsyncFlows';
@@ -500,10 +501,10 @@ describe('PIS-F21 Study > Lock Version > Dataset catalog tree & async guard', ()
     assert.equal(isCatalogFolderExpanded(studyFolderId, state.expandedFolders, false), true);
   });
 
-  it('surfaces explicit cleanup-failure feedback when invalid upload PK rollback deleteDataset fails and recovers cleanly without piling up orphan shells', async () => {
+  it('surfaces explicit cleanup-failure feedback when invalid upload PK rollback deleteDataset fails, recovers cleanly, and NEVER deletes unowned pre-existing empty datasets', async () => {
     const coordinator = new ProjectEpochCoordinator('syn-proj-f21');
     const createdIds: string[] = [];
-    const deletedIds: string[] = [];
+    const deletedCalls: Array<{ id: string; token?: string | null }> = [];
     let failDeleteCount = 2;
     let step: 'input' | 'uploading' | 'preview' = 'input';
     let lastError: string | null = null;
@@ -511,17 +512,35 @@ describe('PIS-F21 Study > Lock Version > Dataset catalog tree & async guard', ()
     let previewDataset: Dataset | null = null;
 
     const mockApi = {
-      createDataset: async (opts: { name: string; project_id: string }) => {
+      createDataset: async (opts: {
+        name: string;
+        project_id: string;
+        ephemeral_upload_shell?: boolean;
+      }) => {
+        assert.equal(opts.ephemeral_upload_shell, true);
         const nextId = `syn-shell-${createdIds.length + 1}`;
         createdIds.push(nextId);
-        return makeSynDataset({
-          id: nextId,
-          name: opts.name,
-          project_id: opts.project_id,
-        });
+        return {
+          ...makeSynDataset({
+            id: nextId,
+            name: opts.name,
+            project_id: opts.project_id,
+            file_count: 0,
+            files: [],
+          }),
+          upload_cleanup_token: `syn-tok-${nextId}`,
+        };
       },
-      uploadFiles: async (dsId: string) =>
-        makeSynDataset({ id: dsId, name: 'SYNTH_ADSL' }).files!,
+      uploadFiles: async (
+        dsId: string,
+        _files: Array<{ name: string }>,
+        _projectId: string,
+        _signal?: AbortSignal,
+        options?: { patientIdColumn?: string; uploadCleanupToken?: string | null }
+      ) => {
+        assert.equal(options?.uploadCleanupToken, `syn-tok-${dsId}`);
+        return makeSynDataset({ id: dsId, name: 'SYNTH_ADSL' }).files!;
+      },
       updateDatasetCatalog: async (dsId: string, payload: { patient_id_column?: string | null }) => {
         if (payload.patient_id_column === 'BAD_PK_COL') {
           throw new Error("PATIENT_ID_COLUMN_NOT_FOUND: Column 'BAD_PK_COL' not in header");
@@ -532,12 +551,16 @@ describe('PIS-F21 Study > Lock Version > Dataset catalog tree & async guard', ()
           patient_id_column: payload.patient_id_column ?? 'USUBJID',
         });
       },
-      deleteDataset: async (id: string) => {
+      deleteDataset: async (
+        id: string,
+        _projectId: string,
+        options?: { uploadCleanupToken?: string | null }
+      ) => {
         if (failDeleteCount > 0) {
           failDeleteCount -= 1;
           throw new Error('SYN simulated transient 503 cleanup failure');
         }
-        deletedIds.push(id);
+        deletedCalls.push({ id, token: options?.uploadCleanupToken ?? null });
       },
       getFilePreview: async () => ({
         file_id: 'syn-f-1',
@@ -555,7 +578,21 @@ describe('PIS-F21 Study > Lock Version > Dataset catalog tree & async guard', ()
         }),
     };
 
-    // Attempt 1: BAD_PK_COL fails 422 AND deleteDataset fails (#1) -> never silent; records pendingCleanup
+    // Guard check 0: Passing a forged `pendingCleanup` pointing to a pre-existing empty dataset
+    // (`syn-preexisting-empty-0`) MUST NEVER call `deleteDataset` on `syn-preexisting-empty-0`!
+    assert.equal(isOwnedTemporaryUploadShell('syn-proj-f21', 'syn-preexisting-empty-0'), false);
+    const forgedPending: PendingUploadCleanupState = {
+      datasetId: 'syn-preexisting-empty-0',
+      projectId: 'syn-proj-f21',
+      datasetName: 'SYN_PREEXISTING_EMPTY',
+      primaryError: 'forged',
+      cleanupError: 'forged',
+      uploadCleanupToken: 'forged-token',
+      ownedByUploadFlow: true,
+    };
+
+    // Attempt 1: Forged pendingCleanup is ignored (`syn-preexisting-empty-0` untouched!),
+    // while newly created `syn-shell-1` fails PK 422 AND deleteDataset fails (#1) -> records owned pendingCleanup
     const attempt1 = await runDatasetUploadFlow({
       activeProjectId: 'syn-proj-f21',
       datasetName: 'SYNTH_ADSL',
@@ -563,6 +600,7 @@ describe('PIS-F21 Study > Lock Version > Dataset catalog tree & async guard', ()
       studyName: 'SYNTH-NSCLC-301',
       versionName: 'IA1-Cut',
       patientIdColumn: 'BAD_PK_COL',
+      pendingCleanup: forgedPending,
       files: [{ file: { name: 'SYNTH_ADSL.csv' } }],
       coordinator,
       api: mockApi,
@@ -589,6 +627,12 @@ describe('PIS-F21 Study > Lock Version > Dataset catalog tree & async guard', ()
     assert.ok(errAfterAttempt1.includes('SYN simulated transient 503 cleanup failure'));
     assert.ok(pendingCleanup !== null);
     assert.equal((pendingCleanup as PendingUploadCleanupState).datasetId, 'syn-shell-1');
+    assert.equal(
+      (pendingCleanup as PendingUploadCleanupState).uploadCleanupToken,
+      'syn-tok-syn-shell-1'
+    );
+    assert.equal(isOwnedTemporaryUploadShell('syn-proj-f21', 'syn-shell-1'), true);
+    assert.equal(isOwnedTemporaryUploadShell('syn-proj-f21', 'syn-preexisting-empty-0'), false);
     assert.deepEqual(createdIds, ['syn-shell-1']);
 
     // Attempt 2: Retry upload while deleteDataset STILL fails (#2) -> blocks createDataset (still only 1 shell!)
@@ -599,7 +643,7 @@ describe('PIS-F21 Study > Lock Version > Dataset catalog tree & async guard', ()
       studyName: 'SYNTH-NSCLC-301',
       versionName: 'IA1-Cut',
       patientIdColumn: 'USUBJID',
-      pendingCleanupDatasetId: (pendingCleanup as PendingUploadCleanupState).datasetId,
+      pendingCleanup,
       files: [{ file: { name: 'SYNTH_ADSL.csv' } }],
       coordinator,
       api: mockApi,
@@ -622,7 +666,8 @@ describe('PIS-F21 Study > Lock Version > Dataset catalog tree & async guard', ()
     assert.equal(attempt2.cleanupFailedDatasetId, 'syn-shell-1');
     assert.deepEqual(createdIds, ['syn-shell-1']); // Zero new orphan shell created!
 
-    // Attempt 3: Retry upload after deleteDataset recovers -> deletes syn-shell-1 first, then creates syn-shell-2 & commits!
+    // Attempt 3: Retry upload after deleteDataset recovers -> deletes ONLY owned `syn-shell-1` with its token,
+    // revokes temporary ownership once `syn-shell-2` commits, and never touches `syn-preexisting-empty-0`!
     const attempt3 = await runDatasetUploadFlow({
       activeProjectId: 'syn-proj-f21',
       datasetName: 'SYNTH_ADSL',
@@ -630,7 +675,7 @@ describe('PIS-F21 Study > Lock Version > Dataset catalog tree & async guard', ()
       studyName: 'SYNTH-NSCLC-301',
       versionName: 'IA1-Cut',
       patientIdColumn: 'USUBJID',
-      pendingCleanupDatasetId: (pendingCleanup as PendingUploadCleanupState).datasetId,
+      pendingCleanup,
       files: [{ file: { name: 'SYNTH_ADSL.csv' } }],
       coordinator,
       api: mockApi,
@@ -652,7 +697,9 @@ describe('PIS-F21 Study > Lock Version > Dataset catalog tree & async guard', ()
     assert.equal(attempt3.committed, true);
     assert.equal(step, 'preview');
     assert.equal(pendingCleanup, null);
-    assert.deepEqual(deletedIds, ['syn-shell-1']);
+    assert.deepEqual(deletedCalls, [{ id: 'syn-shell-1', token: 'syn-tok-syn-shell-1' }]);
+    assert.equal(isOwnedTemporaryUploadShell('syn-proj-f21', 'syn-shell-1'), false);
+    assert.equal(isOwnedTemporaryUploadShell('syn-proj-f21', 'syn-shell-2'), false);
     assert.deepEqual(createdIds, ['syn-shell-1', 'syn-shell-2']);
     assert.equal((previewDataset as Dataset | null)?.id, 'syn-shell-2');
     assert.equal((previewDataset as Dataset | null)?.patient_id_column, 'USUBJID');

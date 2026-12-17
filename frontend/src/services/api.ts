@@ -170,6 +170,7 @@ interface CreateDatasetOptions {
   project_id: string;
   study_name?: string;
   version_name?: string;
+  ephemeral_upload_shell?: boolean;
 }
 
 interface ScopedListOptions {
@@ -301,12 +302,22 @@ export const api = {
     return handleResponse<Dataset>(response);
   },
 
-  async deleteDataset(id: string, projectId: string): Promise<void> {
+  async deleteDataset(
+    id: string,
+    projectId: string,
+    options?: { uploadCleanupToken?: string | null }
+  ): Promise<void> {
     const scopedId = requireClientProjectScope(projectId, 'deleteDataset');
+    const cleanupToken = (options?.uploadCleanupToken ?? '').trim();
+    const headers: Record<string, string> = {};
+    if (cleanupToken) {
+      headers['X-ICDE-Upload-Cleanup-Token'] = cleanupToken;
+    }
     const response = await authenticatedFetch(
-      `${API_BASE_URL}/api/datasets/${id}?project_id=${encodeURIComponent(scopedId)}`,
+      `${API_BASE_URL}/api/datasets/${encodeURIComponent(id)}?project_id=${encodeURIComponent(scopedId)}`,
       {
         method: 'DELETE',
+        ...(cleanupToken ? { headers } : {}),
       }
     );
     return handleResponse<void>(response);
@@ -363,7 +374,7 @@ export const api = {
     files: File[],
     projectId: string,
     signal?: AbortSignal,
-    options?: { patientIdColumn?: string }
+    options?: { patientIdColumn?: string; uploadCleanupToken?: string | null }
   ): Promise<DatasetFile[]> {
     const scopedId = requireClientProjectScope(projectId, 'uploadFiles');
     const formData = new FormData();
@@ -376,11 +387,17 @@ export const api = {
     if (trimmedPk) {
       query.set('patient_id_column', trimmedPk);
     }
+    const cleanupToken = (options?.uploadCleanupToken ?? '').trim();
+    const headers: Record<string, string> = {};
+    if (cleanupToken) {
+      headers['X-ICDE-Upload-Cleanup-Token'] = cleanupToken;
+    }
 
     const response = await authenticatedFetch(
       `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/files?${query.toString()}`,
       {
         method: 'POST',
+        ...(cleanupToken ? { headers } : {}),
         body: formData,
         signal,
       }

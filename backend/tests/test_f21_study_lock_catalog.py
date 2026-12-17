@@ -1076,43 +1076,192 @@ def test_f21_7_upload_files_precommit_pk_validation_and_server_cleanup_compensat
     monkeypatch: pytest.MonkeyPatch,
 ):
     """
-    [F21-2 Review Regression P2 #4]
-    1. When `POST /api/datasets/{id}/files?project_id=...&patient_id_column=BAD_PK_COL` fails header
-       PK validation, the server rolls back `DatasetFile` + `DatasetVariable` + disk files BEFORE
-       `db.commit()` and deletes the temporary empty `Dataset` shell via `DeletionCoordinator`
-       (`dataset_cleaned_up == True`), never leaving a half-baked `SUBJID` dataset behind.
-    2. If `DeletionCoordinator.delete_dataset` itself fails during shell cleanup, uploaded files
-       STILL remain rolled back (`file_count == 0`, zero committed RAW files) and the structured
-       `422` response reports `dataset_cleaned_up == False` + `cleanup_error` so the client surfaces
-       explicit recoverable cleanup UI.
-    3. Valid `patient_id_column=USUBJID` passed to `upload_files` commits atomically with `0o444`/`0o555`.
+    [F21-2 Review Regressions Round 1 P2 #4 + Round 2 P1 Ownership Protection]
+    1. Pre-existing EMPTY dataset (`file_count == 0`, created without `ephemeral_upload_shell=True`,
+       carrying catalog metadata & `VERSION_OF` lineage) MUST NEVER be deleted when a subsequent
+       `POST /api/datasets/{id}/files?patient_id_column=NON_EXISTENT_PK` fails `422` (even if a
+       forged or cross-dataset `X-ICDE-Upload-Cleanup-Token` is sent, or if compensation `DELETE`
+       with `X-ICDE-Upload-Cleanup-Token` targets it -> `409 EPHEMERAL_UPLOAD_OWNERSHIP_REQUIRED`).
+    2. Pre-existing POPULATED dataset (`file_count == 1`, `RAW 0o444` file + codebook labels +
+       catalog metadata) MUST preserve 100% of its existing file bytes, `0o444`/`0o555` modes,
+       variable labels, and metadata when an incremental upload fails `422`.
+    3. Explicit temporary shell created by the current upload flow (`ephemeral_upload_shell=True`
+       returning `upload_cleanup_token`) IS atomically rolled back and purged via `DeletionCoordinator`
+       when presenting its matching `X-ICDE-Upload-Cleanup-Token`, supports recoverable retry cleanup
+       if `DeletionCoordinator` transiently fails, and revokes `upload_cleanup_token` immediately
+       upon a `200` upload commit so committed datasets cannot be deleted via token replay.
     """
+    from app.models.dataset_variable import DatasetVariable
     from app.services.deletion_coordinator import DeletionCoordinator, DeletionError
 
     client: TestClient = f21_env["client"]
     SessionFactory = f21_env["SessionFactory"]
     upload_dir: Path = f21_env["upload_dir"]
 
-    proj = _create_project(client, "SYN-F21-ATOMIC-UPLOAD-PK")
+    proj = _create_project(client, "SYN-F21-OWNED-SHELL-GUARD")
     pid = proj["id"]
     csv_payload = b"SUBJID,USUBJID,AVAL\n0001,SYN-UP-0001,10.5\n0002,SYN-UP-0002,14.0\n"
+    base_csv = b"SUBJID,USUBJID,AGE\n0001,SYN-BASE-0001,59\n"
+    base_sha = _sha256_bytes(base_csv)
 
-    # 1. Invalid `patient_id_column` during `upload_files` -> 422 + full rollback & shell deletion
+    # 0. Seed a pre-existing POPULATED parent dataset + a pre-existing EMPTY version dataset
+    populated_ds, populated_file = _create_and_upload_dataset(
+        client,
+        project_id=pid,
+        name="SYNTH_PREEXISTING_POPULATED",
+        filename="SYNTH_BASE.csv",
+        payload_bytes=base_csv,
+        study_name="SYNTH-NSCLC-301",
+        version_name="IA1-Cut",
+        crf_version="CRF v1.0",
+        patient_id_column="SUBJID",
+        description="SYN pre-existing populated baseline",
+    )
+    populated_id = populated_ds["id"]
+    assert populated_ds.get("upload_cleanup_token") is None
+
+    # Seed an explicit clinical codebook variable label on `populated_ds` to verify full preservation
+    seed_var_resp = client.patch(
+        f"/api/datasets/{populated_id}/variables?project_id={pid}",
+        json={
+            "variables": [
+                {
+                    "column_name": "SUBJID",
+                    "label": "SYN Subject Key",
+                    "effective_data_type": "identifier",
+                    "clinical_role": "primary_key",
+                },
+            ]
+        },
+    )
+    assert seed_var_resp.status_code == 200, seed_var_resp.text
+
+    preexisting_empty_resp = client.post(
+        "/api/datasets",
+        json={
+            "name": "SYNTH_PREEXISTING_EMPTY_PLANNED",
+            "project_id": pid,
+            "parent_dataset_id": populated_id,
+            "study_name": "SYNTH-NSCLC-301",
+            "version_name": "IA2-Cut",
+            "crf_version": "CRF v2.0",
+            "description": "SYN pre-existing empty planned lock shell",
+        },
+    )
+    assert preexisting_empty_resp.status_code == 201, preexisting_empty_resp.text
+    preexisting_empty = preexisting_empty_resp.json()
+    preexisting_empty_id = preexisting_empty["id"]
+    assert preexisting_empty.get("upload_cleanup_token") is None
+    preexisting_empty_folder = upload_dir / preexisting_empty_id
+    assert stat.S_IMODE(preexisting_empty_folder.stat().st_mode) == 0o555
+
+    # Also create an unrelated ephemeral shell in the same project to test cross-dataset token misuse
+    other_ephemeral = client.post(
+        "/api/datasets",
+        json={
+            "name": "SYNTH_OTHER_FLOW_TEMP",
+            "project_id": pid,
+            "ephemeral_upload_shell": True,
+        },
+    ).json()
+    other_token = other_ephemeral["upload_cleanup_token"]
+    assert isinstance(other_token, str) and "." in other_token
+
+    # 1A. Invalid PK upload to PRE-EXISTING EMPTY dataset (no token, forged token, and cross-dataset token)
+    for hdrs in (
+        {},
+        {"X-ICDE-Upload-Cleanup-Token": "forged.invalidtoken"},
+        {"X-ICDE-Upload-Cleanup-Token": other_token},
+    ):
+        bad_existing_empty = client.post(
+            f"/api/datasets/{preexisting_empty_id}/files?project_id={pid}&patient_id_column=NON_EXISTENT_PK",
+            headers=hdrs,
+            files=[("files", ("SYNTH_ATTEMPT.csv", csv_payload, "text/csv"))],
+        )
+        assert bad_existing_empty.status_code == 422, bad_existing_empty.text
+        assert bad_existing_empty.json()["code"] == "PATIENT_ID_COLUMN_NOT_FOUND"
+        assert bad_existing_empty.json()["dataset_cleaned_up"] is False
+        assert "cleanup_error" not in bad_existing_empty.json()
+
+    # Compensation DELETE with forged or cross-dataset token MUST reject 409 and preserve pre-existing empty dataset
+    refused_comp_del = client.delete(
+        f"/api/datasets/{preexisting_empty_id}?project_id={pid}",
+        headers={"X-ICDE-Upload-Cleanup-Token": other_token},
+    )
+    assert refused_comp_del.status_code == 409, refused_comp_del.text
+    assert refused_comp_del.json()["code"] == "EPHEMERAL_UPLOAD_OWNERSHIP_REQUIRED"
+
+    # Verify pre-existing empty dataset, catalog metadata, lineage edge, and 0o555 folder are 100% preserved!
+    still_there = client.get(f"/api/datasets/{preexisting_empty_id}?project_id={pid}")
+    assert still_there.status_code == 200, still_there.text
+    still_body = still_there.json()
+    assert still_body["name"] == "SYNTH_PREEXISTING_EMPTY_PLANNED"
+    assert still_body["study_name"] == "SYNTH-NSCLC-301"
+    assert still_body["version_name"] == "IA2-Cut"
+    assert still_body["crf_version"] == "CRF v2.0"
+    assert still_body["description"] == "SYN pre-existing empty planned lock shell"
+    assert still_body["parent_dataset_id"] == populated_id
+    assert still_body["file_count"] == 0
+    assert preexisting_empty_folder.is_dir()
+    assert list(preexisting_empty_folder.iterdir()) == []
+    assert stat.S_IMODE(preexisting_empty_folder.stat().st_mode) == 0o555
+
+    lineage_check = client.get(f"/api/datasets/{preexisting_empty_id}/lineage?project_id={pid}")
+    assert lineage_check.status_code == 200
+    assert any(a["id"] == populated_id for a in lineage_check.json()["ancestors"])
+
+    # Clean up `other_ephemeral` with its own legitimate token -> succeeds 204
+    clean_other = client.delete(
+        f"/api/datasets/{other_ephemeral['id']}?project_id={pid}",
+        headers={"X-ICDE-Upload-Cleanup-Token": other_token},
+    )
+    assert clean_other.status_code == 204
+
+    # 1B. Invalid PK incremental upload to PRE-EXISTING POPULATED dataset -> preserves existing file, labels & metadata
+    bad_populated_up = client.post(
+        f"/api/datasets/{populated_id}/files?project_id={pid}&patient_id_column=NON_EXISTENT_PK",
+        files=[("files", ("SYNTH_EXTRA.csv", csv_payload, "text/csv"))],
+    )
+    assert bad_populated_up.status_code == 422, bad_populated_up.text
+    assert bad_populated_up.json()["dataset_cleaned_up"] is False
+
+    pop_after = client.get(f"/api/datasets/{populated_id}?project_id={pid}").json()
+    assert pop_after["file_count"] == 1
+    assert pop_after["patient_id_column"] == "SUBJID"
+    assert pop_after["description"] == "SYN pre-existing populated baseline"
+    with SessionFactory() as db:
+        pop_files = db.query(DatasetFile).filter(DatasetFile.dataset_id == populated_id).all()
+        assert len(pop_files) == 1
+        pop_disk = Path(pop_files[0].file_path)
+        var_labels = {
+            v.column_name: v.label
+            for v in db.query(DatasetVariable).filter(DatasetVariable.dataset_id == populated_id).all()
+        }
+    assert var_labels == {"SUBJID": "SYN Subject Key"}
+    assert stat.S_IMODE(pop_disk.stat().st_mode) == 0o444
+    assert stat.S_IMODE(pop_disk.parent.stat().st_mode) == 0o555
+    assert _sha256_file(pop_disk) == base_sha
+
+    # 2. Owned temporary shell (`ephemeral_upload_shell=True` + matching `X-ICDE-Upload-Cleanup-Token`)
+    #    IS atomically purged on 422 while leaving `preexisting_empty_id` completely untouched!
     shell_1 = client.post(
         "/api/datasets",
         json={
-            "name": "SYNTH_BAD_PK_UPLOAD",
+            "name": "SYNTH_OWNED_BAD_PK_UPLOAD",
             "project_id": pid,
             "study_name": "SYNTH-NSCLC-301",
-            "version_name": "IA1-Cut",
+            "version_name": "IA2-Cut",
+            "ephemeral_upload_shell": True,
         },
     )
     assert shell_1.status_code == 201, shell_1.text
     shell_1_id = shell_1.json()["id"]
-    assert stat.S_IMODE((upload_dir / shell_1_id).stat().st_mode) == 0o555
+    shell_1_token = shell_1.json()["upload_cleanup_token"]
+    assert isinstance(shell_1_token, str) and "." in shell_1_token
 
     bad_up = client.post(
         f"/api/datasets/{shell_1_id}/files?project_id={pid}&patient_id_column=NON_EXISTENT_PK",
+        headers={"X-ICDE-Upload-Cleanup-Token": shell_1_token},
         files=[("files", ("SYNTH_BAD_PK.csv", csv_payload, "text/csv"))],
     )
     assert bad_up.status_code == 422, bad_up.text
@@ -1121,19 +1270,24 @@ def test_f21_7_upload_files_precommit_pk_validation_and_server_cleanup_compensat
     assert bad_body["dataset_cleaned_up"] is True
     assert client.get(f"/api/datasets/{shell_1_id}?project_id={pid}").status_code == 404
     assert not (upload_dir / shell_1_id).exists()
+    # Sibling pre-existing empty dataset in the exact same Study > Lock Version is untouched!
+    assert client.get(f"/api/datasets/{preexisting_empty_id}?project_id={pid}").status_code == 200
 
-    # 2. Fault injection: `DeletionCoordinator.delete_dataset` fails during `upload_files` 422 cleanup
+    # 3. Fault injection: `DeletionCoordinator.delete_dataset` fails during owned shell 422 cleanup,
+    #    then recovers cleanly via token-authenticated compensation DELETE!
     shell_2 = client.post(
         "/api/datasets",
         json={
             "name": "SYNTH_CLEANUP_FAIL_SHELL",
             "project_id": pid,
             "study_name": "SYNTH-NSCLC-301",
-            "version_name": "IA1-Cut",
+            "version_name": "IA2-Cut",
+            "ephemeral_upload_shell": True,
         },
     )
     assert shell_2.status_code == 201
     shell_2_id = shell_2.json()["id"]
+    shell_2_token = shell_2.json()["upload_cleanup_token"]
 
     def _fail_shell_delete(_self, _dataset):
         raise DeletionError(
@@ -1146,6 +1300,7 @@ def test_f21_7_upload_files_precommit_pk_validation_and_server_cleanup_compensat
         mp.setattr(DeletionCoordinator, "delete_dataset", _fail_shell_delete)
         bad_up_2 = client.post(
             f"/api/datasets/{shell_2_id}/files?project_id={pid}&patient_id_column=NON_EXISTENT_PK",
+            headers={"X-ICDE-Upload-Cleanup-Token": shell_2_token},
             files=[("files", ("SYNTH_BAD_PK_2.csv", csv_payload, "text/csv"))],
         )
         assert bad_up_2.status_code == 422, bad_up_2.text
@@ -1154,18 +1309,30 @@ def test_f21_7_upload_files_precommit_pk_validation_and_server_cleanup_compensat
         assert bad_body_2["dataset_cleaned_up"] is False
         assert bad_body_2["cleanup_error_code"] == "SYN_SIMULATED_CLEANUP_CONFLICT"
 
-    # Even when shell deletion failed, ZERO uploaded files were committed!
     with SessionFactory() as db:
         file_count = db.query(DatasetFile).filter(DatasetFile.dataset_id == shell_2_id).count()
         assert file_count == 0
     assert list((upload_dir / shell_2_id).iterdir()) == []
 
-    # Client retry cleanup via `DELETE /api/datasets/{id}?project_id=...` recovers cleanly (204)
-    retry_del = client.delete(f"/api/datasets/{shell_2_id}?project_id={pid}")
+    retry_del = client.delete(
+        f"/api/datasets/{shell_2_id}?project_id={pid}",
+        headers={"X-ICDE-Upload-Cleanup-Token": shell_2_token},
+    )
     assert retry_del.status_code == 204
     assert client.get(f"/api/datasets/{shell_2_id}?project_id={pid}").status_code == 404
 
-    # 3. Valid `patient_id_column=USUBJID` in `upload_files` commits atomically with `0o444`/`0o555`
+    # 4. Valid upload to BOTH the preserved pre-existing empty dataset AND a new owned shell succeeds,
+    #    and committed upload revokes `upload_cleanup_token` against replay!
+    ok_existing_empty_up = client.post(
+        f"/api/datasets/{preexisting_empty_id}/files?project_id={pid}&patient_id_column=USUBJID",
+        files=[("files", ("SYNTH_PLANNED_FILLED.csv", csv_payload, "text/csv"))],
+    )
+    assert ok_existing_empty_up.status_code == 200, ok_existing_empty_up.text
+    filled_existing = client.get(f"/api/datasets/{preexisting_empty_id}?project_id={pid}").json()
+    assert filled_existing["file_count"] == 1
+    assert filled_existing["patient_id_column"] == "USUBJID"
+    assert filled_existing["description"] == "SYN pre-existing empty planned lock shell"
+
     shell_3 = client.post(
         "/api/datasets",
         json={
@@ -1173,16 +1340,28 @@ def test_f21_7_upload_files_precommit_pk_validation_and_server_cleanup_compensat
             "project_id": pid,
             "study_name": "SYNTH-NSCLC-301",
             "version_name": "Final-DBL",
+            "ephemeral_upload_shell": True,
         },
     )
     assert shell_3.status_code == 201
     shell_3_id = shell_3.json()["id"]
+    shell_3_token = shell_3.json()["upload_cleanup_token"]
 
     ok_up = client.post(
         f"/api/datasets/{shell_3_id}/files?project_id={pid}&patient_id_column=USUBJID",
+        headers={"X-ICDE-Upload-Cleanup-Token": shell_3_token},
         files=[("files", ("SYNTH_VALID_PK.csv", csv_payload, "text/csv"))],
     )
     assert ok_up.status_code == 200, ok_up.text
+
+    # Replaying `shell_3_token` on compensation DELETE after `ok_up` committed MUST fail closed 409!
+    replay_after_commit = client.delete(
+        f"/api/datasets/{shell_3_id}?project_id={pid}",
+        headers={"X-ICDE-Upload-Cleanup-Token": shell_3_token},
+    )
+    assert replay_after_commit.status_code == 409
+    assert replay_after_commit.json()["code"] == "EPHEMERAL_UPLOAD_OWNERSHIP_REQUIRED"
+
     fetched_ok = client.get(f"/api/datasets/{shell_3_id}?project_id={pid}").json()
     assert fetched_ok["patient_id_column"] == "USUBJID"
     assert fetched_ok["file_count"] == 1

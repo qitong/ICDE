@@ -898,6 +898,7 @@ export interface DatasetUploadApi<TFile = unknown> {
       crf_version?: string;
       patient_id_column?: string;
       project_id: string;
+      ephemeral_upload_shell?: boolean;
     },
     signal?: AbortSignal
   ) => Promise<Dataset>;
@@ -906,7 +907,7 @@ export interface DatasetUploadApi<TFile = unknown> {
     files: TFile[],
     projectId: string,
     signal?: AbortSignal,
-    options?: { patientIdColumn?: string }
+    options?: { patientIdColumn?: string; uploadCleanupToken?: string | null }
   ) => Promise<DatasetFile[]>;
   getFilePreview: (
     datasetId: string,
@@ -925,21 +926,82 @@ export interface DatasetUploadApi<TFile = unknown> {
     projectId: string,
     signal?: AbortSignal
   ) => Promise<Dataset>;
-  deleteDataset?: (id: string, projectId: string) => Promise<void>;
+  deleteDataset?: (
+    id: string,
+    projectId: string,
+    options?: { uploadCleanupToken?: string | null }
+  ) => Promise<void>;
 }
 
 export interface PendingUploadCleanupState {
-  datasetId: string;
-  projectId: string;
-  datasetName: string;
-  primaryError: string;
-  cleanupError: string;
+  readonly datasetId: string;
+  readonly projectId: string;
+  readonly datasetName: string;
+  readonly primaryError: string;
+  readonly cleanupError: string;
+  readonly uploadCleanupToken?: string | null;
+  readonly ownedByUploadFlow: true;
 }
 
 export interface DatasetUploadFlowOutcome {
   committed: boolean;
   cleanupFailedDatasetId?: string | null;
   cleanupError?: string | null;
+}
+
+const _OWNED_UPLOAD_FLOW_SHELLS = new Map<string, string | null>();
+const _OWNED_UPLOAD_FLOW_SHELLS_MAX = 512;
+
+function buildOwnedUploadShellKey(projectId: string, datasetId: string): string {
+  return `${projectId.trim()}::${datasetId.trim()}`;
+}
+
+function registerOwnedTemporaryUploadShell(
+  projectId: string,
+  datasetId: string,
+  uploadCleanupToken?: string | null
+): void {
+  const pid = projectId.trim();
+  const did = datasetId.trim();
+  if (!pid || !did) return;
+  const key = buildOwnedUploadShellKey(pid, did);
+  _OWNED_UPLOAD_FLOW_SHELLS.delete(key);
+  _OWNED_UPLOAD_FLOW_SHELLS.set(key, (uploadCleanupToken ?? '').trim() || null);
+  while (_OWNED_UPLOAD_FLOW_SHELLS.size > _OWNED_UPLOAD_FLOW_SHELLS_MAX) {
+    const oldest = _OWNED_UPLOAD_FLOW_SHELLS.keys().next().value;
+    if (oldest === undefined) break;
+    _OWNED_UPLOAD_FLOW_SHELLS.delete(oldest);
+  }
+}
+
+export function isOwnedTemporaryUploadShell(
+  projectId: string | null | undefined,
+  datasetId: string | null | undefined
+): boolean {
+  const pid = (projectId ?? '').trim();
+  const did = (datasetId ?? '').trim();
+  if (!pid || !did) return false;
+  return _OWNED_UPLOAD_FLOW_SHELLS.has(buildOwnedUploadShellKey(pid, did));
+}
+
+export function getOwnedTemporaryUploadShellToken(
+  projectId: string | null | undefined,
+  datasetId: string | null | undefined
+): string | null {
+  const pid = (projectId ?? '').trim();
+  const did = (datasetId ?? '').trim();
+  if (!pid || !did) return null;
+  return _OWNED_UPLOAD_FLOW_SHELLS.get(buildOwnedUploadShellKey(pid, did)) ?? null;
+}
+
+export function revokeOwnedTemporaryUploadShell(
+  projectId: string | null | undefined,
+  datasetId: string | null | undefined
+): void {
+  const pid = (projectId ?? '').trim();
+  const did = (datasetId ?? '').trim();
+  if (!pid || !did) return;
+  _OWNED_UPLOAD_FLOW_SHELLS.delete(buildOwnedUploadShellKey(pid, did));
 }
 
 function isPlainObjectRecord(value: unknown): value is Record<string, unknown> {
@@ -959,16 +1021,31 @@ function isHttpNotFoundError(error: unknown): boolean {
   return isPlainObjectRecord(error) && error.status === 404;
 }
 
+async function deleteOwnedTemporaryShell(
+  api: DatasetUploadApi<unknown>,
+  datasetId: string,
+  projectId: string,
+  uploadCleanupToken: string | null
+): Promise<void> {
+  if (typeof api.deleteDataset !== 'function') {
+    throw new Error('deleteDataset cleanup handler is unavailable');
+  }
+  if (uploadCleanupToken) {
+    await api.deleteDataset(datasetId, projectId, { uploadCleanupToken });
+  } else {
+    await api.deleteDataset(datasetId, projectId);
+  }
+}
+
 /**
  * Epoch- and AbortController-guarded dataset upload flow for UploadModal.
  * Guarantees that switching or deleting the active project mid-upload aborts all
  * in-flight requests and prevents stale Project A previews/datasets from ever
  * mutating UploadModal or DatasetRelationModal state in Project B.
  *
- * Also guarantees fail-visible cleanup compensation when an invalid subject primary key
- * (`422`) or upload failure leaves a temporary dataset whose `deleteDataset` cleanup fails:
- * never swallows cleanup errors, surfaces explicit recovery guidance, and prevents duplicate
- * orphan shells from accumulating on retry.
+ * Strictly enforces temporary-shell ownership (`_OWNED_UPLOAD_FLOW_SHELLS` + server-minted
+ * `upload_cleanup_token`) so compensation cleanup ONLY ever deletes the temporary shell
+ * explicitly created and owned by THIS upload flow, never pre-existing empty or populated datasets.
  */
 export async function runDatasetUploadFlow<TFile = unknown>(params: {
   activeProjectId: string | null;
@@ -978,7 +1055,7 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
   versionName?: string;
   crfVersion?: string;
   patientIdColumn?: string;
-  pendingCleanupDatasetId?: string | null;
+  pendingCleanup?: PendingUploadCleanupState | null;
   files: UploadFileDraft<TFile>[];
   coordinator: ProjectEpochCoordinator;
   api: DatasetUploadApi<TFile>;
@@ -999,7 +1076,7 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
     versionName,
     crfVersion,
     patientIdColumn,
-    pendingCleanupDatasetId,
+    pendingCleanup,
     files,
     coordinator,
     api,
@@ -1035,63 +1112,90 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
   const trimmedCrf = (crfVersion ?? '').trim() || undefined;
   const trimmedPk = (patientIdColumn ?? '').trim() || undefined;
 
-  let createdDatasetId: string | null = null;
+  let ownedShellId: string | null = null;
+  let ownedCleanupToken: string | null = null;
   let requiresCompensationCleanup = false;
 
   try {
-    // If a prior failed attempt left an uncleaned temporary dataset in this project,
-    // clean it first via the existing 3-phase `deleteDataset` mechanism before creating a new shell.
-    if (pendingCleanupDatasetId) {
-      if (typeof api.deleteDataset !== 'function') {
-        const unavailMsg = '清理接口不可用，无法移除上一次残留的临时数据集';
-        onCleanupFailure?.({
-          datasetId: pendingCleanupDatasetId,
-          projectId: activeProjectId,
-          datasetName: trimmedName,
-          primaryError: '上一次上传残留的临时数据集尚未清理',
-          cleanupError: unavailMsg,
-        });
-        onError(`无法继续上传：清理残留临时数据集 (${pendingCleanupDatasetId}) 失败：${unavailMsg}`);
-        onStep('input');
-        return {
-          committed: false,
-          cleanupFailedDatasetId: pendingCleanupDatasetId,
-          cleanupError: unavailMsg,
-        };
-      }
-      try {
-        await api.deleteDataset(pendingCleanupDatasetId, activeProjectId);
-        if (!op.isCurrent()) {
-          return { committed: false };
-        }
+    // Only clean `pendingCleanup` if it is verifiably an uncommitted shell created and owned
+    // by a prior failed upload attempt in THIS active project; ignore/drop any unowned reference.
+    if (pendingCleanup) {
+      const isVerifiedOwnedPending =
+        pendingCleanup.ownedByUploadFlow === true &&
+        pendingCleanup.projectId === activeProjectId &&
+        isOwnedTemporaryUploadShell(activeProjectId, pendingCleanup.datasetId);
+
+      if (!isVerifiedOwnedPending) {
         onCleanupFailure?.(null);
-      } catch (priorCleanupErr) {
-        if (isHttpNotFoundError(priorCleanupErr)) {
-          onCleanupFailure?.(null);
-        } else {
-          if (!op.isCurrent() || isAbortError(priorCleanupErr)) {
-            return { committed: false };
-          }
-          const retryErrMsg =
-            priorCleanupErr instanceof Error
-              ? priorCleanupErr.message
-              : 'Failed to delete leftover dataset';
+      } else {
+        const pendingId = pendingCleanup.datasetId;
+        const pendingToken =
+          getOwnedTemporaryUploadShellToken(activeProjectId, pendingId) ??
+          pendingCleanup.uploadCleanupToken ??
+          null;
+
+        if (typeof api.deleteDataset !== 'function') {
+          const unavailMsg = '清理接口不可用，无法移除上一次残留的临时数据集';
           onCleanupFailure?.({
-            datasetId: pendingCleanupDatasetId,
+            datasetId: pendingId,
             projectId: activeProjectId,
-            datasetName: trimmedName,
+            datasetName: pendingCleanup.datasetName || trimmedName,
             primaryError: '上一次上传残留的临时数据集尚未清理',
-            cleanupError: retryErrMsg,
+            cleanupError: unavailMsg,
+            uploadCleanupToken: pendingToken,
+            ownedByUploadFlow: true,
           });
-          onError(
-            `清理上一次残留的临时数据集「${trimmedName}」(${pendingCleanupDatasetId}) 失败：${retryErrMsg}。请先重试清理后再上传，避免留下半成品数据集。`
-          );
+          onError(`无法继续上传：清理残留临时数据集 (${pendingId}) 失败：${unavailMsg}`);
           onStep('input');
           return {
             committed: false,
-            cleanupFailedDatasetId: pendingCleanupDatasetId,
-            cleanupError: retryErrMsg,
+            cleanupFailedDatasetId: pendingId,
+            cleanupError: unavailMsg,
           };
+        }
+        try {
+          await deleteOwnedTemporaryShell(
+            api as DatasetUploadApi<unknown>,
+            pendingId,
+            activeProjectId,
+            pendingToken
+          );
+          revokeOwnedTemporaryUploadShell(activeProjectId, pendingId);
+          if (!op.isCurrent()) {
+            return { committed: false };
+          }
+          onCleanupFailure?.(null);
+        } catch (priorCleanupErr) {
+          if (isHttpNotFoundError(priorCleanupErr)) {
+            revokeOwnedTemporaryUploadShell(activeProjectId, pendingId);
+            onCleanupFailure?.(null);
+          } else {
+            if (!op.isCurrent() || isAbortError(priorCleanupErr)) {
+              return { committed: false };
+            }
+            const retryErrMsg =
+              priorCleanupErr instanceof Error
+                ? priorCleanupErr.message
+                : 'Failed to delete leftover dataset';
+            onCleanupFailure?.({
+              datasetId: pendingId,
+              projectId: activeProjectId,
+              datasetName: pendingCleanup.datasetName || trimmedName,
+              primaryError: '上一次上传残留的临时数据集尚未清理',
+              cleanupError: retryErrMsg,
+              uploadCleanupToken: pendingToken,
+              ownedByUploadFlow: true,
+            });
+            onError(
+              `清理上一次残留的临时数据集「${pendingCleanup.datasetName || trimmedName}」(${pendingId}) 失败：${retryErrMsg}。请先重试清理后再上传，避免留下半成品数据集。`
+            );
+            onStep('input');
+            return {
+              committed: false,
+              cleanupFailedDatasetId: pendingId,
+              cleanupError: retryErrMsg,
+            };
+          }
         }
       }
     }
@@ -1104,10 +1208,15 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
         ...(trimmedVersion ? { version_name: trimmedVersion } : {}),
         ...(trimmedCrf ? { crf_version: trimmedCrf } : {}),
         project_id: activeProjectId,
+        ephemeral_upload_shell: true,
       },
       op.signal
     );
-    createdDatasetId = dataset.id;
+    if (dataset.id && (!dataset.project_id || dataset.project_id === activeProjectId)) {
+      ownedShellId = dataset.id;
+      ownedCleanupToken = (dataset.upload_cleanup_token ?? '').trim() || null;
+      registerOwnedTemporaryUploadShell(activeProjectId, ownedShellId, ownedCleanupToken);
+    }
     if (!op.isCurrent()) {
       return { committed: false };
     }
@@ -1115,13 +1224,17 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
 
     let uploadedFiles: DatasetFile[];
     try {
-      uploadedFiles = trimmedPk
+      const hasUploadOpts = Boolean(trimmedPk || ownedCleanupToken);
+      uploadedFiles = hasUploadOpts
         ? await api.uploadFiles(
             dataset.id,
             files.map((f) => f.file),
             activeProjectId,
             op.signal,
-            { patientIdColumn: trimmedPk }
+            {
+              ...(trimmedPk ? { patientIdColumn: trimmedPk } : {}),
+              ...(ownedCleanupToken ? { uploadCleanupToken: ownedCleanupToken } : {}),
+            }
           )
         : await api.uploadFiles(
             dataset.id,
@@ -1130,7 +1243,9 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
             op.signal
           );
     } catch (uploadErr) {
-      if (op.isCurrent() && !isAbortError(uploadErr) && !wasDatasetCleanedOnServer(uploadErr)) {
+      if (wasDatasetCleanedOnServer(uploadErr) && ownedShellId) {
+        revokeOwnedTemporaryUploadShell(activeProjectId, ownedShellId);
+      } else if (op.isCurrent() && !isAbortError(uploadErr) && ownedShellId) {
         requiresCompensationCleanup = true;
       }
       throw uploadErr;
@@ -1151,7 +1266,7 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
           op.signal
         );
       } catch (pkErr) {
-        if (op.isCurrent() && !isAbortError(pkErr) && !wasDatasetCleanedOnServer(pkErr)) {
+        if (op.isCurrent() && !isAbortError(pkErr) && !wasDatasetCleanedOnServer(pkErr) && ownedShellId) {
           requiresCompensationCleanup = true;
         }
         throw pkErr;
@@ -1211,6 +1326,9 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
       return { committed: false };
     }
 
+    if (ownedShellId) {
+      revokeOwnedTemporaryUploadShell(activeProjectId, ownedShellId);
+    }
     onCleanupFailure?.(null);
     onPreviewReady({
       dataset: refreshedDataset,
@@ -1223,14 +1341,28 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
     let cleanupFailureMessage: string | null = null;
 
     if (wasDatasetCleanedOnServer(err)) {
+      if (ownedShellId) {
+        revokeOwnedTemporaryUploadShell(activeProjectId, ownedShellId);
+      }
       onCleanupFailure?.(null);
-    } else if (requiresCompensationCleanup && createdDatasetId) {
+    } else if (
+      requiresCompensationCleanup &&
+      ownedShellId &&
+      isOwnedTemporaryUploadShell(activeProjectId, ownedShellId)
+    ) {
       if (typeof api.deleteDataset === 'function') {
         try {
-          await api.deleteDataset(createdDatasetId, activeProjectId);
+          await deleteOwnedTemporaryShell(
+            api as DatasetUploadApi<unknown>,
+            ownedShellId,
+            activeProjectId,
+            ownedCleanupToken
+          );
+          revokeOwnedTemporaryUploadShell(activeProjectId, ownedShellId);
           onCleanupFailure?.(null);
         } catch (cleanupErr) {
           if (isHttpNotFoundError(cleanupErr)) {
+            revokeOwnedTemporaryUploadShell(activeProjectId, ownedShellId);
             onCleanupFailure?.(null);
           } else {
             cleanupFailureMessage =
@@ -1247,26 +1379,28 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
     if (!op.isCurrent() || isAbortError(err)) {
       return {
         committed: false,
-        cleanupFailedDatasetId: cleanupFailureMessage ? createdDatasetId : null,
+        cleanupFailedDatasetId: cleanupFailureMessage ? ownedShellId : null,
         cleanupError: cleanupFailureMessage,
       };
     }
 
-    if (cleanupFailureMessage && createdDatasetId) {
+    if (cleanupFailureMessage && ownedShellId) {
       onCleanupFailure?.({
-        datasetId: createdDatasetId,
+        datasetId: ownedShellId,
         projectId: activeProjectId,
         datasetName: trimmedName,
         primaryError: primaryMessage,
         cleanupError: cleanupFailureMessage,
+        uploadCleanupToken: ownedCleanupToken,
+        ownedByUploadFlow: true,
       });
       onError(
-        `${primaryMessage}（清理失败警告：未能自动删除临时数据集「${trimmedName}」[${createdDatasetId}]：${cleanupFailureMessage}。请点击「重试清理残留数据集」，或修正主键后重新提交以先清理再上传。）`
+        `${primaryMessage}（清理失败警告：未能自动删除临时数据集「${trimmedName}」[${ownedShellId}]：${cleanupFailureMessage}。请点击「重试清理残留数据集」，或修正主键后重新提交以先清理再上传。）`
       );
       onStep('input');
       return {
         committed: false,
-        cleanupFailedDatasetId: createdDatasetId,
+        cleanupFailedDatasetId: ownedShellId,
         cleanupError: cleanupFailureMessage,
       };
     }

@@ -349,6 +349,7 @@ export interface Dataset {
   project_id: string | null;
   study_name: string | null;
   version_name: string | null;
+  upload_cleanup_token?: string | null;
   created_at: string;
   updated_at: string;
 }

@@ -14,6 +14,9 @@ import {
   resolveCatalogVersionLabel,
 } from '../../utils/studyLockCatalog';
 import {
+  getOwnedTemporaryUploadShellToken,
+  isOwnedTemporaryUploadShell,
+  revokeOwnedTemporaryUploadShell,
   runDatasetUploadFlow,
   type PendingUploadCleanupState,
   type UploadFileDraft,
@@ -140,9 +143,11 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
       versionName,
       crfVersion,
       patientIdColumn,
-      pendingCleanupDatasetId:
-        pendingCleanup && pendingCleanup.projectId === state.currentProjectId
-          ? pendingCleanup.datasetId
+      pendingCleanup:
+        pendingCleanup &&
+        pendingCleanup.ownedByUploadFlow === true &&
+        pendingCleanup.projectId === state.currentProjectId
+          ? pendingCleanup
           : null,
       description,
       files,
@@ -167,10 +172,30 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
   const handleRetryCleanup = async () => {
     if (!pendingCleanup || retryingCleanup) return;
     const target = pendingCleanup;
+    if (
+      target.ownedByUploadFlow !== true ||
+      target.projectId !== state.currentProjectId ||
+      !isOwnedTemporaryUploadShell(target.projectId, target.datasetId)
+    ) {
+      setPendingCleanup(null);
+      return;
+    }
+    const token =
+      getOwnedTemporaryUploadShellToken(target.projectId, target.datasetId) ??
+      target.uploadCleanupToken ??
+      null;
+
     setRetryingCleanup(true);
     setCleanupRecoveredNotice(null);
     try {
-      await api.deleteDataset(target.datasetId, target.projectId);
+      if (token) {
+        await api.deleteDataset(target.datasetId, target.projectId, {
+          uploadCleanupToken: token,
+        });
+      } else {
+        await api.deleteDataset(target.datasetId, target.projectId);
+      }
+      revokeOwnedTemporaryUploadShell(target.projectId, target.datasetId);
       setPendingCleanup(null);
       setError(target.primaryError);
       setCleanupRecoveredNotice(
@@ -185,6 +210,7 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
           ? (cleanupErr as { status?: unknown }).status
           : undefined;
       if (status === 404) {
+        revokeOwnedTemporaryUploadShell(target.projectId, target.datasetId);
         setPendingCleanup(null);
         setError(target.primaryError);
         setCleanupRecoveredNotice(
