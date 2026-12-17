@@ -27,6 +27,7 @@ import type {
   DatasetVariableProfile,
   DatasetVariablesResponse,
   TabularFileOption,
+  DatasetSummary,
   VariableDataType,
 } from '../../types';
 import {
@@ -88,10 +89,13 @@ export function VariablesCodebookView() {
   const [missingCodeInputs, setMissingCodeInputs] = useState<Record<string, string>>({});
     const [compareMode, setCompareMode] = useState(false);
   const [compareTargetDatasetId, setCompareTargetDatasetId] = useState<string>('');
-  
+  const [compareTargetFileId, setCompareTargetFileId] = useState<string>('');
+  const [compareAvailableFiles, setCompareAvailableFiles] = useState<TabularFileOption[]>([]);
   const [diffFilter, setDiffFilter] = useState<DiffStatus | 'all'>('all');
   const [diffs, setDiffs] = useState<CodebookDiffItem[] | null>(null);
   const [compareLoading, setCompareLoading] = useState(false);
+  const compareTicketRef = useRef(0);
+
 const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | null>(null);
 
   const guardRef = useRef(new CodebookRequestGuard());
@@ -116,6 +120,17 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
     }),
     [target.projectId, target.datasetId, selectedFileId]
   );
+
+    // If scope changes, exit compare
+  useEffect(() => {
+    handleExitCompare();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveScope.projectId, effectiveScope.datasetId, effectiveScope.fileId]);
+
+    // If scope changes, exit compare
+  useEffect(() => {
+    handleExitCompare();
+  }, [effectiveScope.projectId, effectiveScope.datasetId, effectiveScope.fileId]);
 
   const applyResolvedCodebook = useCallback(
     (resp: DatasetVariablesResponse, notice?: string) => {
@@ -228,26 +243,36 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
     []
   );
 
-  
-  const handleRunCompare = async () => {
-    if (!compareTargetDatasetId || !effectiveScope.projectId || !codebookData) return;
+
+  const handleRunCompare = async (datasetId: string, fileId?: string) => {
+    if (!datasetId || !effectiveScope.projectId || !codebookData) return;
+    const ticket = ++compareTicketRef.current;
     setCompareLoading(true);
     try {
-      const resp = await api.getDatasetVariables(compareTargetDatasetId, effectiveScope.projectId);
-      
+      const resp = await api.getDatasetVariables(datasetId, effectiveScope.projectId, fileId ? { fileId } : undefined);
+      if (ticket !== compareTicketRef.current) return;
+
+      setCompareAvailableFiles(resp.available_files || []);
+      setCompareTargetFileId(resp.file_id || '');
+
       const results = compareCodebooks(resp.variables, codebookData.variables);
       setDiffs(results);
     } catch (e: unknown) {
+      if (ticket !== compareTicketRef.current) return;
       setErrorBanner(e instanceof Error ? e.message : 'Failed to load comparison dictionary.');
     } finally {
-      setCompareLoading(false);
+      if (ticket === compareTicketRef.current) {
+        setCompareLoading(false);
+      }
     }
   };
 
   const handleExitCompare = () => {
+    compareTicketRef.current++; // invalidate any ongoing compare
     setCompareMode(false);
     setCompareTargetDatasetId('');
-    
+    setCompareTargetFileId('');
+    setCompareAvailableFiles([]);
     setDiffs(null);
     setDiffFilter('all');
   };
@@ -534,23 +559,24 @@ const handleSaveChanges = async (onlyColumnName?: string) => {
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => fileInputRef.current?.click()}
-              disabled={saving || isScopeStaleOrLoading}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border border-border bg-background text-foreground hover:bg-gray-50 disabled:opacity-50 transition-colors"
-            >
-              <Upload size={13} />
-              导入字典 (.json/.csv)
-            </button>
-
-            
-            <button
-              type="button"
               onClick={() => setCompareMode(m => !m)}
               disabled={isScopeStaleOrLoading}
               className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border transition-colors ${compareMode ? 'bg-primary text-white border-primary' : 'border-border bg-background text-foreground hover:bg-gray-50'}`}
             >
               <ArrowRightLeft size={13} />
               Compare
+            </button>
+
+            {!compareMode && (
+              <>
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={saving || isScopeStaleOrLoading}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border border-border bg-background text-foreground hover:bg-gray-50 disabled:opacity-50 transition-colors"
+            >
+              <Upload size={13} />
+              导入字典 (.json/.csv)
             </button>
 
             <button
@@ -590,6 +616,8 @@ const handleSaveChanges = async (onlyColumnName?: string) => {
               )}
               保存修改{dirtyUpdates.length > 0 ? ` (${dirtyUpdates.length})` : ''}
             </button>
+              </>
+            )}
           </div>
         </div>
 
@@ -666,26 +694,50 @@ const handleSaveChanges = async (onlyColumnName?: string) => {
       </div>
 
       {compareMode && (
-          <div className="flex items-center gap-3 p-3 mb-3 bg-gray-50 border border-gray-200 rounded-md">
-            <span className="text-xs font-medium text-gray-700">Compare with Dataset:</span>
+          <div className="flex items-center gap-3 p-3 bg-gray-50 border-b border-gray-200">
+            <span className="text-xs font-medium text-gray-700">Compare Base:</span>
             <select
               value={compareTargetDatasetId}
-              onChange={e => setCompareTargetDatasetId(e.target.value)}
+              onChange={e => {
+                const newDs = e.target.value;
+                setCompareTargetDatasetId(newDs);
+                setCompareTargetFileId('');
+                setCompareAvailableFiles([]);
+                if (newDs) {
+                  void handleRunCompare(newDs, undefined);
+                } else {
+                  setDiffs(null);
+                }
+              }}
               className="text-xs border-gray-300 rounded px-2 py-1 max-w-[200px]"
             >
-              <option value="">-- Select --</option>
-              {state.datasets.filter(d => d.id !== effectiveScope.datasetId).map(d => (
+              <option value="">-- Select Dataset --</option>
+              {state.datasets.filter((d: DatasetSummary) => d.id !== effectiveScope.datasetId).map((d: DatasetSummary) => (
                 <option key={d.id} value={d.id}>{d.name}</option>
               ))}
             </select>
-            <button
-              onClick={() => { void handleRunCompare(); }}
-              disabled={!compareTargetDatasetId || compareLoading}
-              className="px-3 py-1 text-xs bg-primary text-white rounded disabled:opacity-50"
-            >
-              {compareLoading ? 'Loading...' : 'Run Compare'}
-            </button>
-            {diffs && (
+
+            {compareAvailableFiles.length > 0 && (
+              <select
+                value={compareTargetFileId}
+                onChange={e => {
+                  const newFile = e.target.value;
+                  setCompareTargetFileId(newFile);
+                  if (newFile && compareTargetDatasetId) {
+                    void handleRunCompare(compareTargetDatasetId, newFile);
+                  }
+                }}
+                className="text-xs border-gray-300 rounded px-2 py-1 max-w-[200px]"
+              >
+                {compareAvailableFiles.map(f => (
+                  <option key={f.id} value={f.id}>{f.file_name}</option>
+                ))}
+              </select>
+            )}
+
+            {compareLoading && <span className="text-xs text-muted ml-2">Loading...</span>}
+
+            {diffs && !compareLoading && (
               <>
                 <div className="w-px h-4 bg-gray-300 mx-2" />
                 <span className="text-xs text-gray-600">Filter:</span>
@@ -710,10 +762,76 @@ const handleSaveChanges = async (onlyColumnName?: string) => {
             )}
           </div>
         )}
-        
-      {/* Variables Table */}
+{/* Variables Table */}
       <div className="flex-1 overflow-auto">
-        {isScopeStaleOrLoading ? (
+        {compareMode ? (
+          compareLoading ? (
+            <div className="h-full flex items-center justify-center p-8 text-center text-xs text-muted">
+              正在加载比较数据...
+            </div>
+          ) : !diffs ? (
+            <div className="h-full flex items-center justify-center p-8 text-center text-xs text-muted">
+              请选择基准数据集进行比较
+            </div>
+          ) : diffs.length === 0 ? (
+            <div className="h-full flex items-center justify-center p-8 text-center text-xs text-muted">
+              没有差异数据
+            </div>
+          ) : (
+            <table className="w-full text-left border-collapse text-sm">
+              <thead className="bg-surface sticky top-0 z-10 shadow-sm shadow-border/50">
+                <tr>
+                  <th className="px-3 py-2 font-medium text-muted w-[80px]">Status</th>
+                  <th className="px-3 py-2 font-medium text-muted w-[160px]">Column Name</th>
+                  <th className="px-3 py-2 font-medium text-muted">Base (Selected) &rarr; Current</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border/50">
+                {diffs.filter(d => diffFilter === 'all' || d.status === diffFilter).map(diff => (
+                  <tr key={diff.columnName} className="hover:bg-gray-50/50">
+                    <td className="px-3 py-2 align-top">
+                      {diff.status === 'added' && <span className="text-emerald-600 font-medium text-xs">Added</span>}
+                      {diff.status === 'removed' && <span className="text-red-600 font-medium text-xs">Removed</span>}
+                      {diff.status === 'modified' && <span className="text-amber-600 font-medium text-xs">Modified</span>}
+                      {diff.status === 'identical' && <span className="text-gray-400 font-medium text-xs">Identical</span>}
+                    </td>
+                    <td className="px-3 py-2 align-top font-mono text-xs">{diff.columnName}</td>
+                    <td className="px-3 py-2 align-top text-xs space-y-1">
+                      {diff.status === 'modified' ? (
+                        diff.changes.map(c => (
+                          <div key={c} className="flex flex-col mb-1 border-l-2 border-amber-200 pl-2">
+                            <span className="font-semibold text-gray-700">{c}</span>
+                            <span className="line-through text-red-500">
+                              {c === 'value_labels' ? JSON.stringify(diff.baseProfile?.value_labels) :
+                               c === 'missing_codes' ? JSON.stringify(diff.baseProfile?.missing_codes) :
+                               String((diff.baseProfile as Record<string, unknown>)?.[c] ?? '-')}
+                            </span>
+                            <span className="text-emerald-600">
+                              {c === 'value_labels' ? JSON.stringify(diff.currentProfile?.value_labels) :
+                               c === 'missing_codes' ? JSON.stringify(diff.currentProfile?.missing_codes) :
+                               String((diff.currentProfile as Record<string, unknown>)?.[c] ?? '-')}
+                            </span>
+                          </div>
+                        ))
+                      ) : diff.status === 'added' ? (
+                        <div className="text-emerald-700">Present in Current Dataset</div>
+                      ) : diff.status === 'removed' ? (
+                        <div className="text-red-700">Present in Base Dataset only</div>
+                      ) : (
+                        <div className="text-gray-500">Matched perfectly</div>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+                {diffs.filter(d => diffFilter === 'all' || d.status === diffFilter).length === 0 && (
+                  <tr>
+                    <td colSpan={3} className="text-center p-8 text-muted">No items match this filter.</td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          )
+        ) : isScopeStaleOrLoading ? (
           <div className="h-full flex items-center justify-center p-8 text-center">
             {loading ? (
               <div className="flex flex-col items-center gap-2.5">
