@@ -68,6 +68,25 @@ def _serialize_json_field(value) -> Optional[str]:
     return json.dumps(value, ensure_ascii=False)
 
 
+def _reject_stale_script_revision(script: Script, script_data: ScriptUpdate) -> None:
+    expected_revision = script_data.expected_revision_number
+    expected_sha = (script_data.expected_code_sha256 or "").strip() or None
+    if expected_revision is None and expected_sha is None:
+        return
+    current_revision = int(script.current_revision_number or 1)
+    current_sha = (script.code_sha256 or "").strip() or compute_code_sha256(script.code or "")
+    revision_mismatch = expected_revision is not None and expected_revision != current_revision
+    sha_mismatch = expected_sha is not None and expected_sha != current_sha
+    if revision_mismatch or sha_mismatch:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "SCRIPT_REVISION_MISMATCH: inspected revision or SHA-256 no longer "
+                "matches the current script; re-inspect before saving the contract"
+            ),
+        )
+
+
 def _require_project_scope(project_id: Optional[str]) -> str:
     normalized = (project_id or "").strip()
     if not normalized:
@@ -272,6 +291,7 @@ async def update_script(
     Appends an immutable `v_{N+1}` (`change_kind="edit"`) strictly when `code` changes.
     """
     script = _get_scoped_script(db, script_id, project_id=project_id)
+    _reject_stale_script_revision(script, script_data)
 
     if script_data.display_name is not None:
         script.display_name = script_data.display_name

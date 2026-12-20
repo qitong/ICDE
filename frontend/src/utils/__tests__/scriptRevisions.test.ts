@@ -245,6 +245,20 @@ describe('PIS-C23 script contract inspection helpers & race guard', () => {
       }),
       false
     );
+    assert.equal(
+      canApplyInspectedContract(
+        {
+          is_current_revision: true,
+          parse_status: 'ok',
+          entry_function: 'derive_syn_fas',
+          proposed_parameters_schema: { type: 'object', properties: {}, required: [] },
+          inspected_revision_number: 1,
+          inspected_code_sha256: SHA_V1,
+        },
+        { current_revision_number: 2, code_sha256: SHA_V2 }
+      ),
+      false
+    );
   });
 
   it('sorts downstream items stale first then locked then aligned', () => {

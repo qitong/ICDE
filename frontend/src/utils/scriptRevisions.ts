@@ -565,20 +565,48 @@ export function sortDownstreamImpactItems(
 }
 
 export function canApplyInspectedContract(
-  inspection: Pick<
-    ScriptContractInspection,
-    'is_current_revision' | 'parse_status' | 'entry_function' | 'proposed_parameters_schema'
-  > | null
+  inspection:
+    | (Pick<
+        ScriptContractInspection,
+        'is_current_revision' | 'parse_status' | 'entry_function' | 'proposed_parameters_schema'
+      > &
+        Partial<
+          Pick<ScriptContractInspection, 'inspected_revision_number' | 'inspected_code_sha256'>
+        >)
+    | null,
+  currentScript?: {
+    current_revision_number?: number | null;
+    code_sha256?: string | null;
+  } | null
 ): boolean {
   if (!inspection) {
     return false;
   }
-  return (
-    inspection.is_current_revision &&
-    inspection.parse_status === 'ok' &&
-    Boolean(inspection.entry_function) &&
-    inspection.proposed_parameters_schema !== null
-  );
+  if (
+    !(
+      inspection.is_current_revision &&
+      inspection.parse_status === 'ok' &&
+      Boolean(inspection.entry_function) &&
+      inspection.proposed_parameters_schema !== null
+    )
+  ) {
+    return false;
+  }
+  if (!currentScript) {
+    return true;
+  }
+  const currentRevision = currentScript.current_revision_number;
+  const currentSha = (currentScript.code_sha256 ?? '').trim();
+  if (
+    typeof currentRevision === 'number' &&
+    currentRevision !== inspection.inspected_revision_number
+  ) {
+    return false;
+  }
+  if (currentSha && currentSha !== inspection.inspected_code_sha256) {
+    return false;
+  }
+  return true;
 }
 
 export function formatSyntaxDiagnostic(

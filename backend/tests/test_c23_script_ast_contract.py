@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import stat
@@ -317,6 +318,8 @@ class TestC23ContractInspectionApi:
             json={
                 "parameters_schema": saved_schema,
                 "returns_schema": saved_returns,
+                "expected_revision_number": 2,
+                "expected_code_sha256": sha_r2,
             },
         )
         assert confirm.status_code == 200, confirm.text
@@ -813,3 +816,131 @@ class TestC23CrossCardSynAndRawReadonly:
                 )
         assert hashlib.sha256(raw_path.read_bytes()).hexdigest() == raw_sha
         assert stat.S_IMODE(os.lstat(raw_path).st_mode) == 0o444
+
+
+class TestC23ReviewRegressions:
+    def test_json_unsafe_literal_defaults_return_http_200(self, c23_env):
+        client: TestClient = c23_env["client"]
+        project = _create_project(client, "SYN-C23-DEFAULTS")
+        pid = project["id"]
+        cases = {
+            "syn_bytes_default": "def transform(x=b'\\xff'):\n    return x\n",
+            "syn_ellipsis_default": "def transform(x=...):\n    return x\n",
+            "syn_tuple_default": "def transform(x=(1, 2)):\n    return x\n",
+            "syn_set_default": "def transform(x={1, 2}):\n    return x\n",
+            "syn_complex_default": "def transform(x=1+2j):\n    return x\n",
+        }
+        for name, code in cases.items():
+            script = _create_script(client, pid, name, code)
+            inspect = client.get(
+                f"/api/scripts/{script['id']}/contract-inspection?project_id={pid}"
+            )
+            assert inspect.status_code == 200, inspect.text
+            body = inspect.json()
+            assert body["parse_status"] == "ok"
+            param = body["parameters"][0]
+            assert param["name"] == "x"
+            assert param["default_repr"]
+            json.dumps(body)
+            if name == "syn_tuple_default":
+                assert param["default_value"] == [1, 2]
+            else:
+                assert param["default_value"] is None
+
+        ordinary = inspect_script_source(SYN_SCRIPT_R2, "derive_syn_fas")
+        defaults = {item["name"]: item for item in ordinary["parameters"]}
+        assert defaults["min_age"]["default_repr"] == "18"
+        assert defaults["min_age"]["default_value"] == 18
+        assert defaults["arm"]["default_repr"] == "'SYN-A'"
+        assert defaults["arm"]["default_value"] == "SYN-A"
+
+    def test_stale_inspection_cannot_overwrite_newer_revision(self, c23_env):
+        client: TestClient = c23_env["client"]
+        SessionFactory = c23_env["SessionFactory"]
+        project = _create_project(client, "SYN-C23-STALE-SAVE")
+        pid = project["id"]
+        script = _create_script(
+            client,
+            pid,
+            "transform",
+            "def transform(x: int) -> int:\n    return x\n",
+        )
+        sid = script["id"]
+        first = client.get(f"/api/scripts/{sid}/contract-inspection?project_id={pid}")
+        assert first.status_code == 200, first.text
+        stale = first.json()
+        advanced = client.put(
+            f"/api/scripts/{sid}?project_id={pid}",
+            json={"code": "def transform(y: str) -> str:\n    return y\n"},
+        )
+        assert advanced.status_code == 200, advanced.text
+        assert advanced.json()["current_revision_number"] == 2
+        rejected = client.put(
+            f"/api/scripts/{sid}?project_id={pid}",
+            json={
+                "parameters_schema": stale["proposed_parameters_schema"],
+                "returns_schema": stale["proposed_returns_schema"],
+                "expected_revision_number": stale["inspected_revision_number"],
+                "expected_code_sha256": stale["inspected_code_sha256"],
+            },
+        )
+        assert rejected.status_code == 409, rejected.text
+        assert "SCRIPT_REVISION_MISMATCH" in rejected.text
+        current = client.get(f"/api/scripts/{sid}?project_id={pid}")
+        assert current.status_code == 200
+        assert current.json()["current_revision_number"] == 2
+        assert current.json()["parameters_schema"] is None
+        fresh = client.get(f"/api/scripts/{sid}/contract-inspection?project_id={pid}")
+        assert fresh.status_code == 200, fresh.text
+        saved = client.put(
+            f"/api/scripts/{sid}?project_id={pid}",
+            json={
+                "parameters_schema": fresh.json()["proposed_parameters_schema"],
+                "returns_schema": fresh.json()["proposed_returns_schema"],
+                "expected_revision_number": fresh.json()["inspected_revision_number"],
+                "expected_code_sha256": fresh.json()["inspected_code_sha256"],
+            },
+        )
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["parameters_schema"]["required"] == ["y"]
+        with SessionFactory() as db:
+            assert db.query(ScriptRevision).filter(ScriptRevision.script_id == sid).count() == 2
+
+    def test_rebound_entry_does_not_publish_stale_contract(self):
+        duplicate = inspect_script_source(
+            "def transform(x: int) -> int:\n    return x\n\ndef transform(y: str) -> str:\n    return y\n",
+            "transform",
+        )
+        assert duplicate["parse_status"] == "ok"
+        assert duplicate["entry_function_signature"] == "def transform(y: str) -> str"
+        assert [item["name"] for item in duplicate["parameters"]] == ["y"]
+
+        rebound = inspect_script_source(
+            "def alternate(y: str) -> str:\n    return y\n\n"
+            "def transform(x: int) -> int:\n    return x\n\n"
+            "transform = alternate\n",
+            "transform",
+        )
+        assert rebound["parse_status"] == "no_entry_function"
+        assert rebound["entry_function"] is None
+        assert rebound["proposed_parameters_schema"] is None
+
+    def test_nul_byte_diagnostic_points_to_exact_line_and_column(self, c23_env):
+        payload = inspect_script_source("def transform(x):\n    pass\x00", "transform")
+        assert payload["parse_status"] == "syntax_error"
+        assert payload["syntax_error"]["lineno"] == 2
+        assert payload["syntax_error"]["offset"] == 9
+        assert "pass" in payload["syntax_error"]["text"]
+
+        client: TestClient = c23_env["client"]
+        project = _create_project(client, "SYN-C23-NUL")
+        pid = project["id"]
+        script = _create_script(client, pid, "transform", "def transform(x):\n    pass\x00")
+        inspect = client.get(
+            f"/api/scripts/{script['id']}/contract-inspection?project_id={pid}"
+        )
+        assert inspect.status_code == 200, inspect.text
+        body = inspect.json()
+        assert body["parse_status"] == "syntax_error"
+        assert body["syntax_error"]["lineno"] == 2
+        assert body["syntax_error"]["offset"] == 9

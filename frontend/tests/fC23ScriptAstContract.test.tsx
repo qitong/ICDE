@@ -245,6 +245,8 @@ describe('PIS-C23 ScriptMetadataView AST contract preview, impact list, and race
       if (url.includes('/api/scripts/syn-script-fas') && init?.method === 'PUT') {
         const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
         expect(body.code).toBeUndefined();
+        expect(body.expected_revision_number).toBe(2);
+        expect(body.expected_code_sha256).toBe(SHA_R2);
         return new Response(
           JSON.stringify({
             ...script,

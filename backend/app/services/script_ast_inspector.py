@@ -8,11 +8,14 @@ It never imports, compiles for execution, or evaluates researcher code.
 from __future__ import annotations
 
 import ast
+import json
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 _DEFAULT_REPR_LIMIT = 120
+_JSON_SAFE_DEFAULT_LIMIT = 240
 _PREFERRED_FALLBACK_NAMES = ("transform", "main", "run")
+_UNSUPPORTED_JSON = object()
 
 
 def inspect_script_source(source: str, script_name: str) -> Dict[str, Any]:
@@ -23,16 +26,22 @@ def inspect_script_source(source: str, script_name: str) -> Dict[str, Any]:
     `syntax_error` diagnostics. Never executes the supplied source.
     """
     text = source if isinstance(source, str) else ""
+    if "\x00" in text:
+        return _syntax_error_payload(
+            _nul_diagnostic(text, "source code string cannot contain null bytes"),
+            text,
+        )
     try:
         tree = ast.parse(text, mode="exec")
     except SyntaxError as exc:
+        if "\x00" in text or not exc.lineno:
+            return _syntax_error_payload(
+                _value_error_diagnostic(ValueError(exc.msg or str(exc)), text),
+                text,
+            )
         return _syntax_error_payload(exc, text)
     except ValueError as exc:
-        fake = SyntaxError(str(exc) or "source could not be parsed")
-        fake.lineno = 1
-        fake.offset = 1
-        fake.text = text.splitlines()[0] if text.splitlines() else ""
-        return _syntax_error_payload(fake, text)
+        return _syntax_error_payload(_value_error_diagnostic(exc, text), text)
 
     module_doc = ast.get_docstring(tree) or ""
     functions = [
@@ -40,7 +49,24 @@ def inspect_script_source(source: str, script_name: str) -> Dict[str, Any]:
         for node in tree.body
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     ]
-    entry = _select_entry_function(functions, script_name)
+    live_functions = _live_top_level_functions(tree)
+    if _entry_name_is_rebound(functions, live_functions, script_name):
+        summary = _first_paragraph(module_doc)
+        return {
+            "parse_status": "no_entry_function",
+            "syntax_error": None,
+            "entry_function": None,
+            "entry_function_signature": None,
+            "is_async_entry": False,
+            "parameters": [],
+            "returns": None,
+            "summary": summary,
+            "module_docstring": module_doc,
+            "proposed_parameters_schema": None,
+            "proposed_returns_schema": None,
+            "proposed_description": summary or None,
+        }
+    entry = _select_entry_function(live_functions, script_name)
     if entry is None:
         summary = _first_paragraph(module_doc)
         return {
@@ -110,6 +136,83 @@ def _syntax_error_payload(exc: SyntaxError, source: str) -> Dict[str, Any]:
     }
 
 
+def _nul_diagnostic(source: str, message: str) -> SyntaxError:
+    fake = SyntaxError(message)
+    nul_at = source.find("\x00")
+    prefix = source[:nul_at] if nul_at >= 0 else ""
+    lineno = prefix.count("\n") + 1
+    last_nl = prefix.rfind("\n")
+    offset = (nul_at - last_nl) if nul_at >= 0 else 1
+    line_start = last_nl + 1
+    line_end = source.find("\n", max(nul_at, 0))
+    if line_end < 0:
+        line_end = len(source)
+    fake.lineno = lineno
+    fake.offset = offset
+    fake.text = source[line_start:line_end]
+    fake.msg = message
+    return fake
+
+
+def _value_error_diagnostic(exc: ValueError, source: str) -> SyntaxError:
+    message = str(exc) or "source could not be parsed"
+    if "\x00" in source:
+        return _nul_diagnostic(source, message)
+    fake = SyntaxError(message)
+    fake.lineno = 1
+    fake.offset = 1
+    fake.text = source.splitlines()[0] if source.splitlines() else ""
+    fake.msg = message
+    return fake
+
+
+def _stored_names(node: ast.AST) -> List[str]:
+    names: List[str] = []
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store):
+            names.append(child.id)
+        elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.append(child.name)
+        elif isinstance(child, ast.alias):
+            bound = child.asname or child.name.split(".", 1)[0]
+            if bound and bound != "*":
+                names.append(bound)
+    return names
+
+
+def _live_top_level_functions(tree: ast.AST) -> List[ast.AST]:
+    live: Dict[str, ast.AST] = {}
+    body = getattr(tree, "body", [])
+    for node in body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            live[node.name] = node
+            continue
+        for name in _stored_names(node):
+            live.pop(name, None)
+    return list(live.values())
+
+
+def _entry_name_is_rebound(
+    declared: Sequence[ast.AST],
+    live: Sequence[ast.AST],
+    script_name: str,
+) -> bool:
+    wanted = (script_name or "").strip()
+    if not wanted:
+        return False
+    declared_names = {
+        node.name
+        for node in declared
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    live_names = {
+        node.name
+        for node in live
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    return wanted in declared_names and wanted not in live_names
+
+
 def _select_entry_function(
     functions: Sequence[ast.AST],
     script_name: str,
@@ -121,15 +224,13 @@ def _select_entry_function(
     ]
     if not typed:
         return None
+    by_name = {node.name: node for node in typed}
     wanted = (script_name or "").strip()
-    if wanted:
-        for node in typed:
-            if node.name == wanted:
-                return node
+    if wanted and wanted in by_name:
+        return by_name[wanted]
     for fallback in _PREFERRED_FALLBACK_NAMES:
-        for node in typed:
-            if node.name == fallback:
-                return node
+        if fallback in by_name:
+            return by_name[fallback]
     for node in typed:
         if not node.name.startswith("_"):
             return node
@@ -213,29 +314,65 @@ def _unparse_or_any(node: Optional[ast.AST]) -> str:
     return rendered or "Any"
 
 
+def _json_safe_literal_from_ast(node: ast.AST) -> Any:
+    """Convert a default AST node into a JSON-safe value without evaluating code."""
+    if isinstance(node, ast.Constant):
+        value = node.value
+        if value is None or isinstance(value, (bool, int, str)):
+            return value
+        if isinstance(value, float) and value == value and value not in (float("inf"), float("-inf")):
+            return value
+        return _UNSUPPORTED_JSON
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        inner = _json_safe_literal_from_ast(node.operand)
+        if inner is _UNSUPPORTED_JSON or not isinstance(inner, (int, float)) or isinstance(inner, bool):
+            return _UNSUPPORTED_JSON
+        return inner if isinstance(node.op, ast.UAdd) else -inner
+    if isinstance(node, (ast.List, ast.Tuple)):
+        items: List[Any] = []
+        for elt in node.elts:
+            converted = _json_safe_literal_from_ast(elt)
+            if converted is _UNSUPPORTED_JSON:
+                return _UNSUPPORTED_JSON
+            items.append(converted)
+        return items
+    if isinstance(node, ast.Dict):
+        converted_dict: Dict[str, Any] = {}
+        for key_node, value_node in zip(node.keys, node.values):
+            if key_node is None:
+                return _UNSUPPORTED_JSON
+            key = _json_safe_literal_from_ast(key_node)
+            value = _json_safe_literal_from_ast(value_node)
+            if key is _UNSUPPORTED_JSON or value is _UNSUPPORTED_JSON:
+                return _UNSUPPORTED_JSON
+            if not isinstance(key, (str, int, float, bool)) or key is None:
+                return _UNSUPPORTED_JSON
+            converted_dict[key if isinstance(key, str) else str(key)] = value
+        return converted_dict
+    return _UNSUPPORTED_JSON
+
+
 def _safe_default_repr(node: ast.AST) -> Tuple[str, Any]:
-    literal_value: Any = None
-    is_literal = False
-    try:
-        literal_value = ast.literal_eval(node)
-        is_literal = True
-    except Exception:
-        is_literal = False
-
-    if is_literal:
-        rendered = repr(literal_value)
-        if len(rendered) > _DEFAULT_REPR_LIMIT:
-            rendered = rendered[: _DEFAULT_REPR_LIMIT - 3] + "..."
-        return rendered, literal_value
-
     try:
         rendered = ast.unparse(node)
     except Exception:
         rendered = "<unparsed>"
     rendered = rendered.strip() or "<unparsed>"
+    json_value = _json_safe_literal_from_ast(node)
+    if json_value is not _UNSUPPORTED_JSON:
+        try:
+            dumped = json.dumps(json_value, ensure_ascii=False)
+        except TypeError:
+            json_value = _UNSUPPORTED_JSON
+        else:
+            if len(dumped) > _JSON_SAFE_DEFAULT_LIMIT:
+                json_value = _UNSUPPORTED_JSON
     if len(rendered) > _DEFAULT_REPR_LIMIT:
         rendered = rendered[: _DEFAULT_REPR_LIMIT - 3] + "..."
-    return rendered, None
+        json_value = _UNSUPPORTED_JSON
+    if json_value is _UNSUPPORTED_JSON:
+        return rendered, None
+    return rendered, json_value
 
 
 def _format_signature(fn: ast.AST) -> str:

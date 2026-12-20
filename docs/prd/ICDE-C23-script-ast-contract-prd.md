@@ -15,7 +15,7 @@
 `PIS-C23` 作为**功能 Feature**，向研究者提供：
 
 1. **只读静态 AST 契约预览**：入口函数签名、检查修订 `r{N}` 与短 SHA-256、参数表（参数名 / 类型注解 / 必填可选 / 默认值 / Docstring 说明）与返回契约。
-2. **显式确认写入脚本契约元数据**：仅在检查**当前修订**且解析出有效入口函数时，允许把 `parameters_schema` / `returns_schema`（以及可选 docstring `description`）写入脚本元数据；不改 `code`，不新增 `ScriptRevision`。
+2. **显式确认写入脚本契约元数据**：仅在检查**当前修订**且解析出有效入口函数时，允许把 `parameters_schema` / `returns_schema`（以及可选 docstring `description`）写入脚本元数据；保存时必须携带检查时的 `expected_revision_number` 与 `expected_code_sha256`，不匹配则 HTTP 409 并要求重新检查；不改 `code`，不新增 `ScriptRevision`。
 3. **下游派生数据集锁定修订影响清单（只读）**：汇总绑定该脚本的同课题 `DERIVED` 数据集，区分 `对齐当前修订` / `锁定旧修订` / `Stale`，并支持跳转数据集详情。
 
 ---
@@ -38,7 +38,9 @@
 - 入口函数选择：优先与 `script.name` 精确同名的顶层函数，否则 `transform` / `main` / `run`，否则第一个公开顶层函数，否则仅存在 `_` 前缀函数时取第一个顶层函数。
 - 无顶层函数时返回 `parse_status="no_entry_function"`、HTTP 200，不升为 500。
 - `SyntaxError` / 空字节 / `ValueError` 返回 HTTP 200 + `parse_status="syntax_error"` 与精确 `lineno` / `offset` / `text`，不写库，已保存元数据保持不变；下游影响清单仍返回。
-- 参数覆盖 positional-only、标准、`*vararg`、keyword-only、`**kwarg`；默认值仅静态表示字面量，任意表达式只做有界 `ast.unparse`，绝不求值。
+- 参数覆盖 positional-only、标准、`*vararg`、keyword-only、`**kwarg`；默认值只做有界 `ast.unparse`，绝不求值。JSON 可序列化字面量可进入 `default_value`；bytes / ellipsis / set / complex 等仅保留静态 `default_repr`，接口仍返回 HTTP 200。
+- 同名入口以后一次顶层定义为准；若入口名随后被赋值或其他绑定覆盖，返回 `no_entry_function`，不发布过期契约。
+- `ValueError` / NUL 诊断必须给出 NUL 所在行、列与该行文本。
 
 ### 3.2 课题作用域只读接口（工程子项）
 

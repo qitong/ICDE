@@ -126,15 +126,20 @@ export function ScriptMetadataView({ script: propScript }: ScriptMetadataViewPro
   }, [selectedScript?.id, currentProjectId, selectedScript?.description]);
 
   const handleApplyContract = async () => {
-    if (!selectedScript || !inspection || !canApplyInspectedContract(inspection)) {
+    if (!selectedScript || !inspection || !canApplyInspectedContract(inspection, selectedScript)) {
       return;
     }
     setApplyBusy(true);
     setApplyError(null);
     try {
-      const payload: Partial<ScriptCreate> = {
+      const payload: Partial<ScriptCreate> & {
+        expected_revision_number: number;
+        expected_code_sha256: string;
+      } = {
         parameters_schema: inspection.proposed_parameters_schema ?? undefined,
         returns_schema: inspection.proposed_returns_schema ?? undefined,
+        expected_revision_number: inspection.inspected_revision_number,
+        expected_code_sha256: inspection.inspected_code_sha256,
       };
       const currentDescription = (selectedScript.description || '').trim();
       if (
@@ -146,6 +151,7 @@ export function ScriptMetadataView({ script: propScript }: ScriptMetadataViewPro
       await handleUpdate(payload);
     } catch (error) {
       setApplyError(error instanceof Error ? error.message : '写入脚本契约失败');
+      setReloadNonce((value) => value + 1);
     } finally {
       setApplyBusy(false);
     }
@@ -188,7 +194,8 @@ export function ScriptMetadataView({ script: propScript }: ScriptMetadataViewPro
   }
 
   const keywords = selectedScript.keywords ?? [];
-  const applyEnabled = canApplyInspectedContract(inspection) && !applyBusy && !inspectionLoading;
+  const applyEnabled =
+    canApplyInspectedContract(inspection, selectedScript) && !applyBusy && !inspectionLoading;
   const syntaxDiagnostic = formatSyntaxDiagnostic(inspection?.syntax_error);
   const currentRevisionNumber =
     inspection?.current_revision_number ?? selectedScript.current_revision_number ?? 1;

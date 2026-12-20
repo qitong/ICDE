@@ -85,6 +85,8 @@ class ScriptUpdate(BaseModel):
     functions: Optional[List[FunctionDefinition]] = None
     use_cases: Optional[List[str]] = None
     example_calls: Optional[List[ExampleCall]] = None
+    expected_revision_number: Optional[int] = Field(None, ge=1)
+    expected_code_sha256: Optional[str] = Field(None, pattern=r"^[0-9a-f]{64}$")
 
 
 class ScriptResponse(BaseModel):
