@@ -136,20 +136,39 @@ def _syntax_error_payload(exc: SyntaxError, source: str) -> Dict[str, Any]:
     }
 
 
+def _source_line_location(source: str, index: int) -> Tuple[int, int, str]:
+    """Return 1-based line/column and the current line for any universal newline."""
+    lineno = 1
+    line_start = 0
+    cursor = 0
+    limit = max(index, 0)
+    while cursor < limit and cursor < len(source):
+        char = source[cursor]
+        if char == "\r":
+            lineno += 1
+            cursor += 2 if cursor + 1 < len(source) and source[cursor + 1] == "\n" else 1
+            line_start = cursor
+            continue
+        if char == "\n":
+            lineno += 1
+            cursor += 1
+            line_start = cursor
+            continue
+        cursor += 1
+    line_end = line_start
+    while line_end < len(source) and source[line_end] not in "\r\n":
+        line_end += 1
+    offset = (index - line_start + 1) if index >= 0 else 1
+    return lineno, offset, source[line_start:line_end]
+
+
 def _nul_diagnostic(source: str, message: str) -> SyntaxError:
     fake = SyntaxError(message)
     nul_at = source.find("\x00")
-    prefix = source[:nul_at] if nul_at >= 0 else ""
-    lineno = prefix.count("\n") + 1
-    last_nl = prefix.rfind("\n")
-    offset = (nul_at - last_nl) if nul_at >= 0 else 1
-    line_start = last_nl + 1
-    line_end = source.find("\n", max(nul_at, 0))
-    if line_end < 0:
-        line_end = len(source)
+    lineno, offset, text = _source_line_location(source, nul_at)
     fake.lineno = lineno
     fake.offset = offset
-    fake.text = source[line_start:line_end]
+    fake.text = text
     fake.msg = message
     return fake
 
@@ -167,16 +186,46 @@ def _value_error_diagnostic(exc: ValueError, source: str) -> SyntaxError:
 
 
 def _stored_names(node: ast.AST) -> List[str]:
+    """Collect names bound in the current module scope, ignoring nested local scopes."""
     names: List[str] = []
-    for child in ast.walk(node):
-        if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store):
-            names.append(child.id)
-        elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            names.append(child.name)
-        elif isinstance(child, ast.alias):
-            bound = child.asname or child.name.split(".", 1)[0]
+
+    def visit(current: ast.AST) -> None:
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            names.append(current.name)
+            for decorator in current.decorator_list:
+                visit(decorator)
+            return
+        if isinstance(current, ast.ClassDef):
+            names.append(current.name)
+            for decorator in current.decorator_list:
+                visit(decorator)
+            for base in current.bases:
+                visit(base)
+            for keyword in current.keywords:
+                visit(keyword)
+            return
+        if isinstance(current, ast.Lambda):
+            for default in list(current.args.defaults) + [
+                item for item in current.args.kw_defaults if item is not None
+            ]:
+                visit(default)
+            return
+        if isinstance(current, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            for generator in current.generators:
+                visit(generator.iter)
+            return
+        if isinstance(current, ast.Name) and isinstance(current.ctx, ast.Store):
+            names.append(current.id)
+        elif isinstance(current, ast.alias):
+            bound = current.asname or current.name.split(".", 1)[0]
             if bound and bound != "*":
                 names.append(bound)
+        elif isinstance(current, ast.ExceptHandler) and current.name:
+            names.append(current.name)
+        for child in ast.iter_child_nodes(current):
+            visit(child)
+
+    visit(node)
     return names
 
 
@@ -314,12 +363,22 @@ def _unparse_or_any(node: Optional[ast.AST]) -> str:
     return rendered or "Any"
 
 
+def _is_json_safe_text(value: str) -> bool:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _json_safe_literal_from_ast(node: ast.AST) -> Any:
     """Convert a default AST node into a JSON-safe value without evaluating code."""
     if isinstance(node, ast.Constant):
         value = node.value
-        if value is None or isinstance(value, (bool, int, str)):
+        if value is None or isinstance(value, (bool, int)):
             return value
+        if isinstance(value, str):
+            return value if _is_json_safe_text(value) else _UNSUPPORTED_JSON
         if isinstance(value, float) and value == value and value not in (float("inf"), float("-inf")):
             return value
         return _UNSUPPORTED_JSON
@@ -347,6 +406,8 @@ def _json_safe_literal_from_ast(node: ast.AST) -> Any:
                 return _UNSUPPORTED_JSON
             if not isinstance(key, (str, int, float, bool)) or key is None:
                 return _UNSUPPORTED_JSON
+            if isinstance(key, str) and not _is_json_safe_text(key):
+                return _UNSUPPORTED_JSON
             converted_dict[key if isinstance(key, str) else str(key)] = value
         return converted_dict
     return _UNSUPPORTED_JSON
@@ -362,7 +423,8 @@ def _safe_default_repr(node: ast.AST) -> Tuple[str, Any]:
     if json_value is not _UNSUPPORTED_JSON:
         try:
             dumped = json.dumps(json_value, ensure_ascii=False)
-        except TypeError:
+            dumped.encode("utf-8")
+        except (TypeError, UnicodeEncodeError, ValueError):
             json_value = _UNSUPPORTED_JSON
         else:
             if len(dumped) > _JSON_SAFE_DEFAULT_LIMIT:

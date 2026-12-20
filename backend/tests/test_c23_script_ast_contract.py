@@ -854,6 +854,32 @@ class TestC23ReviewRegressions:
         assert defaults["arm"]["default_repr"] == "'SYN-A'"
         assert defaults["arm"]["default_value"] == "SYN-A"
 
+    def test_escaped_surrogate_default_returns_http_200(self, c23_env):
+        client: TestClient = c23_env["client"]
+        project = _create_project(client, "SYN-C23-SURROGATE")
+        pid = project["id"]
+        script = _create_script(
+            client,
+            pid,
+            "transform",
+            "def transform(x='\\uD800'):\n    return x\n",
+        )
+        inspect = client.get(
+            f"/api/scripts/{script['id']}/contract-inspection?project_id={pid}"
+        )
+        assert inspect.status_code == 200, inspect.text
+        body = inspect.json()
+        assert body["parse_status"] == "ok"
+        param = body["parameters"][0]
+        assert param["name"] == "x"
+        assert param["default_value"] is None
+        assert param["default_repr"]
+        json.dumps(body, ensure_ascii=False).encode("utf-8")
+        inspect.text.encode("utf-8")
+
+        safe = inspect_script_source("def transform(x='SYN-A'):\n    return x\n", "transform")
+        assert safe["parameters"][0]["default_value"] == "SYN-A"
+
     def test_stale_inspection_cannot_overwrite_newer_revision(self, c23_env):
         client: TestClient = c23_env["client"]
         SessionFactory = c23_env["SessionFactory"]
@@ -925,6 +951,57 @@ class TestC23ReviewRegressions:
         assert rebound["entry_function"] is None
         assert rebound["proposed_parameters_schema"] is None
 
+    def test_class_local_shadow_keeps_module_entry_contract(self, c23_env):
+        class_local = inspect_script_source(
+            "def transform(df):\n    return df\n\n"
+            "class Helper:\n    def method(self):\n        transform = 1\n",
+            "transform",
+        )
+        assert class_local["parse_status"] == "ok"
+        assert class_local["entry_function"] == "transform"
+        assert class_local["entry_function_signature"] == "def transform(df)"
+
+        method_named = inspect_script_source(
+            "def transform(df):\n    return df\n\n"
+            "class Helper:\n    def transform(self):\n        return 1\n",
+            "transform",
+        )
+        assert method_named["parse_status"] == "ok"
+        assert method_named["entry_function"] == "transform"
+
+        nested_fn = inspect_script_source(
+            "def transform(df):\n    return df\n\n"
+            "def helper():\n    transform = 1\n    return transform\n",
+            "transform",
+        )
+        assert nested_fn["parse_status"] == "ok"
+        assert nested_fn["entry_function"] == "transform"
+
+        client: TestClient = c23_env["client"]
+        project = _create_project(client, "SYN-C23-CLASS-SHADOW")
+        pid = project["id"]
+        script = _create_script(
+            client,
+            pid,
+            "transform",
+            "def transform(df):\n    return df\n\n"
+            "class Helper:\n    def method(self):\n        transform = 1\n",
+        )
+        inspect = client.get(
+            f"/api/scripts/{script['id']}/contract-inspection?project_id={pid}"
+        )
+        assert inspect.status_code == 200, inspect.text
+        body = inspect.json()
+        assert body["parse_status"] == "ok"
+        assert body["entry_function"] == "transform"
+
+        rebound = inspect_script_source(
+            "def transform(df):\n    return df\n\n"
+            "class transform:\n    pass\n",
+            "transform",
+        )
+        assert rebound["parse_status"] == "no_entry_function"
+
     def test_nul_byte_diagnostic_points_to_exact_line_and_column(self, c23_env):
         payload = inspect_script_source("def transform(x):\n    pass\x00", "transform")
         assert payload["parse_status"] == "syntax_error"
@@ -944,3 +1021,29 @@ class TestC23ReviewRegressions:
         assert body["parse_status"] == "syntax_error"
         assert body["syntax_error"]["lineno"] == 2
         assert body["syntax_error"]["offset"] == 9
+
+        crlf = inspect_script_source("def transform(x):\r\n    pass\x00", "transform")
+        assert crlf["syntax_error"]["lineno"] == 2
+        assert crlf["syntax_error"]["offset"] == 9
+        assert crlf["syntax_error"]["text"] == "    pass\x00"
+
+        bare_cr = inspect_script_source("def transform(x):\r    pass\x00", "transform")
+        assert bare_cr["parse_status"] == "syntax_error"
+        assert bare_cr["syntax_error"]["lineno"] == 2
+        assert bare_cr["syntax_error"]["offset"] == 9
+        assert bare_cr["syntax_error"]["text"] == "    pass\x00"
+
+        cr_project = _create_project(client, "SYN-C23-NUL-CR")
+        cr_pid = cr_project["id"]
+        cr_script = _create_script(
+            client, cr_pid, "transform", "def transform(x):\r    pass\x00"
+        )
+        cr_inspect = client.get(
+            f"/api/scripts/{cr_script['id']}/contract-inspection?project_id={cr_pid}"
+        )
+        assert cr_inspect.status_code == 200, cr_inspect.text
+        cr_body = cr_inspect.json()
+        assert cr_body["parse_status"] == "syntax_error"
+        assert cr_body["syntax_error"]["lineno"] == 2
+        assert cr_body["syntax_error"]["offset"] == 9
+        assert cr_body["syntax_error"]["text"] == "    pass\x00"
