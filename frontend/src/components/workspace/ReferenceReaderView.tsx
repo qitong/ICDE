@@ -22,6 +22,7 @@ import type {
 import {
   type ActiveReferenceRequestSlot,
   type ActiveReferenceSearchSlot,
+  type ActiveReferenceCompareSlot,
   buildReferenceMentionPath,
   buildSectionDomId,
   formatReferenceFileSize,
@@ -31,6 +32,8 @@ import {
   formatTocOutlineLabel,
   ReferenceRequestGuard,
   ReferenceSearchGuard,
+  ReferenceCompareGuard,
+  compareReferenceDocuments,
   splitTextWithQueryHighlights,
 } from '../../utils/referenceLibrary';
 import { isAbortError } from '../../utils/workspaceState';
@@ -64,6 +67,7 @@ export function ReferenceReaderView() {
 
   const docGuardRef = useRef(new ReferenceRequestGuard());
   const searchGuardRef = useRef(new ReferenceSearchGuard());
+  const compareGuardRef = useRef(new ReferenceCompareGuard());
   const sectionContainerRef = useRef<HTMLDivElement | null>(null);
 
   const [loadingSlot, setLoadingSlot] = useState<ActiveReferenceRequestSlot | null>(null);
@@ -79,6 +83,87 @@ export function ReferenceReaderView() {
   const [searchError, setSearchError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const pendingJumpSectionIdRef = useRef<string | null>(null);
+  const [compareMode, setCompareMode] = useState(false);
+  const [baselineSelection, setBaselineSelection] = useState<string | null>(null);
+  const [targetSelection, setTargetSelection] = useState<string | null>(null);
+  const [onlyChanged, setOnlyChanged] = useState(false);
+  const [chapterQuery, setChapterQuery] = useState('');
+  const [compareLoadingSlot, setCompareLoadingSlot] = useState<ActiveReferenceCompareSlot | null>(null);
+  const [compareDocs, setCompareDocs] = useState<{ baseline: ReferenceDocumentDetail; target: ReferenceDocumentDetail } | null>(null);
+  const [compareError, setCompareError] = useState<string | null>(null);
+  const baselineId = scopedReferences.some((refDoc) => refDoc.id === baselineSelection)
+    ? baselineSelection : scopedReferences[0]?.id ?? null;
+  const targetId = scopedReferences.some((refDoc) => refDoc.id === targetSelection)
+    ? targetSelection : scopedReferences[1]?.id ?? scopedReferences[0]?.id ?? null;
+  const compareContextRef = useRef({ projectId: activeProjectId, baselineId, targetId, compareMode });
+  compareContextRef.current = { projectId: activeProjectId, baselineId, targetId, compareMode };
+
+  useEffect(() => {
+    const guard = compareGuardRef.current;
+    if (!compareMode || !activeProjectId || !baselineId || !targetId || baselineId === targetId) {
+      guard.abort();
+      setCompareLoadingSlot(null);
+      setCompareDocs(null);
+      setCompareError(null);
+      return;
+    }
+    const baselineSummary = scopedReferences.find((refDoc) => refDoc.id === baselineId);
+    const targetSummary = scopedReferences.find((refDoc) => refDoc.id === targetId);
+    if (!baselineSummary?.has_text_layer || !targetSummary?.has_text_layer ||
+        baselineSummary.parse_status !== 'parsed' || targetSummary.parse_status !== 'parsed') {
+      guard.abort();
+      setCompareLoadingSlot(null);
+      setCompareDocs(null);
+      setCompareError('该资料无可用文本层，不支持正文条款对照');
+      return;
+    }
+    const request = guard.begin(activeProjectId, baselineId, targetId);
+    setCompareLoadingSlot(request.slot);
+    setCompareDocs(null);
+    setCompareError(null);
+    void (async () => {
+      try {
+        const [baseline, target] = await Promise.all([
+          api.getReference(baselineId, activeProjectId, request.signal),
+          api.getReference(targetId, activeProjectId, request.signal),
+        ]);
+        const current = compareContextRef.current;
+        if (!request.isCurrent(current.projectId, current.baselineId, current.targetId, current.compareMode)) return;
+        if (baseline.project_id !== activeProjectId || target.project_id !== activeProjectId ||
+            baseline.id !== baselineId || target.id !== targetId) {
+          throw new Error('Reference response did not match the selected project and documents.');
+        }
+        compareReferenceDocuments(baseline, target);
+        setCompareDocs({ baseline, target });
+      } catch (err) {
+        const current = compareContextRef.current;
+        if (!request.isCurrent(current.projectId, current.baselineId, current.targetId, current.compareMode) || isAbortError(err)) return;
+        setCompareError(err instanceof Error ? err.message : 'Failed to compare references');
+      } finally {
+        setCompareLoadingSlot((prev) => request.settle(prev));
+      }
+    })();
+    return () => guard.abort();
+  }, [compareMode, activeProjectId, baselineId, targetId, scopedReferences]);
+
+  const comparison = useMemo(() => {
+    if (!compareDocs || !compareMode || compareDocs.baseline.project_id !== activeProjectId ||
+        compareDocs.baseline.id !== baselineId || compareDocs.target.id !== targetId) return null;
+    return compareReferenceDocuments(compareDocs.baseline, compareDocs.target);
+  }, [compareDocs, compareMode, activeProjectId, baselineId, targetId]);
+
+  const visibleClauses = useMemo(() => comparison?.clauses.filter((clause) =>
+    (!onlyChanged || clause.status !== 'same') &&
+    clause.title.toLocaleLowerCase().includes(chapterQuery.trim().toLocaleLowerCase())
+  ) ?? [], [comparison, onlyChanged, chapterQuery]);
+
+  const openComparisonSection = useCallback((referenceId: string, sectionId: string) => {
+    compareGuardRef.current.abort();
+    pendingJumpSectionIdRef.current = sectionId;
+    didCrossDocJumpRef.current = true;
+    setCompareMode(false);
+    viewReference(referenceId);
+  }, [viewReference]);
 
   // Synchronize selectedReferenceId if user entered tab without explicit selection
   useEffect(() => {
@@ -92,7 +177,7 @@ export function ReferenceReaderView() {
     const docGuard = docGuardRef.current;
     const searchGuard = searchGuardRef.current;
 
-    if (!activeProjectId || !effectiveReferenceId) {
+    if (compareMode || !activeProjectId || !effectiveReferenceId) {
       docGuard.abort();
       searchGuard.abort();
       setLoadingSlot(null);
@@ -159,7 +244,7 @@ export function ReferenceReaderView() {
       docGuard.abort();
       searchGuard.abort();
     };
-  }, [activeProjectId, effectiveReferenceId]);
+  }, [activeProjectId, effectiveReferenceId, compareMode]);
 
   const scrollToSection = useCallback((sectionId: string, highlightTerms?: string) => {
     setActiveSectionId(sectionId);
@@ -316,7 +401,8 @@ export function ReferenceReaderView() {
     >
       {/* Top document metadata & Pure Local BM25 clause search bar */}
       <div className="border-b border-border bg-surface/60 px-4 py-3 space-y-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+        {compareMode && <h2 className="text-sm font-semibold text-foreground">Protocol & SAP revision comparison</h2>}
+        <div className={`${compareMode ? 'hidden' : 'flex'} flex-wrap items-center justify-between gap-2`}>
           <div className="flex items-center gap-2 min-w-0">
             <BookOpen size={18} className="text-orange-600 shrink-0" />
             {scopedReferences.length > 1 ? (
@@ -394,7 +480,21 @@ export function ReferenceReaderView() {
           )}
         </div>
 
+        <div className="flex items-center gap-2" aria-label="Reference reader mode">
+          <button type="button" data-testid="reference-read-mode" aria-pressed={!compareMode}
+            onClick={() => { compareGuardRef.current.abort(); setCompareMode(false); }}
+            className={`px-3 py-1.5 rounded-md text-xs border ${!compareMode ? 'bg-primary text-white border-primary' : 'bg-background border-border text-foreground'}`}>
+            Read document
+          </button>
+          <button type="button" data-testid="reference-compare-mode" aria-pressed={compareMode}
+            onClick={() => setCompareMode(true)}
+            className={`px-3 py-1.5 rounded-md text-xs border ${compareMode ? 'bg-primary text-white border-primary' : 'bg-background border-border text-foreground'}`}>
+            Compare two revisions
+          </button>
+        </div>
+
         {/* Inline BM25 Clause Search Form */}
+        {!compareMode && <>
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -553,10 +653,96 @@ export function ReferenceReaderView() {
             )}
           </div>
         )}
+        </>}
       </div>
 
       {/* Main Split Reader: Left Chapter/Page TOC + Right Formatted Clause Reader */}
-      {isLoading && !detail ? (
+      {compareMode ? (
+        <div data-testid="reference-comparison" className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
+          <div className="rounded-lg border border-border bg-surface p-3 space-y-3">
+            <div className="flex flex-wrap items-end gap-2">
+              <label className="text-xs text-muted flex flex-col gap-1 flex-1 min-w-[180px]">
+                Baseline reference
+                <select data-testid="compare-baseline-selector" value={baselineId ?? ''}
+                  onChange={(event) => { compareGuardRef.current.abort(); setBaselineSelection(event.target.value); }}
+                  className="rounded-md border border-border bg-background px-2 py-1.5 text-foreground">
+                  {scopedReferences.map((refDoc) => <option key={refDoc.id} value={refDoc.id}>{refDoc.filename}</option>)}
+                </select>
+              </label>
+              <button type="button" data-testid="compare-swap" disabled={scopedReferences.length < 2}
+                onClick={() => { compareGuardRef.current.abort(); setBaselineSelection(targetId); setTargetSelection(baselineId); }}
+                className="px-3 py-1.5 rounded-md border border-border bg-background text-xs text-foreground disabled:opacity-50">
+                Swap direction
+              </button>
+              <label className="text-xs text-muted flex flex-col gap-1 flex-1 min-w-[180px]">
+                Target reference
+                <select data-testid="compare-target-selector" value={targetId ?? ''}
+                  onChange={(event) => { compareGuardRef.current.abort(); setTargetSelection(event.target.value); }}
+                  className="rounded-md border border-border bg-background px-2 py-1.5 text-foreground">
+                  {scopedReferences.map((refDoc) => <option key={refDoc.id} value={refDoc.id}>{refDoc.filename}</option>)}
+                </select>
+              </label>
+            </div>
+            <div className="flex flex-wrap gap-3 items-center">
+              <label className="text-xs text-foreground flex items-center gap-1.5">
+                <input type="checkbox" data-testid="compare-only-changed" checked={onlyChanged}
+                  onChange={(event) => setOnlyChanged(event.target.checked)} />Only changed chapters
+              </label>
+              <input type="search" aria-label="Filter comparison chapters" data-testid="compare-chapter-filter"
+                value={chapterQuery} onChange={(event) => setChapterQuery(event.target.value)}
+                placeholder="Filter chapter titles" className="rounded-md border border-border bg-background px-2 py-1.5 text-xs flex-1 min-w-[180px]" />
+            </div>
+          </div>
+          {baselineId === targetId ? (
+            <div role="alert" data-testid="compare-same-document" className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+              Choose two different references to compare.
+            </div>
+          ) : compareError ? (
+            <div role="alert" data-testid="compare-error" className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">{compareError}</div>
+          ) : compareLoadingSlot?.projectId === activeProjectId && compareLoadingSlot.baselineId === baselineId && compareLoadingSlot.targetId === targetId ? (
+            <div data-testid="compare-loading" className="flex items-center gap-2 text-sm text-muted"><Loader2 size={16} className="animate-spin" />Loading both references...</div>
+          ) : comparison && compareDocs ? (
+            <>
+              <div data-testid="compare-counts" className="flex flex-wrap gap-2 text-xs">
+                <span className="rounded bg-emerald-50 px-2 py-1 text-emerald-800">Added {comparison.counts.added}</span>
+                <span className="rounded bg-red-50 px-2 py-1 text-red-800">Removed {comparison.counts.removed}</span>
+                <span className="rounded bg-amber-50 px-2 py-1 text-amber-800">Modified {comparison.counts.modified}</span>
+                <span className="rounded bg-surface px-2 py-1 text-muted">Same {comparison.counts.same}</span>
+              </div>
+              {visibleClauses.length === 0 && <p data-testid="compare-no-matches" className="text-sm text-muted">No chapters match this filter.</p>}
+              {visibleClauses.map((clause) => (
+                <article key={clause.key} data-testid={`compare-clause-${clause.status}`} className="rounded-xl border border-border bg-surface/40 overflow-hidden">
+                  <header className="p-3 border-b border-border flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold text-foreground">{clause.title}</h3>
+                    <span className="text-xs font-medium uppercase text-muted">{clause.status}</span>
+                  </header>
+                  <div className="grid md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-border">
+                    {([['baseline', compareDocs.baseline, clause.baselineSectionId], ['target', compareDocs.target, clause.targetSectionId]] as const).map(([side, doc, sectionId]) => (
+                      <div key={side} className="p-3 min-w-0 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="font-mono text-muted break-all">{doc.filename}</span>
+                          <div className="flex gap-1">
+                            <button type="button" data-testid={`compare-copy-${side}`} onClick={() => void handleCopyText(`${clause.key}-${side}`, buildReferenceMentionPath(doc.filename))}
+                              className="rounded border border-border px-2 py-1 text-foreground">{copiedKey === `${clause.key}-${side}` ? 'Copied' : 'Copy @reference'}</button>
+                            {sectionId && <button type="button" data-testid={`compare-read-${side}`} onClick={() => openComparisonSection(doc.id, sectionId)}
+                              className="rounded border border-border px-2 py-1 text-foreground">Read section</button>}
+                          </div>
+                        </div>
+                        {clause.paragraphs.filter((part) => part.kind === 'same' || part.kind === (side === 'baseline' ? 'removed' : 'added')).map((part, index) => (
+                          <p key={index} data-testid={`compare-paragraph-${part.kind}`} className={`whitespace-pre-wrap break-words text-sm leading-relaxed p-2 rounded ${part.kind === 'added' ? 'bg-emerald-100 text-emerald-950' : part.kind === 'removed' ? 'bg-red-100 text-red-950' : 'text-foreground'}`}>
+                            {part.kind === 'added' ? <ins>{part.text}</ins> : part.kind === 'removed' ? <del>{part.text}</del> : part.text}
+                          </p>
+                        ))}
+                        {!sectionId && <p className="text-xs italic text-muted">No matching chapter in this revision.</p>}
+                      </div>
+                    ))}
+                  </div>
+                </article>
+              ))}
+            </>
+          ) : null}
+        </div>
+      ) : isLoading && !detail ? (
         <div
           data-testid="reference-reader-loading"
           className="flex-1 flex items-center justify-center gap-2 text-sm text-muted"
