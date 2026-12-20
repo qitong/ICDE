@@ -32,7 +32,7 @@ from ..schemas.script import (
     ScriptRollbackResponse,
     ScriptUpdate,
 )
-from ..services.script_ast_inspector import inspect_script_source
+from ..services.script_ast_inspector import inspect_script_source, sanitize_json_payload
 from ..services.script_executor import ScriptExecutor
 from ..services.script_revision_service import (
     ScriptRevisionNotFoundError,
@@ -563,7 +563,7 @@ async def inspect_script_contract(
         "downstream_locked_older_revision": locked_count,
         "downstream_stale": stale_count,
     }
-    return ScriptContractInspectionResponse.model_validate(payload)
+    return ScriptContractInspectionResponse.model_validate(sanitize_json_payload(payload))
 
 
 @router.get(

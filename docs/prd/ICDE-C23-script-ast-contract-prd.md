@@ -38,8 +38,8 @@
 - 入口函数选择：优先与 `script.name` 精确同名的顶层函数，否则 `transform` / `main` / `run`，否则第一个公开顶层函数，否则仅存在 `_` 前缀函数时取第一个顶层函数。
 - 无顶层函数时返回 `parse_status="no_entry_function"`、HTTP 200，不升为 500。
 - `SyntaxError` / 空字节 / `ValueError` 返回 HTTP 200 + `parse_status="syntax_error"` 与精确 `lineno` / `offset` / `text`，不写库，已保存元数据保持不变；下游影响清单仍返回。
-- 参数覆盖 positional-only、标准、`*vararg`、keyword-only、`**kwarg`；默认值只做有界 `ast.unparse`，绝不求值。JSON 可序列化且可 UTF-8 编码的字面量可进入 `default_value`；bytes / ellipsis / set / complex / 孤立 surrogate 字符串等仅保留静态 `default_repr`，接口仍返回 HTTP 200。
-- 同名入口以后一次顶层定义为准；仅模块作用域内的后续赋值、导入或其他绑定覆盖入口名时返回 `no_entry_function`。class / 函数局部同名不会视为模块重绑定。
+- 参数覆盖 positional-only、标准、`*vararg`、keyword-only、`**kwarg`；默认值只做有界 `ast.unparse`，绝不求值。JSON 可序列化且可 UTF-8 编码的字面量可进入 `default_value`；bytes / ellipsis / set / complex / 孤立 surrogate 字符串等仅保留静态 `default_repr`，接口仍返回 HTTP 200。所有对外文本字段（docstring、摘要、注解、诊断、schema 描述等）在响应前做 UTF-8/JSON 安全转义。
+- 同名入口以后一次顶层定义为准；仅模块作用域内的后续赋值、导入或其他绑定覆盖入口名时返回 `no_entry_function`。函数定义时求值的 decorator、默认值与注解中的模块级绑定同样视为覆盖。class / 函数局部同名不会视为模块重绑定。
 - `ValueError` / NUL 诊断必须按 `\n` / `\r\n` / `\r` 给出 NUL 所在行、列与该行文本。
 
 ### 3.2 课题作用域只读接口（工程子项）

@@ -25,6 +25,35 @@ def inspect_script_source(source: str, script_name: str) -> Dict[str, Any]:
     Returns a structured payload suitable for HTTP 200 responses, including
     `syntax_error` diagnostics. Never executes the supplied source.
     """
+    return sanitize_json_payload(_inspect_script_source(source, script_name))
+
+
+def sanitize_json_payload(value: Any) -> Any:
+    """Escape every outbound string so the inspection response is UTF-8/JSON safe."""
+    if isinstance(value, str):
+        return _escape_non_utf8_text(value)
+    if isinstance(value, list):
+        return [sanitize_json_payload(item) for item in value]
+    if isinstance(value, tuple):
+        return [sanitize_json_payload(item) for item in value]
+    if isinstance(value, dict):
+        sanitized: Dict[Any, Any] = {}
+        for key, item in value.items():
+            safe_key = _escape_non_utf8_text(key) if isinstance(key, str) else key
+            sanitized[safe_key] = sanitize_json_payload(item)
+        return sanitized
+    return value
+
+
+def _escape_non_utf8_text(value: str) -> str:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return value.encode("utf-8", "backslashreplace").decode("utf-8")
+    return value
+
+
+def _inspect_script_source(source: str, script_name: str) -> Dict[str, Any]:
     text = source if isinstance(source, str) else ""
     if "\x00" in text:
         return _syntax_error_payload(
@@ -192,8 +221,8 @@ def _stored_names(node: ast.AST) -> List[str]:
     def visit(current: ast.AST) -> None:
         if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
             names.append(current.name)
-            for decorator in current.decorator_list:
-                visit(decorator)
+            for expr in _function_definition_time_nodes(current):
+                visit(expr)
             return
         if isinstance(current, ast.ClassDef):
             names.append(current.name)
@@ -229,11 +258,38 @@ def _stored_names(node: ast.AST) -> List[str]:
     return names
 
 
+def _function_definition_time_nodes(node: ast.AST) -> List[ast.AST]:
+    """Expressions CPython evaluates while defining a function, without executing the body."""
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return []
+    collected: List[ast.AST] = list(node.decorator_list)
+    collected.extend(node.args.defaults)
+    collected.extend(default for default in node.args.kw_defaults if default is not None)
+    annotated_args = [
+        *node.args.posonlyargs,
+        *node.args.args,
+        *node.args.kwonlyargs,
+    ]
+    if node.args.vararg is not None:
+        annotated_args.append(node.args.vararg)
+    if node.args.kwarg is not None:
+        annotated_args.append(node.args.kwarg)
+    for arg in annotated_args:
+        if arg.annotation is not None:
+            collected.append(arg.annotation)
+    if node.returns is not None:
+        collected.append(node.returns)
+    return collected
+
+
 def _live_top_level_functions(tree: ast.AST) -> List[ast.AST]:
     live: Dict[str, ast.AST] = {}
     body = getattr(tree, "body", [])
     for node in body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for expr in _function_definition_time_nodes(node):
+                for name in _stored_names(expr):
+                    live.pop(name, None)
             live[node.name] = node
             continue
         for name in _stored_names(node):

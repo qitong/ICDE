@@ -1047,3 +1047,125 @@ class TestC23ReviewRegressions:
         assert cr_body["syntax_error"]["lineno"] == 2
         assert cr_body["syntax_error"]["offset"] == 9
         assert cr_body["syntax_error"]["text"] == "    pass\x00"
+
+    def test_surrogate_text_fields_return_http_200(self, c23_env):
+        client: TestClient = c23_env["client"]
+        project = _create_project(client, "SYN-C23-SURROGATE-TEXT")
+        pid = project["id"]
+        cases = {
+            "syn_fn_doc": "def transform(df):\n    \"\"\"\\uD800\"\"\"\n    return df\n",
+            "syn_mod_doc": "\"\"\"\\uD800\"\"\"\ndef transform(df):\n    return df\n",
+            "syn_param_doc": (
+                "def transform(df):\n"
+                "    \"\"\"Doc.\n\n"
+                "    Args:\n"
+                "        df: \\uD800\n"
+                "    \"\"\"\n"
+                "    return df\n"
+            ),
+        }
+        for name, code in cases.items():
+            script = _create_script(client, pid, name, code)
+            inspect = client.get(
+                f"/api/scripts/{script['id']}/contract-inspection?project_id={pid}"
+            )
+            assert inspect.status_code == 200, inspect.text
+            inspect.text.encode("utf-8")
+            body = inspect.json()
+            json.dumps(body, ensure_ascii=False).encode("utf-8")
+            assert body["parse_status"] == "ok"
+            dumped = json.dumps(body, ensure_ascii=False)
+            dumped.encode("utf-8")
+            if name == "syn_param_doc":
+                assert "\\ud800" in (body["parameters"][0]["description"] or "")
+                (body["parameters"][0]["description"] or "").encode("utf-8")
+            else:
+                assert "\\ud800" in (body["summary"] or "")
+                assert "\\ud800" in (body["proposed_description"] or "")
+                (body["summary"] or "").encode("utf-8")
+
+        ordinary = inspect_script_source(SYN_SCRIPT_R2, "derive_syn_fas")
+        assert ordinary["summary"]
+        assert "Derive synthetic FAS final." in ordinary["summary"]
+
+    def test_definition_time_module_rebind_hides_stale_entry(self, c23_env):
+        stale_cases = {
+            "default": (
+                "def transform(df):\n    return df\n"
+                "def helper(x=(transform := 1)):\n    pass\n"
+            ),
+            "kwonly": (
+                "def transform(df):\n    return df\n"
+                "def helper(*, x=(transform := 1)):\n    pass\n"
+            ),
+            "decorator": (
+                "def transform(df):\n    return df\n"
+                "@(transform := lambda f: f)\n"
+                "def helper():\n    pass\n"
+            ),
+            "annotation": (
+                "def transform(df):\n    return df\n"
+                "def helper(x: (transform := int)):\n    pass\n"
+            ),
+            "returns": (
+                "def transform(df):\n    return df\n"
+                "def helper() -> (transform := int):\n    pass\n"
+            ),
+        }
+        for label, source in stale_cases.items():
+            payload = inspect_script_source(source, "transform")
+            assert payload["parse_status"] == "no_entry_function", label
+            assert payload["entry_function"] is None, label
+
+        intact_cases = {
+            "plain_default": (
+                "def transform(df):\n    return df\n"
+                "def helper(x=1):\n    pass\n"
+            ),
+            "plain_decorator": (
+                "def transform(df):\n    return df\n"
+                "@staticmethod\n"
+                "def helper():\n    pass\n"
+            ),
+            "plain_annotation": (
+                "def transform(df):\n    return df\n"
+                "def helper(x: int) -> int:\n    return x\n"
+            ),
+            "class_local": (
+                "def transform(df):\n    return df\n\n"
+                "class Helper:\n    def method(self):\n        transform = 1\n"
+            ),
+        }
+        for label, source in intact_cases.items():
+            payload = inspect_script_source(source, "transform")
+            assert payload["parse_status"] == "ok", label
+            assert payload["entry_function"] == "transform", label
+
+        client: TestClient = c23_env["client"]
+        project = _create_project(client, "SYN-C23-DEF-REBIND")
+        pid = project["id"]
+        stale = _create_script(
+            client,
+            pid,
+            "transform",
+            stale_cases["default"],
+        )
+        stale_inspect = client.get(
+            f"/api/scripts/{stale['id']}/contract-inspection?project_id={pid}"
+        )
+        assert stale_inspect.status_code == 200, stale_inspect.text
+        assert stale_inspect.json()["parse_status"] == "no_entry_function"
+
+        intact = _create_script(
+            client,
+            pid,
+            "transform_plain",
+            intact_cases["plain_default"].replace("def transform", "def transform_plain"),
+        )
+        intact_inspect = client.get(
+            f"/api/scripts/{intact['id']}/contract-inspection?project_id={pid}"
+        )
+        assert intact_inspect.status_code == 200, intact_inspect.text
+        intact_body = intact_inspect.json()
+        assert intact_body["parse_status"] == "ok"
+        assert intact_body["entry_function"] == "transform_plain"
