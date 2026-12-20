@@ -13,6 +13,7 @@ Security invariant:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import calendar
 import datetime
 import hashlib
 import json
@@ -394,6 +395,107 @@ def classify_clinical_date_cell(
         return "PARTIAL_DATE", raw_str, None
 
     return "INVALID_DATE", raw_str, None
+
+
+def _known_day_unknown_month_span(year: int, day: int) -> Optional[Tuple[datetime.date, datetime.date]]:
+    """Inclusive convex hull of calendar days `day` across months that contain it."""
+    if not (1900 <= year <= 2199) or not (1 <= day <= 31):
+        return None
+    earliest: Optional[datetime.date] = None
+    latest: Optional[datetime.date] = None
+    for month in range(1, 13):
+        if day <= calendar.monthrange(year, month)[1]:
+            found = datetime.date(year, month, day)
+            if earliest is None:
+                earliest = found
+            latest = found
+    if earliest is None or latest is None:
+        return None
+    return earliest, latest
+
+
+def _partial_possible_span(raw_str: str) -> Optional[Tuple[datetime.date, datetime.date]]:
+    """
+    Possible closed interval for one incomplete clinical date.
+    Year-month covers that month; year covers that year; unknown month/day tokens use the
+    same bounds. The original literal is not rewritten.
+    """
+    raw = (raw_str or "").strip()
+    m_year = _YEAR_ONLY_RE.match(raw)
+    if m_year:
+        year = int(m_year.group(1))
+        if 1900 <= year <= 2199:
+            return datetime.date(year, 1, 1), datetime.date(year, 12, 31)
+        return None
+
+    m_ym = _YEAR_MONTH_RE.match(raw)
+    if m_ym:
+        year, month = int(m_ym.group(1)), int(m_ym.group(2))
+        if 1900 <= year <= 2199 and 1 <= month <= 12:
+            last = calendar.monthrange(year, month)[1]
+            return datetime.date(year, month, 1), datetime.date(year, month, last)
+        return None
+
+    m_ydd = _YEAR_DOUBLE_DASH_DAY_RE.match(raw)
+    if m_ydd:
+        return _known_day_unknown_month_span(int(m_ydd.group(1)), int(m_ydd.group(2)))
+
+    m_two = _YEAR_TWO_SEG_RE.match(raw)
+    if m_two:
+        year = int(m_two.group(1))
+        seg2 = m_two.group(2).upper()
+        if 1900 <= year <= 2199 and seg2 in _PARTIAL_UNKNOWN_TOKENS:
+            return datetime.date(year, 1, 1), datetime.date(year, 12, 31)
+        return None
+
+    m_three = _YEAR_THREE_SEG_RE.match(raw)
+    if m_three:
+        year = int(m_three.group(1))
+        if not (1900 <= year <= 2199):
+            return None
+        seg_m = m_three.group(2).upper()
+        seg_d = m_three.group(3).upper()
+        month_unknown = seg_m in _PARTIAL_UNKNOWN_TOKENS
+        day_unknown = seg_d in _PARTIAL_UNKNOWN_TOKENS
+        if month_unknown and day_unknown:
+            return datetime.date(year, 1, 1), datetime.date(year, 12, 31)
+        if day_unknown and not month_unknown and seg_m.isdigit():
+            month = int(seg_m)
+            if 1 <= month <= 12:
+                last = calendar.monthrange(year, month)[1]
+                return datetime.date(year, month, 1), datetime.date(year, month, last)
+            return None
+        if month_unknown and not day_unknown and seg_d.isdigit():
+            return _known_day_unknown_month_span(year, int(seg_d))
+        return None
+
+    return None
+
+
+def possible_clinical_date_span(
+    category: str,
+    raw_str: str,
+    canonical_iso: Optional[str],
+) -> Optional[Tuple[datetime.date, datetime.date]]:
+    """
+    Closed interval of dates a classified cell could still be.
+
+    Single-table cohort evaluation must not call this to impute, include, or exclude a
+    partial date. Cross-table strict order uses it only to decide whether two intervals
+    are strictly separated. Exact dates collapse to a single day. Missing and illegal
+    dates have no interval.
+    """
+    if category == "VALID_DATE":
+        if not canonical_iso:
+            return None
+        try:
+            day = datetime.date.fromisoformat(canonical_iso)
+        except ValueError:
+            return None
+        return day, day
+    if category != "PARTIAL_DATE":
+        return None
+    return _partial_possible_span(raw_str)
 
 
 def _parse_finite_float_literal(raw_val: Any, *, column_name: str) -> float:
