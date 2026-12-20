@@ -76,7 +76,7 @@ export function LockInventoryCompareModal({
   initialStudyName,
   onClose,
 }: LockInventoryCompareModalProps) {
-  const { state, viewDatasetMetadata } = useApp();
+  const { state, viewDatasetMetadata, setActiveTab } = useApp();
   const projectId = state.currentProjectId;
   const guardRef = useRef<LockInventoryRequestGuard | null>(null);
   if (!guardRef.current) {
@@ -239,7 +239,9 @@ export function LockInventoryCompareModal({
     : [];
 
   const jumpToDataset = (datasetId: string) => {
+    setActiveTab('metadata');
     void viewDatasetMetadata(datasetId);
+    onClose();
   };
 
   return (

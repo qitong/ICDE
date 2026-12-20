@@ -4,9 +4,17 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { FileTree } from '../src/components/sidebar/FileTree';
+import { Canvas } from '../src/components/workspace/Canvas';
+import { TabBar } from '../src/components/workspace/TabBar';
 import { AppProvider, useApp } from '../src/contexts/AppContext';
 import { api } from '../src/services/api';
-import type { Dataset, DatasetFile, Project, ProjectTree } from '../src/types';
+import type {
+  Dataset,
+  DatasetFile,
+  DatasetVariablesResponse,
+  Project,
+  ProjectTree,
+} from '../src/types';
 import { DATASET_TREE_VIEW_MODE_STORAGE_KEY } from '../src/utils/studyLockCatalog';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
@@ -193,6 +201,41 @@ function setSelectValue(select: HTMLSelectElement, value: string) {
   select.dispatchEvent(new Event('change', { bubbles: true }));
 }
 
+function WorkspaceProbe() {
+  const { state } = useApp();
+  return (
+    <div
+      data-testid="workspace-probe"
+      data-active-tab={state.activeTab}
+      data-selected-dataset={state.selectedDatasetId ?? ''}
+    />
+  );
+}
+
+function codebookResponse(dataset: Dataset): DatasetVariablesResponse {
+  const file = dataset.files[0];
+  return {
+    dataset_id: dataset.id,
+    dataset_name: dataset.name,
+    project_id: dataset.project_id ?? PROJECT_A,
+    file_id: file?.id ?? `${dataset.id}-file`,
+    filename: file?.original_name ?? `${dataset.name}.csv`,
+    row_count: dataset.row_count ?? 4,
+    column_count: dataset.column_count ?? 2,
+    patient_id_column: dataset.patient_id_column,
+    available_files: dataset.files.map((item) => ({
+      id: item.id,
+      file_name: item.file_name,
+      original_name: item.original_name,
+      file_type: item.file_type,
+      row_count: item.row_count,
+      column_count: item.column_count,
+    })),
+    governance_notice: '[SYNTHETIC INVENTORY]',
+    variables: [],
+  };
+}
+
 describe('SYN lock inventory comparison UI', () => {
   let container: HTMLDivElement;
   let root: Root | null = null;
@@ -263,6 +306,11 @@ describe('SYN lock inventory comparison UI', () => {
       nodes: [],
       edges: [],
     }));
+    vi.spyOn(api, 'getDatasetVariables').mockImplementation(async (datasetId: string) => {
+      const dataset =
+        positiveDatasets.find((item) => item.id === datasetId) ?? positiveDatasets[0];
+      return codebookResponse(dataset);
+    });
     vi.spyOn(api, 'listDatasets').mockImplementation(async (request) => {
       if (options?.hold?.enabled()) {
         return new Promise<Dataset[]>((resolve) => {
@@ -301,6 +349,31 @@ describe('SYN lock inventory comparison UI', () => {
       studyLockBtn.click();
     });
     await flush();
+  }
+
+  async function renderWorkspace() {
+    await act(async () => {
+      root!.render(
+        <AppProvider>
+          <WorkspaceProbe />
+          <TabBar />
+          <FileTree />
+          <Canvas />
+        </AppProvider>
+      );
+    });
+    await flush();
+    const studyLockBtn = container.querySelector(
+      '[data-testid="tree-mode-study-lock-btn"]'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      studyLockBtn.click();
+    });
+    await flush();
+  }
+
+  function probe() {
+    return container.querySelector('[data-testid="workspace-probe"]') as HTMLDivElement;
   }
 
   async function openStudyCompare() {
@@ -360,24 +433,6 @@ describe('SYN lock inventory comparison UI', () => {
       'Uncategorized'
     );
 
-    const lineage = vi.mocked(api.getDatasetLineage);
-    const baselineDetail = container.querySelector(
-      '[data-testid="lock-inventory-detail-baseline-ia1-adsl-f-adsl-ia1"]'
-    ) as HTMLButtonElement;
-    const targetDetail = container.querySelector(
-      '[data-testid="lock-inventory-detail-target-final-adsl-f-adsl-final"]'
-    ) as HTMLButtonElement;
-    await act(async () => {
-      baselineDetail.click();
-    });
-    await flush();
-    await act(async () => {
-      targetDetail.click();
-    });
-    await flush();
-    expect(lineage).toHaveBeenCalledWith('ia1-adsl', PROJECT_A, expect.anything());
-    expect(lineage).toHaveBeenCalledWith('final-adsl', PROJECT_A, expect.anything());
-
     const swap = container.querySelector('[data-testid="lock-inventory-swap"]') as HTMLButtonElement;
     await act(async () => {
       swap.click();
@@ -395,6 +450,30 @@ describe('SYN lock inventory comparison UI', () => {
     );
     expect(container.querySelector('[data-testid="lock-inventory-load-error"]')).toBeNull();
     expect(container.querySelector('[data-testid="lock-inventory-row-baseline_only-OLD.csv"]')).not.toBeNull();
+
+    await chooseVersions('IA1', 'FINAL');
+    const lineage = vi.mocked(api.getDatasetLineage);
+    const baselineDetail = container.querySelector(
+      '[data-testid="lock-inventory-detail-baseline-ia1-adsl-f-adsl-ia1"]'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      baselineDetail.click();
+    });
+    await flush();
+    expect(container.querySelector('[data-testid="lock-inventory-modal"]')).toBeNull();
+    expect(lineage).toHaveBeenCalledWith('ia1-adsl', PROJECT_A, expect.anything());
+
+    await openStudyCompare();
+    await chooseVersions('IA1', 'FINAL');
+    const targetDetail = container.querySelector(
+      '[data-testid="lock-inventory-detail-target-final-adsl-f-adsl-final"]'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      targetDetail.click();
+    });
+    await flush();
+    expect(container.querySelector('[data-testid="lock-inventory-modal"]')).toBeNull();
+    expect(lineage).toHaveBeenCalledWith('final-adsl', PROJECT_A, expect.anything());
   });
 
   it('SYN-INVENTORY-02 lists every duplicate, keeps case distinct, and blocks the same lock version', async () => {
@@ -444,28 +523,32 @@ describe('SYN lock inventory comparison UI', () => {
     expect(container.querySelector('[data-testid="lock-inventory-row-both-ADVS.csv"]')).toBeNull();
     expect(container.querySelector('[data-testid="lock-inventory-row-both-advs.csv"]')).toBeNull();
 
+    await chooseVersions('IA1', 'IA1');
+    expect(container.querySelector('[data-testid="lock-inventory-same-version"]')?.textContent).toContain(
+      '基准分期与目标分期相同'
+    );
+    expect(container.querySelector('[data-testid="lock-inventory-results"]')).toBeNull();
+
+    await chooseVersions('IA1', 'FINAL');
     const lineage = vi.mocked(api.getDatasetLineage);
-    for (const testId of [
-      'lock-inventory-detail-baseline-adae-1-adae-file-1',
-      'lock-inventory-detail-baseline-adae-2-adae-file-2',
-      'lock-inventory-detail-target-adae-final-adae-file-final',
-    ]) {
+    for (const [testId, datasetId] of [
+      ['lock-inventory-detail-baseline-adae-1-adae-file-1', 'adae-1'],
+      ['lock-inventory-detail-baseline-adae-2-adae-file-2', 'adae-2'],
+      ['lock-inventory-detail-target-adae-final-adae-file-final', 'adae-final'],
+    ] as const) {
+      if (container.querySelector('[data-testid="lock-inventory-modal"]') == null) {
+        await openStudyCompare();
+        await chooseVersions('IA1', 'FINAL');
+      }
       const button = container.querySelector(`[data-testid="${testId}"]`) as HTMLButtonElement;
       expect(button).not.toBeNull();
       await act(async () => {
         button.click();
       });
       await flush();
+      expect(container.querySelector('[data-testid="lock-inventory-modal"]')).toBeNull();
+      expect(lineage).toHaveBeenCalledWith(datasetId, PROJECT_A, expect.anything());
     }
-    expect(lineage).toHaveBeenCalledWith('adae-1', PROJECT_A, expect.anything());
-    expect(lineage).toHaveBeenCalledWith('adae-2', PROJECT_A, expect.anything());
-    expect(lineage).toHaveBeenCalledWith('adae-final', PROJECT_A, expect.anything());
-
-    await chooseVersions('IA1', 'IA1');
-    expect(container.querySelector('[data-testid="lock-inventory-same-version"]')?.textContent).toContain(
-      '基准分期与目标分期相同'
-    );
-    expect(container.querySelector('[data-testid="lock-inventory-results"]')).toBeNull();
   });
 
   it('SYN-INVENTORY-03 ignores a stale read, explains exclusions, and retries a failed read', async () => {
@@ -701,5 +784,101 @@ describe('SYN lock inventory comparison UI', () => {
     expect(container.querySelector('[data-testid="lock-inventory-loading"]')).toBeNull();
     expect(container.textContent).not.toContain('PROJECT_B_POISON.csv');
     expect(container.querySelector('[data-testid="lock-inventory-results"]')).toBeNull();
+  });
+
+  it('SYN-INVENTORY detail jump from Variables tab shows metadata and closes the modal', async () => {
+    installApi();
+    await renderWorkspace();
+
+    const datasetButton = container.querySelector(
+      '[data-testid="catalog-dataset-item-ia1-adsl"] button[title="ADSL_IA1"]'
+    ) as HTMLButtonElement;
+    expect(datasetButton).not.toBeNull();
+    await act(async () => {
+      datasetButton.click();
+    });
+    await waitFor(
+      () => probe().getAttribute('data-selected-dataset') === 'ia1-adsl',
+      'IA1 ADSL was not selected'
+    );
+
+    const variablesTab = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent === 'Variables'
+    ) as HTMLButtonElement;
+    expect(variablesTab).not.toBeUndefined();
+    await act(async () => {
+      variablesTab.click();
+    });
+    await waitFor(
+      () =>
+        probe().getAttribute('data-active-tab') === 'variables' &&
+        (container.textContent ?? '').includes('ADSL_IA1'),
+      'Variables tab did not show the IA1 codebook'
+    );
+    expect(container.textContent).toContain('主键列');
+
+    await openStudyCompare();
+    await chooseVersions('IA1', 'FINAL');
+    const targetDetail = container.querySelector(
+      '[data-testid="lock-inventory-detail-target-final-adsl-f-adsl-final"]'
+    ) as HTMLButtonElement;
+    expect(targetDetail).not.toBeNull();
+    await act(async () => {
+      targetDetail.click();
+    });
+    await waitFor(
+      () =>
+        container.querySelector('[data-testid="lock-inventory-modal"]') == null &&
+        probe().getAttribute('data-active-tab') === 'metadata' &&
+        probe().getAttribute('data-selected-dataset') === 'final-adsl' &&
+        (container.textContent ?? '').includes('ADSL_FINAL'),
+      'detail jump did not show FINAL ADSL metadata'
+    );
+    expect(container.querySelector('[data-testid="lock-inventory-modal"]')).toBeNull();
+    expect(probe().getAttribute('data-active-tab')).toBe('metadata');
+    expect(probe().getAttribute('data-selected-dataset')).toBe('final-adsl');
+    expect(container.textContent).toContain('ADSL_FINAL');
+    expect(container.textContent).not.toContain('主键列');
+    expect(container.querySelector('[data-testid="meta-study-name"]')?.textContent).toContain('SYN-A');
+    expect(container.querySelector('[data-testid="meta-version-name"]')?.textContent).toContain('FINAL');
+  });
+
+  it('closing the inventory modal from Variables tab leaves the codebook visible', async () => {
+    installApi();
+    await renderWorkspace();
+
+    const datasetButton = container.querySelector(
+      '[data-testid="catalog-dataset-item-ia1-adsl"] button[title="ADSL_IA1"]'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      datasetButton.click();
+    });
+    await waitFor(
+      () => probe().getAttribute('data-selected-dataset') === 'ia1-adsl',
+      'IA1 ADSL was not selected'
+    );
+
+    const variablesTab = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent === 'Variables'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      variablesTab.click();
+    });
+    await waitFor(
+      () => probe().getAttribute('data-active-tab') === 'variables',
+      'Variables tab did not activate'
+    );
+
+    await openStudyCompare();
+    await chooseVersions('IA1', 'FINAL');
+    await act(async () => {
+      (container.querySelector('[data-testid="lock-inventory-close"]') as HTMLButtonElement).click();
+    });
+    await flush();
+    expect(container.querySelector('[data-testid="lock-inventory-modal"]')).toBeNull();
+    expect(probe().getAttribute('data-active-tab')).toBe('variables');
+    expect(probe().getAttribute('data-selected-dataset')).toBe('ia1-adsl');
+    expect(container.textContent).toContain('主键列');
+    expect(container.querySelector('[data-testid="meta-study-name"]')).toBeNull();
   });
 });

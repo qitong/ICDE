@@ -29,7 +29,7 @@
 3. 排序固定为类别（待核对、两期均有、仅基准有、仅目标有），同类内按文件名、侧别（基准期在前）、数据集名称、创建时间、数据集 ID、文件 ID。
 4. 分期下拉包含该研究在当前项目数据集中的已编目分期，也包含项目树里该研究已经出现、但当前文件数为 0 的分期，使空分期可以选择，并与读取失败区分开。`Uncategorized` 和空白分期回落的 `Default` 不作为可对比分期。
 5. 打开、重试和项目切换时，通过既有 `api.listDatasets(projectId, signal)` 与 `api.getProjectTree(projectId, signal)` 重新读取。单调请求票据和 `AbortController` 绑定 `(projectId, studyName, baselineVersion, targetVersion)`。项目、研究、分期变化或关闭弹层时，旧请求立即失效，迟到的成功或失败都不能写回当前视图。
-6. 详情跳转复用既有 `viewDatasetMetadata(datasetId)`，不新增写接口。
+6. 详情跳转复用既有 `viewDatasetMetadata(datasetId)`，切换到元数据标签并关闭弹层，使变量字典标签下也能看到目标数据集元数据。不新增写接口。
 7. 后端本切片不新增路由。只读验收直接调用既有项目范围的数据集列表和目录树接口，确认 `.xpt`、`.parquet`、`.csv` 的文件名元数据、跨项目隔离和 `project_id IS NULL` 隔离，并核对读取前后 RAW SHA-256、文件 `0o444`、目录 `0o555`，以及 SQLite 中的编目、变量字典和血缘快照完全一致。
 
 ## 3. 明确不做
