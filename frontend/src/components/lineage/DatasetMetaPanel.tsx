@@ -8,12 +8,15 @@ import {
   CheckCircle2,
   Calendar,
   ExternalLink,
+  FolderTree,
   GitCompareArrows,
   Hash,
   Link2,
   Link2Off,
   Loader2,
+  Pencil,
   RefreshCw,
+  Tag,
   User,
   FileCode,
   Clock,
@@ -21,11 +24,23 @@ import {
 } from 'lucide-react';
 import type {
   Dataset,
+  DatasetCatalogUpdateRequest,
   LineageGraphEdge,
   LineageGraphNode,
   RelatedDataset,
   Script,
 } from '../../types';
+import {
+  buildDatasetCatalogPatchPayload,
+  createCatalogDraftFromDataset,
+  extractDatasetHeaderColumns,
+  resolveCatalogStudyLabel,
+  resolveCatalogVersionLabel,
+  UNCATEGORIZED_STUDY_LABEL,
+  DEFAULT_LOCK_VERSION_LABEL,
+  type CatalogUpdateErrorDiagnostic,
+  type DatasetCatalogDraft,
+} from '../../utils/studyLockCatalog';
 import {
   filterCandidateProjectScripts,
   filterCandidateUpstreamDatasets,
@@ -72,6 +87,12 @@ interface DatasetMetaPanelProps {
   reDeriveError?: StructuredDiffDiagnostic | null;
   reDeriveSuccessMessage?: string | null;
   onDismissReDeriveFeedback?: () => void;
+  previewColumns?: ReadonlyArray<{ name: string }> | null;
+  onUpdateCatalog?: (payload: DatasetCatalogUpdateRequest) => Promise<boolean | void> | void;
+  catalogUpdateLoading?: boolean;
+  catalogUpdateError?: CatalogUpdateErrorDiagnostic | null;
+  catalogUpdateSuccessMessage?: string | null;
+  onDismissCatalogFeedback?: () => void;
 }
 
 export function DatasetMetaPanel({
@@ -98,6 +119,12 @@ export function DatasetMetaPanel({
   reDeriveError = null,
   reDeriveSuccessMessage = null,
   onDismissReDeriveFeedback,
+  previewColumns = null,
+  onUpdateCatalog,
+  catalogUpdateLoading = false,
+  catalogUpdateError = null,
+  catalogUpdateSuccessMessage = null,
+  onDismissCatalogFeedback,
 }: DatasetMetaPanelProps) {
   if (loading) {
     return (
@@ -174,6 +201,12 @@ export function DatasetMetaPanel({
     canCompareDatasetVersions(dataset, datasets, lineageEdges);
   const canTriggerReDerive = !isRaw && Boolean(onReDerive);
   const canManageRelationships = Boolean(onUpdateRelationship && dataset.project_id);
+  const canEditCatalog = Boolean(onUpdateCatalog && dataset.project_id);
+  const candidateHeaderColumns = extractDatasetHeaderColumns(dataset, previewColumns);
+  const resolvedStudyLabel = resolveCatalogStudyLabel(dataset.study_name);
+  const resolvedVersionLabel = resolveCatalogVersionLabel(dataset.version_name);
+  const isUncategorizedStudy = resolvedStudyLabel === UNCATEGORIZED_STUDY_LABEL;
+  const isDefaultVersion = resolvedVersionLabel === DEFAULT_LOCK_VERSION_LABEL;
 
   return (
     <div className="h-full bg-white border-l border-border overflow-y-auto">
@@ -353,33 +386,148 @@ export function DatasetMetaPanel({
         </div>
       )}
 
-      {/* Basic Info Section */}
+      {/* Clinical Catalog & Basic Info Section */}
       <div className="p-6 border-b border-border">
-        <h3 className="text-xs font-semibold text-muted uppercase tracking-wider mb-4">
-          Basic Information
-        </h3>
+        <div className="flex items-center justify-between gap-2 mb-3">
+          <h3 className="text-xs font-semibold text-muted uppercase tracking-wider">
+            Clinical Catalog &amp; Basic Info
+          </h3>
+        </div>
+
+        {/* Catalog Update Success Banner */}
+        {catalogUpdateSuccessMessage && (
+          <div
+            role="status"
+            data-testid="catalog-edit-success-banner"
+            className="mb-3 p-2.5 bg-emerald-50 border border-emerald-200 rounded-lg text-emerald-800 text-xs flex items-start justify-between gap-2"
+          >
+            <div className="flex items-start gap-2 min-w-0">
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 flex-shrink-0 mt-0.5" />
+              <span className="break-words">{catalogUpdateSuccessMessage}</span>
+            </div>
+            {onDismissCatalogFeedback && (
+              <button
+                type="button"
+                onClick={onDismissCatalogFeedback}
+                aria-label="Dismiss catalog update message"
+                className="text-emerald-600 hover:text-emerald-800 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Catalog Update 422 / Error Banner */}
+        {catalogUpdateError && (
+          <div
+            role="alert"
+            data-testid="catalog-edit-error-banner"
+            className="mb-3 p-2.5 bg-red-50 border border-red-200 rounded-lg text-red-900 text-xs space-y-1"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertCircle className="w-3.5 h-3.5 text-red-600 flex-shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  {catalogUpdateError.code && (
+                    <span
+                      data-testid="catalog-edit-error-code"
+                      className="inline-block px-1.5 py-0.5 rounded bg-red-100 border border-red-300 font-mono text-[10px] font-semibold text-red-800 mb-1"
+                    >
+                      {catalogUpdateError.code}
+                    </span>
+                  )}
+                  <p className="break-words text-red-800 font-medium">
+                    {catalogUpdateError.message}
+                  </p>
+                </div>
+              </div>
+              {onDismissCatalogFeedback && (
+                <button
+                  type="button"
+                  onClick={onDismissCatalogFeedback}
+                  aria-label="Dismiss catalog update error"
+                  className="text-red-500 hover:text-red-700 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         <dl className="space-y-3">
-          {(dataset.crf_version || dataset.version_name) && (
-            <div className="flex items-center justify-between gap-2">
-              <dt className="text-sm text-muted flex items-center gap-2">
-                <Hash className="w-4 h-4" />
-                Version
-              </dt>
-              <dd className="text-sm font-medium">
-                {dataset.crf_version || dataset.version_name}
-              </dd>
-            </div>
-          )}
-          {dataset.patient_id_column && (
-            <div className="flex items-center justify-between gap-2">
-              <dt className="text-sm text-muted flex items-center gap-2">
-                <User className="w-4 h-4" />
-                Patient ID Column
-              </dt>
-              <dd className="text-sm font-medium font-mono">{dataset.patient_id_column}</dd>
-            </div>
-          )}
+          <div className="flex items-center justify-between gap-2">
+            <dt className="text-sm text-muted flex items-center gap-2">
+              <FolderTree className="w-4 h-4 shrink-0" />
+              Study
+            </dt>
+            <dd
+              data-testid="meta-study-name"
+              className={`text-xs font-medium px-2 py-0.5 rounded break-all text-right ${
+                isUncategorizedStudy
+                  ? 'bg-gray-100 text-muted italic'
+                  : 'bg-indigo-50 text-indigo-800 border border-indigo-200 font-mono'
+              }`}
+            >
+              {resolvedStudyLabel}
+            </dd>
+          </div>
+
+          <div className="flex items-center justify-between gap-2">
+            <dt className="text-sm text-muted flex items-center gap-2">
+              <Hash className="w-4 h-4 shrink-0" />
+              Lock Version
+            </dt>
+            <dd
+              data-testid="meta-version-name"
+              className={`text-xs font-medium px-2 py-0.5 rounded break-all text-right ${
+                isDefaultVersion
+                  ? 'bg-gray-100 text-muted italic'
+                  : 'bg-blue-50 text-blue-800 border border-blue-200 font-mono'
+              }`}
+            >
+              {resolvedVersionLabel}
+            </dd>
+          </div>
+
+          <div className="flex items-center justify-between gap-2">
+            <dt className="text-sm text-muted flex items-center gap-2">
+              <Tag className="w-4 h-4 shrink-0" />
+              CRF Version
+            </dt>
+            <dd data-testid="meta-crf-version" className="text-sm font-medium text-right break-all">
+              {dataset.crf_version || <span className="text-muted text-xs italic">—</span>}
+            </dd>
+          </div>
+
+          <div className="flex items-center justify-between gap-2">
+            <dt className="text-sm text-muted flex items-center gap-2">
+              <User className="w-4 h-4 shrink-0" />
+              Patient ID Column
+            </dt>
+            <dd
+              data-testid="meta-patient-id-column"
+              className="text-sm font-medium font-mono text-right break-all"
+            >
+              {dataset.patient_id_column || (
+                <span className="text-muted font-sans text-xs italic">—</span>
+              )}
+            </dd>
+          </div>
         </dl>
+
+        {canEditCatalog && onUpdateCatalog && (
+          <InlineCatalogControls
+            key={`catalog::${dataset.project_id ?? ''}::${dataset.id}::${dataset.updated_at}`}
+            dataset={dataset}
+            candidateHeaderColumns={candidateHeaderColumns}
+            catalogUpdateLoading={catalogUpdateLoading}
+            isReadOnlyDemoProject={isReadOnlyDemoProject}
+            onUpdateCatalog={onUpdateCatalog}
+            onDismissCatalogFeedback={onDismissCatalogFeedback}
+          />
+        )}
       </div>
 
       {/* Statistics Section */}
@@ -931,6 +1079,222 @@ function InlineRelationshipControls({
             >
               {relationshipLoading && <Loader2 className="w-3 h-3 animate-spin" />}
               <span>保存绑定</span>
+            </button>
+          </div>
+        </form>
+      )}
+    </div>
+  );
+}
+
+interface InlineCatalogControlsProps {
+  dataset: Dataset;
+  candidateHeaderColumns: string[];
+  catalogUpdateLoading: boolean;
+  isReadOnlyDemoProject?: boolean;
+  onUpdateCatalog: (payload: DatasetCatalogUpdateRequest) => Promise<boolean | void> | void;
+  onDismissCatalogFeedback?: () => void;
+}
+
+function InlineCatalogControls({
+  dataset,
+  candidateHeaderColumns,
+  catalogUpdateLoading,
+  isReadOnlyDemoProject = false,
+  onUpdateCatalog,
+  onDismissCatalogFeedback,
+}: InlineCatalogControlsProps) {
+  const [editOpen, setEditOpen] = useState(false);
+  const [draft, setDraft] = useState<DatasetCatalogDraft>(() =>
+    createCatalogDraftFromDataset(dataset)
+  );
+  const datalistId = `f21-pk-columns-${dataset.id}`;
+
+  const handleOpenToggle = () => {
+    if (catalogUpdateLoading || isReadOnlyDemoProject) return;
+    onDismissCatalogFeedback?.();
+    setDraft(createCatalogDraftFromDataset(dataset));
+    setEditOpen((prev) => !prev);
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (catalogUpdateLoading || isReadOnlyDemoProject) return;
+    const { payload, hasChanges } = buildDatasetCatalogPatchPayload(dataset, draft);
+    if (!hasChanges) {
+      setEditOpen(false);
+      return;
+    }
+    const succeeded = await onUpdateCatalog(payload);
+    if (succeeded === true) {
+      setEditOpen(false);
+    }
+  };
+
+  return (
+    <div className="mt-4 pt-3 border-t border-border/70 space-y-2.5">
+      <button
+        type="button"
+        data-testid="toggle-catalog-edit-btn"
+        disabled={catalogUpdateLoading || isReadOnlyDemoProject}
+        onClick={handleOpenToggle}
+        className="w-full h-8 px-2.5 rounded-md bg-surface hover:bg-gray-100 border border-border text-foreground text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+      >
+        <Pencil className="w-3.5 h-3.5 text-primary" />
+        <span>{editOpen ? '收起编目编辑' : '编辑临床编目 (Study / Lock / PK)'}</span>
+      </button>
+
+      {editOpen && !isReadOnlyDemoProject && (
+        <form
+          data-testid="catalog-edit-form"
+          onSubmit={(e) => void handleSubmit(e)}
+          className="p-3 rounded-lg bg-surface border border-border space-y-2.5"
+        >
+          <div>
+            <label
+              htmlFor={`f21-name-${dataset.id}`}
+              className="block text-[11px] font-semibold text-muted mb-1"
+            >
+              数据集名称 (Dataset Name) *
+            </label>
+            <input
+              id={`f21-name-${dataset.id}`}
+              type="text"
+              data-testid="catalog-edit-name-input"
+              value={draft.name}
+              disabled={catalogUpdateLoading}
+              onChange={(e) => setDraft((prev) => ({ ...prev, name: e.target.value }))}
+              placeholder="e.g., SYNTH_ADSL"
+              className="w-full h-8 px-2.5 text-xs bg-white border border-border rounded-md outline-none focus:border-primary"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor={`f21-study-${dataset.id}`}
+              className="block text-[11px] font-semibold text-muted mb-1"
+            >
+              研究编号 (Study ID)
+            </label>
+            <input
+              id={`f21-study-${dataset.id}`}
+              type="text"
+              data-testid="catalog-edit-study-input"
+              value={draft.studyName}
+              disabled={catalogUpdateLoading}
+              onChange={(e) => setDraft((prev) => ({ ...prev, studyName: e.target.value }))}
+              placeholder="e.g., SYNTH-NSCLC-301 (留空归入 Uncategorized)"
+              className="w-full h-8 px-2.5 text-xs font-mono bg-white border border-border rounded-md outline-none focus:border-primary"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor={`f21-version-${dataset.id}`}
+              className="block text-[11px] font-semibold text-muted mb-1"
+            >
+              锁库分期 (Lock Version / Cut)
+            </label>
+            <input
+              id={`f21-version-${dataset.id}`}
+              type="text"
+              data-testid="catalog-edit-version-input"
+              value={draft.versionName}
+              disabled={catalogUpdateLoading}
+              onChange={(e) => setDraft((prev) => ({ ...prev, versionName: e.target.value }))}
+              placeholder="e.g., IA2-Cut / Final-DBL (留空归入 Default)"
+              className="w-full h-8 px-2.5 text-xs font-mono bg-white border border-border rounded-md outline-none focus:border-primary"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor={`f21-crf-${dataset.id}`}
+              className="block text-[11px] font-semibold text-muted mb-1"
+            >
+              CRF 版本 (CRF Version)
+            </label>
+            <input
+              id={`f21-crf-${dataset.id}`}
+              type="text"
+              data-testid="catalog-edit-crf-input"
+              value={draft.crfVersion}
+              disabled={catalogUpdateLoading}
+              onChange={(e) => setDraft((prev) => ({ ...prev, crfVersion: e.target.value }))}
+              placeholder="e.g., CRF v2.1"
+              className="w-full h-8 px-2.5 text-xs bg-white border border-border rounded-md outline-none focus:border-primary"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor={`f21-pk-${dataset.id}`}
+              className="block text-[11px] font-semibold text-muted mb-1"
+            >
+              受试者单列主键 (Patient ID Column)
+            </label>
+            <input
+              id={`f21-pk-${dataset.id}`}
+              type="text"
+              list={candidateHeaderColumns.length > 0 ? datalistId : undefined}
+              data-testid="catalog-edit-pk-input"
+              value={draft.patientIdColumn}
+              disabled={catalogUpdateLoading}
+              onChange={(e) =>
+                setDraft((prev) => ({ ...prev, patientIdColumn: e.target.value }))
+              }
+              placeholder="e.g., SUBJID / USUBJID"
+              className="w-full h-8 px-2.5 text-xs font-mono bg-white border border-border rounded-md outline-none focus:border-primary"
+            />
+            {candidateHeaderColumns.length > 0 && (
+              <datalist id={datalistId}>
+                {candidateHeaderColumns.map((col) => (
+                  <option key={col} value={col} />
+                ))}
+              </datalist>
+            )}
+          </div>
+
+          <div>
+            <label
+              htmlFor={`f21-desc-${dataset.id}`}
+              className="block text-[11px] font-semibold text-muted mb-1"
+            >
+              描述 (Description)
+            </label>
+            <textarea
+              id={`f21-desc-${dataset.id}`}
+              rows={2}
+              data-testid="catalog-edit-description-input"
+              value={draft.description}
+              disabled={catalogUpdateLoading}
+              onChange={(e) => setDraft((prev) => ({ ...prev, description: e.target.value }))}
+              placeholder="Dataset clinical notes..."
+              className="w-full px-2.5 py-1.5 text-xs bg-white border border-border rounded-md outline-none focus:border-primary resize-none"
+            />
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <button
+              type="button"
+              data-testid="cancel-catalog-edit-btn"
+              disabled={catalogUpdateLoading}
+              onClick={() => {
+                setDraft(createCatalogDraftFromDataset(dataset));
+                setEditOpen(false);
+              }}
+              className="h-7 px-2.5 rounded border border-border bg-white hover:bg-gray-50 text-xs text-muted cursor-pointer disabled:opacity-50"
+            >
+              取消
+            </button>
+            <button
+              type="submit"
+              data-testid="submit-catalog-edit-btn"
+              disabled={catalogUpdateLoading}
+              className="h-7 px-3 rounded bg-primary text-white text-xs font-medium hover:opacity-90 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              {catalogUpdateLoading && <Loader2 className="w-3 h-3 animate-spin" />}
+              <span>保存编目</span>
             </button>
           </div>
         </form>

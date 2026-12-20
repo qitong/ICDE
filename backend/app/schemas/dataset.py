@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing import Optional, List, Any, Dict, Literal, Union
 from datetime import datetime
 
@@ -7,11 +7,59 @@ class DatasetCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=255)
     description: Optional[str] = None
     parent_dataset_id: Optional[str] = None
-    crf_version: Optional[str] = None
-    patient_id_column: Optional[str] = None
+    crf_version: Optional[str] = Field(default=None, max_length=50)
+    patient_id_column: Optional[str] = Field(default=None, max_length=100)
     project_id: Optional[str] = None
+    study_name: Optional[str] = Field(default=None, max_length=255)
+    version_name: Optional[str] = Field(default=None, max_length=100)
+    ephemeral_upload_shell: bool = Field(default=False, exclude=True)
+
+    @field_validator("name")
+    @classmethod
+    def validate_non_blank_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("EMPTY_DATASET_NAME: Dataset name must not be empty or whitespace-only")
+        return cleaned
+
+    @field_validator("description", "crf_version", "study_name", "version_name")
+    @classmethod
+    def normalize_optional_catalog_text(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned if cleaned else None
+
+    @field_validator("patient_id_column")
+    @classmethod
+    def validate_single_column_pk(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        for delim in (",", "+", ";"):
+            if delim in cleaned:
+                parts = [p.strip() for p in cleaned.split(delim) if p.strip()]
+                if delim == "," or len(parts) >= 2:
+                    raise ValueError(
+                        "COMPOSITE_PRIMARY_KEY_UNSUPPORTED: patient_id_column must specify a single primary-key column"
+                    )
+        return cleaned
+
+
+class DatasetUpdate(BaseModel):
+    """Partial clinical catalog metadata update contract (`PATCH /api/datasets/{dataset_id}`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: Optional[str] = None
+    description: Optional[str] = None
     study_name: Optional[str] = None
     version_name: Optional[str] = None
+    crf_version: Optional[str] = None
+    patient_id_column: Optional[str] = None
+    project_id: Optional[str] = Field(default=None, exclude=True)
 
 
 class ColumnInfo(BaseModel):
@@ -64,6 +112,7 @@ class DatasetResponse(BaseModel):
     project_id: Optional[str] = None
     study_name: Optional[str] = None
     version_name: Optional[str] = None
+    upload_cleanup_token: Optional[str] = None
     created_at: datetime
     updated_at: datetime
 
@@ -97,6 +146,7 @@ class DatasetResponse(BaseModel):
             "project_id": obj.project_id,
             "study_name": obj.study_name,
             "version_name": obj.version_name,
+            "upload_cleanup_token": getattr(obj, "upload_cleanup_token", None),
             "created_at": obj.created_at,
             "updated_at": obj.updated_at,
         }

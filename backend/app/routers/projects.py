@@ -30,6 +30,11 @@ from ..schemas.project import (
     UnassignedAssetsResponse,
 )
 from ..schemas.script import ScriptResponse
+from ..services.dataset_concurrency import (
+    async_multi_dataset_mutation_guard,
+    refresh_clean_read_snapshot,
+    revoke_ephemeral_upload_shell,
+)
 from ..services.deletion_coordinator import DeletionCoordinator, DeletionError
 from ..services.synthetic_demo_seeder import (
     SYN_DEMO_BADGE,
@@ -266,22 +271,60 @@ async def update_project(
 @router.delete("/{project_id}", status_code=204)
 async def delete_project(project_id: str, db: Session = Depends(get_db)):
     """Delete a project and all its scoped assets via unified 3-phase crash-safe deletion."""
-    project = db.query(Project).filter(Project.id == project_id).first()
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found")
+    while True:
+        project = db.query(Project).filter(Project.id == project_id).first()
+        if not project:
+            raise HTTPException(status_code=404, detail="Project not found")
 
-    coordinator = DeletionCoordinator(db, upload_dir=_resolve_active_upload_dir())
-    try:
-        coordinator.delete_project(project)
-    except DeletionError as exc:
-        return exc.to_json_response()
+        scoped_dataset_ids = sorted(
+            {
+                row[0]
+                for row in db.query(Dataset.id).filter(Dataset.project_id == project_id).all()
+                if row and row[0]
+            }
+        )
+        async with async_multi_dataset_mutation_guard(scoped_dataset_ids):
+            refresh_clean_read_snapshot(db)
+            project = db.query(Project).filter(Project.id == project_id).first()
+            if not project:
+                raise HTTPException(status_code=404, detail="Project not found")
 
-    return Response(status_code=204)
+            current_dataset_ids = sorted(
+                {
+                    row[0]
+                    for row in db.query(Dataset.id).filter(Dataset.project_id == project_id).all()
+                    if row and row[0]
+                }
+            )
+            if set(current_dataset_ids) - set(scoped_dataset_ids):
+                continue
+
+            coordinator = DeletionCoordinator(db, upload_dir=_resolve_active_upload_dir())
+            try:
+                coordinator.delete_project(project)
+            except DeletionError as exc:
+                return exc.to_json_response()
+
+            for did in current_dataset_ids:
+                revoke_ephemeral_upload_shell(did)
+            return Response(status_code=204)
 
 
 @router.get("/{project_id}/tree", response_model=ProjectTree)
-async def get_project_tree(project_id: str, db: Session = Depends(get_db)):
-    """Get hierarchical tree structure of a project (Study > Version > Datasets)."""
+async def get_project_tree(
+    project_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Get hierarchical tree structure of a project (Study > Lock Version > Datasets)."""
+    for qp_key in ("project_id", "scope_project_id"):
+        qp_val = request.query_params.get(qp_key)
+        if qp_val is not None and qp_val.strip() != project_id:
+            raise HTTPException(
+                status_code=404,
+                detail="CROSS_PROJECT_TREE_ACCESS_DENIED: Project not found in requested scope",
+            )
+
     project = db.query(Project).filter(Project.id == project_id).first()
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
@@ -290,15 +333,17 @@ async def get_project_tree(project_id: str, db: Session = Depends(get_db)):
     datasets = (
         db.query(Dataset)
         .filter(Dataset.project_id == project_id)
-        .order_by(Dataset.study_name, Dataset.version_name, Dataset.name)
+        .order_by(Dataset.created_at.asc(), Dataset.id.asc())
         .all()
     )
 
     study_map = defaultdict(lambda: defaultdict(list))
 
     for dataset in datasets:
-        study_name = dataset.study_name or "Uncategorized"
-        version_name = dataset.version_name or "Default"
+        clean_study = (dataset.study_name or "").strip() or None
+        clean_version = (dataset.version_name or "").strip() or None
+        study_label = clean_study or "Uncategorized"
+        version_label = clean_version or "Default"
 
         dataset_summary = DatasetSummary(
             id=dataset.id,
@@ -306,17 +351,36 @@ async def get_project_tree(project_id: str, db: Session = Depends(get_db)):
             type=dataset.type.value if dataset.type else "RAW",
             file_count=dataset.file_count,
             created_at=dataset.created_at,
+            study_name=clean_study,
+            version_name=clean_version,
+            crf_version=(dataset.crf_version or "").strip() or None,
+            patient_id_column=(dataset.patient_id_column or "").strip() or None,
+            is_stale=bool(dataset.is_stale),
+            stale_reason=dataset.stale_reason,
+            is_manual=bool(dataset.is_manual),
         )
-        study_map[study_name][version_name].append(dataset_summary)
+        study_map[study_label][version_label].append(dataset_summary)
 
     studies = []
-    for study_name in sorted(study_map.keys()):
+    ordered_studies = sorted(
+        study_map.keys(),
+        key=lambda s: (1 if s == "Uncategorized" else 0, s.casefold(), s),
+    )
+    for study_name in ordered_studies:
         versions = []
-        for version_name in sorted(study_map[study_name].keys()):
+        ordered_versions = sorted(
+            study_map[study_name].keys(),
+            key=lambda v: (1 if v == "Default" else 0, v.casefold(), v),
+        )
+        for version_name in ordered_versions:
+            ordered_datasets = sorted(
+                study_map[study_name][version_name],
+                key=lambda d: (d.name.casefold(), d.created_at, d.id),
+            )
             versions.append(
                 StudyVersion(
                     name=version_name,
-                    datasets=study_map[study_name][version_name],
+                    datasets=ordered_datasets,
                 )
             )
         studies.append(Study(name=study_name, versions=versions))
