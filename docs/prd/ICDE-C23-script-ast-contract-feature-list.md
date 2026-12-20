@@ -2,7 +2,7 @@
 
 - **PRD**: [docs/prd/ICDE-C23-script-ast-contract-prd.md](./ICDE-C23-script-ast-contract-prd.md)
 - **Classification**: **功能 Feature**（研究者可见的脚本契约预览、显式元数据确认写入、下游派生修订影响清单）
-- **Branch Baseline**: `qitong/icde-c23-script-ast-contract` from `origin/main@0b7a68d066f3293f35817ae41e08a6ad7730e566`
+- **Branch Baseline**: `qitong/icde-c23-script-ast-contract` synced to `origin/main@46a08a7dcfbbc303e423d3184f504ddd7504653b`
 
 ---
 
@@ -23,6 +23,7 @@
 | **C23-4** | `[性能/安全工程]` | **零执行 `ast.parse` 静态提取**：仅标准库 AST；对抗顶层代码不执行；`SyntaxError` 返回 HTTP 200 诊断而非 500；无入口函数返回 `no_entry_function`。 | `backend/app/services/script_ast_inspector.py` | `backend/tests/test_c23_script_ast_contract.py` |
 | **C23-5** | `[性能/安全工程]` | **课题作用域隔离与只读不变性**：缺失 `project_id` → 422；跨课题 / 未归属 / 未知脚本 / 未知修订 → 404；`ICDE_TRIAL_MODE=1` 未认证 → 401 且零写库；检查前后 `ScriptRevision` 链、RAW `0o444` 与 SHA-256 不变。 | `backend/app/routers/scripts.py` | `backend/tests/test_c23_script_ast_contract.py` |
 | **C23-6** | `[性能/安全工程]` | **异步过期响应取消**：`ScriptContractInspectionGuard` 在切换脚本、修订或 `projectA -> pending projectB -> null` 时中止在途请求，丢弃迟到成功/失败，loading 不卡住。 | `frontend/src/utils/scriptRevisions.ts`<br>`frontend/src/components/workspace/ScriptMetadataView.tsx` | `frontend/src/utils/__tests__/scriptRevisions.test.ts`<br>`frontend/tests/fC23ScriptAstContract.test.tsx` |
+| **C23-7** | `[跨卡联合回归]` | **已合并目录树 / 变量字典 / 脚本修订 / 血缘 / 只读事件时间轴正交验收**：C23 检查前后这些只读接口结果保持一致；跨课题脚本、字典、目录树与时间轴均 404；RAW `0o444` 与 SHA-256 不变。 | `backend/app/routers/scripts.py` | `backend/tests/test_c23_script_ast_contract.py` |
 
 ---
 

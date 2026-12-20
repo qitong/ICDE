@@ -2,7 +2,7 @@
 
 - **Tracking**: `PIS-C23`（功能 Feature）
 - **Authorization**: Owner Qitong (`Plannotator msg_01MA99DZGDCKBBRGQZH0GH03KM`); frozen spec SHA-256 `e28ab87beb49d720f8a02416a2e855c38edc277820a936da28dcd7f2a1fe4aaf`
-- **Branch Baseline**: `qitong/icde-c23-script-ast-contract` from `origin/main@0b7a68d066f3293f35817ae41e08a6ad7730e566`
+- **Branch Baseline**: `qitong/icde-c23-script-ast-contract` synced to `origin/main@46a08a7dcfbbc303e423d3184f504ddd7504653b`
 - **Feature List**: [docs/prd/ICDE-C23-script-ast-contract-feature-list.md](./ICDE-C23-script-ast-contract-feature-list.md)
 - **Delivery**: Isolated Draft PR only — no merge, no push to `main`, no remote deployment
 
@@ -74,3 +74,4 @@
 
 - `SYN-SCRIPT-AST-01`：`derive_syn_fas(df, min_age=18, arm="SYN-A")` 静态提取；`SYN_FAS_IA1` 锁定 `r1`，`SYN_FAS_FINAL` 对齐 `r2`，另含 stale 派生集；确认写入后 `ScriptRevision` 计数保持 `2`。
 - `SYN-SCRIPT-AST-02`：对抗脚本零执行、语法错误诊断、422/404/401 隔离、异步竞态丢弃、RAW `0o444` 与修订链字节级不变。
+- `SYN-SCRIPT-AST-03`：与已合并目录树、变量字典、脚本修订、血缘和只读事件时间轴联合验收；跨课题 404 隔离；检查前后 RAW `0o444` 与 SHA-256 不变。

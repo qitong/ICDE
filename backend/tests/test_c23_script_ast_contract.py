@@ -23,6 +23,7 @@ from app.database import get_db, init_db
 from app.main import create_app
 from app.models.base import Base
 from app.models.dataset import Dataset, DatasetFile, DatasetType
+from app.models.dataset_variable import DatasetVariable
 from app.models.lineage import DatasetLineage
 from app.models.script import Script, ScriptRevision, compute_code_sha256
 from app.services.script_ast_inspector import inspect_script_source
@@ -88,8 +89,11 @@ def c23_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     upload_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(app_config, "UPLOAD_DIR", upload_dir)
     import app.routers.datasets as datasets_router
+    import app.routers.projects as projects_router
 
     monkeypatch.setattr(datasets_router, "UPLOAD_DIR", upload_dir)
+    if hasattr(projects_router, "UPLOAD_DIR"):
+        monkeypatch.setattr(projects_router, "UPLOAD_DIR", upload_dir)
 
     engine = create_engine(
         "sqlite:///:memory:",
@@ -458,3 +462,354 @@ class TestC23ContractInspectionApi:
         assert raw_mode_after == 0o444
         assert raw_sha_after == raw_sha_before
         assert compute_code_sha256(SYN_TRAP_SCRIPT) == trap["code_sha256"]
+
+
+SYN_C23_BASELINE_CSV = """SUBJID,STARTDT,ARM
+SYN-001,2025-03-10,SYN-A
+SYN-002,2025-03-10,SYN-B
+"""
+
+SYN_C23_EVENT_CSV = """SUBJID,AESTDT,AEDECOD,AETERM
+SYN-001,2025-03-15,SYN-ALT,synthetic note
+SYN-002,2025-03-01,SYN-EARLY,synthetic earlier
+"""
+
+SYN_C23_BASELINE_VARS = [
+    {"column_name": "SUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key", "label": "SYN subject"},
+    {"column_name": "STARTDT", "effective_data_type": "date", "clinical_role": "visit_time", "label": "SYN start"},
+    {"column_name": "ARM", "effective_data_type": "categorical", "clinical_role": "general", "label": "SYN arm"},
+]
+
+SYN_C23_EVENT_VARS = [
+    {"column_name": "SUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key", "label": "SYN subject"},
+    {"column_name": "AESTDT", "effective_data_type": "date", "clinical_role": "visit_time", "label": "SYN event date"},
+    {"column_name": "AEDECOD", "effective_data_type": "categorical", "clinical_role": "general", "label": "SYN event"},
+    {"column_name": "AETERM", "effective_data_type": "text", "clinical_role": "general", "label": "SYN event text"},
+]
+
+
+def _upload_syn_table(
+    client: TestClient,
+    *,
+    project_id: str,
+    name: str,
+    csv_text: str,
+    variables: list,
+    study_name: str = "SYN-C23-STUDY",
+) -> tuple:
+    created = client.post(
+        "/api/datasets",
+        json={
+            "name": name,
+            "project_id": project_id,
+            "study_name": study_name,
+            "version_name": "v1.0",
+            "patient_id_column": "SUBJID",
+        },
+    )
+    assert created.status_code == 201, created.text
+    dataset = created.json()
+    uploaded = client.post(
+        f"/api/datasets/{dataset['id']}/files?project_id={project_id}",
+        files={"files": (f"{name}.csv", io.BytesIO(csv_text.encode("utf-8")), "text/csv")},
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    file_row = uploaded.json()[0]
+    patched = client.patch(
+        f"/api/datasets/{dataset['id']}/variables?project_id={project_id}&file_id={file_row['id']}",
+        json={"variables": variables},
+    )
+    assert patched.status_code == 200, patched.text
+    return dataset, file_row
+
+
+def _raw_disk_snapshot(SessionFactory, dataset_id: str) -> tuple:
+    with SessionFactory() as db:
+        raw_file = db.query(DatasetFile).filter(DatasetFile.dataset_id == dataset_id).one()
+        raw_path = Path(raw_file.file_path)
+    digest = hashlib.sha256(raw_path.read_bytes()).hexdigest()
+    mode = stat.S_IMODE(os.lstat(raw_path).st_mode)
+    return raw_path, digest, mode
+
+
+def _variable_snapshot(SessionFactory) -> list:
+    with SessionFactory() as db:
+        return [
+            (
+                row.dataset_id,
+                row.file_id,
+                row.column_name,
+                row.effective_data_type,
+                row.clinical_role,
+                row.label,
+            )
+            for row in db.query(DatasetVariable).order_by(DatasetVariable.id).all()
+        ]
+
+
+class TestC23CrossCardSynAndRawReadonly:
+    def test_syn_c23_cross_card_positive_catalog_dictionary_revisions_timeline(self, c23_env):
+        client: TestClient = c23_env["client"]
+        SessionFactory = c23_env["SessionFactory"]
+        project = _create_project(client, "SYN-C23-CROSS-POS")
+        pid = project["id"]
+        raw = _upload_raw(client, pid)
+        baseline, baseline_file = _upload_syn_table(
+            client,
+            project_id=pid,
+            name="SYN_C23_BASELINE",
+            csv_text=SYN_C23_BASELINE_CSV,
+            variables=SYN_C23_BASELINE_VARS,
+        )
+        event, event_file = _upload_syn_table(
+            client,
+            project_id=pid,
+            name="SYN_C23_EVENTS",
+            csv_text=SYN_C23_EVENT_CSV,
+            variables=SYN_C23_EVENT_VARS,
+        )
+        script = _create_script(client, pid, "derive_syn_fas", SYN_SCRIPT_R1)
+        sid = script["id"]
+        sha_r1 = script["code_sha256"]
+        edit = client.put(
+            f"/api/scripts/{sid}?project_id={pid}",
+            json={"code": SYN_SCRIPT_R2},
+        )
+        assert edit.status_code == 200, edit.text
+        sha_r2 = edit.json()["code_sha256"]
+        _insert_derived(
+            SessionFactory,
+            project_id=pid,
+            raw_id=raw["id"],
+            script_id=sid,
+            name="SYN_FAS_IA1",
+            locked_revision=1,
+            locked_sha=sha_r1,
+        )
+        _insert_derived(
+            SessionFactory,
+            project_id=pid,
+            raw_id=raw["id"],
+            script_id=sid,
+            name="SYN_FAS_FINAL",
+            locked_revision=2,
+            locked_sha=sha_r2,
+        )
+
+        raw_path, raw_sha, raw_mode = _raw_disk_snapshot(SessionFactory, raw["id"])
+        baseline_path, baseline_sha, baseline_mode = _raw_disk_snapshot(SessionFactory, baseline["id"])
+        event_path, event_sha, event_mode = _raw_disk_snapshot(SessionFactory, event["id"])
+        assert raw_mode == baseline_mode == event_mode == 0o444
+        variables_before = _variable_snapshot(SessionFactory)
+
+        dictionary = client.get(
+            f"/api/datasets/{raw['id']}/variables?project_id={pid}"
+        )
+        assert dictionary.status_code == 200, dictionary.text
+        dict_columns = {item["column_name"] for item in dictionary.json()["variables"]}
+        assert dict_columns == {"SUBJID", "AGE", "ARM"}
+
+        tree = client.get(f"/api/projects/{pid}/tree")
+        assert tree.status_code == 200, tree.text
+        catalog_names = {
+            item["name"]
+            for study in tree.json()["studies"]
+            for version in study["versions"]
+            for item in version["datasets"]
+        }
+        assert {"SYN_DM_RAW", "SYN_C23_BASELINE", "SYN_C23_EVENTS", "SYN_FAS_IA1", "SYN_FAS_FINAL"} <= catalog_names
+
+        revisions = client.get(f"/api/scripts/{sid}/revisions?project_id={pid}")
+        assert revisions.status_code == 200, revisions.text
+        assert [item["revision_number"] for item in revisions.json()] == [2, 1]
+
+        lineage = client.get(f"/api/projects/{pid}/lineage")
+        assert lineage.status_code == 200, lineage.text
+        lineage_ids = {item["id"] for item in lineage.json()["nodes"]}
+        assert raw["id"] in lineage_ids
+
+        preview = client.post(
+            f"/api/event-timelines/preview?project_id={pid}",
+            json={
+                "project_id": pid,
+                "baseline_dataset_id": baseline["id"],
+                "event_dataset_id": event["id"],
+                "baseline_key_column": "SUBJID",
+                "event_key_column": "SUBJID",
+                "baseline_date_column": "STARTDT",
+                "event_date_column": "AESTDT",
+                "event_label_column": "AEDECOD",
+                "relation": "strictly_after",
+            },
+        )
+        assert preview.status_code == 200, preview.text
+        assert preview.json()["read_only"] is True
+        assert [item["event_label_raw"] for item in preview.json()["hit_pairs"]] == ["SYN-ALT"]
+        assert [item["event_label_raw"] for item in preview.json()["miss_pairs"]] == ["SYN-EARLY"]
+
+        inspect = client.get(f"/api/scripts/{sid}/contract-inspection?project_id={pid}")
+        assert inspect.status_code == 200, inspect.text
+        body = inspect.json()
+        assert body["parse_status"] == "ok"
+        assert body["entry_function"] == "derive_syn_fas"
+        by_name = {item["dataset_name"]: item for item in body["downstream_datasets"]}
+        assert by_name["SYN_FAS_IA1"]["alignment_status"] == "locked_older_revision"
+        assert by_name["SYN_FAS_FINAL"]["alignment_status"] == "aligned_latest"
+
+        dictionary_after = client.get(
+            f"/api/datasets/{raw['id']}/variables?project_id={pid}"
+        )
+        assert dictionary_after.status_code == 200, dictionary_after.text
+        assert dictionary_after.json()["variables"] == dictionary.json()["variables"]
+        tree_after = client.get(f"/api/projects/{pid}/tree")
+        assert tree_after.status_code == 200, tree_after.text
+        preview_after = client.post(
+            f"/api/event-timelines/preview?project_id={pid}",
+            json={
+                "project_id": pid,
+                "baseline_dataset_id": baseline["id"],
+                "event_dataset_id": event["id"],
+                "baseline_key_column": "SUBJID",
+                "event_key_column": "SUBJID",
+                "baseline_date_column": "STARTDT",
+                "event_date_column": "AESTDT",
+                "event_label_column": "AEDECOD",
+                "relation": "strictly_after",
+            },
+        )
+        assert preview_after.status_code == 200, preview_after.text
+        assert preview_after.json()["hit_pairs"] == preview.json()["hit_pairs"]
+        revisions_after = client.get(f"/api/scripts/{sid}/revisions?project_id={pid}")
+        assert revisions_after.json() == revisions.json()
+
+        with SessionFactory() as db:
+            assert db.query(ScriptRevision).filter(ScriptRevision.script_id == sid).count() == 2
+        assert _variable_snapshot(SessionFactory) == variables_before
+        for path, digest, mode in (
+            (raw_path, raw_sha, raw_mode),
+            (baseline_path, baseline_sha, baseline_mode),
+            (event_path, event_sha, event_mode),
+        ):
+            assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
+            assert stat.S_IMODE(os.lstat(path).st_mode) == mode == 0o444
+        assert baseline_file["id"] and event_file["id"]
+
+    def test_syn_c23_cross_card_negative_isolation_and_raw_readonly(self, c23_env):
+        client: TestClient = c23_env["client"]
+        SessionFactory = c23_env["SessionFactory"]
+        project_a = _create_project(client, "SYN-C23-CROSS-NEGA")
+        project_b = _create_project(client, "SYN-C23-CROSS-NEGB")
+        pid_a = project_a["id"]
+        pid_b = project_b["id"]
+        raw_a = _upload_raw(client, pid_a)
+        baseline_a, _ = _upload_syn_table(
+            client,
+            project_id=pid_a,
+            name="SYN_C23_BASELINE_A",
+            csv_text=SYN_C23_BASELINE_CSV,
+            variables=SYN_C23_BASELINE_VARS,
+        )
+        event_b, _ = _upload_syn_table(
+            client,
+            project_id=pid_b,
+            name="SYN_C23_EVENTS_B",
+            csv_text=SYN_C23_EVENT_CSV,
+            variables=SYN_C23_EVENT_VARS,
+            study_name="SYN-C23-OTHER",
+        )
+        script_a = _create_script(client, pid_a, "derive_syn_fas", SYN_SCRIPT_R1)
+        script_b = _create_script(client, pid_b, "derive_syn_fas", SYN_SCRIPT_R2)
+        _insert_derived(
+            SessionFactory,
+            project_id=pid_b,
+            raw_id=event_b["id"],
+            script_id=script_b["id"],
+            name="SYN_LEAK_CROSS_CARD",
+            locked_revision=1,
+            locked_sha=script_b["code_sha256"],
+        )
+
+        raw_path, raw_sha, raw_mode = _raw_disk_snapshot(SessionFactory, raw_a["id"])
+        assert raw_mode == 0o444
+        with SessionFactory() as db:
+            rev_count_before = db.query(ScriptRevision).count()
+            dataset_count_before = db.query(Dataset).count()
+            script_meta_before = {
+                row.id: (row.current_revision_number, row.code_sha256, row.parameters_schema, row.returns_schema)
+                for row in db.query(Script).all()
+            }
+            catalog_before = {
+                row.id: (row.name, row.study_name, row.version_name, row.project_id)
+                for row in db.query(Dataset).all()
+            }
+
+        missing = client.get(f"/api/scripts/{script_a['id']}/contract-inspection")
+        assert missing.status_code == 422
+        cross_script = client.get(
+            f"/api/scripts/{script_a['id']}/contract-inspection?project_id={pid_b}"
+        )
+        assert cross_script.status_code == 404
+        cross_dict = client.get(f"/api/datasets/{raw_a['id']}/variables?project_id={pid_b}")
+        assert cross_dict.status_code == 404
+        cross_tree = client.get(f"/api/projects/{pid_a}/tree?project_id={pid_b}")
+        assert cross_tree.status_code == 404
+        cross_timeline = client.post(
+            f"/api/event-timelines/preview?project_id={pid_a}",
+            json={
+                "project_id": pid_a,
+                "baseline_dataset_id": baseline_a["id"],
+                "event_dataset_id": event_b["id"],
+                "baseline_key_column": "SUBJID",
+                "event_key_column": "SUBJID",
+                "baseline_date_column": "STARTDT",
+                "event_date_column": "AESTDT",
+                "event_label_column": "AEDECOD",
+                "relation": "strictly_after",
+            },
+        )
+        assert cross_timeline.status_code == 404
+        assert "CROSS_PROJECT_DATASET_ACCESS_DENIED" in cross_timeline.text
+
+        inspect_a = client.get(
+            f"/api/scripts/{script_a['id']}/contract-inspection?project_id={pid_a}"
+        )
+        assert inspect_a.status_code == 200, inspect_a.text
+        leaked = [item["dataset_name"] for item in inspect_a.json()["downstream_datasets"]]
+        assert "SYN_LEAK_CROSS_CARD" not in leaked
+
+        free_text = client.post(
+            f"/api/event-timelines/preview?project_id={pid_a}",
+            json={
+                "project_id": pid_a,
+                "baseline_dataset_id": baseline_a["id"],
+                "event_dataset_id": baseline_a["id"],
+                "baseline_key_column": "SUBJID",
+                "event_key_column": "SUBJID",
+                "baseline_date_column": "STARTDT",
+                "event_date_column": "STARTDT",
+                "event_label_column": "ARM",
+                "relation": "strictly_after",
+                "recall_text": "SYN free text must be rejected",
+            },
+        )
+        assert free_text.status_code == 422
+
+        with SessionFactory() as db:
+            assert db.query(ScriptRevision).count() == rev_count_before
+            assert db.query(Dataset).count() == dataset_count_before
+            for row in db.query(Script).all():
+                assert script_meta_before[row.id] == (
+                    row.current_revision_number,
+                    row.code_sha256,
+                    row.parameters_schema,
+                    row.returns_schema,
+                )
+            for row in db.query(Dataset).all():
+                assert catalog_before[row.id] == (
+                    row.name,
+                    row.study_name,
+                    row.version_name,
+                    row.project_id,
+                )
+        assert hashlib.sha256(raw_path.read_bytes()).hexdigest() == raw_sha
+        assert stat.S_IMODE(os.lstat(raw_path).st_mode) == 0o444
