@@ -1,12 +1,11 @@
 # PRD: `PIS-F07` (`qitong/ICDE#7`) — 只读跨表结构化事件时序与受试者时间轴
 
 - **Tracking Issue**: [`qitong/ICDE#7`](https://github.com/qitong/ICDE/issues/7)
-- **Baseline**: `origin/main@77ab91b6934a1fff89e04302b0123cc0e8f07e6d`
+- **Baseline**: `origin/main@0b7a68d066f3293f35817ae41e08a6ad7730e566`
 - **Authorization**: Item 422 reply `e4957` approves a read-only structured first version through a review-ready Draft PR. No merge and no deployment.
-- **Open drafts checked before implementation**:
-  - PR #36 `ae08fc5b016f7b9013707f88a2d4ca7635b6573e` owns `types/index.ts`, `AppContext.tsx`, `api.ts`, `database.py`, and `datasets.py`.
-  - PR #37 `f6f75ed9e58b1fc353af4a239fcc4713021f47d0` owns `VariablesCodebookView.tsx`.
-  - This slice does not edit those files. The visible entry stays on the existing Cohort tab in `TabBar` / `Canvas`.
+- **Merged catalog and dictionary work on this baseline**:
+  - PR #36 and PR #37 are on `main`. This slice still does not edit their files. The visible entry stays on the existing Cohort tab in `TabBar` / `Canvas`.
+  - Joint acceptance reads the variable dictionary and the Study > Lock Version catalog on the same synthetic project, then runs single-table cohort preview and the timeline preview.
 
 ## Locked behavior
 

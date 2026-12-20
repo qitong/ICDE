@@ -19,6 +19,7 @@ from app.harness.workspace_guard import WorkspaceGuard
 from app.main import create_app
 from app.models.cohort import CohortDraft
 from app.models.dataset import Dataset
+from app.models.dataset_variable import DatasetVariable
 from app.services.cohort_compiler import (
     ResolvedColumnSpec,
     classify_clinical_date_cell,
@@ -260,6 +261,21 @@ class TestSynTimePreview:
         assert event_columns["AEDECOD"]["effective_data_type"] == "categorical"
         assert event_columns["AETERM"]["effective_data_type"] == "text"
 
+        tree = client.get(f"/api/projects/{project_id}/tree")
+        assert tree.status_code == 200, tree.text
+        studies = {item["name"]: item for item in tree.json()["studies"]}
+        assert "SYN-TIME" in studies
+        versions = {item["name"]: item for item in studies["SYN-TIME"]["versions"]}
+        catalog_names = {item["name"] for item in versions["v1"]["datasets"]}
+        assert catalog_names == {"SYN_TIME_BASELINE", "SYN_TIME_EVENTS"}
+        catalog_ids = {item["id"] for item in versions["v1"]["datasets"]}
+        assert catalog_ids == {baseline["id"], event["id"]}
+        baseline_meta = client.get(f"/api/datasets/{baseline['id']}?project_id={project_id}")
+        assert baseline_meta.status_code == 200, baseline_meta.text
+        assert baseline_meta.json()["study_name"] == "SYN-TIME"
+        assert baseline_meta.json()["version_name"] == "v1"
+        assert baseline_meta.json()["patient_id_column"] == "SUBJID"
+
         cohort = client.post(
             f"/api/datasets/{baseline['id']}/cohorts/preview?project_id={project_id}",
             json={
@@ -296,6 +312,17 @@ class TestSynTimePreview:
         with timeline_app_env["SessionLocal"]() as db:
             drafts_before = db.query(CohortDraft).count()
             datasets_before = db.query(Dataset).count()
+            variables_before = [
+                (
+                    row.dataset_id,
+                    row.file_id,
+                    row.column_name,
+                    row.effective_data_type,
+                    row.clinical_role,
+                    row.label,
+                )
+                for row in db.query(DatasetVariable).order_by(DatasetVariable.id).all()
+            ]
 
         preview = client.post(
             f"/api/event-timelines/preview?project_id={project_id}",
@@ -356,9 +383,64 @@ class TestSynTimePreview:
         )
         assert rejected_text.status_code == 422
 
+        patched = client.patch(
+            f"/api/datasets/{baseline['id']}?project_id={project_id}",
+            json={
+                "name": "SYN_TIME_BASELINE_RENAMED",
+                "study_name": "SYN-TIME",
+                "version_name": "v1",
+                "crf_version": "SYN-CRF-1",
+                "description": "Synthetic catalog display edit",
+            },
+        )
+        assert patched.status_code == 200, patched.text
+        assert patched.json()["name"] == "SYN_TIME_BASELINE_RENAMED"
+        assert patched.json()["crf_version"] == "SYN-CRF-1"
+        assert patched.json()["patient_id_column"] == "SUBJID"
+
+        dictionary_after = client.get(
+            f"/api/datasets/{baseline['id']}/variables?project_id={project_id}&file_id={baseline_file['id']}"
+        )
+        assert dictionary_after.status_code == 200, dictionary_after.text
+        assert dictionary_after.json()["variables"] == dictionary.json()["variables"]
+        tree_after = client.get(f"/api/projects/{project_id}/tree")
+        assert tree_after.status_code == 200, tree_after.text
+        renamed = {
+            item["name"]
+            for study in tree_after.json()["studies"]
+            for version in study["versions"]
+            for item in version["datasets"]
+        }
+        assert "SYN_TIME_BASELINE_RENAMED" in renamed
+        assert "SYN_TIME_EVENTS" in renamed
+        assert client.get(f"/api/projects/{project_id}/tree?project_id=other-project").status_code == 404
+
+        preview_after = client.post(
+            f"/api/event-timelines/preview?project_id={project_id}",
+            json=_preview_body(project_id, baseline["id"], event["id"]),
+        )
+        assert preview_after.status_code == 200, preview_after.text
+        assert [item["event_label_raw"] for item in preview_after.json()["hit_pairs"]] == [
+            "ALT",
+            "APR",
+            "NEXT_YEAR",
+        ]
+
         with timeline_app_env["SessionLocal"]() as db:
             assert db.query(CohortDraft).count() == drafts_before
             assert db.query(Dataset).count() == datasets_before
+            variables_after = [
+                (
+                    row.dataset_id,
+                    row.file_id,
+                    row.column_name,
+                    row.effective_data_type,
+                    row.clinical_role,
+                    row.label,
+                )
+                for row in db.query(DatasetVariable).order_by(DatasetVariable.id).all()
+            ]
+            assert variables_after == variables_before
         assert WorkspaceGuard.compute_sha256(baseline_path) == baseline_sha
         assert WorkspaceGuard.compute_sha256(event_path) == event_sha
         assert stat.S_IMODE(baseline_path.stat().st_mode) == 0o444
