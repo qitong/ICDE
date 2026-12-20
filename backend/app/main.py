@@ -15,6 +15,7 @@ from .services.deletion_coordinator import reconcile_staged_deletions
 from .routers import (
     cohorts_router,
     datasets_router,
+    event_timelines_router,
     dataset_variables_router,
     projects_router,
     references_router,
@@ -85,6 +86,7 @@ def create_app(static_dir: Optional[Path] = None) -> FastAPI:
     application.include_router(datasets_router)
     application.include_router(dataset_variables_router)
     application.include_router(cohorts_router)
+    application.include_router(event_timelines_router)
     application.include_router(projects_router)
     application.include_router(references_router)
     application.include_router(scripts_router)
