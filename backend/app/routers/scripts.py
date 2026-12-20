@@ -4,7 +4,7 @@ Myers line-level diffs, and append-only rollbacks (`qitong/ICDE#18`).
 """
 import json
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 import app.config as app_config
 from ..database import get_db
 from ..models.cohort import CohortDraft
-from ..models.dataset import Dataset
+from ..models.dataset import Dataset, DatasetType
 from ..models.lineage import DatasetLineage
 from ..models.project import Project
 from ..models.script import Script, ScriptRevision, compute_code_sha256
@@ -23,6 +23,7 @@ from ..schemas.dataset import DatasetResponse
 from ..schemas.script import (
     AssignScriptProjectRequest,
     RunScriptRequest,
+    ScriptContractInspectionResponse,
     ScriptCreate,
     ScriptResponse,
     ScriptRevisionDetailResponse,
@@ -31,6 +32,7 @@ from ..schemas.script import (
     ScriptRollbackResponse,
     ScriptUpdate,
 )
+from ..services.script_ast_inspector import inspect_script_source
 from ..services.script_executor import ScriptExecutor
 from ..services.script_revision_service import (
     ScriptRevisionNotFoundError,
@@ -329,6 +331,219 @@ async def delete_script(
     db.commit()
 
     return None
+
+
+def _revision_belongs_to_scope(
+    revision: ScriptRevision,
+    script: Script,
+    required_project_id: str,
+) -> bool:
+    if revision.script_id != script.id:
+        return False
+    if revision.project_id is None:
+        return script.project_id == required_project_id
+    return revision.project_id == required_project_id
+
+
+def _classify_downstream_alignment(
+    *,
+    is_stale: bool,
+    locked_revision_number: Optional[int],
+    locked_code_sha256: Optional[str],
+    current_revision_number: int,
+    current_code_sha256: str,
+) -> str:
+    if is_stale:
+        return "stale"
+    locked_sha = (locked_code_sha256 or "").strip()
+    if (
+        locked_revision_number is not None
+        and locked_revision_number == current_revision_number
+        and (not locked_sha or locked_sha == current_code_sha256)
+    ):
+        return "aligned_latest"
+    return "locked_older_revision"
+
+
+def _collect_downstream_derived_datasets(
+    db: Session,
+    script: Script,
+    required_project_id: str,
+    current_revision_number: int,
+    current_code_sha256: str,
+) -> List[dict]:
+    lineage_rows = (
+        db.query(DatasetLineage)
+        .filter(DatasetLineage.script_id == script.id)
+        .all()
+    )
+    lineage_by_dataset_id: Dict[str, DatasetLineage] = {}
+    for row in lineage_rows:
+        lineage_by_dataset_id.setdefault(row.child_id, row)
+
+    candidate_ids = set(lineage_by_dataset_id.keys())
+    legacy_rows = (
+        db.query(Dataset)
+        .filter(
+            Dataset.project_id == required_project_id,
+            Dataset.type == DatasetType.DERIVED,
+            Dataset.script_id == script.id,
+        )
+        .all()
+    )
+    for dataset in legacy_rows:
+        candidate_ids.add(dataset.id)
+
+    items: List[dict] = []
+    if not candidate_ids:
+        return items
+
+    datasets = (
+        db.query(Dataset)
+        .filter(
+            Dataset.id.in_(list(candidate_ids)),
+            Dataset.project_id == required_project_id,
+            Dataset.type == DatasetType.DERIVED,
+        )
+        .all()
+    )
+    for dataset in datasets:
+        lineage = lineage_by_dataset_id.get(dataset.id)
+        locked_revision_number = (
+            lineage.script_revision_number if lineage is not None else None
+        )
+        locked_code_sha256 = lineage.script_code_sha256 if lineage is not None else None
+        alignment_status = _classify_downstream_alignment(
+            is_stale=bool(dataset.is_stale),
+            locked_revision_number=locked_revision_number,
+            locked_code_sha256=locked_code_sha256,
+            current_revision_number=current_revision_number,
+            current_code_sha256=current_code_sha256,
+        )
+        items.append(
+            {
+                "dataset_id": dataset.id,
+                "dataset_name": dataset.name,
+                "version": dataset.version_name,
+                "version_name": dataset.version_name,
+                "study_name": dataset.study_name,
+                "parent_dataset_id": dataset.parent_dataset_id,
+                "source_dataset_id": dataset.source_dataset_id,
+                "locked_revision_number": locked_revision_number,
+                "locked_code_sha256": locked_code_sha256,
+                "is_stale": bool(dataset.is_stale),
+                "stale_reason": dataset.stale_reason,
+                "alignment_status": alignment_status,
+            }
+        )
+
+    status_rank = {"stale": 0, "locked_older_revision": 1, "aligned_latest": 2}
+    items.sort(
+        key=lambda item: (
+            status_rank.get(str(item["alignment_status"]), 9),
+            str(item["dataset_name"] or "").lower(),
+            str(item["dataset_id"]),
+        )
+    )
+    return items
+
+
+@router.get(
+    "/{script_id}/contract-inspection",
+    response_model=ScriptContractInspectionResponse,
+)
+async def inspect_script_contract(
+    script_id: str,
+    project_id: Optional[str] = Query(None),
+    revision_number: Optional[int] = Query(None, ge=1),
+    db: Session = Depends(get_db),
+):
+    """
+    Read-only zero-execution AST contract inspection plus downstream DERIVED impact.
+
+    Never writes SQLite, never mutates ScriptRevision, and never executes script code.
+    """
+    script = _get_scoped_script_fail_closed_404(db, script_id, project_id=project_id)
+    required_project_id = _require_project_scope(project_id)
+
+    revisions = (
+        db.query(ScriptRevision)
+        .filter(ScriptRevision.script_id == script.id)
+        .order_by(ScriptRevision.revision_number.desc())
+        .all()
+    )
+    scoped_revisions = [
+        rev for rev in revisions if _revision_belongs_to_scope(rev, script, required_project_id)
+    ]
+    latest_revision = scoped_revisions[0] if scoped_revisions else None
+    current_revision_number = int(
+        script.current_revision_number
+        or (latest_revision.revision_number if latest_revision is not None else 1)
+    )
+    current_code_sha256 = (
+        (script.code_sha256 or "").strip()
+        or (latest_revision.code_sha256 if latest_revision is not None else "")
+        or compute_code_sha256(script.code)
+    )
+
+    if revision_number is None:
+        inspected_revision_number = current_revision_number
+        inspected_code = script.code or ""
+        inspected_sha = current_code_sha256 or compute_code_sha256(inspected_code)
+    else:
+        target = next(
+            (rev for rev in scoped_revisions if rev.revision_number == revision_number),
+            None,
+        )
+        if target is None:
+            raise HTTPException(status_code=404, detail="Script revision not found")
+        inspected_revision_number = target.revision_number
+        inspected_code = target.code or ""
+        inspected_sha = target.code_sha256 or compute_code_sha256(inspected_code)
+
+    inspection = inspect_script_source(inspected_code, script.name)
+    downstream = _collect_downstream_derived_datasets(
+        db,
+        script,
+        required_project_id,
+        current_revision_number,
+        current_code_sha256,
+    )
+    available_revisions = [
+        {
+            "revision_number": rev.revision_number,
+            "code_sha256": rev.code_sha256,
+            "change_kind": rev.change_kind if rev.change_kind in {"initial", "edit", "rollback"} else "initial",
+            "created_at": rev.created_at,
+        }
+        for rev in scoped_revisions
+    ]
+    stale_count = sum(1 for item in downstream if item["alignment_status"] == "stale")
+    locked_count = sum(
+        1 for item in downstream if item["alignment_status"] == "locked_older_revision"
+    )
+    aligned_count = sum(
+        1 for item in downstream if item["alignment_status"] == "aligned_latest"
+    )
+
+    payload = {
+        "script_id": script.id,
+        "project_id": required_project_id,
+        "script_name": script.name,
+        "inspected_revision_number": inspected_revision_number,
+        "inspected_code_sha256": inspected_sha,
+        "current_revision_number": current_revision_number,
+        "current_code_sha256": current_code_sha256,
+        "is_current_revision": inspected_revision_number == current_revision_number,
+        **inspection,
+        "available_revisions": available_revisions,
+        "downstream_datasets": downstream,
+        "downstream_total": len(downstream),
+        "downstream_aligned_latest": aligned_count,
+        "downstream_locked_older_revision": locked_count,
+        "downstream_stale": stale_count,
+    }
+    return ScriptContractInspectionResponse.model_validate(payload)
 
 
 @router.get(

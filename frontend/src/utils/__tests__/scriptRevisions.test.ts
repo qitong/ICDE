@@ -7,16 +7,23 @@ import type {
   ScriptRevisionSummary,
 } from '../../types';
 import {
+  canApplyInspectedContract,
+  classifyDownstreamAlignment,
   formatDiffStatsSummary,
+  formatDownstreamAlignmentBadge,
   formatLockedScriptProvenance,
   formatRevisionChangeKindLabel,
   formatScriptRevisionBadge,
   formatShortSha256,
+  formatSyntaxDiagnostic,
   ManifestExportRunner,
   resolveDatasetLockedScriptLabel,
+  ScriptContractInspectionGuard,
   ScriptScopedRequestGuard,
   selectDefaultDiffPair,
+  sortDownstreamImpactItems,
   sortRevisionsDesc,
+  type ScriptContractDownstreamDataset,
 } from '../scriptRevisions';
 import { ProjectEpochCoordinator } from '../workspaceState';
 
@@ -184,5 +191,135 @@ describe('PIS-F18 scriptRevisions pure helpers & epoch race guards', () => {
     );
     assert.equal(secondOutcome.status, 'exported');
     assert.deepEqual(downloaded, ['icde-lineage-manifest-syn-proj-b.json']);
+  });
+});
+
+describe('PIS-C23 script contract inspection helpers & race guard', () => {
+  it('classifies alignment, badges, syntax diagnostics, and apply eligibility', () => {
+    assert.equal(
+      classifyDownstreamAlignment({
+        is_stale: true,
+        locked_revision_number: 1,
+        locked_code_sha256: SHA_V1,
+        current_revision_number: 2,
+        current_code_sha256: SHA_V2,
+      }),
+      'stale'
+    );
+    assert.equal(
+      classifyDownstreamAlignment({
+        is_stale: false,
+        locked_revision_number: 2,
+        locked_code_sha256: SHA_V2,
+        current_revision_number: 2,
+        current_code_sha256: SHA_V2,
+      }),
+      'aligned_latest'
+    );
+    assert.equal(
+      formatDownstreamAlignmentBadge(
+        { alignment_status: 'locked_older_revision', locked_revision_number: 1, is_stale: false },
+        2
+      ),
+      '锁定旧修订 r1'
+    );
+    assert.equal(
+      formatSyntaxDiagnostic({ message: 'invalid syntax', lineno: 1, offset: 12, text: 'def broken(:' }),
+      '行 1, 列 12'
+    );
+    assert.equal(
+      canApplyInspectedContract({
+        is_current_revision: true,
+        parse_status: 'ok',
+        entry_function: 'derive_syn_fas',
+        proposed_parameters_schema: { type: 'object', properties: {}, required: [] },
+      }),
+      true
+    );
+    assert.equal(
+      canApplyInspectedContract({
+        is_current_revision: false,
+        parse_status: 'ok',
+        entry_function: 'derive_syn_fas',
+        proposed_parameters_schema: { type: 'object', properties: {}, required: [] },
+      }),
+      false
+    );
+  });
+
+  it('sorts downstream items stale first then locked then aligned', () => {
+    const items: ScriptContractDownstreamDataset[] = [
+      {
+        dataset_id: 'b',
+        dataset_name: 'SYN_FAS_FINAL',
+        version: 'v1',
+        version_name: 'v1',
+        study_name: null,
+        parent_dataset_id: null,
+        source_dataset_id: null,
+        locked_revision_number: 2,
+        locked_code_sha256: SHA_V2,
+        is_stale: false,
+        stale_reason: null,
+        alignment_status: 'aligned_latest',
+      },
+      {
+        dataset_id: 'a',
+        dataset_name: 'SYN_FAS_IA1',
+        version: 'v1',
+        version_name: 'v1',
+        study_name: null,
+        parent_dataset_id: null,
+        source_dataset_id: null,
+        locked_revision_number: 1,
+        locked_code_sha256: SHA_V1,
+        is_stale: false,
+        stale_reason: null,
+        alignment_status: 'locked_older_revision',
+      },
+      {
+        dataset_id: 'c',
+        dataset_name: 'SYN_FAS_STALE',
+        version: 'v1',
+        version_name: 'v1',
+        study_name: null,
+        parent_dataset_id: null,
+        source_dataset_id: null,
+        locked_revision_number: 1,
+        locked_code_sha256: SHA_V1,
+        is_stale: true,
+        stale_reason: 'SYN',
+        alignment_status: 'stale',
+      },
+    ];
+    assert.deepEqual(
+      sortDownstreamImpactItems(items).map((item) => item.dataset_name),
+      ['SYN_FAS_STALE', 'SYN_FAS_IA1', 'SYN_FAS_FINAL']
+    );
+  });
+
+  it('aborts in-flight inspection on script, revision, and project-to-null switches', () => {
+    const guard = new ScriptContractInspectionGuard('syn-proj-a', 'syn-script-1', 2);
+    const first = guard.begin('syn-proj-a', 'syn-script-1', 2);
+    assert.equal(first.isCurrent(), true);
+
+    const switchedScript = guard.begin('syn-proj-a', 'syn-script-2', 2);
+    assert.equal(first.isCurrent(), false);
+    assert.equal(first.signal.aborted, true);
+    assert.equal(switchedScript.isCurrent(), true);
+
+    const switchedRev = guard.begin('syn-proj-a', 'syn-script-2', 1);
+    assert.equal(switchedScript.isCurrent(), false);
+    assert.equal(switchedRev.isCurrent(), true);
+
+    guard.setScope('syn-proj-b', 'syn-script-2', 1);
+    assert.equal(switchedRev.isCurrent(), false);
+    assert.equal(switchedRev.signal.aborted, true);
+
+    const pendingB = guard.begin('syn-proj-b', 'syn-script-3', 1);
+    guard.setScope(null, null, null);
+    assert.equal(pendingB.isCurrent(), false);
+    assert.equal(pendingB.signal.aborted, true);
+    assert.equal(guard.shouldClearSnapshot(), true);
   });
 });

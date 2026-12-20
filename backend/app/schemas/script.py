@@ -260,3 +260,95 @@ class ScriptRollbackResponse(BaseModel):
     code_sha256: str = Field(..., pattern=r"^[0-9a-f]{64}$")
     change_kind: Literal["rollback"] = "rollback"
     source_revision_number: int = Field(..., ge=1)
+
+
+# ============ Zero-Execution AST Contract Inspection (PIS-C23) ============
+
+ScriptContractParseStatus = Literal["ok", "syntax_error", "no_entry_function"]
+ScriptContractParamKind = Literal[
+    "positional_or_keyword",
+    "positional_only",
+    "keyword_only",
+    "var_positional",
+    "var_keyword",
+]
+ScriptContractAlignmentStatus = Literal["stale", "aligned_latest", "locked_older_revision"]
+
+
+class ScriptContractSyntaxError(BaseModel):
+    """Structured `ast.parse` diagnostic; never raised as HTTP 500."""
+    message: str
+    lineno: int = Field(..., ge=1)
+    offset: int = Field(..., ge=0)
+    text: str = ""
+
+
+class ScriptContractParameter(BaseModel):
+    """One statically extracted entry-function parameter."""
+    name: str
+    display_name: str
+    kind: ScriptContractParamKind
+    type_annotation: str
+    required: bool
+    default_repr: Optional[str] = None
+    default_value: Optional[Any] = None
+    description: str = ""
+
+
+class ScriptContractReturns(BaseModel):
+    """Statically extracted entry-function return contract."""
+    return_annotation: str
+    description: str = ""
+
+
+class ScriptContractAvailableRevision(BaseModel):
+    """Revision selector summary for the metadata view."""
+    revision_number: int = Field(..., ge=1)
+    code_sha256: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    change_kind: ScriptRevisionChangeKind
+    created_at: datetime
+
+
+class ScriptContractDownstreamDataset(BaseModel):
+    """Same-project DERIVED dataset locked to this script, with alignment classification."""
+    dataset_id: str
+    dataset_name: str
+    version: Optional[str] = None
+    version_name: Optional[str] = None
+    study_name: Optional[str] = None
+    parent_dataset_id: Optional[str] = None
+    source_dataset_id: Optional[str] = None
+    locked_revision_number: Optional[int] = Field(default=None, ge=1)
+    locked_code_sha256: Optional[str] = None
+    is_stale: bool = False
+    stale_reason: Optional[str] = None
+    alignment_status: ScriptContractAlignmentStatus
+
+
+class ScriptContractInspectionResponse(BaseModel):
+    """Read-only AST contract preview plus downstream derived revision impact manifest."""
+    script_id: str
+    project_id: str
+    script_name: str
+    inspected_revision_number: int = Field(..., ge=1)
+    inspected_code_sha256: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    current_revision_number: int = Field(..., ge=1)
+    current_code_sha256: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    is_current_revision: bool
+    parse_status: ScriptContractParseStatus
+    syntax_error: Optional[ScriptContractSyntaxError] = None
+    entry_function: Optional[str] = None
+    entry_function_signature: Optional[str] = None
+    is_async_entry: bool = False
+    parameters: List[ScriptContractParameter] = Field(default_factory=list)
+    returns: Optional[ScriptContractReturns] = None
+    summary: str = ""
+    proposed_parameters_schema: Optional[ParametersSchema] = None
+    proposed_returns_schema: Optional[ReturnsSchema] = None
+    proposed_description: Optional[str] = None
+    available_revisions: List[ScriptContractAvailableRevision] = Field(default_factory=list)
+    downstream_datasets: List[ScriptContractDownstreamDataset] = Field(default_factory=list)
+    downstream_total: int = Field(default=0, ge=0)
+    downstream_aligned_latest: int = Field(default=0, ge=0)
+    downstream_locked_older_revision: int = Field(default=0, ge=0)
+    downstream_stale: int = Field(default=0, ge=0)
