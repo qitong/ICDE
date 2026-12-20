@@ -154,6 +154,7 @@ export interface AppState {
 
   // Lineage
   selectedDatasetId: string | null;
+  cohortDraftNavigation: { projectId: string; datasetId: string; draftId: string; fileId: string } | null;
   metadataData: DatasetMetadata | null;
   metadataLoading: boolean;
 
@@ -235,6 +236,7 @@ export type AppAction =
   | { type: 'SET_PROJECT_TREE'; payload: ProjectTree | null }
   | { type: 'SET_UNASSIGNED_ASSETS'; payload: { datasets: Dataset[]; scripts: Script[] } }
   | { type: 'SET_SELECTED_DATASET'; payload: string | null }
+  | { type: 'SET_COHORT_DRAFT_NAVIGATION'; payload: AppState['cohortDraftNavigation'] }
   | { type: 'SET_METADATA_DATA'; payload: DatasetMetadata | null }
   | { type: 'SET_METADATA_LOADING'; payload: boolean }
   | { type: 'SET_SCRIPTS'; payload: Script[] }

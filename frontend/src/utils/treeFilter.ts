@@ -535,6 +535,7 @@ export function buildProjectWorkspaceResetState(
     currentProjectId: nextProjectId,
     selectedFileId: null,
     selectedDatasetId: null,
+    cohortDraftNavigation: null,
     selectedScriptId: null,
     selectedReferenceId: null,
     selectedFilePreview: null,
