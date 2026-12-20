@@ -535,6 +535,55 @@ def _raw_disk_snapshot(SessionFactory, dataset_id: str) -> tuple:
     return raw_path, digest, mode
 
 
+def _upload_lock_csv(
+    client: TestClient,
+    *,
+    project_id: str,
+    name: str,
+    filename: str,
+    csv_text: str,
+    study_name: str,
+    version_name: str,
+) -> Dict:
+    created = client.post(
+        "/api/datasets",
+        json={
+            "name": name,
+            "project_id": project_id,
+            "study_name": study_name,
+            "version_name": version_name,
+            "patient_id_column": "SUBJID",
+        },
+    )
+    assert created.status_code == 201, created.text
+    dataset = created.json()
+    uploaded = client.post(
+        f"/api/datasets/{dataset['id']}/files?project_id={project_id}",
+        files={"files": (filename, io.BytesIO(csv_text.encode("utf-8")), "text/csv")},
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    fetched = client.get(f"/api/datasets/{dataset['id']}?project_id={project_id}")
+    assert fetched.status_code == 200, fetched.text
+    return fetched.json()
+
+
+def _inventory_filenames(datasets: list, study: str, version: str) -> list:
+    found = []
+    for dataset in datasets:
+        if (dataset.get("study_name") or "").strip() != study:
+            continue
+        if (dataset.get("version_name") or "").strip() != version:
+            continue
+        files = dataset.get("files") or []
+        if not files:
+            found.append(dataset["name"])
+            continue
+        for item in files:
+            original = item.get("original_name") or ""
+            found.append(original if original != "" else item.get("file_name") or "")
+    return found
+
+
 def _variable_snapshot(SessionFactory) -> list:
     with SessionFactory() as db:
         return [
@@ -816,6 +865,152 @@ class TestC23CrossCardSynAndRawReadonly:
                 )
         assert hashlib.sha256(raw_path.read_bytes()).hexdigest() == raw_sha
         assert stat.S_IMODE(os.lstat(raw_path).st_mode) == 0o444
+
+    def test_syn_c23_cross_card_positive_lock_inventory_readonly(self, c23_env):
+        client: TestClient = c23_env["client"]
+        SessionFactory = c23_env["SessionFactory"]
+        project = _create_project(client, "SYN-C23-INVENTORY-POS")
+        pid = project["id"]
+        raw = _upload_raw(client, pid)
+        ia1_both = _upload_lock_csv(
+            client,
+            project_id=pid,
+            name="SYN_ADSL_IA1",
+            filename="SYN_ADSL.csv",
+            csv_text=SYN_RAW_CSV,
+            study_name="SYN-C23-STUDY",
+            version_name="IA1",
+        )
+        ia1_old = _upload_lock_csv(
+            client,
+            project_id=pid,
+            name="SYN_OLD_IA1",
+            filename="SYN_OLD.csv",
+            csv_text=SYN_RAW_CSV,
+            study_name="SYN-C23-STUDY",
+            version_name="IA1",
+        )
+        final_both = _upload_lock_csv(
+            client,
+            project_id=pid,
+            name="SYN_ADSL_FINAL",
+            filename="SYN_ADSL.csv",
+            csv_text=SYN_RAW_CSV,
+            study_name="SYN-C23-STUDY",
+            version_name="FINAL",
+        )
+        final_new = _upload_lock_csv(
+            client,
+            project_id=pid,
+            name="SYN_NEW_FINAL",
+            filename="SYN_NEW.csv",
+            csv_text=SYN_RAW_CSV,
+            study_name="SYN-C23-STUDY",
+            version_name="FINAL",
+        )
+        script = _create_script(client, pid, "derive_syn_fas", SYN_SCRIPT_R2)
+        snapshots = [
+            _raw_disk_snapshot(SessionFactory, dataset_id)
+            for dataset_id in (raw["id"], ia1_both["id"], ia1_old["id"], final_both["id"], final_new["id"])
+        ]
+        listed_before = client.get(f"/api/datasets?project_id={pid}")
+        tree_before = client.get(f"/api/projects/{pid}/tree")
+        assert listed_before.status_code == 200, listed_before.text
+        assert tree_before.status_code == 200, tree_before.text
+
+        inspect = client.get(
+            f"/api/scripts/{script['id']}/contract-inspection?project_id={pid}"
+        )
+        assert inspect.status_code == 200, inspect.text
+        assert inspect.json()["parse_status"] == "ok"
+        assert inspect.json()["entry_function"] == "derive_syn_fas"
+
+        listed_after = client.get(f"/api/datasets?project_id={pid}")
+        tree_after = client.get(f"/api/projects/{pid}/tree")
+        assert listed_after.status_code == 200, listed_after.text
+        assert tree_after.status_code == 200, tree_after.text
+        assert listed_after.json() == listed_before.json()
+        assert tree_after.json() == tree_before.json()
+
+        datasets = listed_after.json()
+        if isinstance(datasets, dict):
+            datasets = datasets.get("datasets") or datasets.get("items") or []
+        ia1_names = _inventory_filenames(datasets, "SYN-C23-STUDY", "IA1")
+        final_names = _inventory_filenames(datasets, "SYN-C23-STUDY", "FINAL")
+        assert ia1_names.count("SYN_ADSL.csv") == 1
+        assert final_names.count("SYN_ADSL.csv") == 1
+        assert "SYN_OLD.csv" in ia1_names and "SYN_OLD.csv" not in final_names
+        assert "SYN_NEW.csv" in final_names and "SYN_NEW.csv" not in ia1_names
+        tree_versions = {
+            version["name"]
+            for study in tree_after.json()["studies"]
+            if study["name"] == "SYN-C23-STUDY"
+            for version in study["versions"]
+        }
+        assert {"IA1", "FINAL"} <= tree_versions
+
+        with SessionFactory() as db:
+            assert db.query(ScriptRevision).filter(ScriptRevision.script_id == script["id"]).count() == 1
+        for path, digest, mode in snapshots:
+            assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
+            assert stat.S_IMODE(os.lstat(path).st_mode) == mode == 0o444
+
+    def test_syn_c23_cross_card_negative_lock_inventory_isolation(self, c23_env):
+        client: TestClient = c23_env["client"]
+        SessionFactory = c23_env["SessionFactory"]
+        project_a = _create_project(client, "SYN-C23-INVENTORY-NEGA")
+        project_b = _create_project(client, "SYN-C23-INVENTORY-NEGB")
+        pid_a = project_a["id"]
+        pid_b = project_b["id"]
+        raw_a = _upload_lock_csv(
+            client,
+            project_id=pid_a,
+            name="SYN_ADSL_A",
+            filename="SYN_ADSL.csv",
+            csv_text=SYN_RAW_CSV,
+            study_name="SYN-C23-STUDY",
+            version_name="IA1",
+        )
+        raw_b = _upload_lock_csv(
+            client,
+            project_id=pid_b,
+            name="SYN_ADSL_B",
+            filename="SYN_ADSL.csv",
+            csv_text=SYN_RAW_CSV,
+            study_name="SYN-C23-STUDY",
+            version_name="IA1",
+        )
+        script_a = _create_script(client, pid_a, "derive_syn_fas", SYN_SCRIPT_R1)
+        raw_path, raw_sha, raw_mode = _raw_disk_snapshot(SessionFactory, raw_a["id"])
+        other_path, other_sha, other_mode = _raw_disk_snapshot(SessionFactory, raw_b["id"])
+
+        missing = client.get("/api/datasets")
+        assert missing.status_code == 422
+        cross_list = client.get(f"/api/datasets?project_id={pid_a}&unassigned_only=true")
+        assert cross_list.status_code == 422
+        listed_a = client.get(f"/api/datasets?project_id={pid_a}")
+        listed_b = client.get(f"/api/datasets?project_id={pid_b}")
+        assert listed_a.status_code == 200, listed_a.text
+        assert listed_b.status_code == 200, listed_b.text
+        names_a = {item["name"] for item in listed_a.json()}
+        names_b = {item["name"] for item in listed_b.json()}
+        assert "SYN_ADSL_A" in names_a and "SYN_ADSL_B" not in names_a
+        assert "SYN_ADSL_B" in names_b and "SYN_ADSL_A" not in names_b
+        cross_tree = client.get(f"/api/projects/{pid_a}/tree?project_id={pid_b}")
+        assert cross_tree.status_code == 404
+        cross_dataset = client.get(f"/api/datasets/{raw_a['id']}?project_id={pid_b}")
+        assert cross_dataset.status_code == 404
+
+        inspect = client.get(
+            f"/api/scripts/{script_a['id']}/contract-inspection?project_id={pid_a}"
+        )
+        assert inspect.status_code == 200, inspect.text
+        listed_after = client.get(f"/api/datasets?project_id={pid_a}")
+        assert listed_after.json() == listed_a.json()
+        assert hashlib.sha256(raw_path.read_bytes()).hexdigest() == raw_sha
+        assert hashlib.sha256(other_path.read_bytes()).hexdigest() == other_sha
+        assert stat.S_IMODE(os.lstat(raw_path).st_mode) == raw_mode == 0o444
+        assert stat.S_IMODE(os.lstat(other_path).st_mode) == other_mode == 0o444
 
 
 class TestC23ReviewRegressions:

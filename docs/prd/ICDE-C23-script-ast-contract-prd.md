@@ -2,7 +2,7 @@
 
 - **Tracking**: `PIS-C23`（功能 Feature）
 - **Authorization**: Owner Qitong (`Plannotator msg_01MA99DZGDCKBBRGQZH0GH03KM`); frozen spec SHA-256 `e28ab87beb49d720f8a02416a2e855c38edc277820a936da28dcd7f2a1fe4aaf`
-- **Branch Baseline**: `qitong/icde-c23-script-ast-contract` synced to `origin/main@46a08a7dcfbbc303e423d3184f504ddd7504653b`
+- **Branch Baseline**: `qitong/icde-c23-script-ast-contract` synced to `origin/main@fd63e0b8421621133940c0c6aba2669aab8ffc24`
 - **Feature List**: [docs/prd/ICDE-C23-script-ast-contract-feature-list.md](./ICDE-C23-script-ast-contract-feature-list.md)
 - **Delivery**: Isolated Draft PR only — no merge, no push to `main`, no remote deployment
 
@@ -27,7 +27,7 @@
 3. **`#19` 外发门禁保持不动**：不导出 `.py` 源码包，不新增外部导出通道。
 4. **不自动批量重派生**：影响清单只读展示锁定修订与 stale 状态，不触发 batch re-derivation。
 5. **100% 合成数据**：开发、测试与演示夹具仅使用 `SYN-*` 标识符，零真实患者数据。
-6. **在途 Draft PR 文件隔离**：不修改 PR #38 / PR #39 占用文件，以及 `AppContext.tsx`、`api.ts`、`types/index.ts`、`frontend/package.json`。
+6. **已合并与共享文件隔离**：不修改已合入 main 的锁库清单对比文件，以及 `AppContext.tsx`、`api.ts`、`types/index.ts`、`frontend/package.json`。
 
 ---
 
@@ -76,4 +76,4 @@
 
 - `SYN-SCRIPT-AST-01`：`derive_syn_fas(df, min_age=18, arm="SYN-A")` 静态提取；`SYN_FAS_IA1` 锁定 `r1`，`SYN_FAS_FINAL` 对齐 `r2`，另含 stale 派生集；确认写入后 `ScriptRevision` 计数保持 `2`。
 - `SYN-SCRIPT-AST-02`：对抗脚本零执行、语法错误诊断、422/404/401 隔离、异步竞态丢弃、RAW `0o444` 与修订链字节级不变。
-- `SYN-SCRIPT-AST-03`：与已合并目录树、变量字典、脚本修订、血缘和只读事件时间轴联合验收；跨课题 404 隔离；检查前后 RAW `0o444` 与 SHA-256 不变。
+- `SYN-SCRIPT-AST-03`：与已合并目录树、变量字典、脚本修订、血缘、只读事件时间轴和锁库清单对比只读目录读取联合验收；跨课题 404 隔离；检查前后 RAW `0o444` 与 SHA-256 不变。
