@@ -5,6 +5,7 @@ import {
   Loader2,
   Network,
   Sparkles,
+  ClipboardCheck,
   X,
 } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext';
@@ -31,6 +32,7 @@ import type { ScopedOperationHandle } from '../../utils/workspaceState';
 import { isAbortError } from '../../utils/workspaceState';
 import { CompareVersionsModal } from '../modals';
 import { LineageGraph } from './LineageGraph';
+import { ReadinessPanel } from './ReadinessPanel';
 import {
   DatasetMetaPanel,
   type RelationshipSubmitInput,
@@ -73,6 +75,7 @@ export function MetadataView() {
   const isSyntheticDemoProject = isSyntheticLineageDemoProject(currentProject);
 
   const [scopeMode, setScopeMode] = useState<'connected' | 'project'>('connected');
+  const [readinessOpen, setReadinessOpen] = useState(false);
   const [projectGraphState, setProjectGraphState] = useState<{
     projectId: string;
     graph: ProjectLineageGraph;
@@ -301,6 +304,37 @@ export function MetadataView() {
     if (datasetId !== effectiveDatasetId) {
       void viewDatasetMetadata(datasetId);
     }
+  };
+
+  const handleReadinessScript = (scriptId: string) => {
+    if (!currentProjectId) return;
+    const existing = scripts.find((script) => script.id === scriptId && script.project_id === currentProjectId);
+    if (existing) {
+      viewScript(scriptId);
+      return;
+    }
+    const projectId = currentProjectId;
+    const op = beginScopedOperation('readinessScriptJump', projectId);
+    void api.getScript(scriptId, projectId, op.signal).then((script) => {
+      if (!op.isCurrent() || script.project_id !== projectId) return;
+      dispatch({ type: 'SET_SCRIPTS', payload: [...scripts.filter((item) => item.id !== script.id), script] });
+      viewScript(script.id);
+    }).catch((err: unknown) => {
+      if (op.isCurrent() && !isAbortError(err)) {
+        setProjectGraphError(err instanceof Error ? `打开脚本失败：${err.message}` : '打开脚本失败');
+      }
+    }).finally(() => op.release());
+  };
+
+  const handleReadinessDraft = (datasetId: string, draftId: string, fileId: string) => {
+    if (!currentProjectId) return;
+    dispatch({ type: 'SET_SELECTED_SCRIPT', payload: null });
+    dispatch({ type: 'SET_SELECTED_REFERENCE', payload: null });
+    dispatch({ type: 'SET_SELECTED_FILE_PREVIEW', payload: null });
+    dispatch({ type: 'SET_FILE_PREVIEW_DATA', payload: null });
+    dispatch({ type: 'SET_SELECTED_DATASET', payload: datasetId });
+    dispatch({ type: 'SET_COHORT_DRAFT_NAVIGATION', payload: { projectId: currentProjectId, datasetId, draftId, fileId } });
+    dispatch({ type: 'SET_ACTIVE_TAB', payload: 'cohort' });
   };
 
   const handleJumpToUpstreamDataset = useCallback(
@@ -657,6 +691,7 @@ export function MetadataView() {
   const activeError = lineageDemoError || projectGraphError;
 
   const renderTopBar = () => (
+    <>
     <div className="h-11 px-4 border-b border-border bg-white flex items-center justify-between gap-3 flex-shrink-0">
       <div className="flex items-center gap-2 min-w-0">
         <GitBranch className="w-4 h-4 text-primary flex-shrink-0" />
@@ -674,6 +709,9 @@ export function MetadataView() {
       </div>
 
       <div className="flex items-center gap-2 flex-shrink-0">
+        {currentProjectId && (
+          <button type="button" onClick={() => setReadinessOpen((open) => !open)} aria-expanded={readinessOpen} className="h-7 px-2 rounded border border-border text-xs text-foreground inline-flex items-center gap-1" data-testid="readiness-open"><ClipboardCheck size={13} />锁库就绪度</button>
+        )}
         {currentProjectId && datasets.length > 0 && (
           <div className="inline-flex rounded-md border border-border bg-surface p-0.5 text-xs">
             <button
@@ -721,6 +759,17 @@ export function MetadataView() {
         </button>
       </div>
     </div>
+    {readinessOpen && currentProjectId && (
+      <ReadinessPanel
+        key={currentProjectId}
+        projectId={currentProjectId}
+        onClose={() => setReadinessOpen(false)}
+        onDataset={(datasetId) => void viewDatasetMetadata(datasetId, currentProjectId)}
+        onScript={handleReadinessScript}
+        onDraft={handleReadinessDraft}
+      />
+    )}
+    </>
   );
 
   const renderErrorBanner = () => {

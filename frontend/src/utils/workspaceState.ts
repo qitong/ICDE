@@ -62,6 +62,7 @@ export function createInitialAppState(options?: {
     unassignedDatasets: [],
     unassignedScripts: [],
     selectedDatasetId: null,
+    cohortDraftNavigation: null,
     metadataData: null,
     metadataLoading: false,
     scripts: [],
@@ -531,6 +532,8 @@ export function appReducer(state: AppState, action: AppAction): AppState {
       };
     case 'SET_SELECTED_DATASET':
       return { ...state, selectedDatasetId: action.payload };
+    case 'SET_COHORT_DRAFT_NAVIGATION':
+      return { ...state, cohortDraftNavigation: action.payload };
     case 'SET_METADATA_DATA':
       return { ...state, metadataData: action.payload };
     case 'SET_METADATA_LOADING':

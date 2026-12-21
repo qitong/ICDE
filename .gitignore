@@ -19,3 +19,6 @@ Thumbs.db
 # Test & Python caches
 .pytest_cache/
 __pycache__/
+
+# Local GitNexus index
+.gitnexus/

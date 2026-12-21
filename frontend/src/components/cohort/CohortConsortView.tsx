@@ -61,6 +61,7 @@ import { ConsortWaterfallCard } from './ConsortWaterfallCard';
 export function CohortConsortView() {
   const {
     state,
+    dispatch,
     projectEpochCoordinator,
     refreshDatasets,
     viewDatasetMetadata,
@@ -84,12 +85,18 @@ export function CohortConsortView() {
   );
 
   const currentDatasetKey = `${target.projectId ?? ''}::${target.datasetId ?? ''}`;
+  const navigation = state.cohortDraftNavigation;
+  const navigationForTarget = navigation?.projectId === target.projectId && navigation.datasetId === target.datasetId
+    ? navigation
+    : null;
+  const navigationRef = useRef(navigationForTarget);
+  navigationRef.current = navigationForTarget;
   const [selectedFileOverride, setSelectedFileOverride] = useState<{
     datasetKey: string;
     fileId: string | undefined;
   }>({
     datasetKey: currentDatasetKey,
-    fileId: target.preferredFileId,
+    fileId: navigationForTarget?.fileId ?? target.preferredFileId,
   });
   const selectedFileId =
     selectedFileOverride.datasetKey === currentDatasetKey
@@ -228,9 +235,31 @@ export function CohortConsortView() {
           setCompareV1Id('');
           setCompareV2Id('');
         }
+        const intent = navigationRef.current;
+        if (
+          intent?.projectId === variablesResp.project_id &&
+          intent.datasetId === variablesResp.dataset_id &&
+          intent.fileId === variablesResp.file_id
+        ) {
+          dispatch({ type: 'SET_COHORT_DRAFT_NAVIGATION', payload: null });
+          if (loadedDrafts.some((draft) => draft.id === intent.draftId)) {
+            void runCohortSelectDraftFlow({
+              scope: { projectId: intent.projectId, datasetId: intent.datasetId, fileId: intent.fileId },
+              draftId: intent.draftId,
+              coordinator: projectEpochCoordinator,
+              guard: guardRef.current,
+              api,
+              onLoading: setSavingDraft,
+              onError: setErrorBanner,
+              onResolved: (detail) => applyDraftDetailToState(detail),
+            });
+          } else {
+            setErrorBanner('目标草案已不可用，请在当前数据集重新选择。');
+          }
+        }
       },
     });
-  }, [effectiveScope, projectEpochCoordinator]);
+  }, [applyDraftDetailToState, dispatch, effectiveScope, projectEpochCoordinator]);
 
   useEffect(() => {
     guardRef.current.syncTarget(effectiveScope);
