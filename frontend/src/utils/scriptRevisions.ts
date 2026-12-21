@@ -378,6 +378,347 @@ export class ManifestExportRunner {
   }
 }
 
+export type ScriptContractParseStatus = 'ok' | 'syntax_error' | 'no_entry_function';
+export type ScriptContractParamKind =
+  | 'positional_or_keyword'
+  | 'positional_only'
+  | 'keyword_only'
+  | 'var_positional'
+  | 'var_keyword';
+export type ScriptContractAlignmentStatus =
+  | 'stale'
+  | 'aligned_latest'
+  | 'locked_older_revision';
+
+export interface ScriptContractSyntaxError {
+  message: string;
+  lineno: number;
+  offset: number;
+  text: string;
+}
+
+export interface ScriptContractParameter {
+  name: string;
+  display_name: string;
+  kind: ScriptContractParamKind;
+  type_annotation: string;
+  required: boolean;
+  default_repr: string | null;
+  default_value: unknown;
+  description: string;
+}
+
+export interface ScriptContractReturns {
+  return_annotation: string;
+  description: string;
+}
+
+export interface ScriptContractAvailableRevision {
+  revision_number: number;
+  code_sha256: string;
+  change_kind: ScriptRevisionChangeKind;
+  created_at: string;
+}
+
+export interface ScriptContractDownstreamDataset {
+  dataset_id: string;
+  dataset_name: string;
+  version: string | null;
+  version_name: string | null;
+  study_name: string | null;
+  parent_dataset_id: string | null;
+  source_dataset_id: string | null;
+  locked_revision_number: number | null;
+  locked_code_sha256: string | null;
+  is_stale: boolean;
+  stale_reason: string | null;
+  alignment_status: ScriptContractAlignmentStatus;
+}
+
+export interface ScriptContractProposedParametersSchema {
+  type: string;
+  properties: Record<
+    string,
+    {
+      type: string;
+      description: string;
+      default?: unknown;
+    }
+  >;
+  required: string[];
+}
+
+export interface ScriptContractProposedReturnsSchema {
+  type: string;
+  description: string;
+}
+
+export interface ScriptContractInspection {
+  script_id: string;
+  project_id: string;
+  script_name: string;
+  inspected_revision_number: number;
+  inspected_code_sha256: string;
+  current_revision_number: number;
+  current_code_sha256: string;
+  is_current_revision: boolean;
+  parse_status: ScriptContractParseStatus;
+  syntax_error: ScriptContractSyntaxError | null;
+  entry_function: string | null;
+  entry_function_signature: string | null;
+  is_async_entry: boolean;
+  parameters: ScriptContractParameter[];
+  returns: ScriptContractReturns | null;
+  summary: string;
+  proposed_parameters_schema: ScriptContractProposedParametersSchema | null;
+  proposed_returns_schema: ScriptContractProposedReturnsSchema | null;
+  proposed_description: string | null;
+  available_revisions: ScriptContractAvailableRevision[];
+  downstream_datasets: ScriptContractDownstreamDataset[];
+  downstream_total: number;
+  downstream_aligned_latest: number;
+  downstream_locked_older_revision: number;
+  downstream_stale: number;
+}
+
+export interface ScriptContractInspectionTicket {
+  readonly sequence: number;
+  readonly projectId: string;
+  readonly scriptId: string;
+  readonly revisionNumber: number | null;
+  readonly signal: AbortSignal;
+  isCurrent: () => boolean;
+  release: () => void;
+}
+
+/**
+ * Classify a downstream derived dataset against the current script revision.
+ */
+export function classifyDownstreamAlignment(input: {
+  is_stale: boolean;
+  locked_revision_number: number | null;
+  locked_code_sha256: string | null;
+  current_revision_number: number;
+  current_code_sha256: string;
+}): ScriptContractAlignmentStatus {
+  if (input.is_stale) {
+    return 'stale';
+  }
+  const lockedSha = (input.locked_code_sha256 ?? '').trim();
+  if (
+    input.locked_revision_number !== null &&
+    input.locked_revision_number === input.current_revision_number &&
+    (!lockedSha || lockedSha === input.current_code_sha256)
+  ) {
+    return 'aligned_latest';
+  }
+  return 'locked_older_revision';
+}
+
+/**
+ * Human-readable badge for downstream alignment, including locked revision when stale.
+ */
+export function formatDownstreamAlignmentBadge(
+  item: Pick<
+    ScriptContractDownstreamDataset,
+    'alignment_status' | 'locked_revision_number' | 'is_stale'
+  >,
+  currentRevisionNumber: number
+): string {
+  if (item.alignment_status === 'stale' || item.is_stale) {
+    if (
+      typeof item.locked_revision_number === 'number' &&
+      item.locked_revision_number !== currentRevisionNumber
+    ) {
+      return `Stale（待重算） · r${item.locked_revision_number}`;
+    }
+    return 'Stale（待重算）';
+  }
+  if (item.alignment_status === 'aligned_latest') {
+    return `对齐当前修订 r${currentRevisionNumber}`;
+  }
+  if (typeof item.locked_revision_number === 'number') {
+    return `锁定旧修订 r${item.locked_revision_number}`;
+  }
+  return '未记录修订锁';
+}
+
+export function sortDownstreamImpactItems(
+  items: readonly ScriptContractDownstreamDataset[]
+): ScriptContractDownstreamDataset[] {
+  const rank: Record<ScriptContractAlignmentStatus, number> = {
+    stale: 0,
+    locked_older_revision: 1,
+    aligned_latest: 2,
+  };
+  return [...items].sort((a, b) => {
+    const rankDelta = rank[a.alignment_status] - rank[b.alignment_status];
+    if (rankDelta !== 0) {
+      return rankDelta;
+    }
+    const nameDelta = a.dataset_name.toLowerCase().localeCompare(b.dataset_name.toLowerCase());
+    if (nameDelta !== 0) {
+      return nameDelta;
+    }
+    return a.dataset_id.localeCompare(b.dataset_id);
+  });
+}
+
+export function canApplyInspectedContract(
+  inspection:
+    | (Pick<
+        ScriptContractInspection,
+        'is_current_revision' | 'parse_status' | 'entry_function' | 'proposed_parameters_schema'
+      > &
+        Partial<
+          Pick<ScriptContractInspection, 'inspected_revision_number' | 'inspected_code_sha256'>
+        >)
+    | null,
+  currentScript?: {
+    current_revision_number?: number | null;
+    code_sha256?: string | null;
+  } | null
+): boolean {
+  if (!inspection) {
+    return false;
+  }
+  if (
+    !(
+      inspection.is_current_revision &&
+      inspection.parse_status === 'ok' &&
+      Boolean(inspection.entry_function) &&
+      inspection.proposed_parameters_schema !== null
+    )
+  ) {
+    return false;
+  }
+  if (!currentScript) {
+    return true;
+  }
+  const currentRevision = currentScript.current_revision_number;
+  const currentSha = (currentScript.code_sha256 ?? '').trim();
+  if (
+    typeof currentRevision === 'number' &&
+    currentRevision !== inspection.inspected_revision_number
+  ) {
+    return false;
+  }
+  if (currentSha && currentSha !== inspection.inspected_code_sha256) {
+    return false;
+  }
+  return true;
+}
+
+export function formatSyntaxDiagnostic(
+  syntaxError: ScriptContractSyntaxError | null | undefined
+): string | null {
+  if (!syntaxError) {
+    return null;
+  }
+  return `行 ${syntaxError.lineno}, 列 ${syntaxError.offset}`;
+}
+
+/**
+ * Deterministic race guard for read-only contract inspection requests.
+ * Keyed by `(projectId, scriptId, revisionNumber)` plus a monotonic `requestSeq`.
+ */
+export class ScriptContractInspectionGuard {
+  private activeProjectId: string | null;
+  private activeScriptId: string | null;
+  private activeRevisionNumber: number | null;
+  private requestSeq = 0;
+  private activeController: AbortController | null = null;
+
+  constructor(
+    initialProjectId: string | null = null,
+    initialScriptId: string | null = null,
+    initialRevisionNumber: number | null = null
+  ) {
+    this.activeProjectId = initialProjectId;
+    this.activeScriptId = initialScriptId;
+    this.activeRevisionNumber = initialRevisionNumber;
+  }
+
+  get currentProjectId(): string | null {
+    return this.activeProjectId;
+  }
+
+  get currentScriptId(): string | null {
+    return this.activeScriptId;
+  }
+
+  get currentRevisionNumber(): number | null {
+    return this.activeRevisionNumber;
+  }
+
+  get sequence(): number {
+    return this.requestSeq;
+  }
+
+  setScope(
+    projectId: string | null,
+    scriptId: string | null,
+    revisionNumber: number | null
+  ): boolean {
+    if (
+      this.activeProjectId === projectId &&
+      this.activeScriptId === scriptId &&
+      this.activeRevisionNumber === revisionNumber
+    ) {
+      return false;
+    }
+    this.abortInFlight();
+    this.activeProjectId = projectId;
+    this.activeScriptId = scriptId;
+    this.activeRevisionNumber = revisionNumber;
+    return true;
+  }
+
+  abortInFlight(): void {
+    this.requestSeq += 1;
+    const controller = this.activeController;
+    this.activeController = null;
+    if (controller) {
+      controller.abort();
+    }
+  }
+
+  shouldClearSnapshot(): boolean {
+    return this.activeProjectId === null || this.activeScriptId === null;
+  }
+
+  begin(
+    projectId: string,
+    scriptId: string,
+    revisionNumber: number | null
+  ): ScriptContractInspectionTicket {
+    this.setScope(projectId, scriptId, revisionNumber);
+    this.abortInFlight();
+    const capturedSeq = this.requestSeq;
+    const controller = new AbortController();
+    this.activeController = controller;
+
+    return {
+      sequence: capturedSeq,
+      projectId,
+      scriptId,
+      revisionNumber,
+      signal: controller.signal,
+      isCurrent: () =>
+        !controller.signal.aborted &&
+        this.requestSeq === capturedSeq &&
+        this.activeProjectId === projectId &&
+        this.activeScriptId === scriptId &&
+        this.activeRevisionNumber === revisionNumber,
+      release: () => {
+        if (this.activeController === controller && this.requestSeq === capturedSeq) {
+          this.activeController = null;
+        }
+      },
+    };
+  }
+}
+
 export function triggerBrowserTextDownload(result: LineageManifestExportResult): void {
   if (typeof document === 'undefined' || typeof Blob === 'undefined') {
     return;
