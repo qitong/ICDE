@@ -30,6 +30,7 @@ import type {
   CodebookExportFormat,
   DatasetVariableUpdateItem,
   DatasetVariablesResponse,
+  BaselinePreviewResponse,
   CohortConfirmRequest,
   CohortConfirmResponse,
   CohortConsortSummary,
@@ -668,6 +669,25 @@ export const api = {
   },
 
   // Dataset Clinical Variable Codebook (S2 / ICDE#17)
+  async getBaselinePreview(
+    datasetId: string,
+    projectId: string,
+    payload: { group_column: string; analysis_columns: string[]; file_id: string },
+    signal?: AbortSignal
+  ): Promise<BaselinePreviewResponse> {
+    const scopedId = requireClientProjectScope(projectId, 'getBaselinePreview');
+    const response = await authenticatedFetch(
+      `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/baseline-preview?project_id=${encodeURIComponent(scopedId)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal,
+      }
+    );
+    return handleResponse<BaselinePreviewResponse>(response);
+  },
+
   async getDatasetVariables(
     datasetId: string,
     projectId: string,

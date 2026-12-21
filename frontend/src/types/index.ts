@@ -526,6 +526,40 @@ export interface DatasetVariablesResponse {
   variables: DatasetVariableProfile[];
 }
 
+export interface BaselineStatistic {
+  group_value: string | null;
+  n: number;
+  valid_n: number;
+  missing_n: number;
+  missing_percent: number;
+  mean: number | null;
+  sd: number | null;
+  median: number | null;
+  q1: number | null;
+  q3: number | null;
+  min: number | null;
+  max: number | null;
+  categories: Array<{ value: string; label: string | null; n: number; percent: number }> | null;
+}
+
+export interface BaselinePreviewResponse {
+  dataset_id: string;
+  project_id: string;
+  file_id: string;
+  subject_key: string;
+  group_column: string;
+  total_n: number;
+  groups: Array<{ value: string; label: string | null; n: number }>;
+  variables: Array<{
+    column_name: string;
+    label: string | null;
+    unit: string | null;
+    data_type: string;
+    statistics: BaselineStatistic[];
+  }>;
+  governance_notice: string;
+}
+
 export interface DatasetVariableUpdateItem {
   column_name: string;
   effective_data_type?: VariableDataType;

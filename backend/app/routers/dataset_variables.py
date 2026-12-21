@@ -13,12 +13,15 @@ from sqlalchemy.orm import Session
 
 from ..database import get_db
 from ..models.dataset import Dataset
+from ..schemas.baseline_preview import BaselinePreviewRequest, BaselinePreviewResponse
 from ..schemas.dataset_variable import (
     DatasetVariableBatchUpdateRequest,
     DatasetVariableResetRequest,
     DatasetVariablesListResponse,
 )
 from ..services.codebook_service import CodebookService, CodebookValidationError
+from ..services.baseline_preview import build_baseline_preview
+from ..services.cohort_compiler import CohortValidationError
 from ..services.dataset_concurrency import (
     async_dataset_mutation_guard,
     refresh_clean_read_snapshot,
@@ -26,6 +29,29 @@ from ..services.dataset_concurrency import (
 )
 
 router = APIRouter(prefix="/api/datasets", tags=["dataset-variables"])
+
+
+@router.post("/{dataset_id}/baseline-preview", response_model=BaselinePreviewResponse)
+async def get_baseline_preview(
+    dataset_id: str,
+    payload: BaselinePreviewRequest,
+    project_id: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """Aggregate a single subject table in memory; persist no report or data."""
+    dataset = _get_scoped_dataset(db, dataset_id, project_id)
+    try:
+        return build_baseline_preview(db, dataset, payload)
+    except CohortValidationError as exc:
+        if exc.code in ("DUPLICATE_SUBJECT_KEY", "MISSING_SUBJECT_KEY_VALUES"):
+            # Generic cohort diagnostics may include IDs or row references; C26 does not.
+            return CohortValidationError(
+                code=exc.code,
+                message=f"{exc.code}: 受试者键存在重复或空值；请先整理为一人一行",
+            ).to_json_response()
+        return exc.to_json_response()
+    except CodebookValidationError as exc:
+        return exc.to_json_response()
 
 
 def _require_project_scope(project_id: Optional[str]) -> str:
