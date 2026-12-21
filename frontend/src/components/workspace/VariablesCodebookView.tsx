@@ -19,6 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext';
+import { BaselinePreviewPanel } from './BaselinePreviewPanel';
 import { compareCodebooks, type DiffStatus, type CodebookDiffItem } from '../../utils/codebookCompare';
 import { api } from '../../services/api';
 import type {
@@ -103,6 +104,7 @@ export function VariablesCodebookView() {
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [successBanner, setSuccessBanner] = useState<string | null>(null);
   const [missingCodeInputs, setMissingCodeInputs] = useState<Record<string, string>>({});
+  const [baselineMode, setBaselineMode] = useState(false);
     const [compareMode, setCompareMode] = useState(false);
   const [compareTargetDatasetId, setCompareTargetDatasetId] = useState<string>('');
   const [compareTargetFileId, setCompareTargetFileId] = useState<string>('');
@@ -225,6 +227,7 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
       setDrafts({});
       setMissingCodeInputs({});
       setValueLabelModal(null);
+      setBaselineMode(false);
       setSaving(false);
       setExporting(false);
       setErrorBanner(null);
@@ -577,7 +580,16 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              onClick={() => { handleExitCompare(); setBaselineMode(mode => !mode); }}
+              disabled={isScopeStaleOrLoading || dirtyUpdates.length > 0}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border ${baselineMode ? 'bg-primary text-white border-primary' : 'border-border bg-background text-foreground'}`}
+            >
+              分组基线预览
+            </button>
+            <button
+              type="button"
               onClick={() => {
+                setBaselineMode(false);
                 if (compareMode) {
                   handleExitCompare();
                 } else {
@@ -790,7 +802,15 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
         )}
 {/* Variables Table */}
       <div className="flex-1 overflow-auto">
-        {compareMode ? (
+        {baselineMode && codebookData ? (
+          <BaselinePreviewPanel
+            key={`${effectiveScope.projectId}:${effectiveScope.datasetId}:${codebookData.file_id}`}
+            projectId={effectiveScope.projectId}
+            datasetId={effectiveScope.datasetId}
+            fileId={codebookData.file_id}
+            variables={codebookData.variables}
+          />
+        ) : compareMode ? (
           compareLoading ? (
             <div className="h-full flex items-center justify-center p-8 text-center text-xs text-muted">
               正在加载比较数据...
