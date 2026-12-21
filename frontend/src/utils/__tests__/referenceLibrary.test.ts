@@ -6,6 +6,7 @@ import type {
   Dataset,
   MentionableItem,
   ReferenceDocumentSummary,
+  ReferenceDocumentDetail,
   Script,
 } from '../../types';
 import {
@@ -23,9 +24,96 @@ import {
   parseInlineReferenceMentions,
   ReferenceRequestGuard,
   ReferenceSearchGuard,
+  ReferenceCompareGuard,
+  compareReferenceDocuments,
+  diffReferenceParagraphs,
   splitTextWithQueryHighlights,
   validateClientReferenceFilename,
 } from '../referenceLibrary';
+
+function synCompareDoc(id: string, filename: string, clauses: Array<[string, string]>): ReferenceDocumentDetail {
+  const summary = makeSynReference({ id, filename });
+  return {
+    ...summary,
+    toc: [],
+    sections: clauses.map(([heading, content], index) => ({
+      id: `${id}-${index}`, reference_id: id, project_id: summary.project_id,
+      section_index: index, heading_level: 2, section_number: null,
+      heading_title: heading, section_path: heading, page_start: null, page_end: null,
+      content, char_count: content.length,
+    })),
+  };
+}
+
+describe('PIS-C24 SYN-REF-DIFF-01/02 pure clause comparison', () => {
+  const before = synCompareDoc('syn-v1', 'SYN_SAP_v1.md', [
+    ['1. Objectives', 'SYN objective remains.'],
+    ['3.2 Endpoint Window', 'SYN common paragraph.\n\nSYN endpoint within 28 days.'],
+    ['4.1 Exploratory', 'SYN exploratory analysis.'],
+  ]);
+  const after = synCompareDoc('syn-v2', 'SYN_SAP_v2.md', [
+    ['1. Objectives', 'SYN objective remains.'],
+    ['3.2  Endpoint Window', 'SYN common paragraph.\n\nSYN endpoint within 30 days.'],
+    ['5. Sensitivity', 'SYN sensitivity analysis.'],
+  ]);
+
+  it('pairs normalized chapter paths, marks paragraph edits, and reverses additions/removals', () => {
+    const forward = compareReferenceDocuments(before, after);
+    assert.deepEqual(forward.counts, { added: 1, removed: 1, modified: 1, same: 1 });
+    const edited = forward.clauses.find((clause) => clause.status === 'modified');
+    assert.deepEqual(edited?.paragraphs, [
+      { kind: 'same', text: 'SYN common paragraph.' },
+      { kind: 'removed', text: 'SYN endpoint within 28 days.' },
+      { kind: 'added', text: 'SYN endpoint within 30 days.' },
+    ]);
+    const reverse = compareReferenceDocuments(after, before);
+    assert.deepEqual(reverse.counts, { added: 1, removed: 1, modified: 1, same: 1 });
+    assert.equal(reverse.clauses.find((clause) => clause.title === '4.1 Exploratory')?.status, 'added');
+    assert.equal(reverse.clauses.find((clause) => clause.title === '5. Sensitivity')?.status, 'removed');
+    assert.equal(buildReferenceMentionPath(after.filename), '@references/SYN_SAP_v2.md');
+    assert.equal(buildReferenceMentionPath('SYN_v1..2.md'), '@references/SYN_v1..2.md');
+  });
+
+  it('keeps repeated titles distinct, joins parser Part chunks, and emits minimal Myers edits', () => {
+    const first = synCompareDoc('syn-a', 'SYN_PROTOCOL_v1.md', [
+      ['SYN Safety', 'A'], ['SYN Safety', 'B'],
+      ['SYN Long', 'one\n\ntwo'], ['SYN Long (Part 2/2)', 'three'],
+    ]);
+    const second = synCompareDoc('syn-b', 'SYN_PROTOCOL_v2.md', [
+      ['SYN Safety', 'A'], ['SYN Safety', 'C'],
+      ['SYN Long', 'one\n\ntwo'], ['SYN Long (Part 2/2)', 'three'],
+    ]);
+    const compared = compareReferenceDocuments(first, second);
+    assert.deepEqual(compared.counts, { added: 0, removed: 0, modified: 1, same: 2 });
+    assert.deepEqual(diffReferenceParagraphs(['A', 'B', 'C'], ['A', 'C', 'D']), [
+      { kind: 'same', text: 'A' }, { kind: 'removed', text: 'B' },
+      { kind: 'same', text: 'C' }, { kind: 'added', text: 'D' },
+    ]);
+  });
+
+  it('rejects same document, foreign project, and scanned/no-text or parse-error documents', () => {
+    assert.throws(() => compareReferenceDocuments(before, before), /different references/);
+    assert.throws(() => compareReferenceDocuments(before, { ...after, project_id: 'syn-other' }), /same project/);
+    assert.throws(() => compareReferenceDocuments(before, { ...after, has_text_layer: false, parse_status: 'no_text_layer' }), /无可用文本层/);
+    assert.throws(() => compareReferenceDocuments(before, { ...after, parse_status: 'error' }), /无可用文本层/);
+  });
+
+  it('invalidates delayed responses across side changes, project switches, and close/reopen', () => {
+    const guard = new ReferenceCompareGuard();
+    const first = guard.begin('syn-project-a', 'syn-v1', 'syn-v2');
+    const second = guard.begin('syn-project-a', 'syn-v1', 'syn-v3');
+    assert.equal(first.signal.aborted, true);
+    assert.equal(first.isCurrent('syn-project-a', 'syn-v1', 'syn-v2', true), false);
+    assert.equal(second.isCurrent('syn-project-b', 'syn-v1', 'syn-v3', true), false);
+    assert.equal(second.isCurrent('syn-project-a', 'syn-v1', 'syn-v3', false), false);
+    guard.abort();
+    const reopened = guard.begin('syn-project-a', 'syn-v1', 'syn-v2');
+    assert.equal(first.isCurrent('syn-project-a', 'syn-v1', 'syn-v2', true), false);
+    assert.equal(reopened.isCurrent('syn-project-a', 'syn-v1', 'syn-v2', true), true);
+    assert.equal(first.settle(reopened.slot)?.ticket, reopened.slot.ticket);
+    assert.equal(reopened.settle(reopened.slot), null);
+  });
+});
 import { filterProjectAssetTree } from '../treeFilter';
 import { LineageRelationshipOpGuard } from '../lineageWritePath';
 import { ProjectEpochCoordinator } from '../workspaceState';
