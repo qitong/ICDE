@@ -31,6 +31,8 @@ export interface StructuredDiffDiagnostic {
   newNullOrBlankCount: number | null;
   candidateExtraColumns: string[];
   availableSharedColumns: string[];
+  missingOldColumns: string[];
+  missingNewColumns: string[];
   upstreamDatasetId: string | null;
   upstreamDatasetName: string | null;
   isUpstreamStale: boolean;
@@ -358,6 +360,8 @@ export function extractStructuredDiffError(error: unknown): StructuredDiffDiagno
     newNullOrBlankCount: asNullableNumber(details.new_null_or_blank_count),
     candidateExtraColumns: asStringArray(details.candidate_extra_columns),
     availableSharedColumns: asStringArray(details.available_shared_columns),
+    missingOldColumns: asStringArray(details.missing_old_columns),
+    missingNewColumns: asStringArray(details.missing_new_columns),
     upstreamDatasetId,
     upstreamDatasetName,
     isUpstreamStale: code === 'UPSTREAM_DATASET_STALE',

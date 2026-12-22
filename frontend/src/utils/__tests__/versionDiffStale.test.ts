@@ -173,6 +173,20 @@ describe('PIS-F05 (ICDE#5): Version Family Resolution, Cell Diff Formatting & Ep
     assert.deepEqual(diag.candidateExtraColumns, ['VISIT', 'AESEQ']);
     assert.equal(diag.isUpstreamStale, false);
 
+    const missingComposite = extractStructuredDiffError({
+      status: 422,
+      code: 'MISSING_PRIMARY_KEY_COLUMN',
+      message: 'SYN composite key columns missing',
+      details: {
+        missing_old_columns: ['VISIT'],
+        missing_new_columns: ['AESEQ'],
+        available_shared_columns: ['SUBJID', 'VALUE'],
+      },
+    });
+    assert.deepEqual(missingComposite.missingOldColumns, ['VISIT']);
+    assert.deepEqual(missingComposite.missingNewColumns, ['AESEQ']);
+    assert.deepEqual(missingComposite.availableSharedColumns, ['SUBJID', 'VALUE']);
+
     const staleDiag = extractStructuredDiffError({
       status: 422,
       code: 'UPSTREAM_DATASET_STALE',

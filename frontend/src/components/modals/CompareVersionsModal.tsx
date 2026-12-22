@@ -138,6 +138,7 @@ function CompareVersionsModalInner({
   const [filterPending, setFilterPending] = useState<boolean>(false);
   const [diagnosticError, setDiagnosticError] = useState<StructuredDiffDiagnostic | null>(null);
   const [showSubjectLists, setShowSubjectLists] = useState<boolean>(false);
+  const [awaitingCompare, setAwaitingCompare] = useState<boolean>(false);
 
   const guardRef = useRef(new ScopedDatasetRequestGuard('versionDiff'));
   const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -148,6 +149,23 @@ function CompareVersionsModalInner({
       searchDebounceRef.current = null;
     }
   }, []);
+
+  const discardComparison = () => {
+    clearPendingSearchDebounce();
+    guardRef.current.invalidate();
+    setDiffData(null);
+    setDiagnosticError(null);
+    setLoading(false);
+    setFullCompareLoading(false);
+    setFilterPending(false);
+    setSearchQuery('');
+    setColumnFilter('');
+    setPageOffset(0);
+    setShowSubjectLists(false);
+    setAppliedKeyColumn('');
+    setAppliedKeyColumns(undefined);
+    setAwaitingCompare(true);
+  };
 
   const executeComparison = useCallback(
     (params: {
@@ -188,6 +206,7 @@ function CompareVersionsModalInner({
           ),
         onStart: () => {
           setLoading(true);
+          setAwaitingCompare(false);
           if (params.isFilterRequest) {
             setFilterPending(true);
           } else {
@@ -270,6 +289,7 @@ function CompareVersionsModalInner({
     setFilterPending(false);
     const trimmedKey = keyColumnInput.trim();
     if (keyMode === 'composite' && !compositeKeyValid) return;
+    setAwaitingCompare(false);
     setAppliedKeyColumn(trimmedKey);
     setAppliedKeyColumns(keyMode === 'composite' ? selectedCompositeKey : undefined);
     setPageOffset(0);
@@ -446,7 +466,10 @@ function CompareVersionsModalInner({
             <select
               id="diff-base-select"
               value={baseDatasetId}
-              onChange={(e) => setBaseDatasetId(e.target.value)}
+              onChange={(e) => {
+                discardComparison();
+                setBaseDatasetId(e.target.value);
+              }}
               className="w-full h-8 px-2.5 bg-white border border-border rounded-md text-xs text-foreground focus:outline-none focus:border-primary"
             >
               <option value="">Select base version...</option>
@@ -475,7 +498,10 @@ function CompareVersionsModalInner({
             <select
               id="diff-target-select"
               value={targetDatasetId}
-              onChange={(e) => setTargetDatasetId(e.target.value)}
+              onChange={(e) => {
+                discardComparison();
+                setTargetDatasetId(e.target.value);
+              }}
               className="w-full h-8 px-2.5 bg-white border border-border rounded-md text-xs text-foreground focus:outline-none focus:border-primary"
             >
               <option value="">Select target version...</option>
@@ -492,7 +518,10 @@ function CompareVersionsModalInner({
 
           <div className="w-32">
             <label htmlFor="diff-key-mode" className="block text-[11px] font-semibold text-muted uppercase tracking-wide mb-1">Key mode</label>
-            <select id="diff-key-mode" value={keyMode} onChange={(e) => setKeyMode(e.target.value as 'single' | 'composite')}
+            <select id="diff-key-mode" value={keyMode} onChange={(e) => {
+              discardComparison();
+              setKeyMode(e.target.value as 'single' | 'composite');
+            }}
               className="w-full h-8 px-2.5 bg-white border border-border rounded-md text-xs text-foreground">
               <option value="single">Single column</option>
               <option value="composite">Composite key</option>
@@ -509,7 +538,10 @@ function CompareVersionsModalInner({
               id="diff-pk-input"
               type="text"
               value={keyColumnInput}
-              onChange={(e) => setKeyColumnInput(e.target.value)}
+              onChange={(e) => {
+                discardComparison();
+                setKeyColumnInput(e.target.value);
+              }}
               placeholder="Auto (SUBJID / Codebook)"
               className="w-full h-8 px-2.5 bg-white border border-border rounded-md text-xs font-mono text-foreground placeholder:text-muted focus:outline-none focus:border-primary"
             />
@@ -518,7 +550,10 @@ function CompareVersionsModalInner({
               <label htmlFor={`diff-key-part-${index}`} className="block text-[11px] font-semibold text-muted uppercase tracking-wide mb-1">
                 Key {index + 1}{index === 2 ? ' (optional)' : ''}
               </label>
-              <input id={`diff-key-part-${index}`} value={value} onChange={(e) => setCompositeKeyInputs((current) => current.map((part, i) => i === index ? e.target.value : part))}
+              <input id={`diff-key-part-${index}`} value={value} onChange={(e) => {
+                discardComparison();
+                setCompositeKeyInputs((current) => current.map((part, i) => i === index ? e.target.value : part));
+              }}
                 placeholder={index === 0 ? 'SUBJID' : index === 1 ? 'VISIT' : 'AESEQ'}
                 className="w-full h-8 px-2.5 bg-white border border-border rounded-md text-xs font-mono text-foreground" />
             </div>)}
@@ -542,6 +577,13 @@ function CompareVersionsModalInner({
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-6 space-y-5">
+          {awaitingCompare && !fullCompareLoading && !diffData && !diagnosticError && (
+            <p data-testid="diff-awaiting-compare" className="text-sm text-muted">
+              {keyMode === 'composite' && !compositeKeyValid
+                ? 'Enter two or three distinct key columns, then click Compare.'
+                : 'Selection changed. Click Compare to view the updated diff.'}
+            </p>
+          )}
           {fullCompareLoading && (
             <div className="py-16 flex flex-col items-center justify-center text-muted">
               <Loader2 className="w-7 h-7 animate-spin text-primary mb-3" />
@@ -610,6 +652,16 @@ function CompareVersionsModalInner({
                     <code className="font-mono">
                       {diagnosticError.availableSharedColumns.join(', ')}
                     </code>
+                  </span>
+                )}
+                {diagnosticError.missingOldColumns.length > 0 && (
+                  <span className="px-2 py-1 rounded bg-white border border-red-200 text-red-800">
+                    Base missing columns: <code className="font-mono">{diagnosticError.missingOldColumns.join(', ')}</code>
+                  </span>
+                )}
+                {diagnosticError.missingNewColumns.length > 0 && (
+                  <span className="px-2 py-1 rounded bg-white border border-red-200 text-red-800">
+                    Target missing columns: <code className="font-mono">{diagnosticError.missingNewColumns.join(', ')}</code>
                   </span>
                 )}
               </div>
@@ -761,7 +813,9 @@ function CompareVersionsModalInner({
                     value={searchQuery}
                     onChange={(e) => handleSearchChange(e.target.value)}
                     onKeyDown={handleSearchKeyDown}
-                    placeholder="Filter changed cells by SUBJID, column, Chinese label, or value..."
+                    placeholder={diffData.key_columns
+                      ? 'Filter changed cells by composite key, column, Chinese label, or value...'
+                      : 'Filter changed cells by SUBJID, column, Chinese label, or value...'}
                     aria-label="Search changed cells"
                     className="w-full h-8 pl-8 pr-3 bg-white border border-border rounded-md text-xs text-foreground placeholder:text-muted focus:outline-none focus:border-primary"
                   />
