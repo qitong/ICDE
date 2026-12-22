@@ -14,17 +14,20 @@ export interface SubjectCoverageRequest {
   tables: CoverageSelection[];
 }
 
-export interface CoverageTableCounts extends CoverageSelection {
+export interface CoverageAnchorCounts extends CoverageSelection {
   dataset_name: string;
   file_name: string;
   is_stale: boolean;
   row_count: number;
   unique_key_count: number;
+  empty_key_row_count: number;
+  duplicate_extra_row_count: number;
+}
+
+export interface CoverageTableCounts extends CoverageAnchorCounts {
   matched_count: number;
   anchor_missing_count: number;
   table_only_count: number;
-  empty_key_row_count: number;
-  duplicate_extra_row_count: number;
   coverage_numerator: number;
   coverage_denominator: number;
 }
@@ -34,7 +37,7 @@ export interface SubjectCoverageResponse {
   study_name: string;
   version_name: string;
   read_only: true;
-  anchor: CoverageTableCounts;
+  anchor: CoverageAnchorCounts;
   tables: CoverageTableCounts[];
   common_coverage_count: number;
   common_coverage_denominator: number;
@@ -57,8 +60,12 @@ export async function previewSubjectCoverage(
   if (!response.ok) {
     const body = await response.json().catch(() => ({})) as Record<string, unknown>;
     const detail = body.detail;
-    const message = typeof body.message === 'string' ? body.message
-      : typeof detail === 'string' ? detail
+    const detailMessage = detail && typeof detail === 'object' && !Array.isArray(detail)
+      ? (detail as Record<string, unknown>).message
+      : undefined;
+    const message = typeof detailMessage === 'string' && detailMessage.trim() ? detailMessage
+      : typeof body.message === 'string' && body.message.trim() ? body.message
+      : typeof detail === 'string' && detail.trim() ? detail
       : `HTTP ${response.status}`;
     throw new Error(message);
   }

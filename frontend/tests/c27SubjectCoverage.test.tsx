@@ -9,7 +9,7 @@ import type { Dataset, DatasetFile } from '../src/types';
 
 const mocks = vi.hoisted(() => ({
   projectId: 'SYN-P-A',
-  requests: [] as Array<{ payload: unknown; resolve: (value: unknown) => void }>,
+  requests: [] as Array<{ payload: unknown; resolve: (value: Response) => void }>,
   close: vi.fn(),
   viewFile: vi.fn(),
   setActiveTab: vi.fn(),
@@ -25,12 +25,11 @@ vi.mock('../src/contexts/AppContext', () => ({
 vi.mock('../src/services/api', () => ({ api: {
   listDatasets: () => Promise.resolve(syntheticDatasets),
 } }));
-vi.mock('../src/services/subjectCoverageApi', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../src/services/subjectCoverageApi')>();
-  return { ...actual, previewSubjectCoverage: (payload: unknown) => new Promise((resolve) => {
-    mocks.requests.push({ payload, resolve });
-  }) };
-});
+vi.mock('../src/utils/clientAuth', () => ({
+  authenticatedFetch: (_input: unknown, init?: RequestInit) => new Promise<Response>((resolve) => {
+    mocks.requests.push({ payload: JSON.parse(String(init?.body)), resolve });
+  }),
+}));
 
 function file(id: string): DatasetFile {
   return {
@@ -71,6 +70,22 @@ function counts(datasetId: string) {
   };
 }
 
+function anchorCounts() {
+  return {
+    dataset_id: 'SYN-ADSL', dataset_name: 'SYN-ADSL', file_id: 'SYN-ADSL-file',
+    file_name: 'SYN-ADSL-file.csv', key_column: 'SUBJID', is_stale: false,
+    row_count: 5, unique_key_count: 5, empty_key_row_count: 0,
+    duplicate_extra_row_count: 0,
+  };
+}
+
+function successResponse() {
+  return new Response(JSON.stringify({
+    project_id: 'SYN-P-A', anchor: anchorCounts(), tables: [counts('SYN-ADAE')],
+    common_coverage_count: 2, common_coverage_denominator: 5,
+  }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+}
+
 afterEach(() => {
   document.body.innerHTML = '';
   mocks.requests.length = 0;
@@ -108,20 +123,41 @@ describe('SYN-COVER-01/02 modal', () => {
     });
     await act(async () => preview.click());
     expect(mocks.requests).toHaveLength(2);
-    await act(async () => mocks.requests[0].resolve({
-      project_id: 'SYN-P-A', anchor: counts('SYN-ADSL'), tables: [counts('SYN-ADAE')],
-      common_coverage_count: 2, common_coverage_denominator: 5,
-    }));
+    await act(async () => mocks.requests[0].resolve(successResponse()));
     expect(host.querySelector('[data-testid="subject-coverage-results"]')).toBeNull();
-    await act(async () => mocks.requests[1].resolve({
-      project_id: 'SYN-P-A', anchor: counts('SYN-ADSL'), tables: [counts('SYN-ADAE')],
-      common_coverage_count: 2, common_coverage_denominator: 5,
-    }));
+    await act(async () => mocks.requests[1].resolve(successResponse()));
+    const anchorSummary = host.querySelector('[data-testid="subject-coverage-anchor-summary"]');
+    expect(anchorSummary?.textContent).toContain('锚表基数 5 个非缺失唯一键');
+    expect(anchorSummary?.textContent).not.toContain('覆盖率');
+    expect(anchorSummary?.textContent).not.toContain('100.0%');
     expect(host.textContent).toContain('2/5 = 40.0%');
+    expect(host.textContent).toContain('全部伴随表共同覆盖：2/5');
     mocks.projectId = 'SYN-P-B';
     await act(async () => render());
     expect(host.querySelector('[data-testid="subject-coverage-results"]')).toBeNull();
     expect(mocks.close).toHaveBeenCalled();
+    await act(async () => root.unmount());
+  });
+
+  it('shows the structured SYN-COVER-02 anchor rejection without exposing keys', async () => {
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(<SubjectCoverageModal studyName="SYN-TRIAL" versionName="SYN-FINAL" onClose={mocks.close} />));
+    await act(async () => {
+      change(host.querySelector<HTMLSelectElement>('[data-testid="subject-coverage-anchor-file"]')!, 'SYN-ADSL-file');
+      change(host.querySelector<HTMLSelectElement>('[data-testid="subject-coverage-table-0-file"]')!, 'SYN-ADAE-file');
+    });
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="subject-coverage-preview"]')!.click());
+    await act(async () => mocks.requests[0].resolve(new Response(JSON.stringify({
+      code: 'DUPLICATE_ANCHOR_KEY',
+      detail: { code: 'DUPLICATE_ANCHOR_KEY', message: 'DUPLICATE_ANCHOR_KEY: 锚表受试者键必须一人一行且唯一', sample_key: 'SYN-SECRET-KEY' },
+    }), { status: 422, headers: { 'Content-Type': 'application/json' } })));
+    const alert = host.querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain('DUPLICATE_ANCHOR_KEY: 锚表受试者键必须一人一行且唯一');
+    expect(alert?.textContent).not.toContain('SYN-SECRET-KEY');
+    expect(alert?.textContent).not.toContain('HTTP 422');
+    expect(host.querySelector('[data-testid="subject-coverage-results"]')).toBeNull();
     await act(async () => root.unmount());
   });
 });

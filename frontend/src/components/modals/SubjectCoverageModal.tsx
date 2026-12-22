@@ -5,6 +5,7 @@ import { api } from '../../services/api';
 import {
   previewSubjectCoverage,
   SubjectCoverageRequestGuard,
+  type CoverageAnchorCounts,
   type CoverageSelection,
   type CoverageTableCounts,
   type SubjectCoverageResponse,
@@ -140,7 +141,7 @@ export function SubjectCoverageModal({ studyName, versionName, onClose }: Props)
     }
   };
 
-  const jump = (counts: CoverageTableCounts, tab: 'content' | 'variables') => {
+  const jump = (counts: CoverageAnchorCounts, tab: 'content' | 'variables') => {
     const selected = options.find((item) => item.file.id === counts.file_id && item.dataset.id === counts.dataset_id);
     if (!selected) return;
     void viewFile(selected.dataset.id, selected.file.id, selected.file.original_name, selected.file.file_type);
@@ -197,7 +198,26 @@ export function SubjectCoverageModal({ studyName, versionName, onClose }: Props)
         <span>匹配锚表唯一键 {item.matched_count}</span><span>锚表缺席唯一键 {item.anchor_missing_count}</span>
         <span>表独有唯一键 {item.table_only_count}</span><span>空/缺失键行 {item.empty_key_row_count}</span>
         <span>重复额外行 {item.duplicate_extra_row_count}</span>
-        <span>覆盖 {item.coverage_numerator}/{item.coverage_denominator} = {percentage(item.coverage_numerator, item.coverage_denominator)}</span>
+        <span>覆盖率（匹配唯一键 / 锚表基数） {item.coverage_numerator}/{item.coverage_denominator} = {percentage(item.coverage_numerator, item.coverage_denominator)}</span>
+      </div>
+    </div>
+  );
+
+  const anchorRow = (item: CoverageAnchorCounts) => (
+    <div className="rounded-lg border border-border p-3" data-testid="subject-coverage-anchor-summary">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="font-semibold text-sm text-foreground">锚表基数 · {item.dataset_name} / {item.file_name}</div>
+        <div className="flex gap-2 text-xs">
+          <button type="button" className="text-primary hover:underline" onClick={() => jump(item, 'content')}>预览文件</button>
+          <button type="button" className="text-primary hover:underline" onClick={() => jump(item, 'variables')}>变量字典</button>
+        </div>
+      </div>
+      {item.is_stale && <p className="mt-1 text-xs text-amber-800">Stale：此基数不表示锁库就绪。</p>}
+      <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-xs text-foreground sm:grid-cols-4">
+        <span>表行数 {item.row_count}</span>
+        <span>锚表基数 {item.unique_key_count} 个非缺失唯一键</span>
+        <span>空/缺失键行 {item.empty_key_row_count}</span>
+        <span>重复额外行 {item.duplicate_extra_row_count}</span>
       </div>
     </div>
   );
@@ -231,9 +251,9 @@ export function SubjectCoverageModal({ studyName, versionName, onClose }: Props)
           {error && <div role="alert" className="rounded-md bg-red-50 p-3 text-sm text-red-800">{error} <button type="button" onClick={() => void submit()} className="ml-2 underline">重试</button></div>}
           {visibleResult && <section className="space-y-2" data-testid="subject-coverage-results">
             <h3 className="font-semibold text-sm">本次覆盖结果</h3>
-            {resultRow(visibleResult.anchor, '锚表')}
+            {anchorRow(visibleResult.anchor)}
             {visibleResult.tables.map((item, index) => resultRow(item, `伴随表 ${index + 1}`))}
-            <p className="rounded-md bg-primary/10 p-3 text-sm font-semibold text-primary">锚表及全部伴随表共同覆盖：{visibleResult.common_coverage_count}/{visibleResult.common_coverage_denominator} 个唯一键</p>
+            <p className="rounded-md bg-primary/10 p-3 text-sm font-semibold text-primary">锚表及全部伴随表共同覆盖：{visibleResult.common_coverage_count}/{visibleResult.common_coverage_denominator} 个锚表唯一键同时存在于所有所选表</p>
           </section>}
         </div>
         <footer className="flex justify-end gap-2 border-t border-border px-5 py-3">

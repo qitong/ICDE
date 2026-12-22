@@ -111,6 +111,8 @@ def test_syn_cover_01_counts_missing_codes_lexical_and_invariance(syn_env):
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["anchor"]["row_count"] == body["anchor"]["unique_key_count"] == 5
+    assert body["anchor"]["empty_key_row_count"] == body["anchor"]["duplicate_extra_row_count"] == 0
+    assert not ({"matched_count", "anchor_missing_count", "table_only_count", "coverage_numerator", "coverage_denominator"} & body["anchor"].keys())
     a, b = body["tables"]
     assert tuple(a[k] for k in (
         "row_count", "unique_key_count", "matched_count", "anchor_missing_count",

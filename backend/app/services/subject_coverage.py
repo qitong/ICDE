@@ -10,6 +10,7 @@ from app.harness.workspace_guard import WorkspaceGuard
 from app.models.dataset import Dataset, DatasetFile, DatasetType
 from app.models.dataset_variable import DatasetVariable
 from app.schemas.subject_coverage import (
+    CoverageAnchorCounts,
     CoverageTableCounts,
     CoverageTableSelection,
     SubjectCoverageRequest,
@@ -30,7 +31,7 @@ def _load_keys(
     study_name: str,
     version_name: str,
     selection: CoverageTableSelection,
-) -> tuple[CoverageTableCounts, set[str]]:
+) -> tuple[CoverageAnchorCounts, set[str]]:
     dataset = db.query(Dataset).filter(Dataset.id == selection.dataset_id).first()
     if dataset is None or dataset.project_id != project_id:
         raise HTTPException(status_code=404, detail="Dataset not found")
@@ -91,7 +92,7 @@ def _load_keys(
         else:
             counts[key] += 1
     unique_keys = set(counts)
-    result = CoverageTableCounts(
+    result = CoverageAnchorCounts(
         dataset_id=dataset.id,
         dataset_name=dataset.name,
         file_id=ds_file.id,
@@ -100,13 +101,8 @@ def _load_keys(
         is_stale=bool(dataset.is_stale),
         row_count=len(frame.index),
         unique_key_count=len(unique_keys),
-        matched_count=0,
-        anchor_missing_count=0,
-        table_only_count=0,
         empty_key_row_count=empty_count,
         duplicate_extra_row_count=sum(count - 1 for count in counts.values()),
-        coverage_numerator=0,
-        coverage_denominator=0,
     )
     return result, unique_keys
 
@@ -143,18 +139,18 @@ def build_subject_coverage(
     ]
 
     denominator = len(anchor_keys)
-    anchor.matched_count = denominator
-    anchor.coverage_numerator = denominator
-    anchor.coverage_denominator = denominator
     common = set(anchor_keys)
     tables: list[CoverageTableCounts] = []
-    for counts, keys in loaded:
+    for base, keys in loaded:
         matched = len(anchor_keys & keys)
-        counts.matched_count = matched
-        counts.anchor_missing_count = denominator - matched
-        counts.table_only_count = len(keys - anchor_keys)
-        counts.coverage_numerator = matched
-        counts.coverage_denominator = denominator
+        counts = CoverageTableCounts(
+            **base.model_dump(),
+            matched_count=matched,
+            anchor_missing_count=denominator - matched,
+            table_only_count=len(keys - anchor_keys),
+            coverage_numerator=matched,
+            coverage_denominator=denominator,
+        )
         common &= keys
         tables.append(counts)
     return SubjectCoverageResponse(
