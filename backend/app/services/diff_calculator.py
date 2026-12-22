@@ -1,5 +1,5 @@
 """
-Vectorized single-column unique primary-key dataset version diff service (`PIS-F05` / `qitong/ICDE#5` v1).
+Vectorized dataset version diff service (`PIS-F05` / `qitong/ICDE#5` v1 + R2).
 
 Guarantees:
 1. Single-Column Unique PK v1 Scope & Lexical PK Preservation:
@@ -8,9 +8,8 @@ Guarantees:
    - Preserves exact lexical PK strings (`"001"` vs `"1"`, `"00101"`, `" A "` vs `"A"`) when
      loading CSV/Excel tabular files while still rejecting empty/null/whitespace-only PK cells
      (`NULL_OR_BLANK_PRIMARY_KEY`).
-   - Explicitly rejects composite primary-key requests (e.g. `SUBJID,AESEQ`, `SUBJID+AESEQ`, or
-     multi-column arrays) with structured `HTTP 422 (COMPOSITE_PRIMARY_KEY_UNSUPPORTED)` rather
-     than silently truncating to the first column.
+   - R2 accepts an explicit ordered 2–3 column `key_columns` list. Legacy `key_column`
+     composite expressions and arrays remain rejected with structured HTTP 422.
    - Rejects missing PK columns (`MISSING_PRIMARY_KEY_COLUMN`) and duplicate PK values
      (`DUPLICATE_PRIMARY_KEY_VALUES`) with structured `HTTP 422` diagnostics respecting `#17` Q2
      no-leak discipline (never dumping free-text or individual cell values into error payloads).
@@ -32,6 +31,7 @@ Guarantees:
 from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation
+import json
 import math
 from pathlib import Path
 import time
@@ -86,6 +86,28 @@ class DiffValidationError(Exception):
 
     def to_json_response(self) -> JSONResponse:
         return JSONResponse(status_code=self.status_code, content=self.to_payload())
+
+
+def validate_composite_key_columns(raw_key_columns: Optional[Sequence[str]]) -> Optional[List[str]]:
+    """Accept only an explicit ordered pair or triple, never a guessed or partial key."""
+    if raw_key_columns is None:
+        return None
+    if not isinstance(raw_key_columns, (list, tuple)):
+        raise DiffValidationError(
+            code="INVALID_COMPOSITE_KEY_COLUMNS",
+            message="key_columns must be an ordered list of 2 or 3 column names.",
+        )
+    columns = [str(value).strip() for value in raw_key_columns]
+    if (
+        len(columns) not in (2, 3)
+        or any(not value for value in columns)
+        or len(set(columns)) != len(columns)
+    ):
+        raise DiffValidationError(
+            code="INVALID_COMPOSITE_KEY_COLUMNS",
+            message="key_columns must contain 2 or 3 distinct nonblank column names in order.",
+        )
+    return columns
 
 
 def validate_single_column_pk_input(
@@ -516,8 +538,25 @@ def _normalize_pk_series(series: pd.Series) -> Tuple[pd.Index, int]:
     return pd.Index(str_non_na.to_numpy(), dtype="object"), 0
 
 
+def _count_invalid_composite_rows(frame: pd.DataFrame, key_parts: Sequence[str]) -> int:
+    """Count rows with any invalid component once, even if several components are blank."""
+    invalid_rows = np.zeros(len(frame), dtype=bool)
+    for column in key_parts:
+        series = frame[column]
+        invalid = series.isna().to_numpy(dtype=bool)
+        for position, value in enumerate(series.to_numpy(dtype="object")):
+            if invalid[position]:
+                continue
+            if isinstance(value, str) and not value.strip():
+                invalid[position] = True
+            elif isinstance(value, (float, np.floating)) and not math.isfinite(float(value)):
+                invalid[position] = True
+        invalid_rows |= invalid
+    return int(invalid_rows.sum())
+
+
 class DiffCalculator:
-    """Vectorized single-column unique primary-key dataset version diff calculator."""
+    """Vectorized unique-key dataset version diff calculator."""
 
     def __init__(self, patient_id_column: str = "SUBJID"):
         self.patient_id_column = patient_id_column
@@ -526,10 +565,10 @@ class DiffCalculator:
     def validate_and_extract_indexes(
         df_old: pd.DataFrame,
         df_new: pd.DataFrame,
-        key_column: Optional[str],
+        key_column: Optional[Union[str, Sequence[str]]],
     ) -> Tuple[str, pd.Index, pd.Index]:
         """
-        Enforce single-column unique primary-key invariants on `df_old` and `df_new`:
+        Enforce unique-key invariants on `df_old` and `df_new`:
         1. `key_column` exists in both DataFrames (`MISSING_PRIMARY_KEY_COLUMN`).
         2. Zero null/NaN/blank values in `key_column` (`NULL_OR_BLANK_PRIMARY_KEY`).
         3. Strictly unique values in `key_column` (`DUPLICATE_PRIMARY_KEY_VALUES`, Q2-safe payload).
@@ -540,7 +579,12 @@ class DiffCalculator:
         cols_new_set = set(cols_new)
         shared_columns = [c for c in cols_new if c in cols_old_set]
 
-        resolved_key = (key_column or "").strip()
+        key_parts = (
+            validate_composite_key_columns(key_column)
+            if isinstance(key_column, (list, tuple))
+            else [(key_column or "").strip()]
+        )
+        resolved_key = " + ".join(key_parts) if len(key_parts) > 1 else key_parts[0]
         if not resolved_key:
             raise DiffValidationError(
                 code="MISSING_PRIMARY_KEY_COLUMN",
@@ -557,8 +601,10 @@ class DiffCalculator:
                 },
             )
 
-        missing_in_old = resolved_key not in cols_old_set
-        missing_in_new = resolved_key not in cols_new_set
+        missing_old_columns = [c for c in key_parts if c not in cols_old_set]
+        missing_new_columns = [c for c in key_parts if c not in cols_new_set]
+        missing_in_old = bool(missing_old_columns)
+        missing_in_new = bool(missing_new_columns)
         if missing_in_old or missing_in_new:
             missing_sides: List[str] = []
             if missing_in_old:
@@ -576,19 +622,27 @@ class DiffCalculator:
                     "key_column": resolved_key,
                     "missing_in_old": missing_in_old,
                     "missing_in_new": missing_in_new,
+                    "missing_old_columns": missing_old_columns,
+                    "missing_new_columns": missing_new_columns,
                     "available_shared_columns": shared_columns,
                 },
             )
 
-        idx_old, old_null_count = _normalize_pk_series(df_old[resolved_key])
-        idx_new, new_null_count = _normalize_pk_series(df_new[resolved_key])
+        old_parts = [_normalize_pk_series(df_old[col]) for col in key_parts]
+        new_parts = [_normalize_pk_series(df_new[col]) for col in key_parts]
+        if len(key_parts) == 1:
+            old_null_count = old_parts[0][1]
+            new_null_count = new_parts[0][1]
+        else:
+            old_null_count = _count_invalid_composite_rows(df_old, key_parts)
+            new_null_count = _count_invalid_composite_rows(df_new, key_parts)
         if old_null_count > 0 or new_null_count > 0:
             raise DiffValidationError(
                 code="NULL_OR_BLANK_PRIMARY_KEY",
                 message=(
                     f"Primary key column '{resolved_key}' contains null or blank values "
                     f"(base_null_or_blank={old_null_count}, target_null_or_blank={new_null_count}). "
-                    f"Single-column unique primary keys must be non-empty on every row."
+                    f"Every key component must be non-empty on every row."
                 ),
                 extra={
                     "key_column": resolved_key,
@@ -597,6 +651,21 @@ class DiffCalculator:
                     "old_row_count": int(len(df_old)),
                     "new_row_count": int(len(df_new)),
                 },
+            )
+
+        if len(key_parts) == 1:
+            idx_old, idx_new = old_parts[0][0], new_parts[0][0]
+        else:
+            # JSON arrays preserve component boundaries, order and lexical values without collisions.
+            idx_old = pd.Index(
+                [json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
+                 for parts in zip(*(part[0] for part in old_parts))],
+                dtype="object",
+            )
+            idx_new = pd.Index(
+                [json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
+                 for parts in zip(*(part[0] for part in new_parts))],
+                dtype="object",
             )
 
         if idx_old.has_duplicates or idx_new.has_duplicates:
@@ -617,7 +686,7 @@ class DiffCalculator:
                 )
             )
             # Q2 No-Leak Discipline: expose ONLY shared non-key column header names, NEVER cell values
-            candidate_extra_columns = [c for c in shared_columns if c != resolved_key][:10]
+            candidate_extra_columns = [c for c in shared_columns if c not in key_parts][:10]
 
             raise DiffValidationError(
                 code="DUPLICATE_PRIMARY_KEY_VALUES",
@@ -625,9 +694,8 @@ class DiffCalculator:
                     f"Primary key column '{resolved_key}' is not unique "
                     f"(duplicate_key_count={distinct_dup_key_count}, "
                     f"base_duplicate_keys={old_dup_keys}, target_duplicate_keys={new_dup_keys}, "
-                    f"max_occurrences={max_occurrences}). Longitudinal or multi-event tables "
-                    f"require a single-column unique row identifier in v1 (composite primary keys "
-                    f"are scheduled separately)."
+                    f"max_occurrences={max_occurrences}). Select a unique ordered key; "
+                    f"ambiguous rows cannot be paired."
                 ),
                 extra={
                     "key_column": resolved_key,
@@ -650,7 +718,7 @@ class DiffCalculator:
         df_old: pd.DataFrame,
         df_new: pd.DataFrame,
         *,
-        key_column: Optional[str] = None,
+        key_column: Optional[Union[str, Sequence[str]]] = None,
         column_labels: Optional[Mapping[str, Optional[str]]] = None,
         limit: int = DEFAULT_CELL_DIFF_LIMIT,
         offset: int = 0,
@@ -684,7 +752,10 @@ class DiffCalculator:
         added_columns = [c for c in cols_new if c not in cols_old_set]
         removed_columns = [c for c in cols_old if c not in cols_new_set]
         common_columns = [c for c in cols_new if c in cols_old_set]
-        compare_columns = [c for c in common_columns if c != resolved_key]
+        key_parts = (
+            list(effective_key) if isinstance(effective_key, (list, tuple)) else [resolved_key]
+        )
+        compare_columns = [c for c in common_columns if c not in key_parts]
 
         # Vectorized subject index set diff preserving deterministic row appearance order
         added_mask = ~idx_new.isin(idx_old)
@@ -822,6 +893,7 @@ class DiffCalculator:
         return {
             "key_column": resolved_key,
             "key_column_label": labels_map.get(resolved_key),
+            "key_columns": key_parts if len(key_parts) > 1 else None,
             "old_row_count": int(len(df_old_norm)),
             "new_row_count": int(len(df_new_norm)),
             "old_column_count": int(len(cols_old)),
@@ -858,7 +930,7 @@ class DiffCalculator:
         v1_path: Path,
         v2_path: Path,
         *,
-        key_column: Optional[str] = None,
+        key_column: Optional[Union[str, Sequence[str]]] = None,
         column_labels: Optional[Mapping[str, Optional[str]]] = None,
         limit: int = DEFAULT_CELL_DIFF_LIMIT,
         offset: int = 0,
@@ -871,7 +943,10 @@ class DiffCalculator:
         preserving exact lexical PK identity on `key_column` / `self.patient_id_column`.
         """
         effective_key = key_column if key_column is not None else self.patient_id_column
-        pk_cols = [effective_key] if effective_key else None
+        pk_cols = (
+            list(effective_key) if isinstance(effective_key, (list, tuple))
+            else ([effective_key] if effective_key else None)
+        )
         df1 = FileParser.read_file_for_diff(Path(v1_path), string_columns=pk_cols)
         df2 = FileParser.read_file_for_diff(Path(v2_path), string_columns=pk_cols)
 
@@ -1027,10 +1102,25 @@ def compare_project_datasets(
     from ..models.dataset import Dataset, DatasetLineage, DatasetType
     from .codebook_service import CodebookService, CodebookValidationError
 
-    # Validate explicit key syntax early (even before resolving base dataset if composite key passed)
+    # v1 also accepted a one-element key_columns array as a single-key alias.
+    legacy_single_columns = (
+        raw_key_columns
+        if isinstance(raw_key_columns, (list, tuple)) and len(raw_key_columns) == 1
+        else None
+    )
+    composite_key = (
+        None if legacy_single_columns is not None
+        else validate_composite_key_columns(raw_key_columns)
+    )
+    if composite_key is not None and raw_key_column is not None:
+        raise DiffValidationError(
+            code="INVALID_COMPOSITE_KEY_COLUMNS",
+            message="Use either key_column or key_columns, not both.",
+        )
+    # Preserve the legacy single-column input contract, including rejection of expressions.
     early_explicit_key = validate_single_column_pk_input(
         raw_key_column=raw_key_column,
-        raw_key_columns=raw_key_columns,
+        raw_key_columns=legacy_single_columns,
         known_columns=None,
     )
 
@@ -1143,7 +1233,7 @@ def compare_project_datasets(
     known_cols = cols_old_set | cols_new_set
     explicit_key = validate_single_column_pk_input(
         raw_key_column=raw_key_column,
-        raw_key_columns=raw_key_columns,
+        raw_key_columns=legacy_single_columns,
         known_columns=known_cols,
     ) or early_explicit_key
 
@@ -1163,7 +1253,13 @@ def compare_project_datasets(
         cols_new_set=cols_new_set,
     )
 
-    pk_string_cols = [resolved_pk_candidate] if resolved_pk_candidate else None
+    effective_key: Union[str, List[str]] = (
+        composite_key if composite_key is not None else (resolved_pk_candidate or "")
+    )
+    pk_string_cols = (
+        composite_key if composite_key is not None
+        else ([resolved_pk_candidate] if resolved_pk_candidate else None)
+    )
     try:
         df_old = FileParser.read_file_for_diff(old_path, string_columns=pk_string_cols)
         df_new = FileParser.read_file_for_diff(new_path, string_columns=pk_string_cols)
@@ -1182,7 +1278,7 @@ def compare_project_datasets(
     diff_result = calculator.calculate_dataframe_diff(
         df_old,
         df_new,
-        key_column=resolved_pk_candidate or "",
+        key_column=effective_key,
         column_labels=merged_labels,
         limit=limit,
         offset=offset,

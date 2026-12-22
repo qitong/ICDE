@@ -119,6 +119,13 @@ function CompareVersionsModalInner({
   const [targetDatasetId, setTargetDatasetId] = useState<string>(initialTargetId);
   const [keyColumnInput, setKeyColumnInput] = useState<string>('');
   const [appliedKeyColumn, setAppliedKeyColumn] = useState<string>('');
+  const [keyMode, setKeyMode] = useState<'single' | 'composite'>('single');
+  const [compositeKeyInputs, setCompositeKeyInputs] = useState<string[]>(['', '', '']);
+  const [appliedKeyColumns, setAppliedKeyColumns] = useState<string[] | undefined>(undefined);
+  const selectedCompositeKey = compositeKeyInputs.map((value) => value.trim()).filter(Boolean);
+  const compositeKeyValid = selectedCompositeKey.length >= 2 &&
+    compositeKeyInputs[0].trim() !== '' && compositeKeyInputs[1].trim() !== '' &&
+    new Set(selectedCompositeKey).size === selectedCompositeKey.length;
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [columnFilter, setColumnFilter] = useState<string>('');
   const [pageOffset, setPageOffset] = useState<number>(0);
@@ -147,6 +154,7 @@ function CompareVersionsModalInner({
       baseId: string;
       targetId: string;
       keyCol: string;
+      keyCols?: string[];
       offset: number;
       colFilter?: string;
       search?: string;
@@ -169,6 +177,7 @@ function CompareVersionsModalInner({
             {
               baseDatasetId: params.baseId,
               keyColumn: params.keyCol || undefined,
+              keyColumns: params.keyCols,
               limit: PAGE_LIMIT,
               offset: params.offset,
               column: params.colFilter || undefined,
@@ -260,12 +269,15 @@ function CompareVersionsModalInner({
     guardRef.current.invalidate();
     setFilterPending(false);
     const trimmedKey = keyColumnInput.trim();
+    if (keyMode === 'composite' && !compositeKeyValid) return;
     setAppliedKeyColumn(trimmedKey);
+    setAppliedKeyColumns(keyMode === 'composite' ? selectedCompositeKey : undefined);
     setPageOffset(0);
     executeComparison({
       baseId: baseDatasetId,
       targetId: targetDatasetId,
-      keyCol: trimmedKey,
+      keyCol: keyMode === 'single' ? trimmedKey : '',
+      keyCols: keyMode === 'composite' ? selectedCompositeKey : undefined,
       offset: 0,
       colFilter: columnFilter,
       search: searchQuery,
@@ -288,6 +300,7 @@ function CompareVersionsModalInner({
           baseId: baseDatasetId,
           targetId: targetDatasetId,
           keyCol: appliedKeyColumn,
+          keyCols: appliedKeyColumns,
           offset: 0,
           colFilter: columnFilter,
           search: nextSearch,
@@ -310,6 +323,7 @@ function CompareVersionsModalInner({
         baseId: baseDatasetId,
         targetId: targetDatasetId,
         keyCol: appliedKeyColumn,
+        keyCols: appliedKeyColumns,
         offset: 0,
         colFilter: columnFilter,
         search: searchQuery,
@@ -331,6 +345,7 @@ function CompareVersionsModalInner({
         baseId: baseDatasetId,
         targetId: targetDatasetId,
         keyCol: appliedKeyColumn,
+        keyCols: appliedKeyColumns,
         offset: 0,
         colFilter: nextColumn,
         search: searchQuery,
@@ -350,6 +365,7 @@ function CompareVersionsModalInner({
       baseId: baseDatasetId,
       targetId: targetDatasetId,
       keyCol: appliedKeyColumn,
+      keyCols: appliedKeyColumns,
       offset: nextOffset,
       colFilter: columnFilter,
       search: searchQuery,
@@ -370,6 +386,8 @@ function CompareVersionsModalInner({
   const modifiedColumnEntries = diffData
     ? Object.entries(diffData.per_column_change_counts).sort((a, b) => b[1] - a[1])
     : [];
+  const entityLabel = diffData?.key_columns ? 'Rows' : 'Subjects';
+  const keyLabel = diffData?.key_columns ? 'Composite Keys' : 'Subject IDs';
 
   const formatColBadge = (col: string): string => {
     const label = diffData?.column_labels?.[col];
@@ -472,7 +490,15 @@ function CompareVersionsModalInner({
             </select>
           </div>
 
-          <div className="w-48">
+          <div className="w-32">
+            <label htmlFor="diff-key-mode" className="block text-[11px] font-semibold text-muted uppercase tracking-wide mb-1">Key mode</label>
+            <select id="diff-key-mode" value={keyMode} onChange={(e) => setKeyMode(e.target.value as 'single' | 'composite')}
+              className="w-full h-8 px-2.5 bg-white border border-border rounded-md text-xs text-foreground">
+              <option value="single">Single column</option>
+              <option value="composite">Composite key</option>
+            </select>
+          </div>
+          {keyMode === 'single' ? <div className="w-48">
             <label
               htmlFor="diff-pk-input"
               className="block text-[11px] font-semibold text-muted uppercase tracking-wide mb-1"
@@ -487,12 +513,22 @@ function CompareVersionsModalInner({
               placeholder="Auto (SUBJID / Codebook)"
               className="w-full h-8 px-2.5 bg-white border border-border rounded-md text-xs font-mono text-foreground placeholder:text-muted focus:outline-none focus:border-primary"
             />
-          </div>
+          </div> : <div className="flex gap-2 items-end" data-testid="diff-composite-key-fields">
+            {compositeKeyInputs.map((value, index) => <div key={index} className="w-28">
+              <label htmlFor={`diff-key-part-${index}`} className="block text-[11px] font-semibold text-muted uppercase tracking-wide mb-1">
+                Key {index + 1}{index === 2 ? ' (optional)' : ''}
+              </label>
+              <input id={`diff-key-part-${index}`} value={value} onChange={(e) => setCompositeKeyInputs((current) => current.map((part, i) => i === index ? e.target.value : part))}
+                placeholder={index === 0 ? 'SUBJID' : index === 1 ? 'VISIT' : 'AESEQ'}
+                className="w-full h-8 px-2.5 bg-white border border-border rounded-md text-xs font-mono text-foreground" />
+            </div>)}
+          </div>}
 
           <button
             type="button"
+            data-testid="diff-compare-btn"
             onClick={handleRunCompare}
-            disabled={loading || !baseDatasetId || !targetDatasetId}
+            disabled={loading || !baseDatasetId || !targetDatasetId || (keyMode === 'composite' && !compositeKeyValid)}
             className="h-8 px-3.5 rounded-md bg-primary text-white text-xs font-medium hover:opacity-90 disabled:opacity-50 inline-flex items-center gap-1.5 transition-opacity cursor-pointer"
           >
             {loading ? (
@@ -589,7 +625,7 @@ function CompareVersionsModalInner({
                   data-testid="diff-kpi-added"
                   className="p-3.5 rounded-lg bg-emerald-50/70 border border-emerald-200"
                 >
-                  <div className="text-xs font-medium text-emerald-800">+ Added Subjects</div>
+                  <div className="text-xs font-medium text-emerald-800">+ Added {entityLabel}</div>
                   <div className="text-2xl font-bold text-emerald-700 mt-1">
                     +{diffData.added_subjects.toLocaleString()}
                   </div>
@@ -599,7 +635,7 @@ function CompareVersionsModalInner({
                   data-testid="diff-kpi-removed"
                   className="p-3.5 rounded-lg bg-rose-50/70 border border-rose-200"
                 >
-                  <div className="text-xs font-medium text-rose-800">- Removed Subjects</div>
+                  <div className="text-xs font-medium text-rose-800">- Removed {entityLabel}</div>
                   <div className="text-2xl font-bold text-rose-700 mt-1">
                     -{diffData.removed_subjects.toLocaleString()}
                   </div>
@@ -609,7 +645,7 @@ function CompareVersionsModalInner({
                   data-testid="diff-kpi-modified"
                   className="p-3.5 rounded-lg bg-amber-50/70 border border-amber-200"
                 >
-                  <div className="text-xs font-medium text-amber-800">~ Modified Subjects</div>
+                  <div className="text-xs font-medium text-amber-800">~ Modified {entityLabel}</div>
                   <div className="text-2xl font-bold text-amber-700 mt-1">
                     ~{diffData.modified_subjects.toLocaleString()}
                   </div>
@@ -622,7 +658,7 @@ function CompareVersionsModalInner({
                   data-testid="diff-kpi-unchanged"
                   className="p-3.5 rounded-lg bg-slate-50 border border-slate-200"
                 >
-                  <div className="text-xs font-medium text-slate-700">= Unchanged Subjects</div>
+                  <div className="text-xs font-medium text-slate-700">= Unchanged {entityLabel}</div>
                   <div className="text-2xl font-bold text-slate-800 mt-1">
                     {diffData.unchanged_subjects.toLocaleString()}
                   </div>
@@ -657,8 +693,8 @@ function CompareVersionsModalInner({
                       className="text-xs text-primary hover:underline font-medium cursor-pointer"
                     >
                       {showSubjectLists
-                        ? 'Hide Added/Removed Subject IDs'
-                        : 'Show Added/Removed Subject IDs'}
+                        ? `Hide Added/Removed ${keyLabel}`
+                        : `Show Added/Removed ${keyLabel}`}
                     </button>
                   )}
                 </div>
@@ -693,7 +729,7 @@ function CompareVersionsModalInner({
                     {diffData.added_subject_ids.length > 0 && (
                       <div>
                         <div className="font-semibold text-emerald-800 mb-1">
-                          Added Subject IDs ({diffData.added_subjects})
+                          Added {keyLabel} ({diffData.added_subjects})
                         </div>
                         <div className="max-h-24 overflow-y-auto font-mono text-[11px] bg-white p-2 rounded border border-emerald-200 text-emerald-900 break-all">
                           {diffData.added_subject_ids.slice(0, 100).join(', ')}
@@ -704,7 +740,7 @@ function CompareVersionsModalInner({
                     {diffData.removed_subject_ids.length > 0 && (
                       <div>
                         <div className="font-semibold text-rose-800 mb-1">
-                          Removed Subject IDs ({diffData.removed_subjects})
+                          Removed {keyLabel} ({diffData.removed_subjects})
                         </div>
                         <div className="max-h-24 overflow-y-auto font-mono text-[11px] bg-white p-2 rounded border border-rose-200 text-rose-900 break-all">
                           {diffData.removed_subject_ids.slice(0, 100).join(', ')}

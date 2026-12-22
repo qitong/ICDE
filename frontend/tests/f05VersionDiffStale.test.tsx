@@ -334,6 +334,66 @@ describe('PIS-F05 (ICDE#5) 100% SYN-* Compare Versions Modal, Yellow Stale Badge
     expect(errorCard?.textContent).toContain('HTTP 422');
   });
 
+  it('SYN-DIFF-COMP-01 sends an ordered explicit two or three column key from the existing modal', async () => {
+    const coordinator = new ProjectEpochCoordinator('syn-f05-proj');
+    const base = buildDataset({ id: 'syn-comp-v1', name: 'SYN_COMP_V1' });
+    const target = buildDataset({ id: 'syn-comp-v2', name: 'SYN_COMP_V2', parent_dataset_id: base.id });
+    const diffSpy = vi.spyOn(api, 'getDatasetVersionDiff').mockRejectedValue(
+      new ApiError(422, 'SYN-DIFF-COMP requires an explicit key', { code: 'MISSING_PRIMARY_KEY_COLUMN' })
+    );
+    await act(async () => {
+      root!.render(<CompareVersionsModal isOpen={true} onClose={() => {}} focusDataset={target}
+        projectDatasets={[base, target]} projectId="syn-f05-proj" coordinator={coordinator} />);
+    });
+    const mode = container.querySelector('#diff-key-mode') as HTMLSelectElement;
+    expect(mode).not.toBeNull();
+    await act(async () => {
+      mode.value = 'composite';
+      mode.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const setInput = async (selector: string, value: string) => {
+      const input = container.querySelector(selector) as HTMLInputElement;
+      expect(input).not.toBeNull();
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set?.call(input, value);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+    };
+    await setInput('#diff-key-part-0', 'SUBJID');
+    await setInput('#diff-key-part-1', 'VISIT');
+    const compare = container.querySelector('[data-testid="diff-compare-btn"]') as HTMLButtonElement;
+    expect(compare.disabled).toBe(false);
+    await act(async () => { compare.click(); });
+    expect(diffSpy).toHaveBeenLastCalledWith(target.id, 'syn-f05-proj', expect.objectContaining({
+      keyColumns: ['SUBJID', 'VISIT'], keyColumn: undefined,
+    }), expect.anything());
+
+    await setInput('#diff-key-part-2', 'AESEQ');
+    await act(async () => { compare.click(); });
+    expect(diffSpy).toHaveBeenLastCalledWith(target.id, 'syn-f05-proj', expect.objectContaining({
+      keyColumns: ['SUBJID', 'VISIT', 'AESEQ'], keyColumn: undefined,
+    }), expect.anything());
+  });
+
+  it('SYN-DIFF-COMP-01 serializes ordered key columns without changing single-column queries', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+    );
+    await api.getDatasetVersionDiff('syn-comp-v2', 'syn-f05-proj', {
+      baseDatasetId: 'syn-comp-v1', keyColumns: ['SUBJID', 'VISIT', 'AESEQ'],
+    });
+    const compositeUrl = String(fetchSpy.mock.calls[0][0]);
+    const compositeParams = new URL(compositeUrl, 'http://localhost').searchParams;
+    expect(compositeParams.getAll('key_columns')).toEqual(['SUBJID', 'VISIT', 'AESEQ']);
+    expect(compositeParams.has('key_column')).toBe(false);
+
+    await api.getDatasetVersionDiff('syn-comp-v2', 'syn-f05-proj', { keyColumn: 'SUBJID' });
+    const singleParams = new URL(String(fetchSpy.mock.calls[1][0]), 'http://localhost').searchParams;
+    expect(singleParams.get('key_column')).toBe('SUBJID');
+    expect(singleParams.has('key_columns')).toBe(false);
+  });
+
   it('renders yellow Stale badge in sidebar FileTree for stale multi-hop DERIVED datasets', async () => {
     const adslV1 = buildDataset({ id: 'syn-v1', name: 'SYNTH_ADSL_V1', version_name: 'v1.0' });
     const adslV2 = buildDataset({

@@ -1,5 +1,15 @@
 # PRD: PIS-F05 (`qitong/ICDE#5`) — 单列唯一主键锁库版本 Diff、多跳血缘 Stale 传播与一键 Re-derive（v1）
 
+## F05-R2 增量：显式有序 2–3 列唯一复合键（2026-12-22）
+
+- **授权与基线**：启曈 2026-12-22 10:39 CST 在 Plannotator `msg_01MADSWC9K34ZZXQ5S39WEE0CY` 批准本增量；仅在 `qitong/ICDE#5` 施工。基线为 `origin/main@ee8a07771382a37167937fc39737e599516c2926`，包含 C27 合入；CI `51010099735` 后端、前端均通过。以下为 v1 文档的增量规格，原 v1 范围记录保留为历史。
+- **研究者操作**：沿用 Compare Versions 弹窗与 GET/POST `/api/datasets/{dataset_id}/diff`。默认单列模式照旧自动解析或填 `key_column`；切换复合键模式后按顺序填写前两列，可选第三列，点击 Compare 才请求。未显式选择时绝不根据重复值猜测配对。
+- **接口与显示**：复合键仅用重复 GET 参数 `key_columns=SUBJID&key_columns=VISIT[&key_columns=AESEQ]` 或 POST JSON `key_columns: ["SUBJID", "VISIT", ...]`；必须是有序、互异、非空的 2–3 列。`key_column` 保持原单列接口语义，既有单元素 `key_columns` 别名亦保留；旧式 `key_column=SUBJID,AESEQ` 或 `key_column` 数组继续 422。响应保留全部既有单列字段；复合请求增加有序 `key_columns`，`key_column` 显示列名组合，`subject_id` / 增删改 ID 使用紧凑 JSON 字符串数组表示复合元组，避免分隔符碰撞和前导零损失。KPI 计数在复合模式指唯一行键数，单元格比对排除全部键列。
+- **拒止与保全**：任一侧缺少任一键列返回 `422 MISSING_PRIMARY_KEY_COLUMN`（含两侧缺失列名）；任一键分量缺失、空或纯空白返回 `422 NULL_OR_BLANK_PRIMARY_KEY`；任一侧重复完整组合返回 `422 DUPLICATE_PRIMARY_KEY_VALUES`。错误仅返回列名与计数，不返回个体值或自由文本；跨项目沿用 `CROSS_PROJECT_DIFF_FORBIDDEN` / `CROSS_PROJECT_DATASET_ACCESS_DENIED`；只读 Diff 保持 RAW `0o444`、SHA-256 与数据库不变。
+- **验收**：`SYN-DIFF-COMP-01` 对双列和三列记录乱序、增删与变值作精确配对，并与原单列 Diff、C27 `subject-coverage/preview` 同入口联合回归；`SYN-DIFF-COMP-02` 覆盖缺列、空分量、重复组合、非法列序列、跨项目拒止及 RAW/数据库保全。仅 100% `SYN-*` 合成数据，Draft PR 待异 Agent 只读复核，不合并、不部署。`F07-R2` 不在本卡范围。
+
+---
+
 - **Tracking Issue**: [`qitong/ICDE#5`](https://github.com/qitong/ICDE/issues/5) (`PIS-F05`)
 - **Branch & Baseline**: `feat/icde-5-version-diff-stale` branched cleanly from `origin/main` @ `5cef0501def2ed01f2c4eeb549ad8f0264d4c7f2`（已包含 PR #23 OpenCode 执行底座、PR #24 `#3` 项目空间隔离、PR #25 `#17` 临床变量字典、PR #27 `#22` 多跳合成血缘图、PR #26 `#20` 降级提示与合成演示及 PR #28 `SYN-*` 可信数据空间验收基线）
 - **Strict Scope Boundary（v1 单列唯一主键边界）**:

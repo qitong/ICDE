@@ -1,5 +1,17 @@
 # Feature List & Verification Matrix: PIS-F05 (`qitong/ICDE#5`)
 
+## F05-R2 增量（`main@ee8a077`，2026-12-22）
+
+| ID | 类别 | 交付与边界 | 实现文件 | 100% 合成验收 |
+|---|---|---|---|---|
+| **F05-R2-1** | 功能 | 原 Compare Versions 弹窗显式选择有序 2–3 列唯一复合键；单列默认与 `key_column` 输入保留；复合模式展示完整组合标识与原 Diff 计数、筛选、分页。 | `frontend/src/components/modals/CompareVersionsModal.tsx`, `frontend/src/services/api.ts`, `frontend/src/types/index.ts` | `frontend/tests/f05VersionDiffStale.test.tsx` 的 `SYN-DIFF-COMP-01` |
+| **F05-R2-2** | Web Service / 工程验收 | GET/POST `key_columns` 仅接受显式有序 2–3 列；词法保真、无碰撞元组对齐；两侧缺列、空分量、重复完整组合均 422，跨项目拒止、RAW/数据库零写入。旧 `key_column` 单列契约与旧式表达式拒止保留。 | `backend/app/services/diff_calculator.py`, `backend/app/routers/datasets.py`, `backend/app/schemas/dataset.py` | `backend/tests/test_f05_r2_composite_diff.py` 的 `SYN-DIFF-COMP-01/02` |
+| **F05-R2-3** | 跨卡回归 | 同一 `datasets.py` 入口保留单列 Diff 与 C27 受试者覆盖预览，保持其既有计数与防泄露行为。 | 上述文件 | `backend/tests/test_f05_version_diff_stale.py`, `backend/tests/test_c27_subject_coverage.py`, `frontend/tests/f05VersionDiffStale.test.tsx` |
+
+以下 v1 表格保留原实施时的历史范围说明；R2 增量以本节为准。
+
+---
+
 - **PRD**: [docs/prd/ICDE-5-version-diff-stale-prd.md](./ICDE-5-version-diff-stale-prd.md)
 - **Tracking Issue**: [`qitong/ICDE#5`](https://github.com/qitong/ICDE/issues/5) (`PIS-F05`)
 - **Branch & Baseline**: `feat/icde-5-version-diff-stale` branched from `origin/main` @ `5cef0501def2ed01f2c4eeb549ad8f0264d4c7f2`
