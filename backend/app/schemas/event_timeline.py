@@ -122,3 +122,55 @@ class EventTimelinePreviewResponse(BaseModel):
     invalid_date_count: int
     unlinked_count: int
     empty_join_key_count: int
+
+
+class TimelineTextRecallRequest(BaseModel):
+    """Explicit, local-only recall over one selected text column and literal term."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: str
+    baseline_dataset_id: str
+    event_dataset_id: str
+    baseline_file_id: Optional[str] = None
+    event_file_id: Optional[str] = None
+    baseline_key_column: str
+    event_key_column: str
+    baseline_date_column: str
+    event_date_column: str
+    relation: TimelineRelation = "strictly_after"
+    text_column: str
+    search_term: str = Field(min_length=1, max_length=64)
+
+
+class TimelineTextCandidate(BaseModel):
+    candidate_id: str
+    subject_id: str
+    search_term: str
+    text_raw: str
+    text_column: str
+    event_date_raw: str
+    event_date_category: str
+    event_date_column: str
+    date_disposition: TimelineDisposition
+    event_row_number: int
+    event_file_id: str
+    event_file_name: str
+    event_dataset_id: str
+    baseline_date_raw: str
+    baseline_date_category: str
+    baseline_date_column: str
+    baseline_row_number: int
+    baseline_file_id: str
+    baseline_file_name: str
+    baseline_dataset_id: str
+    blocked_reason: Optional[Literal["negation"]] = None
+
+
+class TimelineTextRecallResponse(BaseModel):
+    project_id: str
+    read_only: bool = True
+    synthetic_only: bool = True
+    governance_notice: str
+    candidates: List[TimelineTextCandidate]
+    truncated: bool = False

@@ -9,7 +9,9 @@ not write SQLite rows, files, embeddings, or cohort adjudications.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 from pathlib import Path
+import re
 from typing import Dict, List, Optional, Tuple
 
 from fastapi import HTTPException
@@ -17,6 +19,7 @@ from sqlalchemy.orm import Session
 
 from app.harness.workspace_guard import WorkspaceGuard
 from app.models.dataset import Dataset, DatasetFile, DatasetType
+from app.models.project import Project
 from app.schemas.event_timeline import (
     EVENT_TIMELINE_GOVERNANCE_NOTICE,
     EventTimelinePreviewRequest,
@@ -25,6 +28,9 @@ from app.schemas.event_timeline import (
     TimelineEventMark,
     TimelineSubject,
     TimelineUnlinkedEvent,
+    TimelineTextCandidate,
+    TimelineTextRecallRequest,
+    TimelineTextRecallResponse,
 )
 from app.services.codebook_service import CodebookService, CodebookValidationError
 from app.services.cohort_compiler import (
@@ -41,6 +47,9 @@ from app.services.cohort_compiler import (
 from app.services.cohort_engine import CohortEngine
 
 DateClass = Tuple[str, str, Optional[str]]
+_NEGATION = re.compile(r"无|未|不|否|排除|没有|阴性|\b(?:no|not|negative|denies|denied|without)\b", re.IGNORECASE)
+_SENTENCE = re.compile(r"[。.!?！？;；\n]")
+_MAX_TEXT_CANDIDATES = 200
 
 
 @dataclass
@@ -420,4 +429,126 @@ def build_event_timeline_preview(
         invalid_date_count=len(invalid_pairs),
         unlinked_count=len(unlinked),
         empty_join_key_count=len(empty_events),
+    )
+
+
+def recall_timeline_text_candidates(
+    db: Session,
+    payload: TimelineTextRecallRequest,
+    query_project_id: Optional[str] = None,
+) -> TimelineTextRecallResponse:
+    """Recall literal local text in SYN tables; never persist an adjudication or timeline."""
+    project_id = resolve_timeline_project_scope(query_project_id, payload.project_id)
+    project = db.query(Project).filter(Project.id == project_id).first()
+    baseline_ds = _scoped_dataset(db, payload.baseline_dataset_id.strip(), project_id)
+    event_ds = _scoped_dataset(db, payload.event_dataset_id.strip(), project_id)
+    if (
+        project is None
+        or not project.name.upper().startswith("SYN")
+        or not baseline_ds.name.upper().startswith("SYN")
+        or not event_ds.name.upper().startswith("SYN")
+    ):
+        raise CohortValidationError(
+            code="SYN_ONLY_RECALL",
+            message="SYN_ONLY_RECALL: 本地文本召回仅开放给 SYN 项目与 SYN 数据表",
+        )
+    term = payload.search_term.strip()
+    if not term:
+        raise CohortValidationError(code="EMPTY_SEARCH_TERM", message="EMPTY_SEARCH_TERM: 请输入本地字面检索词")
+
+    # The existing structured preview owns key uniqueness and clinical-date classification.
+    # Reusing its structured key as a harmless label avoids any free-text auto-hit.
+    structured = build_event_timeline_preview(
+        db,
+        EventTimelinePreviewRequest(
+            project_id=project_id,
+            baseline_dataset_id=baseline_ds.id,
+            event_dataset_id=event_ds.id,
+            baseline_file_id=payload.baseline_file_id,
+            event_file_id=payload.event_file_id,
+            baseline_key_column=payload.baseline_key_column,
+            event_key_column=payload.event_key_column,
+            baseline_date_column=payload.baseline_date_column,
+            event_date_column=payload.event_date_column,
+            event_label_column=payload.event_key_column,
+            relation=payload.relation,
+        ),
+        query_project_id=project_id,
+    )
+    baseline = _load_table(db, baseline_ds, structured.baseline_file_id)
+    baseline_date_spec = _require_column(baseline, payload.baseline_date_column)
+    baseline_dates = baseline.frame_columns[baseline_date_spec.column_name]
+    event = _load_table(db, event_ds, structured.event_file_id)
+    text_spec = _require_column(event, payload.text_column)
+    if text_spec.effective_data_type not in FREE_TEXT_DATA_TYPES:
+        raise CohortValidationError(
+            code="TEXT_COLUMN_REQUIRED",
+            message="TEXT_COLUMN_REQUIRED: 请显式选择变量字典中标记为文本的列",
+            extra={"column_name": text_spec.column_name},
+        )
+    key_spec = _require_column(event, payload.event_key_column)
+    subjects = {item.subject_id: item for item in structured.subjects}
+    for key in subjects:
+        if not key.upper().startswith("SYN"):
+            raise CohortValidationError(code="SYN_ONLY_RECALL", message="SYN_ONLY_RECALL: 基线包含非 SYN 标识")
+
+    candidates: List[TimelineTextCandidate] = []
+    truncated = False
+    keys = event.frame_columns[key_spec.column_name]
+    texts = event.frame_columns[text_spec.column_name]
+    date_spec = _require_column(event, payload.event_date_column)
+    dates = event.frame_columns[date_spec.column_name]
+    if any(
+        key is not None and not key.upper().startswith("SYN")
+        for key in (_lexical_key(raw_key, key_spec) for raw_key in keys)
+    ):
+        raise CohortValidationError(code="SYN_ONLY_RECALL", message="SYN_ONLY_RECALL: 事件表包含非 SYN 标识")
+    for offset, raw_key in enumerate(keys):
+        key = _lexical_key(raw_key, key_spec)
+        text_raw = _display_cell(texts[offset])
+        subject = subjects.get(key or "")
+        if subject is None or term.casefold() not in text_raw.casefold():
+            continue
+        matching_sentences = [
+            sentence for sentence in _SENTENCE.split(text_raw)
+            if term.casefold() in sentence.casefold()
+        ]
+        blocked = any(_NEGATION.search(sentence) for sentence in matching_sentences)
+        event_date = _classify(dates[offset], date_spec)
+        baseline_date = _classify(baseline_dates[subject.baseline_row_number - 1], baseline_date_spec)
+        disposition = judge_event_strictly_after(baseline_date, event_date)
+        # A response-local stable pointer; it is not an authorization or persisted ID.
+        pointer = f"{event.ds_file.id}:{offset + 1}:{text_spec.column_name}:{text_raw}:{term}"
+        candidate_id = hashlib.sha256(pointer.encode("utf-8")).hexdigest()[:24]
+        candidates.append(TimelineTextCandidate(
+            candidate_id=candidate_id,
+            subject_id=subject.subject_id,
+            search_term=term,
+            text_raw=text_raw,
+            text_column=text_spec.column_name,
+            event_date_raw=event_date[1],
+            event_date_category=event_date[0],
+            event_date_column=date_spec.column_name,
+            date_disposition=disposition,  # type: ignore[arg-type]
+            event_row_number=offset + 1,
+            event_file_id=event.ds_file.id,
+            event_file_name=event.ds_file.original_name,
+            event_dataset_id=event_ds.id,
+            baseline_date_raw=subject.baseline_date_raw,
+            baseline_date_category=subject.baseline_date_category,
+            baseline_date_column=payload.baseline_date_column,
+            baseline_row_number=subject.baseline_row_number,
+            baseline_file_id=structured.baseline_file_id,
+            baseline_file_name=subject.baseline_file_name,
+            baseline_dataset_id=baseline_ds.id,
+            blocked_reason="negation" if blocked else None,
+        ))
+        if len(candidates) >= _MAX_TEXT_CANDIDATES:
+            truncated = True
+            break
+    return TimelineTextRecallResponse(
+        project_id=project_id,
+        governance_notice="仅 SYN 本地字面召回；候选逐条人工确认后才在当前页面显示。否定表达不可确认；日期待复核规则沿用结构化时序。不写数据库或文件。",
+        candidates=candidates,
+        truncated=truncated,
     )

@@ -1,5 +1,5 @@
 import { authenticatedFetch } from '../utils/clientAuth';
-import type { EventTimelinePreview } from '../utils/eventTimeline';
+import type { EventTimelinePreview, TimelineTextRecall } from '../utils/eventTimeline';
 
 const API_BASE_URL = ((import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '').replace(
   /\/$/,
@@ -18,6 +18,11 @@ export interface EventTimelinePreviewRequest {
   event_date_column: string;
   event_label_column: string;
   relation: 'strictly_after';
+}
+
+export interface TimelineTextRecallRequest extends Omit<EventTimelinePreviewRequest, 'event_label_column'> {
+  text_column: string;
+  search_term: string;
 }
 
 export class EventTimelineApiError extends Error {
@@ -79,4 +84,27 @@ export async function previewEventTimeline(
     throw new EventTimelineApiError(response.status, readErrorMessage(response.status, payload), code);
   }
   return payload as unknown as EventTimelinePreview;
+}
+
+
+export async function recallTimelineText(
+  request: TimelineTextRecallRequest,
+  signal?: AbortSignal,
+): Promise<TimelineTextRecall> {
+  const params = new URLSearchParams({ project_id: request.project_id });
+  const response = await authenticatedFetch(
+    `${API_BASE_URL}/api/event-timelines/text-candidates?${params.toString()}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+      signal,
+    },
+  );
+  const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!response.ok) {
+    const code = typeof payload.code === 'string' ? payload.code : undefined;
+    throw new EventTimelineApiError(response.status, readErrorMessage(response.status, payload), code);
+  }
+  return payload as unknown as TimelineTextRecall;
 }

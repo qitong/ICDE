@@ -6,6 +6,7 @@ import React from 'react';
 const scenario = vi.hoisted(() => ({
   projectId: 'SYN-PROJECT',
   pending: [] as Array<{ resolve: (value: unknown) => void; reject: (reason: unknown) => void }>,
+  pendingRecall: [] as Array<{ resolve: (value: unknown) => void; reject: (reason: unknown) => void }>,
 }));
 
 vi.mock('../src/contexts/AppContext', () => ({
@@ -32,6 +33,7 @@ vi.mock('../src/services/api', () => ({
         { column_name: 'DATE2', effective_data_type: 'date' },
         { column_name: 'LABEL', effective_data_type: 'categorical' },
         { column_name: 'ALTKEY', effective_data_type: 'identifier' },
+        { column_name: 'AETERM', effective_data_type: 'text' },
       ],
     }),
   },
@@ -42,6 +44,10 @@ vi.mock('../src/services/eventTimelineApi', () => ({
   previewEventTimeline: () =>
     new Promise((resolve, reject) => {
       scenario.pending.push({ resolve, reject });
+    }),
+  recallTimelineText: () =>
+    new Promise((resolve, reject) => {
+      scenario.pendingRecall.push({ resolve, reject });
     }),
 }));
 
@@ -140,6 +146,7 @@ describe('synthetic timeline preview races', () => {
   async function setup() {
     scenario.projectId = 'SYN-PROJECT';
     scenario.pending = [];
+    scenario.pendingRecall = [];
     const mounted = await mount();
     container = mounted.container;
     root = mounted.root;
@@ -235,6 +242,28 @@ describe('synthetic timeline preview races', () => {
     });
     expect(container.textContent).toContain('SYN-NEW');
     expect(container.querySelector('[data-testid="timeline-match-button"]')?.textContent).toContain('查看命中');
+    await cleanup();
+  });
+
+  it('drops recalled candidates and confirmations after a source column changes', async () => {
+    await setup();
+    const input = container.querySelector<HTMLInputElement>('[data-testid="timeline-search-term"]');
+    expect(input).not.toBeNull();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(input, '发热');
+      input?.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const button = container.querySelector<HTMLButtonElement>('[data-testid="timeline-recall-button"]');
+    expect(button?.disabled).toBe(false);
+    await act(async () => button?.click());
+    expect(scenario.pendingRecall).toHaveLength(1);
+    await choose(container, 'timeline-event-date', 'DATE2');
+    await act(async () => scenario.pendingRecall[0].resolve({
+      project_id: 'SYN-PROJECT', read_only: true, synthetic_only: true,
+      governance_notice: '只读', candidates: [], truncated: false,
+    }));
+    expect(container.querySelector('[data-testid="timeline-text-recall"]')).toBeNull();
     await cleanup();
   });
 });
