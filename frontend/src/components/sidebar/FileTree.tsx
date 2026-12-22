@@ -26,6 +26,7 @@ import {
 import type { Dataset, DatasetFile, ReferenceDocumentSummary, Script } from '../../types';
 import { ScriptCreateModal } from '../modals';
 import { LockInventoryCompareModal } from '../modals/LockInventoryCompareModal';
+import { SubjectCoverageModal } from '../modals/SubjectCoverageModal';
 import {
   formatReferenceFormatBadge,
   REFERENCE_FILE_ACCEPT_ATTR,
@@ -762,6 +763,7 @@ interface CatalogLockVersionFolderProps {
   depth: number;
   effectiveExpandedFolders: Set<string>;
   isSearching: boolean;
+  onCoverage?: (studyName: string, versionName: string) => void;
 }
 
 function CatalogLockVersionFolder({
@@ -770,6 +772,7 @@ function CatalogLockVersionFolder({
   depth,
   effectiveExpandedFolders,
   isSearching,
+  onCoverage,
 }: CatalogLockVersionFolderProps) {
   const { toggleFolder } = useApp();
   const { folderId, versionName, isDefault, datasets, hasStaleDataset } = versionGroup;
@@ -783,7 +786,8 @@ function CatalogLockVersionFolder({
 
   return (
     <div data-testid={`catalog-version-folder-${studyName}::${versionName}`}>
-      <TreeItem
+      <div className="flex items-center gap-1 pr-1">
+      <div className="min-w-0 flex-1"><TreeItem
         depth={depth}
         isExpanded={isExpanded}
         dataTestId={`catalog-version-toggle-${studyName}::${versionName}`}
@@ -805,7 +809,19 @@ function CatalogLockVersionFolder({
         onToggle={handleToggle}
         hasChildren={true}
         className={isDefault ? 'italic text-muted' : ''}
-      />
+      /></div>
+      {!isDefault && onCoverage && (
+        <button type="button" data-testid={`subject-coverage-open-${studyName}::${versionName}`}
+          aria-label={`核查跨表受试者覆盖 ${studyName} ${versionName}`}
+          onClick={() => onCoverage(
+            datasets[0]?.dataset.study_name ?? studyName,
+            datasets[0]?.dataset.version_name ?? versionName
+          )}
+          className="mr-1 shrink-0 rounded-md px-1.5 py-1 text-[10px] font-medium text-teal-700 hover:bg-teal-50">
+          核查覆盖
+        </button>
+      )}
+      </div>
 
       {isExpanded && (
         <div className="animate-fade-in">
@@ -830,6 +846,7 @@ interface CatalogStudyFolderProps {
   effectiveExpandedFolders: Set<string>;
   isSearching: boolean;
   onCompare?: (studyName: string) => void;
+  onCoverage?: (studyName: string, versionName: string) => void;
 }
 
 function CatalogStudyFolder({
@@ -838,6 +855,7 @@ function CatalogStudyFolder({
   effectiveExpandedFolders,
   isSearching,
   onCompare,
+  onCoverage,
 }: CatalogStudyFolderProps) {
   const { toggleFolder } = useApp();
   const { folderId, studyName, isUncategorized, datasetCount, versions, hasStaleDataset } =
@@ -911,6 +929,7 @@ function CatalogStudyFolder({
               depth={depth + 1}
               effectiveExpandedFolders={effectiveExpandedFolders}
               isSearching={isSearching}
+              onCoverage={!isUncategorized ? onCoverage : undefined}
             />
           ))}
         </div>
@@ -1175,12 +1194,18 @@ export function FileTree() {
   const [inventoryStudy, setInventoryStudy] = useState<string | null>(null);
   const [inventoryOpen, setInventoryOpen] = useState(false);
   const [inventorySession, setInventorySession] = useState(0);
+  const [coverageScope, setCoverageScope] = useState<{ studyName: string; versionName: string } | null>(null);
+  const [coverageSession, setCoverageSession] = useState(0);
   const referenceInputRef = useRef<HTMLInputElement | null>(null);
 
   const openLockInventory = (studyName: string | null) => {
     setInventoryStudy(studyName);
     setInventorySession((session) => session + 1);
     setInventoryOpen(true);
+  };
+  const openCoverage = (studyName: string, versionName: string) => {
+    setCoverageScope({ studyName, versionName });
+    setCoverageSession((session) => session + 1);
   };
 
   // Strictly guarantee only currentProjectId assets enter the active project tree
@@ -1404,6 +1429,7 @@ export function FileTree() {
                         effectiveExpandedFolders={catalogTree.effectiveExpandedFolders}
                         isSearching={catalogTree.isSearching}
                         onCompare={openLockInventory}
+                        onCoverage={openCoverage}
                       />
                     ))}
                   </div>
@@ -1573,6 +1599,14 @@ export function FileTree() {
           key={`${inventorySession}:${inventoryStudy ?? ''}`}
           initialStudyName={inventoryStudy}
           onClose={() => setInventoryOpen(false)}
+        />
+      )}
+      {coverageScope && (
+        <SubjectCoverageModal
+          key={coverageSession}
+          studyName={coverageScope.studyName}
+          versionName={coverageScope.versionName}
+          onClose={() => setCoverageScope(null)}
         />
       )}
     </div>

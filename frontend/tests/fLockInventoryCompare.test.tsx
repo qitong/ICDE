@@ -417,6 +417,9 @@ describe('SYN lock inventory comparison UI', () => {
     expect(localStorage.getItem(DATASET_TREE_VIEW_MODE_STORAGE_KEY)).toBe('study_lock');
     expect(container.querySelector('[data-testid="lock-inventory-open-header"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="lock-inventory-open-Uncategorized"]')).toBeNull();
+    expect(container.querySelector('[data-testid="subject-coverage-open-SYN-A::FINAL"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="subject-coverage-open-SYN-A::Default"]')).toBeNull();
+    expect(container.querySelector('[data-testid="subject-coverage-open-Uncategorized::IA1"]')).toBeNull();
 
     await openStudyCompare();
     await chooseVersions('IA1', 'FINAL');
