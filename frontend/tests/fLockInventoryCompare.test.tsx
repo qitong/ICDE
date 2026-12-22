@@ -412,11 +412,32 @@ describe('SYN lock inventory comparison UI', () => {
   }
 
   it('SYN-INVENTORY-01 swaps direction and opens both ADSL detail targets', async () => {
-    installApi();
+    const entryDatasets = [
+      ...positiveDatasets,
+      buildDataset({
+        id: 'same-study-default', name: 'SYN_DEFAULT_ENTRY_GUARD',
+        study_name: 'SYN-A', version_name: null,
+        files: [buildFile('f-same-study-default', 'SYN_DEFAULT_ENTRY_GUARD.csv', 'csv')],
+      }),
+      buildDataset({
+        id: 'uncategorized-ia1', name: 'SYN_UNCATEGORIZED_ENTRY_GUARD',
+        study_name: null, version_name: 'IA1',
+        files: [buildFile('f-uncategorized-ia1', 'SYN_UNCATEGORIZED_ENTRY_GUARD.csv', 'csv')],
+      }),
+    ];
+    installApi({
+      datasetsFor: (projectId) => entryDatasets.filter((item) => item.project_id === projectId),
+      treeFor: (projectId) => buildTree(projectId, entryDatasets, ['SCR']),
+    });
     await renderTree();
     expect(localStorage.getItem(DATASET_TREE_VIEW_MODE_STORAGE_KEY)).toBe('study_lock');
     expect(container.querySelector('[data-testid="lock-inventory-open-header"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="lock-inventory-open-Uncategorized"]')).toBeNull();
+    expect(container.querySelector('[data-testid="subject-coverage-open-SYN-A::FINAL"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="catalog-version-folder-SYN-A::Default"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="catalog-version-folder-Uncategorized::IA1"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="subject-coverage-open-SYN-A::Default"]')).toBeNull();
+    expect(container.querySelector('[data-testid="subject-coverage-open-Uncategorized::IA1"]')).toBeNull();
 
     await openStudyCompare();
     await chooseVersions('IA1', 'FINAL');

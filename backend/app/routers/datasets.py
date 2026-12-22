@@ -47,6 +47,7 @@ from ..schemas.dataset import (
     SetRelationshipRequest,
 )
 from ..schemas.script import DeriveDatasetRequest
+from ..schemas.subject_coverage import SubjectCoverageRequest, SubjectCoverageResponse
 from ..services.codebook_service import CodebookService
 from ..services.dataset_concurrency import (
     _EPHEMERAL_UPLOAD_HMAC_KEY,
@@ -89,8 +90,27 @@ from ..services.stale_propagation import (
 from ..services.synthetic_lineage_demo_seeder import (
     is_verified_official_synthetic_lineage_demo_project,
 )
+from ..services.subject_coverage import build_subject_coverage
+from ..services.cohort_compiler import CohortValidationError
 
 router = APIRouter(prefix="/api/datasets", tags=["datasets"])
+
+
+@router.post("/subject-coverage/preview", response_model=SubjectCoverageResponse)
+async def preview_subject_coverage(
+    payload: SubjectCoverageRequest,
+    project_id: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """Compare lexical subject key sets without persisting data or returning keys."""
+    try:
+        _require_project_scope(project_id)
+        scoped_id = _resolve_dual_project_scope(
+            project_id, payload.project_id, "PROJECT_SCOPE_MISMATCH"
+        )
+        return build_subject_coverage(db, scoped_id, payload)
+    except CohortValidationError as exc:
+        return exc.to_json_response()
 
 
 def _require_project_scope(project_id: Optional[str]) -> str:
