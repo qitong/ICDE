@@ -543,7 +543,8 @@ def _count_invalid_composite_rows(frame: pd.DataFrame, key_parts: Sequence[str])
     invalid_rows = np.zeros(len(frame), dtype=bool)
     for column in key_parts:
         series = frame[column]
-        invalid = series.isna().to_numpy(dtype=bool)
+        # pandas may expose a read-only view here (notably on CI's Python 3.11 stack).
+        invalid = series.isna().to_numpy(dtype=bool, copy=True)
         for position, value in enumerate(series.to_numpy(dtype="object")):
             if invalid[position]:
                 continue
