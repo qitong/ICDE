@@ -247,6 +247,7 @@ describe('synthetic timeline preview races', () => {
 
   it('drops recalled candidates and confirmations after a source column changes', async () => {
     await setup();
+    await choose(container, 'timeline-text-column', 'AETERM');
     const input = container.querySelector<HTMLInputElement>('[data-testid="timeline-search-term"]');
     expect(input).not.toBeNull();
     await act(async () => {

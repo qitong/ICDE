@@ -197,7 +197,7 @@ function EventTimelineEditor({ projectId }: { projectId: string }) {
         setEventKey(key);
         setEventDate(preferredDateColumn(columns));
         setEventLabel(preferredEventLabelColumn(columns, key));
-        setTextColumn(columns.find((column) => isFreeTextType(column.effective_data_type))?.column_name ?? '');
+        setTextColumn('');
       })
       .catch((caught: unknown) => {
         if (generation !== eventGen.current) {
