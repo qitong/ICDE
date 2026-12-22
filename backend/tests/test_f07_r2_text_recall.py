@@ -7,6 +7,7 @@ import stat
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+import pytest
 
 from tests.test_f07_event_timeline import _upload_table, timeline_app_env  # noqa: F401
 
@@ -137,3 +138,53 @@ def test_syn_event_text_02_scope_type_and_syn_guards(timeline_app_env):
     )
     assert blocked.status_code == 422
     assert blocked.json()["code"] == "SYN_ONLY_RECALL"
+
+    non_syn_table, _ = _upload_table(
+        client, project_id=project_id, name="OTHER_EVENT_NAME",
+        csv_text="SUBJID,AESTDT,AETERM\nSYN-001,2025-03-15,发热\n", variables=EVENT_VARS,
+    )
+    rejected_table = client.post(endpoint, json=_body(project_id, baseline["id"], non_syn_table["id"]))
+    assert rejected_table.status_code == 422
+    assert rejected_table.json()["code"] == "SYN_ONLY_RECALL"
+
+    non_syn_baseline, _ = _upload_table(
+        client, project_id=project_id, name="SYN_BAD_BASELINE_KEY",
+        csv_text="SUBJID,STARTDT\nOTHER-001,2025-03-10\n", variables=BASE_VARS,
+    )
+    rejected_baseline_key = client.post(endpoint, json=_body(project_id, non_syn_baseline["id"], event["id"]))
+    assert rejected_baseline_key.status_code == 422
+    assert rejected_baseline_key.json()["code"] == "SYN_ONLY_RECALL"
+
+    non_syn_event_key, _ = _upload_table(
+        client, project_id=project_id, name="SYN_BAD_EVENT_KEY",
+        csv_text="SUBJID,AESTDT,AETERM\nOTHER-001,2025-03-15,发热\n", variables=EVENT_VARS,
+    )
+    rejected_event_key = client.post(endpoint, json=_body(project_id, baseline["id"], non_syn_event_key["id"]))
+    assert rejected_event_key.status_code == 422
+    assert rejected_event_key.json()["code"] == "SYN_ONLY_RECALL"
+
+
+@pytest.mark.parametrize("match_count, expected_truncated", [(200, False), (201, True)])
+def test_text_candidate_limit_reports_only_actual_omission(timeline_app_env, match_count, expected_truncated):
+    client = timeline_app_env["client"]
+    project_id = client.post("/api/projects", json={"name": "SYN-EVENT-TEXT-LIMIT"}).json()["id"]
+    baseline, _ = _upload_table(
+        client, project_id=project_id, name="SYN_LIMIT_BASELINE",
+        csv_text="SUBJID,STARTDT\nSYN-001,2025-03-10\n", variables=BASE_VARS,
+    )
+    event_csv = "SUBJID,AESTDT,AETERM\n" + "".join(
+        f"SYN-001,2025-03-15,发热记录{i}\n" for i in range(1, match_count + 1)
+    )
+    event, _ = _upload_table(
+        client, project_id=project_id, name="SYN_LIMIT_EVENTS",
+        csv_text=event_csv, variables=EVENT_VARS,
+    )
+    response = client.post(
+        f"/api/event-timelines/text-candidates?project_id={project_id}",
+        json=_body(project_id, baseline["id"], event["id"]),
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert len(data["candidates"]) == 200
+    assert [item["event_row_number"] for item in data["candidates"]] == list(range(1, 201))
+    assert data["truncated"] is expected_truncated

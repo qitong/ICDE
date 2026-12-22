@@ -58,7 +58,9 @@ describe('SYN-EVENT-TEXT-01/02 confirmation boundary', () => {
       root.render(<TextRecallResults recall={recall} confirmedIds={new Set(['candidate-1', 'candidate-2'])} onConfirm={() => {}} />);
     });
     expect(timeline?.textContent).toContain('发热持续两日');
+    expect(timeline?.textContent).toContain('SYN_BASE.csv · 第 1 行 · STARTDT');
     expect(timeline?.textContent).toContain('SYN_EVENT.csv · 第 1 行 · AETERM');
+    expect(timeline?.textContent).toContain('日期列 AESTDT');
     expect(timeline?.textContent).not.toContain('否认发热');
     await act(async () => root.unmount());
     container.remove();

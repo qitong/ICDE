@@ -509,6 +509,9 @@ def recall_timeline_text_candidates(
         subject = subjects.get(key or "")
         if subject is None or term.casefold() not in text_raw.casefold():
             continue
+        if len(candidates) == _MAX_TEXT_CANDIDATES:
+            truncated = True
+            break
         matching_sentences = [
             sentence for sentence in _SENTENCE.split(text_raw)
             if term.casefold() in sentence.casefold()
@@ -543,9 +546,6 @@ def recall_timeline_text_candidates(
             baseline_dataset_id=baseline_ds.id,
             blocked_reason="negation" if blocked else None,
         ))
-        if len(candidates) >= _MAX_TEXT_CANDIDATES:
-            truncated = True
-            break
     return TimelineTextRecallResponse(
         project_id=project_id,
         governance_notice="仅 SYN 本地字面召回；候选逐条人工确认后才在当前页面显示。否定表达不可确认；日期待复核规则沿用结构化时序。不写数据库或文件。",

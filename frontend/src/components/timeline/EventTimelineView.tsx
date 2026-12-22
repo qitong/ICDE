@@ -41,7 +41,7 @@ export function EventTimelineView() {
           <div>
             <h2 className="font-display font-semibold text-base text-foreground">跨表事件时序</h2>
             <p className="text-xs text-muted mt-1 max-w-2xl">
-              选择同项目的基线表和事件表。连接键在基线表中必须唯一，事件表可以有多条。只比较已标明的结构化日期，事件必须严格晚于基线。
+              本页有两个只读入口：结构化事件时序使用已标记的事件列与日期列；SYN 本地文本召回先列候选，逐条人工确认后才展示。两者均要求同项目表、唯一基线连接键，并沿用事件日期严格晚于基线的判定。
             </p>
           </div>
         </header>
@@ -372,6 +372,7 @@ function EventTimelineEditor({ projectId }: { projectId: string }) {
   return (
     <>
       <div className="bg-white border border-border rounded-xl p-4 space-y-4">
+        <h3 className="text-sm font-semibold">结构化事件时序</h3>
         <div className="grid md:grid-cols-2 gap-4">
           <TablePicker
             label="基线表"
@@ -419,7 +420,8 @@ function EventTimelineEditor({ projectId }: { projectId: string }) {
           </button>
         </div>
         <div className="border-t border-border pt-4 space-y-3">
-          <p className="text-xs text-muted">SYN 本地文本召回：选择允许的事件表文本列，输入字面检索词。每条候选需单独人工确认。</p>
+          <h3 className="text-sm font-semibold">SYN 本地文本候选</h3>
+          <p className="text-xs text-muted">选择允许的事件表文本列，输入字面检索词。候选不会自动进入时序，每条需单独人工确认。</p>
           <div className="grid md:grid-cols-[1fr_1fr_auto] gap-3 items-end">
             <Select label="文本列" testId="timeline-text-column" value={textColumn} onChange={(value) => { invalidateRecall(); setTextColumn(value); }}>
               <option value="">请选择文本列</option>

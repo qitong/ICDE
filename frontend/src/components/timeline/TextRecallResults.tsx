@@ -64,7 +64,8 @@ export function TextRecallResults({
                 <span className="font-mono">{candidate.subject_id}</span>
                 <span className="ml-2 text-xs text-muted">{DISPOSITION_LABEL[candidate.date_disposition]} · {candidate.event_date_raw || '日期缺失'}</span>
                 <p className="mt-1 whitespace-pre-wrap break-words">{candidate.text_raw}</p>
-                <p className="text-xs text-muted">{source(candidate)}</p>
+                <p className="text-xs text-muted">基线 {candidate.baseline_file_name} · 第 {candidate.baseline_row_number} 行 · {candidate.baseline_date_column}</p>
+                <p className="text-xs text-muted">事件 {source(candidate)} · 日期列 {candidate.event_date_column}</p>
               </li>
             ))}
           </ol>
