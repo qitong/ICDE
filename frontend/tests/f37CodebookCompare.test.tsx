@@ -245,6 +245,20 @@ describe('PIS-F37 Codebook Compare UI', () => {
     return found;
   }
 
+  it('keeps Table 1, C26 preview and Compare mutually exclusive at the shared entry', async () => {
+    await renderView();
+    const button = (label: string) => Array.from(container!.querySelectorAll('button')).find(
+      candidate => candidate.textContent?.trim() === label) as HTMLButtonElement;
+    expect(button('Table 1')).toBeTruthy();
+    await act(async () => { button('Table 1').click(); });
+    expect(container?.querySelector('section[aria-label="Table 1 分组基线表"]')).toBeTruthy();
+    await act(async () => { button('分组基线预览').click(); });
+    expect(container?.querySelector('section[aria-label="Table 1 分组基线表"]')).toBeFalsy();
+    expect(container?.querySelector('section[aria-label="分组描述性基线预览"]')).toBeTruthy();
+    await act(async () => { compareButton().click(); });
+    expect(container?.querySelector('section[aria-label="分组描述性基线预览"]')).toBeFalsy();
+  });
+
   it('shows both field values, filters rows, switches baseline files, and restores edit controls', async () => {
     const currentFiles = [fileOption('f1', 'f1.csv')];
     const baseFiles = [fileOption('fb1', 'b1.csv'), fileOption('fb2', 'b2.csv')];
