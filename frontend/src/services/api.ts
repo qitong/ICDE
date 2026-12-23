@@ -547,6 +547,7 @@ export const api = {
     if (options?.keyColumn && options.keyColumn.trim()) {
       params.set('key_column', options.keyColumn.trim());
     }
+    options?.keyColumns?.forEach((column) => params.append('key_columns', column));
     if (typeof options?.limit === 'number') {
       params.set('limit', String(options.limit));
     }

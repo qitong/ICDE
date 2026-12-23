@@ -237,6 +237,7 @@ class DatasetDiffResponse(BaseModel):
     new_version_name: Optional[str] = None
     key_column: str
     key_column_label: Optional[str] = None
+    key_columns: Optional[List[str]] = None
     old_row_count: int
     new_row_count: int
     old_column_count: int

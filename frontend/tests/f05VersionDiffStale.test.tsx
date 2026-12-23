@@ -45,6 +45,58 @@ function buildDataset(overrides: Partial<Dataset> & { id: string; name: string }
   };
 }
 
+function buildCompositeDiff(overrides: Partial<DatasetDiffResponse> = {}): DatasetDiffResponse {
+  return {
+    project_id: 'syn-f05-proj',
+    old_dataset_id: 'syn-comp-v1',
+    old_dataset_name: 'SYN_COMP_V1',
+    old_version_name: 'SYN-V1',
+    new_dataset_id: 'syn-comp-v2',
+    new_dataset_name: 'SYN_COMP_V2',
+    new_version_name: 'SYN-V2',
+    key_column: 'SUBJID + VISIT',
+    key_column_label: null,
+    key_columns: ['SUBJID', 'VISIT'],
+    old_row_count: 3,
+    new_row_count: 3,
+    old_column_count: 3,
+    new_column_count: 3,
+    added_subjects: 1,
+    removed_subjects: 1,
+    modified_subjects: 1,
+    unchanged_subjects: 1,
+    added_columns: [],
+    removed_columns: [],
+    common_columns: ['SUBJID', 'VISIT', 'VALUE'],
+    column_labels: {},
+    per_column_change_counts: { VALUE: 1 },
+    added_subject_ids: ['["SYN-003","01"]'],
+    removed_subject_ids: ['["SYN-002","01"]'],
+    modified_subject_ids: ['["SYN-001","02"]'],
+    subject_ids_truncated: false,
+    cell_changes: [{
+      subject_id: '["SYN-001","02"]', column: 'VALUE', column_label: null,
+      old_value: 'SYN-old', new_value: 'SYN-new',
+    }],
+    total_cell_changes: 1,
+    filtered_cell_changes: 1,
+    returned_cell_changes: 1,
+    truncated: false,
+    offset: 0,
+    limit: 200,
+    elapsed_ms: 2,
+    ...overrides,
+  };
+}
+
+async function setTextInput(input: HTMLInputElement, value: string): Promise<void> {
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set?.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+}
+
 describe('PIS-F05 (ICDE#5) 100% SYN-* Compare Versions Modal, Yellow Stale Badges & One-Click Re-derive UI', () => {
   let container: HTMLDivElement;
   let root: Root | null = null;
@@ -150,6 +202,8 @@ describe('PIS-F05 (ICDE#5) 100% SYN-* Compare Versions Modal, Yellow Stale Badge
               newNullOrBlankCount: null,
               candidateExtraColumns: [],
               availableSharedColumns: [],
+              missingOldColumns: [],
+              missingNewColumns: [],
               upstreamDatasetId: 'syn-fas',
               upstreamDatasetName: 'SYNTH_FAS',
               isUpstreamStale: true,
@@ -332,6 +386,222 @@ describe('PIS-F05 (ICDE#5) 100% SYN-* Compare Versions Modal, Yellow Stale Badge
     expect(errorCard).not.toBeNull();
     expect(errorCard?.textContent).toContain('COMPOSITE_PRIMARY_KEY_UNSUPPORTED');
     expect(errorCard?.textContent).toContain('HTTP 422');
+  });
+
+  it('SYN-DIFF-COMP-01 sends an ordered explicit two or three column key from the existing modal', async () => {
+    const coordinator = new ProjectEpochCoordinator('syn-f05-proj');
+    const base = buildDataset({ id: 'syn-comp-v1', name: 'SYN_COMP_V1' });
+    const target = buildDataset({ id: 'syn-comp-v2', name: 'SYN_COMP_V2', parent_dataset_id: base.id });
+    const diffSpy = vi.spyOn(api, 'getDatasetVersionDiff').mockRejectedValue(
+      new ApiError(422, 'SYN-DIFF-COMP requires an explicit key', { code: 'MISSING_PRIMARY_KEY_COLUMN' })
+    );
+    await act(async () => {
+      root!.render(<CompareVersionsModal isOpen={true} onClose={() => {}} focusDataset={target}
+        projectDatasets={[base, target]} projectId="syn-f05-proj" coordinator={coordinator} />);
+    });
+    const mode = container.querySelector('#diff-key-mode') as HTMLSelectElement;
+    expect(mode).not.toBeNull();
+    await act(async () => {
+      mode.value = 'composite';
+      mode.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const setInput = async (selector: string, value: string) => {
+      const input = container.querySelector(selector) as HTMLInputElement;
+      expect(input).not.toBeNull();
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set?.call(input, value);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+    };
+    await setInput('#diff-key-part-0', 'SUBJID');
+    await setInput('#diff-key-part-1', 'VISIT');
+    const compare = container.querySelector('[data-testid="diff-compare-btn"]') as HTMLButtonElement;
+    expect(compare.disabled).toBe(false);
+    await act(async () => { compare.click(); });
+    expect(diffSpy).toHaveBeenLastCalledWith(target.id, 'syn-f05-proj', expect.objectContaining({
+      keyColumns: ['SUBJID', 'VISIT'], keyColumn: undefined,
+    }), expect.anything());
+
+    await setInput('#diff-key-part-2', 'AESEQ');
+    await act(async () => { compare.click(); });
+    expect(diffSpy).toHaveBeenLastCalledWith(target.id, 'syn-f05-proj', expect.objectContaining({
+      keyColumns: ['SUBJID', 'VISIT', 'AESEQ'], keyColumn: undefined,
+    }), expect.anything());
+  });
+
+  it('SYN-DIFF-COMP-01 serializes ordered key columns without changing single-column queries', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+    );
+    await api.getDatasetVersionDiff('syn-comp-v2', 'syn-f05-proj', {
+      baseDatasetId: 'syn-comp-v1', keyColumns: ['SUBJID', 'VISIT', 'AESEQ'],
+    });
+    const compositeUrl = String(fetchSpy.mock.calls[0][0]);
+    const compositeParams = new URL(compositeUrl, 'http://localhost').searchParams;
+    expect(compositeParams.getAll('key_columns')).toEqual(['SUBJID', 'VISIT', 'AESEQ']);
+    expect(compositeParams.has('key_column')).toBe(false);
+
+    await api.getDatasetVersionDiff('syn-comp-v2', 'syn-f05-proj', { keyColumn: 'SUBJID' });
+    const singleParams = new URL(String(fetchSpy.mock.calls[1][0]), 'http://localhost').searchParams;
+    expect(singleParams.get('key_column')).toBe('SUBJID');
+    expect(singleParams.has('key_columns')).toBe(false);
+  });
+
+  it('SYN-DIFF-COMP-01 renders a successful composite result and clears it on unconfirmed key edits', async () => {
+    const coordinator = new ProjectEpochCoordinator('syn-f05-proj');
+    const base = buildDataset({ id: 'syn-comp-v1', name: 'SYN_COMP_V1' });
+    const target = buildDataset({ id: 'syn-comp-v2', name: 'SYN_COMP_V2', parent_dataset_id: base.id });
+    let resolveLate!: (response: DatasetDiffResponse) => void;
+    let lateSignal: AbortSignal | undefined;
+    const diffSpy = vi.spyOn(api, 'getDatasetVersionDiff')
+      .mockRejectedValueOnce(new ApiError(422, 'SYN key required', { code: 'DUPLICATE_PRIMARY_KEY_VALUES' }))
+      .mockResolvedValueOnce(buildCompositeDiff())
+      .mockImplementationOnce((_id, _project, _options, signal) => {
+        lateSignal = signal;
+        return new Promise((resolve) => { resolveLate = resolve; });
+      });
+    await act(async () => {
+      root!.render(<CompareVersionsModal isOpen={true} onClose={() => {}} focusDataset={target}
+        projectDatasets={[base, target]} projectId="syn-f05-proj" coordinator={coordinator} />);
+    });
+    const mode = container.querySelector('#diff-key-mode') as HTMLSelectElement;
+    await act(async () => {
+      mode.value = 'composite';
+      mode.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await setTextInput(container.querySelector('#diff-key-part-0') as HTMLInputElement, 'SUBJID');
+    await setTextInput(container.querySelector('#diff-key-part-1') as HTMLInputElement, 'VISIT');
+    const compare = container.querySelector('[data-testid="diff-compare-btn"]') as HTMLButtonElement;
+    await act(async () => { compare.click(); });
+
+    expect(container.querySelector('[data-testid="diff-kpi-added"]')?.textContent).toContain('Added Rows');
+    expect(container.querySelector('[data-testid="diff-kpi-added"]')?.textContent).toContain('+1');
+    expect(container.querySelector('[data-testid="diff-kpi-removed"]')?.textContent).toContain('-1');
+    expect(container.querySelector('[data-testid="diff-kpi-modified"]')?.textContent).toContain('~1');
+    expect(container.querySelector('[data-testid="diff-kpi-unchanged"]')?.textContent).toContain('Unchanged Rows');
+    expect(container.querySelector('[data-testid="diff-cell-table"]')?.textContent).toContain('["SYN-001","02"]');
+    expect(container.querySelector('[data-testid="diff-cell-table"]')?.textContent).toContain('SYN-old');
+    expect(container.querySelector('input[aria-label="Search changed cells"]')?.getAttribute('placeholder'))
+      .toContain('composite key');
+    const showKeys = Array.from(container.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('Show Added/Removed Composite Keys')) as HTMLButtonElement;
+    await act(async () => { showKeys.click(); });
+    expect(container.textContent).toContain('["SYN-003","01"]');
+    expect(container.textContent).toContain('["SYN-002","01"]');
+
+    await setTextInput(container.querySelector('input[aria-label="Search changed cells"]') as HTMLInputElement, 'SYN-old');
+    const columnFilter = container.querySelector('select[aria-label="Filter by modified column"]') as HTMLSelectElement;
+    await act(async () => {
+      columnFilter.value = 'VALUE';
+      columnFilter.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await setTextInput(container.querySelector('#diff-key-part-2') as HTMLInputElement, 'AESEQ');
+    expect(container.querySelector('[data-testid="diff-cell-table"]')).toBeNull();
+    expect(container.querySelector('[data-testid="diff-kpi-added"]')).toBeNull();
+    expect(container.querySelector('[data-testid="diff-error-diagnostic"]')).toBeNull();
+    expect(diffSpy).toHaveBeenCalledTimes(2);
+
+    await act(async () => { compare.click(); });
+    expect(diffSpy.mock.calls[2][2]).toMatchObject({
+      keyColumns: ['SUBJID', 'VISIT', 'AESEQ'], offset: 0,
+    });
+    expect(diffSpy.mock.calls[2][2]?.search).toBeUndefined();
+    expect(diffSpy.mock.calls[2][2]?.column).toBeUndefined();
+    expect(lateSignal?.aborted).toBe(false);
+    await act(async () => {
+      mode.value = 'single';
+      mode.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(lateSignal?.aborted).toBe(true);
+    await act(async () => {
+      resolveLate(buildCompositeDiff({ key_columns: ['SUBJID', 'VISIT', 'AESEQ'] }));
+      await Promise.resolve();
+    });
+    expect(container.querySelector('[data-testid="diff-cell-table"]')).toBeNull();
+    expect(diffSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it('SYN-DIFF-COMP-02 shows missing composite columns separately for base and target', async () => {
+    const coordinator = new ProjectEpochCoordinator('syn-f05-proj');
+    const base = buildDataset({ id: 'syn-comp-v1', name: 'SYN_COMP_V1' });
+    const target = buildDataset({ id: 'syn-comp-v2', name: 'SYN_COMP_V2', parent_dataset_id: base.id });
+    const missingError = new ApiError(422, 'SYN missing composite key columns', {
+      code: 'MISSING_PRIMARY_KEY_COLUMN', details: {
+        missing_old_columns: ['VISIT'], missing_new_columns: ['AESEQ'],
+        available_shared_columns: ['SUBJID', 'VALUE'],
+      },
+    });
+    vi.spyOn(api, 'getDatasetVersionDiff')
+      .mockRejectedValueOnce(new ApiError(422, 'SYN key required', { code: 'DUPLICATE_PRIMARY_KEY_VALUES' }))
+      .mockRejectedValueOnce(missingError);
+    await act(async () => {
+      root!.render(<CompareVersionsModal isOpen={true} onClose={() => {}} focusDataset={target}
+        projectDatasets={[base, target]} projectId="syn-f05-proj" coordinator={coordinator} />);
+    });
+    const mode = container.querySelector('#diff-key-mode') as HTMLSelectElement;
+    await act(async () => {
+      mode.value = 'composite';
+      mode.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await setTextInput(container.querySelector('#diff-key-part-0') as HTMLInputElement, 'SUBJID');
+    await setTextInput(container.querySelector('#diff-key-part-1') as HTMLInputElement, 'VISIT');
+    await act(async () => {
+      (container.querySelector('[data-testid="diff-compare-btn"]') as HTMLButtonElement).click();
+    });
+    const card = container.querySelector('[data-testid="diff-error-diagnostic"]');
+    expect(card?.textContent).toContain('Base missing columns: VISIT');
+    expect(card?.textContent).toContain('Target missing columns: AESEQ');
+    expect(card?.textContent).toContain('Shared columns: SUBJID, VALUE');
+  });
+
+  it('SYN-DIFF-COMP-01 resets composite pagination before the next explicit comparison', async () => {
+    const coordinator = new ProjectEpochCoordinator('syn-f05-proj');
+    const base = buildDataset({ id: 'syn-comp-v1', name: 'SYN_COMP_V1' });
+    const target = buildDataset({ id: 'syn-comp-v2', name: 'SYN_COMP_V2', parent_dataset_id: base.id });
+    const page1 = buildCompositeDiff({
+      total_cell_changes: 201, filtered_cell_changes: 201,
+      returned_cell_changes: 1, truncated: true,
+    });
+    const page2 = buildCompositeDiff({
+      total_cell_changes: 201, filtered_cell_changes: 201,
+      returned_cell_changes: 1, truncated: false, offset: 200,
+      cell_changes: [{ subject_id: '["SYN-099","03"]', column: 'VALUE',
+        column_label: null, old_value: 'SYN-page2-old', new_value: 'SYN-page2-new' }],
+    });
+    const diffSpy = vi.spyOn(api, 'getDatasetVersionDiff')
+      .mockRejectedValueOnce(new ApiError(422, 'SYN key required', { code: 'DUPLICATE_PRIMARY_KEY_VALUES' }))
+      .mockResolvedValueOnce(page1)
+      .mockResolvedValueOnce(page2)
+      .mockResolvedValueOnce(buildCompositeDiff({ key_columns: ['SUBJID', 'VISIT', 'AESEQ'] }));
+    await act(async () => {
+      root!.render(<CompareVersionsModal isOpen={true} onClose={() => {}} focusDataset={target}
+        projectDatasets={[base, target]} projectId="syn-f05-proj" coordinator={coordinator} />);
+    });
+    const mode = container.querySelector('#diff-key-mode') as HTMLSelectElement;
+    await act(async () => {
+      mode.value = 'composite';
+      mode.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await setTextInput(container.querySelector('#diff-key-part-0') as HTMLInputElement, 'SUBJID');
+    await setTextInput(container.querySelector('#diff-key-part-1') as HTMLInputElement, 'VISIT');
+    const compare = container.querySelector('[data-testid="diff-compare-btn"]') as HTMLButtonElement;
+    await act(async () => { compare.click(); });
+    const next = Array.from(container.querySelectorAll('button')).find((button) => button.textContent?.includes('Next')) as HTMLButtonElement;
+    await act(async () => { next.click(); });
+    expect(diffSpy.mock.calls[2][2]?.offset).toBe(200);
+    expect(container.querySelector('[data-testid="diff-cell-table"]')?.textContent).toContain('SYN-page2-old');
+
+    await setTextInput(container.querySelector('#diff-key-part-2') as HTMLInputElement, 'AESEQ');
+    expect(container.querySelector('[data-testid="diff-pagination-footer"]')).toBeNull();
+    expect(container.querySelector('[data-testid="diff-cell-table"]')).toBeNull();
+    expect(container.querySelector('[data-testid="diff-awaiting-compare"]')?.textContent).toContain('Click Compare');
+    expect(diffSpy).toHaveBeenCalledTimes(3);
+    await act(async () => { compare.click(); });
+    expect(diffSpy.mock.calls[3][2]).toMatchObject({
+      keyColumns: ['SUBJID', 'VISIT', 'AESEQ'], offset: 0,
+    });
+    expect(container.querySelector('[data-testid="diff-cell-table"]')?.textContent).toContain('SYN-old');
   });
 
   it('renders yellow Stale badge in sidebar FileTree for stale multi-hop DERIVED datasets', async () => {

@@ -1017,6 +1017,7 @@ export interface DatasetDiffResponse {
   new_version_name: string | null;
   key_column: string;
   key_column_label: string | null;
+  key_columns?: string[] | null;
   old_row_count: number;
   new_row_count: number;
   old_column_count: number;
@@ -1047,6 +1048,7 @@ export interface DatasetDiffResponse {
 export interface DatasetDiffOptions {
   baseDatasetId?: string;
   keyColumn?: string;
+  keyColumns?: string[];
   limit?: number;
   offset?: number;
   column?: string;
