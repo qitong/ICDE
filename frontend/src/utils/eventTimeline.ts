@@ -77,6 +77,39 @@ export interface EventTimelinePreview {
   empty_join_key_count: number;
 }
 
+export interface TimelineTextCandidate {
+  candidate_id: string;
+  subject_id: string;
+  search_term: string;
+  text_raw: string;
+  text_column: string;
+  event_date_raw: string;
+  event_date_category: string;
+  event_date_column: string;
+  date_disposition: TimelineEventMark['disposition'];
+  event_row_number: number;
+  event_file_id: string;
+  event_file_name: string;
+  event_dataset_id: string;
+  baseline_date_raw: string;
+  baseline_date_category: string;
+  baseline_date_column: string;
+  baseline_row_number: number;
+  baseline_file_id: string;
+  baseline_file_name: string;
+  baseline_dataset_id: string;
+  blocked_reason: 'negation' | null;
+}
+
+export interface TimelineTextRecall {
+  project_id: string;
+  read_only: true;
+  synthetic_only: true;
+  governance_notice: string;
+  candidates: TimelineTextCandidate[];
+  truncated: boolean;
+}
+
 export const DISPOSITION_LABEL: Record<TimelineEventMark['disposition'], string> = {
   hit: '命中',
   miss: '未命中',

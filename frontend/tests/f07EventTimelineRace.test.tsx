@@ -6,6 +6,7 @@ import React from 'react';
 const scenario = vi.hoisted(() => ({
   projectId: 'SYN-PROJECT',
   pending: [] as Array<{ resolve: (value: unknown) => void; reject: (reason: unknown) => void }>,
+  pendingRecall: [] as Array<{ resolve: (value: unknown) => void; reject: (reason: unknown) => void }>,
 }));
 
 vi.mock('../src/contexts/AppContext', () => ({
@@ -32,6 +33,7 @@ vi.mock('../src/services/api', () => ({
         { column_name: 'DATE2', effective_data_type: 'date' },
         { column_name: 'LABEL', effective_data_type: 'categorical' },
         { column_name: 'ALTKEY', effective_data_type: 'identifier' },
+        { column_name: 'AETERM', effective_data_type: 'text' },
       ],
     }),
   },
@@ -42,6 +44,10 @@ vi.mock('../src/services/eventTimelineApi', () => ({
   previewEventTimeline: () =>
     new Promise((resolve, reject) => {
       scenario.pending.push({ resolve, reject });
+    }),
+  recallTimelineText: () =>
+    new Promise((resolve, reject) => {
+      scenario.pendingRecall.push({ resolve, reject });
     }),
 }));
 
@@ -94,6 +100,39 @@ function preview(marker: string) {
   };
 }
 
+function recallResult(marker: string) {
+  return {
+    project_id: scenario.projectId,
+    read_only: true,
+    synthetic_only: true,
+    governance_notice: '只读',
+    truncated: false,
+    candidates: [{
+      candidate_id: marker,
+      subject_id: 'SYN-001',
+      search_term: marker,
+      text_raw: marker,
+      text_column: 'AETERM',
+      event_date_raw: '2025-03-15',
+      event_date_category: 'VALID_DATE',
+      event_date_column: 'DATE1',
+      date_disposition: 'hit',
+      event_row_number: 1,
+      event_file_id: 'SYN-EVENT-FILE1',
+      event_file_name: 'SYN_EVENT.csv',
+      event_dataset_id: 'SYN-EVENT',
+      baseline_date_raw: '2025-03-10',
+      baseline_date_category: 'VALID_DATE',
+      baseline_date_column: 'DATE1',
+      baseline_row_number: 1,
+      baseline_file_id: 'SYN-BASE-FILE1',
+      baseline_file_name: 'SYN_BASE.csv',
+      baseline_dataset_id: 'SYN-BASE',
+      blocked_reason: null,
+    }],
+  };
+}
+
 async function mount() {
   const container = document.createElement('div');
   document.body.appendChild(container);
@@ -133,6 +172,24 @@ async function clickMatch(container: HTMLElement) {
   return button;
 }
 
+async function enterSearchTerm(container: HTMLElement, value: string) {
+  const input = container.querySelector<HTMLInputElement>('[data-testid="timeline-search-term"]');
+  if (!input) throw new Error('missing search term input');
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+    setter?.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  expect(input.value).toBe(value);
+}
+
+async function clickRecall(container: HTMLElement) {
+  const button = container.querySelector<HTMLButtonElement>('[data-testid="timeline-recall-button"]');
+  if (!button) throw new Error('missing recall button');
+  expect(button.disabled).toBe(false);
+  await act(async () => button.click());
+}
+
 describe('synthetic timeline preview races', () => {
   let container: HTMLDivElement;
   let root: Root;
@@ -140,10 +197,13 @@ describe('synthetic timeline preview races', () => {
   async function setup() {
     scenario.projectId = 'SYN-PROJECT';
     scenario.pending = [];
+    scenario.pendingRecall = [];
     const mounted = await mount();
     container = mounted.container;
     root = mounted.root;
     expect(select(container, 'timeline-baseline-date').value).toBe('DATE1');
+    expect(container.textContent).toContain('结构化事件时序');
+    expect(container.textContent).toContain('SYN 本地文本候选');
   }
 
   async function cleanup() {
@@ -235,6 +295,49 @@ describe('synthetic timeline preview races', () => {
     });
     expect(container.textContent).toContain('SYN-NEW');
     expect(container.querySelector('[data-testid="timeline-match-button"]')?.textContent).toContain('查看命中');
+    await cleanup();
+  });
+
+  it('drops recalled candidates and confirmations after a source column changes', async () => {
+    await setup();
+    await choose(container, 'timeline-text-column', 'AETERM');
+    await enterSearchTerm(container, '发热');
+    await clickRecall(container);
+    expect(scenario.pendingRecall).toHaveLength(1);
+    await choose(container, 'timeline-event-date', 'DATE2');
+    await act(async () => scenario.pendingRecall[0].resolve({
+      project_id: 'SYN-PROJECT', read_only: true, synthetic_only: true,
+      governance_notice: '只读', candidates: [], truncated: false,
+    }));
+    expect(container.querySelector('[data-testid="timeline-text-recall"]')).toBeNull();
+    await cleanup();
+  });
+
+  it('clears a confirmed text event when the query changes or the project switches', async () => {
+    await setup();
+    await choose(container, 'timeline-text-column', 'AETERM');
+    await enterSearchTerm(container, '发热');
+    await clickRecall(container);
+    await act(async () => scenario.pendingRecall[0].resolve(recallResult('SYN-FEVER')));
+    expect(container.querySelector('[data-testid="timeline-confirmed-text"]')?.textContent).not.toContain('SYN-FEVER');
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="timeline-confirm-1"]')?.click();
+    });
+    expect(container.querySelector('[data-testid="timeline-confirmed-text"]')?.textContent).toContain('SYN-FEVER');
+
+    await enterSearchTerm(container, '咳嗽');
+    expect(container.querySelector('[data-testid="timeline-text-recall"]')).toBeNull();
+    await clickRecall(container);
+    await act(async () => scenario.pendingRecall[1].resolve(recallResult('SYN-COUGH')));
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="timeline-confirm-1"]')?.click();
+    });
+    expect(container.querySelector('[data-testid="timeline-confirmed-text"]')?.textContent).toContain('SYN-COUGH');
+
+    scenario.projectId = 'SYN-PROJECT-B';
+    await act(async () => root.render(<EventTimelineView />));
+    expect(container.querySelector('[data-testid="timeline-text-recall"]')).toBeNull();
+    expect(container.textContent).not.toContain('SYN-COUGH');
     await cleanup();
   });
 });

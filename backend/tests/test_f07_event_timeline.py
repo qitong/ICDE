@@ -332,6 +332,8 @@ class TestSynTimePreview:
         body = preview.json()
         assert body["read_only"] is True
         assert body["relation"] == "strictly_after"
+        assert "本结构化入口不做自由文本召回" in body["governance_notice"]
+        assert "SYN 本地文本候选走独立入口" in body["governance_notice"]
         hit_labels = [item["event_label_raw"] for item in body["hit_pairs"]]
         assert hit_labels == ["ALT", "APR", "NEXT_YEAR"]
         assert "EARLY" not in hit_labels

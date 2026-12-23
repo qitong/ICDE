@@ -5,6 +5,7 @@ import { api } from '../../services/api';
 import {
   EventTimelineApiError,
   previewEventTimeline,
+  recallTimelineText,
 } from '../../services/eventTimelineApi';
 import type {
   Dataset,
@@ -18,8 +19,9 @@ import {
   preferredEventLabelColumn,
   preferredJoinColumn,
 } from '../../utils/eventTimeline';
-import type { EventTimelinePreview } from '../../utils/eventTimeline';
+import type { EventTimelinePreview, TimelineTextRecall } from '../../utils/eventTimeline';
 import { EventTimelineResults } from './EventTimelineResults';
+import { TextRecallResults } from './TextRecallResults';
 
 function columnNames(variables: DatasetVariableProfile[]): string[] {
   return variables.map((variable) => variable.column_name);
@@ -39,7 +41,7 @@ export function EventTimelineView() {
           <div>
             <h2 className="font-display font-semibold text-base text-foreground">跨表事件时序</h2>
             <p className="text-xs text-muted mt-1 max-w-2xl">
-              选择同项目的基线表和事件表。连接键在基线表中必须唯一，事件表可以有多条。只比较已标明的结构化日期，事件必须严格晚于基线。
+              本页有两个只读入口：结构化事件时序使用已标记的事件列与日期列；SYN 本地文本召回先列候选，逐条人工确认后才展示。两者均要求同项目表、唯一基线连接键，并沿用事件日期严格晚于基线的判定。
             </p>
           </div>
         </header>
@@ -59,6 +61,8 @@ function EventTimelineEditor({ projectId }: { projectId: string }) {
   const eventGen = useRef(0);
   const matchGen = useRef(0);
   const matchAbort = useRef<AbortController | null>(null);
+  const recallGen = useRef(0);
+  const recallAbort = useRef<AbortController | null>(null);
   const [datasets, setDatasets] = useState<Dataset[]>([]);
   const [baselineId, setBaselineId] = useState('');
   const [eventId, setEventId] = useState('');
@@ -71,10 +75,25 @@ function EventTimelineEditor({ projectId }: { projectId: string }) {
   const [baselineDate, setBaselineDate] = useState('');
   const [eventDate, setEventDate] = useState('');
   const [eventLabel, setEventLabel] = useState('');
+  const [textColumn, setTextColumn] = useState('');
+  const [searchTerm, setSearchTerm] = useState('');
+  const [recalling, setRecalling] = useState(false);
+  const [recall, setRecall] = useState<TimelineTextRecall | null>(null);
+  const [confirmedIds, setConfirmedIds] = useState<ReadonlySet<string>>(new Set());
   const [loadingTables, setLoadingTables] = useState(true);
   const [matching, setMatching] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<EventTimelinePreview | null>(null);
+
+  const invalidateRecall = () => {
+    recallGen.current += 1;
+    recallAbort.current?.abort();
+    recallAbort.current = null;
+    setRecall(null);
+    setConfirmedIds(new Set());
+    setRecalling(false);
+    setError(null);
+  };
 
   const invalidateMatch = () => {
     matchGen.current += 1;
@@ -83,14 +102,19 @@ function EventTimelineEditor({ projectId }: { projectId: string }) {
     setResult(null);
     setError(null);
     setMatching(false);
+    invalidateRecall();
   };
 
   useEffect(() => {
     const abort = matchAbort;
     const generation = matchGen;
+    const recallGeneration = recallGen;
+    const textAbort = recallAbort;
     return () => {
       generation.current += 1;
       abort.current?.abort();
+      recallGeneration.current += 1;
+      textAbort.current?.abort();
     };
   }, []);
 
@@ -173,6 +197,7 @@ function EventTimelineEditor({ projectId }: { projectId: string }) {
         setEventKey(key);
         setEventDate(preferredDateColumn(columns));
         setEventLabel(preferredEventLabelColumn(columns, key));
+        setTextColumn('');
       })
       .catch((caught: unknown) => {
         if (generation !== eventGen.current) {
@@ -195,6 +220,45 @@ function EventTimelineEditor({ projectId }: { projectId: string }) {
       eventDate &&
       eventLabel,
   );
+  const canRecall = Boolean(
+    baselineReady && eventReady && baselineKey && eventKey && baselineDate && eventDate &&
+    textColumn && searchTerm.trim(),
+  );
+
+  const onRecall = () => {
+    if (!canRecall || !baselineVars || !eventVars) return;
+    invalidateRecall();
+    const generation = ++recallGen.current;
+    const controller = new AbortController();
+    recallAbort.current = controller;
+    setRecalling(true);
+    setError(null);
+    void recallTimelineText({
+      project_id: projectId,
+      baseline_dataset_id: baselineId,
+      event_dataset_id: eventId,
+      baseline_file_id: baselineVars.file_id,
+      event_file_id: eventVars.file_id,
+      baseline_key_column: baselineKey,
+      event_key_column: eventKey,
+      baseline_date_column: baselineDate,
+      event_date_column: eventDate,
+      relation: 'strictly_after',
+      text_column: textColumn,
+      search_term: searchTerm.trim(),
+    }, controller.signal)
+      .then((next) => {
+        if (generation === recallGen.current) setRecall(next);
+      })
+      .catch((caught: unknown) => {
+        if (generation === recallGen.current) {
+          setError(caught instanceof Error ? caught.message : '本地文本召回失败');
+        }
+      })
+      .finally(() => {
+        if (generation === recallGen.current) setRecalling(false);
+      });
+  };
 
   const onMatch = () => {
     if (!canMatch || !baselineVars || !eventVars) {
@@ -270,6 +334,7 @@ function EventTimelineEditor({ projectId }: { projectId: string }) {
     setEventKey('');
     setEventDate('');
     setEventLabel('');
+    setTextColumn('');
   };
 
   const changeBaselineFile = (value: string) => {
@@ -293,6 +358,7 @@ function EventTimelineEditor({ projectId }: { projectId: string }) {
     setEventKey('');
     setEventDate('');
     setEventLabel('');
+    setTextColumn('');
   };
 
   const changeColumn = (current: string, value: string, assign: (next: string) => void) => {
@@ -306,6 +372,7 @@ function EventTimelineEditor({ projectId }: { projectId: string }) {
   return (
     <>
       <div className="bg-white border border-border rounded-xl p-4 space-y-4">
+        <h3 className="text-sm font-semibold">结构化事件时序</h3>
         <div className="grid md:grid-cols-2 gap-4">
           <TablePicker
             label="基线表"
@@ -352,6 +419,29 @@ function EventTimelineEditor({ projectId }: { projectId: string }) {
             {matching ? '匹配中…' : '查看命中'}
           </button>
         </div>
+        <div className="border-t border-border pt-4 space-y-3">
+          <h3 className="text-sm font-semibold">SYN 本地文本候选</h3>
+          <p className="text-xs text-muted">选择允许的事件表文本列，输入字面检索词。候选不会自动进入时序，每条需单独人工确认。</p>
+          <div className="grid md:grid-cols-[1fr_1fr_auto] gap-3 items-end">
+            <Select label="文本列" testId="timeline-text-column" value={textColumn} onChange={(value) => { invalidateRecall(); setTextColumn(value); }}>
+              <option value="">请选择文本列</option>
+              {(eventVars?.variables ?? []).filter((variable) => isFreeTextType(variable.effective_data_type)).map((variable) => (
+                <option key={variable.column_name} value={variable.column_name}>{variable.label || variable.column_name}</option>
+              ))}
+            </Select>
+            <label className="block">
+              <span className="block text-[11px] text-muted mb-1">检索词</span>
+              <input data-testid="timeline-search-term" value={searchTerm} maxLength={64}
+                onChange={(event) => { invalidateRecall(); setSearchTerm(event.target.value); }}
+                className="w-full h-8 px-2 rounded border border-border text-xs" />
+            </label>
+            <button type="button" data-testid="timeline-recall-button" onClick={onRecall}
+              disabled={!canRecall || recalling || loadingTables}
+              className="h-8 px-3 rounded-md bg-primary text-white text-xs disabled:opacity-50">
+              {recalling ? '召回中…' : '查找文本候选'}
+            </button>
+          </div>
+        </div>
         {baselineDate === '' && baselineVars && (
           <p className="text-xs text-amber-700">基线表还没有结构化日期列。请在变量字典中补列或把日期标为 date。</p>
         )}
@@ -365,6 +455,13 @@ function EventTimelineEditor({ projectId }: { projectId: string }) {
         </p>
       )}
       {result && <EventTimelineResults result={result} />}
+      {recall && <TextRecallResults recall={recall} confirmedIds={confirmedIds} onConfirm={(id) => {
+        setConfirmedIds((previous) => {
+          const next = new Set(previous);
+          if (next.has(id)) next.delete(id); else next.add(id);
+          return next;
+        });
+      }} />}
     </>
   );
 }
