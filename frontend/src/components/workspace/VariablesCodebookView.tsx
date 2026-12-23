@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext';
 import { BaselinePreviewPanel } from './BaselinePreviewPanel';
+import { Table1Panel } from './Table1Panel';
 import { compareCodebooks, type DiffStatus, type CodebookDiffItem } from '../../utils/codebookCompare';
 import { api } from '../../services/api';
 import type {
@@ -94,6 +95,7 @@ export function VariablesCodebookView() {
     target.preferredFileId
   );
   const [codebookData, setCodebookData] = useState<DatasetVariablesResponse | null>(null);
+  const [codebookEpoch, setCodebookEpoch] = useState(0);
   const [availableFiles, setAvailableFiles] = useState<TabularFileOption[]>([]);
   const [datasetHeaderName, setDatasetHeaderName] = useState<string>('');
   const [drafts, setDrafts] = useState<Record<string, VariableDraftRow>>({});
@@ -105,6 +107,7 @@ export function VariablesCodebookView() {
   const [successBanner, setSuccessBanner] = useState<string | null>(null);
   const [missingCodeInputs, setMissingCodeInputs] = useState<Record<string, string>>({});
   const [baselineMode, setBaselineMode] = useState(false);
+  const [table1Mode, setTable1Mode] = useState(false);
     const [compareMode, setCompareMode] = useState(false);
   const [compareTargetDatasetId, setCompareTargetDatasetId] = useState<string>('');
   const [compareTargetFileId, setCompareTargetFileId] = useState<string>('');
@@ -144,6 +147,7 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
       lastCanonicalLoadedKeyRef.current = `${resp.project_id}::${resp.dataset_id}::${resp.file_id}`;
       setSelectedFileId(resp.file_id);
       setCodebookData(resp);
+      setCodebookEpoch(epoch => epoch + 1);
       setAvailableFiles(resp.available_files);
       setDatasetHeaderName(resp.dataset_name);
       setDrafts(buildDraftMapFromVariables(resp.variables));
@@ -228,6 +232,7 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
       setMissingCodeInputs({});
       setValueLabelModal(null);
       setBaselineMode(false);
+      setTable1Mode(false);
       setSaving(false);
       setExporting(false);
       setErrorBanner(null);
@@ -580,16 +585,22 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => { handleExitCompare(); setBaselineMode(mode => !mode); }}
+              onClick={() => { handleExitCompare(); setTable1Mode(false); setBaselineMode(mode => !mode); }}
               disabled={isScopeStaleOrLoading || dirtyUpdates.length > 0}
               className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border ${baselineMode ? 'bg-primary text-white border-primary' : 'border-border bg-background text-foreground'}`}
             >
               分组基线预览
             </button>
+            <button type="button" onClick={() => { handleExitCompare(); setBaselineMode(false); setTable1Mode(mode => !mode); }}
+              disabled={isScopeStaleOrLoading || dirtyUpdates.length > 0}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border ${table1Mode ? 'bg-primary text-white border-primary' : 'border-border bg-background text-foreground'}`}>
+              Table 1
+            </button>
             <button
               type="button"
               onClick={() => {
                 setBaselineMode(false);
+                setTable1Mode(false);
                 if (compareMode) {
                   handleExitCompare();
                 } else {
@@ -802,7 +813,15 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
         )}
 {/* Variables Table */}
       <div className="flex-1 overflow-auto">
-        {baselineMode && codebookData ? (
+        {table1Mode && codebookData ? (
+          <Table1Panel
+            key={`${effectiveScope.projectId}:${effectiveScope.datasetId}:${codebookData.file_id}:${codebookEpoch}`}
+            projectId={effectiveScope.projectId}
+            datasetId={effectiveScope.datasetId}
+            fileId={codebookData.file_id}
+            variables={codebookData.variables}
+          />
+        ) : baselineMode && codebookData ? (
           <BaselinePreviewPanel
             key={`${effectiveScope.projectId}:${effectiveScope.datasetId}:${codebookData.file_id}`}
             projectId={effectiveScope.projectId}
