@@ -1,0 +1,604 @@
+{
+  "$defs": {
+    "Table1Category": {
+      "properties": {
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Label"
+        },
+        "n": {
+          "title": "N",
+          "type": "integer"
+        },
+        "percent": {
+          "title": "Percent",
+          "type": "number"
+        },
+        "value": {
+          "title": "Value",
+          "type": "string"
+        }
+      },
+      "required": [
+        "value",
+        "n",
+        "percent"
+      ],
+      "title": "Table1Category",
+      "type": "object"
+    },
+    "Table1Configuration": {
+      "properties": {
+        "confirmed_methods": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Confirmed Methods",
+          "type": "object"
+        },
+        "display_policy": {
+          "title": "Display Policy",
+          "type": "string"
+        },
+        "group_column": {
+          "title": "Group Column",
+          "type": "string"
+        },
+        "group_order": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Group Order",
+          "type": "array"
+        },
+        "missing_policy": {
+          "default": "codebook-v1",
+          "title": "Missing Policy",
+          "type": "string"
+        },
+        "study_design": {
+          "enum": [
+            "RCT",
+            "RWS"
+          ],
+          "title": "Study Design",
+          "type": "string"
+        },
+        "variable_options": {
+          "items": {
+            "$ref": "#/$defs/Table1VariableRequest"
+          },
+          "title": "Variable Options",
+          "type": "array"
+        }
+      },
+      "required": [
+        "study_design",
+        "group_column",
+        "group_order",
+        "display_policy",
+        "confirmed_methods",
+        "variable_options"
+      ],
+      "title": "Table1Configuration",
+      "type": "object"
+    },
+    "Table1Group": {
+      "properties": {
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Label"
+        },
+        "n": {
+          "title": "N",
+          "type": "integer"
+        },
+        "value": {
+          "title": "Value",
+          "type": "string"
+        }
+      },
+      "required": [
+        "value",
+        "n"
+      ],
+      "title": "Table1Group",
+      "type": "object"
+    },
+    "Table1Metric": {
+      "properties": {
+        "method": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Method"
+        },
+        "metric_id": {
+          "title": "Metric Id",
+          "type": "string"
+        },
+        "positive_level": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Positive Level"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reason"
+        },
+        "status": {
+          "enum": [
+            "ok",
+            "suppressed",
+            "not_estimable",
+            "not_estimable_sparse_table",
+            "not_estimable_single_arm",
+            "deferred_multiarm",
+            "deferred_multicategory_smd",
+            "not_requested"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "valid_n": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "title": "Valid N",
+          "type": "object"
+        },
+        "value": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Value"
+        }
+      },
+      "required": [
+        "metric_id",
+        "status",
+        "valid_n"
+      ],
+      "title": "Table1Metric",
+      "type": "object"
+    },
+    "Table1Source": {
+      "properties": {
+        "analysis_set_digest": {
+          "title": "Analysis Set Digest",
+          "type": "string"
+        },
+        "codebook_revision": {
+          "title": "Codebook Revision",
+          "type": "string"
+        },
+        "dataset_id": {
+          "title": "Dataset Id",
+          "type": "string"
+        },
+        "file_id": {
+          "title": "File Id",
+          "type": "string"
+        },
+        "project_id": {
+          "title": "Project Id",
+          "type": "string"
+        },
+        "raw_sha256": {
+          "title": "Raw Sha256",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "dataset_id",
+        "file_id",
+        "raw_sha256",
+        "codebook_revision",
+        "analysis_set_digest"
+      ],
+      "title": "Table1Source",
+      "type": "object"
+    },
+    "Table1Statistic": {
+      "properties": {
+        "categories": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/Table1Category"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Categories"
+        },
+        "group_value": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Group Value"
+        },
+        "mean": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Mean"
+        },
+        "median": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Median"
+        },
+        "missing_n": {
+          "title": "Missing N",
+          "type": "integer"
+        },
+        "missing_percent": {
+          "title": "Missing Percent",
+          "type": "number"
+        },
+        "n": {
+          "title": "N",
+          "type": "integer"
+        },
+        "q1": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Q1"
+        },
+        "q3": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Q3"
+        },
+        "sd": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sd"
+        },
+        "valid_n": {
+          "title": "Valid N",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "n",
+        "valid_n",
+        "missing_n",
+        "missing_percent"
+      ],
+      "title": "Table1Statistic",
+      "type": "object"
+    },
+    "Table1Variable": {
+      "properties": {
+        "available_p_methods": {
+          "items": {
+            "enum": [
+              "welch_t",
+              "mann_whitney_u",
+              "fisher_2x2",
+              "pearson_chi2"
+            ],
+            "type": "string"
+          },
+          "title": "Available P Methods",
+          "type": "array"
+        },
+        "column_name": {
+          "title": "Column Name",
+          "type": "string"
+        },
+        "data_type": {
+          "title": "Data Type",
+          "type": "string"
+        },
+        "expected_counts": {
+          "anyOf": [
+            {
+              "items": {
+                "items": {
+                  "type": "number"
+                },
+                "type": "array"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expected Counts"
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Label"
+        },
+        "p": {
+          "$ref": "#/$defs/Table1Metric"
+        },
+        "smd": {
+          "$ref": "#/$defs/Table1Metric"
+        },
+        "statistics": {
+          "items": {
+            "$ref": "#/$defs/Table1Statistic"
+          },
+          "title": "Statistics",
+          "type": "array"
+        },
+        "unit": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Unit"
+        }
+      },
+      "required": [
+        "column_name",
+        "data_type",
+        "statistics",
+        "available_p_methods",
+        "smd",
+        "p"
+      ],
+      "title": "Table1Variable",
+      "type": "object"
+    },
+    "Table1VariableRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "column_name": {
+          "title": "Column Name",
+          "type": "string"
+        },
+        "method_confirmed": {
+          "default": false,
+          "title": "Method Confirmed",
+          "type": "boolean"
+        },
+        "p_enabled": {
+          "default": false,
+          "title": "P Enabled",
+          "type": "boolean"
+        },
+        "p_method": {
+          "anyOf": [
+            {
+              "enum": [
+                "welch_t",
+                "mann_whitney_u",
+                "fisher_2x2",
+                "pearson_chi2"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "P Method"
+        },
+        "positive_level": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Positive Level"
+        },
+        "show_smd": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Show Smd"
+        }
+      },
+      "required": [
+        "column_name"
+      ],
+      "title": "Table1VariableRequest",
+      "type": "object"
+    }
+  },
+  "$id": "urn:icde:table1:result:v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "configuration": {
+      "$ref": "#/$defs/Table1Configuration"
+    },
+    "engine": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "title": "Engine",
+      "type": "object"
+    },
+    "governance_notice": {
+      "title": "Governance Notice",
+      "type": "string"
+    },
+    "groups": {
+      "items": {
+        "$ref": "#/$defs/Table1Group"
+      },
+      "title": "Groups",
+      "type": "array"
+    },
+    "kind": {
+      "const": "table1",
+      "default": "table1",
+      "title": "Kind",
+      "type": "string"
+    },
+    "method_spec_version": {
+      "const": "f08-r1-candidate",
+      "default": "f08-r1-candidate",
+      "title": "Method Spec Version",
+      "type": "string"
+    },
+    "metrics": {
+      "items": {
+        "$ref": "#/$defs/Table1Metric"
+      },
+      "title": "Metrics",
+      "type": "array"
+    },
+    "result_id": {
+      "title": "Result Id",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "icde.analysis-result.v1",
+      "default": "icde.analysis-result.v1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "source": {
+      "$ref": "#/$defs/Table1Source"
+    },
+    "subject_key": {
+      "title": "Subject Key",
+      "type": "string"
+    },
+    "total_n": {
+      "title": "Total N",
+      "type": "integer"
+    },
+    "variables": {
+      "items": {
+        "$ref": "#/$defs/Table1Variable"
+      },
+      "title": "Variables",
+      "type": "array"
+    }
+  },
+  "required": [
+    "result_id",
+    "source",
+    "configuration",
+    "subject_key",
+    "total_n",
+    "groups",
+    "variables",
+    "metrics",
+    "engine",
+    "governance_notice"
+  ],
+  "title": "Table1ResultV1",
+  "type": "object"
+}

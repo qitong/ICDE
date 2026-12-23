@@ -254,7 +254,7 @@ def build_table1_result(db: Session, dataset: Dataset, request: Table1Request) -
             if option.positive_level is not None and option.positive_level not in levels:
                 _reject("INVALID_POSITIVE_LEVEL", "阳性等级不在该分析列有效等级中")
             if len(levels) == 2:
-                positive = option.positive_level or levels[-1]
+                positive = option.positive_level
             if len(group_order) == 2 and expected is not None:
                 if len(levels) == 2:
                     available.append("fisher_2x2")
@@ -287,7 +287,7 @@ def build_table1_result(db: Session, dataset: Dataset, request: Table1Request) -
                 smd = _metric(col, "smd", group_order, valid_n, "not_estimable", "low_n",
                               method="positive_level_avg_bernoulli_variance_v1", positive_level=positive)
             elif not is_numeric and len(levels) == 2 and all(
-                table[i][levels.index(positive)] in (0, valid_n[group])
+                table[i][0] in (0, valid_n[group])
                 for i, group in enumerate(group_order)
             ):
                 smd = _metric(col, "smd", group_order, valid_n, "not_estimable", "zero_variance",
@@ -298,6 +298,9 @@ def build_table1_result(db: Session, dataset: Dataset, request: Table1Request) -
                 smd = _metric(col, "smd", group_order, valid_n, "not_requested", "display_off")
             elif is_numeric:
                 smd = _numeric_smd(col, group_order, samples, valid_n)
+            elif positive is None:
+                smd = _metric(col, "smd", group_order, valid_n, "not_estimable", "positive_level_required",
+                              method="positive_level_avg_bernoulli_variance_v1")
             else:
                 smd = _binary_smd(col, group_order, table, valid_n, positive, levels.index(positive))
             if not (option.p_enabled and option.method_confirmed):
@@ -306,8 +309,10 @@ def build_table1_result(db: Session, dataset: Dataset, request: Table1Request) -
                 p = _numeric_p(col, group_order, samples, valid_n, option.p_method)
             else:
                 p = _categorical_p(col, group_order, table, expected, valid_n, option.p_method)
-        normalized_options.append(option.model_copy(update={"column_name": col, "show_smd": enabled_smd,
-                                                    "positive_level": positive or option.positive_level}))
+        normalized_options.append(option.model_copy(update={
+            "column_name": col, "show_smd": enabled_smd,
+            "positive_level": positive if not is_numeric and len(levels) == 2 else option.positive_level,
+        }))
         output_vars.append(Table1Variable(
             column_name=col, label=spec.label, unit=spec.unit, data_type=spec.effective_data_type,
             statistics=statistics, available_p_methods=available, expected_counts=expected,

@@ -6,6 +6,13 @@ export interface Table1Display { headers: string[]; rows: Table1DisplayRow[]; no
 const number = (value: number | null, digits = 2): string => value === null ? 'N/A' :
   new Intl.NumberFormat('en-US', { maximumFractionDigits: digits, minimumFractionDigits: digits }).format(value);
 const metric = (item: Table1Metric): string => item.status === 'ok' ? number(item.value, 6) : 'N/A';
+const reasonText: Record<string, string> = {
+  positive_level_required: '未显式选择阳性等级',
+  low_n: '有效人数不足', zero_variance: '两臂方差为零', nonfinite: '计算结果非有限',
+  constant_or_empty: '常量或无有效观察', expected_below_5: '期望频数低于 5',
+  single_valid_numeric: '单人有效数值保护', single_arm: '只有一组', multiarm: '多臂推断待下一版',
+  multicategory: '多类别 SMD 待下一版', method_unconfirmed: '方法尚未逐列确认', display_off: '未开启显示',
+};
 const safeTsv = (cell: string): string => {
   const flat = cell.replace(/[\t\r\n]/g, ' ');
   if (/^-?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/.test(flat)) return flat;
@@ -61,7 +68,7 @@ export function buildTable1Display(result: Table1ResultV1): Table1Display {
       `${v.label || v.column_name} SMD 阳性等级：${v.smd.positive_level}；方法：${v.smd.method || '未估计'}`),
     ...result.variables.flatMap(v => [v.smd, v.p]
       .filter(m => m.status !== 'ok')
-      .map(m => `${v.label || v.column_name} ${m.metric_id.split('/')[2]}: ${m.status} (${m.reason || '无原因'})`)),
+      .map(m => `${v.label || v.column_name} ${m.metric_id.split('/')[2]}: ${m.status} (${reasonText[m.reason || ''] || m.reason || '无原因'}；${m.reason || 'none'})`)),
     ...result.variables.filter(v => v.p.status === 'ok').map(v =>
       `${v.label || v.column_name} P 方法：${v.p.method}`),
     result.governance_notice,

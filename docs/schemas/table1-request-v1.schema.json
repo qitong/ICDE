@@ -1,0 +1,118 @@
+{
+  "$defs": {
+    "Table1VariableRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "column_name": {
+          "title": "Column Name",
+          "type": "string"
+        },
+        "method_confirmed": {
+          "default": false,
+          "title": "Method Confirmed",
+          "type": "boolean"
+        },
+        "p_enabled": {
+          "default": false,
+          "title": "P Enabled",
+          "type": "boolean"
+        },
+        "p_method": {
+          "anyOf": [
+            {
+              "enum": [
+                "welch_t",
+                "mann_whitney_u",
+                "fisher_2x2",
+                "pearson_chi2"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "P Method"
+        },
+        "positive_level": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Positive Level"
+        },
+        "show_smd": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Show Smd"
+        }
+      },
+      "required": [
+        "column_name"
+      ],
+      "title": "Table1VariableRequest",
+      "type": "object"
+    }
+  },
+  "$id": "urn:icde:table1:request:v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "dataset_id": {
+      "title": "Dataset Id",
+      "type": "string"
+    },
+    "file_id": {
+      "title": "File Id",
+      "type": "string"
+    },
+    "group_column": {
+      "title": "Group Column",
+      "type": "string"
+    },
+    "project_id": {
+      "title": "Project Id",
+      "type": "string"
+    },
+    "study_design": {
+      "enum": [
+        "RCT",
+        "RWS"
+      ],
+      "title": "Study Design",
+      "type": "string"
+    },
+    "variables": {
+      "items": {
+        "$ref": "#/$defs/Table1VariableRequest"
+      },
+      "maxItems": 30,
+      "minItems": 1,
+      "title": "Variables",
+      "type": "array"
+    }
+  },
+  "required": [
+    "project_id",
+    "dataset_id",
+    "file_id",
+    "study_design",
+    "group_column",
+    "variables"
+  ],
+  "title": "Table1Request",
+  "type": "object"
+}

@@ -24,6 +24,7 @@ const variable = (name: string, type: string, unique = 8): DatasetVariableProfil
   unique_count: unique, unparseable_count: 0, quantiles: null, frequencies: null, other_count: 0,
 });
 const variables = [variable('SUBJID', 'identifier'), variable('ARM', 'categorical', 2), variable('AGE', 'numeric')];
+const binaryVariables = [...variables, variable('ECOG', 'categorical', 2)];
 
 function result(marker = 'SYN-RESULT'): Table1ResultV1 {
   const stat = (group_value: string | null, n: number, mean: number) => ({ group_value, n, valid_n: n,
@@ -47,9 +48,122 @@ function result(marker = 'SYN-RESULT'): Table1ResultV1 {
   };
 }
 
+function rctResult(confirmed = false): Table1ResultV1 {
+  const body = result(confirmed ? 'SYN-RCT-P' : 'SYN-RCT');
+  body.configuration.study_design = 'RCT';
+  body.configuration.display_policy = 'rct-descriptive-p-off';
+  body.configuration.confirmed_methods = confirmed ? { AGE: 'welch_t' } : {};
+  body.configuration.variable_options[0] = {
+    column_name: 'AGE', show_smd: false, p_enabled: confirmed,
+    p_method: confirmed ? 'welch_t' : null, method_confirmed: confirmed,
+  };
+  body.variables[0].smd = { ...body.variables[0].smd, value: null, status: 'not_requested', reason: 'display_off' };
+  if (!confirmed) body.variables[0].p = { ...body.variables[0].p, value: null,
+    status: 'not_requested', reason: 'method_unconfirmed', method: null };
+  body.metrics = [body.variables[0].smd, body.variables[0].p];
+  return body;
+}
+
+function binaryResult(selected = false): Table1ResultV1 {
+  const body = result(selected ? 'SYN-BINARY-SELECTED' : 'SYN-BINARY-UNSELECTED');
+  body.configuration.variable_options[0] = {
+    column_name: 'ECOG', show_smd: true, positive_level: selected ? '1' : null,
+    p_enabled: false, p_method: null, method_confirmed: false,
+  };
+  const category = (value: string, n: number, percent: number) => ({ value, label: null, n, percent });
+  body.variables[0] = {
+    column_name: 'ECOG', label: null, unit: null, data_type: 'categorical',
+    statistics: [
+      { group_value: null, n: 8, valid_n: 8, missing_n: 0, missing_percent: 0,
+        mean: null, sd: null, median: null, q1: null, q3: null,
+        categories: [category('0', 5, 62.5), category('1', 3, 37.5)] },
+      { group_value: 'SYN-A', n: 4, valid_n: 4, missing_n: 0, missing_percent: 0,
+        mean: null, sd: null, median: null, q1: null, q3: null,
+        categories: [category('0', 2, 50), category('1', 2, 50)] },
+      { group_value: 'SYN-B', n: 4, valid_n: 4, missing_n: 0, missing_percent: 0,
+        mean: null, sd: null, median: null, q1: null, q3: null,
+        categories: [category('0', 3, 75), category('1', 1, 25)] },
+    ],
+    available_p_methods: ['fisher_2x2'], expected_counts: [[2.5, 1.5], [2.5, 1.5]],
+    smd: { metric_id: 'table1/ECOG/smd/SYN-A_vs_SYN-B', value: selected ? .5345224838248488 : null,
+      status: selected ? 'ok' : 'not_estimable', reason: selected ? null : 'positive_level_required',
+      method: 'positive_level_avg_bernoulli_variance_v1', valid_n: { 'SYN-A': 4, 'SYN-B': 4 },
+      positive_level: selected ? '1' : null },
+    p: { metric_id: 'table1/ECOG/p/SYN-A_vs_SYN-B', value: null, status: 'not_requested',
+      reason: 'method_unconfirmed', method: null, valid_n: { 'SYN-A': 4, 'SYN-B': 4 }, positive_level: null },
+  };
+  body.metrics = [body.variables[0].smd, body.variables[0].p];
+  return body;
+}
+
 afterEach(() => { document.body.innerHTML = ''; calls.requests.length = 0; });
 
 describe('F08-R1 SYN panel and copy', () => {
+  it('renders RCT default columns and blocks P confirmation before the first descriptive result', async () => {
+    const host = document.createElement('div'); document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(<Table1Panel projectId="SYN-P" datasetId="SYN-D" fileId="SYN-F" variables={variables} />));
+    expect(host.querySelector<HTMLSelectElement>('select[aria-label="研究设计"]')?.value).toBe('RCT');
+    await act(async () => { const group = host.querySelector<HTMLSelectElement>('select[aria-label="Table 1 分组列"]')!;
+      group.value = 'ARM'; group.dispatchEvent(new Event('change', { bubbles: true })); });
+    await act(async () => { [...host.querySelectorAll('label')].find(x => x.textContent?.includes('AGE (numeric)'))!
+      .querySelector('input')!.click(); });
+    await act(async () => { [...host.querySelectorAll('label')].find(x => x.textContent?.includes('开启 P'))!
+      .querySelector('input')!.click(); });
+    expect(host.querySelector<HTMLSelectElement>('select[aria-label="AGE P 方法"]')?.disabled).toBe(true);
+    expect(host.textContent).not.toContain('我确认本变量');
+    await act(async () => { [...host.querySelectorAll('label')].find(x => x.textContent?.includes('开启 P'))!
+      .querySelector('input')!.click(); });
+    await act(async () => { [...host.querySelectorAll('button')].find(x => x.textContent?.includes('生成 Table 1'))!.click(); });
+    expect((calls.requests[0].payload as Table1Request).study_design).toBe('RCT');
+    expect((calls.requests[0].payload as Table1Request).variables[0]).toMatchObject({ show_smd: false, p_enabled: false, method_confirmed: false });
+    await act(async () => { calls.requests[0].resolve(rctResult()); });
+    const headers = [...host.querySelectorAll('table thead th')].map(th => th.textContent);
+    expect(headers).toEqual(['变量 / 统计量', 'Total (N=8)', 'SYN-A (N=4)', 'SYN-B (N=4)']);
+    expect(host.textContent).toContain('Mean (SD)');
+    await act(async () => { [...host.querySelectorAll('label')].find(x => x.textContent?.includes('开启 P'))!
+      .querySelector('input')!.click(); });
+    const method = host.querySelector<HTMLSelectElement>('select[aria-label="AGE P 方法"]')!;
+    expect(method.disabled).toBe(false);
+    await act(async () => { method.value = 'welch_t'; method.dispatchEvent(new Event('change', { bubbles: true })); });
+    await act(async () => { [...host.querySelectorAll('label')].find(x => x.textContent?.includes('我确认本变量'))!
+      .querySelector('input')!.click(); });
+    await act(async () => { [...host.querySelectorAll('button')].find(x => x.textContent?.includes('生成 Table 1'))!.click(); });
+    expect((calls.requests[1].payload as Table1Request).variables[0]).toMatchObject({ p_enabled: true, p_method: 'welch_t', method_confirmed: true });
+    await act(async () => { calls.requests[1].resolve(rctResult(true)); });
+    expect([...host.querySelectorAll('table thead th')].map(th => th.textContent)).toContain('P');
+    await act(async () => root.unmount());
+  });
+
+  it('keeps RWS SMD visible as N/A until a binary positive level is selected', async () => {
+    const host = document.createElement('div'); document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(<Table1Panel projectId="SYN-P" datasetId="SYN-D" fileId="SYN-F" variables={binaryVariables} />));
+    await act(async () => { const design = host.querySelector<HTMLSelectElement>('select[aria-label="研究设计"]')!;
+      design.value = 'RWS'; design.dispatchEvent(new Event('change', { bubbles: true })); });
+    await act(async () => { const group = host.querySelector<HTMLSelectElement>('select[aria-label="Table 1 分组列"]')!;
+      group.value = 'ARM'; group.dispatchEvent(new Event('change', { bubbles: true })); });
+    await act(async () => { [...host.querySelectorAll('label')].find(x => x.textContent?.includes('ECOG (categorical)'))!
+      .querySelector('input')!.click(); });
+    expect(host.querySelector<HTMLSelectElement>('select[aria-label="ECOG 阳性等级"]')?.disabled).toBe(true);
+    await act(async () => { [...host.querySelectorAll('button')].find(x => x.textContent?.includes('生成 Table 1'))!.click(); });
+    expect((calls.requests[0].payload as Table1Request).variables[0].positive_level).toBeNull();
+    await act(async () => { calls.requests[0].resolve(binaryResult()); });
+    expect([...host.querySelectorAll('table thead th')].map(th => th.textContent)).toContain('SMD');
+    expect(host.textContent).toContain('未显式选择阳性等级');
+    expect(host.querySelector<HTMLSelectElement>('select[aria-label="ECOG 阳性等级"]')?.value).toBe('');
+    expect(host.querySelector<HTMLSelectElement>('select[aria-label="ECOG 阳性等级"]')?.disabled).toBe(false);
+    await act(async () => { const level = host.querySelector<HTMLSelectElement>('select[aria-label="ECOG 阳性等级"]')!;
+      level.value = '1'; level.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(host.querySelector('table')).toBeNull();
+    await act(async () => { [...host.querySelectorAll('button')].find(x => x.textContent?.includes('生成 Table 1'))!.click(); });
+    expect((calls.requests[1].payload as Table1Request).variables[0].positive_level).toBe('1');
+    await act(async () => { calls.requests[1].resolve(binaryResult(true)); });
+    expect(host.textContent).toContain('0.534522');
+    expect(host.textContent).toContain('SMD 阳性等级：1');
+    await act(async () => root.unmount());
+  });
+
   it('requires per-variable manual P confirmation and discards a stale file response', async () => {
     const host = document.createElement('div'); document.body.append(host);
     const root = createRoot(host);

@@ -24,6 +24,7 @@ export function Table1Panel({ projectId, datasetId, fileId, variables }: Props) 
   const [result, setResult] = useState<Table1ResultV1 | null>(null);
   const [diagnostics, setDiagnostics] = useState<Record<string, {
     validN: string; expected: string; available: Table1Method[];
+    levels: Array<{ value: string; label: string | null }>;
   }>>({});
   const [error, setError] = useState('');
   const [copyNotice, setCopyNotice] = useState('');
@@ -96,6 +97,9 @@ export function Table1Panel({ projectId, datasetId, fileId, variables }: Props) 
             s.group_value === group.value)?.valid_n}`).join(' / '),
           expected: variable.expected_counts ? variable.expected_counts.map(row => row.map(x => x.toFixed(2)).join(', ')).join(' / ') : '不可得',
           available: variable.available_p_methods,
+          levels: [...new Map(variable.statistics.flatMap(stat => stat.categories || [])
+            .map(category => [category.value, { value: category.value, label: category.label }] as const)).values()]
+            .sort((a, b) => a.value < b.value ? -1 : a.value > b.value ? 1 : 0),
         }])));
       }
     } catch (cause) {
@@ -128,7 +132,7 @@ export function Table1Panel({ projectId, datasetId, fileId, variables }: Props) 
     <label className="block text-sm">研究设计
       <select aria-label="研究设计" className="block mt-1 border border-border rounded p-2 bg-background" value={studyDesign}
         onChange={event => { invalidate(); setStudyDesign(event.target.value as 'RCT' | 'RWS'); setOptions({}); }}>
-        <option value="RCT">RCT · 默认只描述</option><option value="RWS">RWS · 默认显示可估计 SMD</option>
+        <option value="RCT">RCT · 默认只描述</option><option value="RWS">RWS · 默认显示 SMD 列</option>
       </select>
     </label>
     <label className="block text-sm">分组列
@@ -153,9 +157,16 @@ export function Table1Panel({ projectId, datasetId, fileId, variables }: Props) 
           {chosen && <div className="pl-4 space-y-1 text-xs">
             <label className="block"><input type="checkbox" checked={option.show_smd ?? studyDesign === 'RWS'}
               onChange={event => updateOption(name, { show_smd: event.target.checked })} /> 显示 SMD（仅两臂可估计）</label>
-            {!numeric && <label className="block">阳性等级（留空则取稳定排序末级） <input aria-label={`${name} 阳性等级`}
-              className="border border-border rounded px-1" value={option.positive_level || ''}
-              onChange={event => updateOption(name, { positive_level: event.target.value || null })} /></label>}
+            {!numeric && <label className="block">二分类 SMD 阳性等级（须显式选择） <select aria-label={`${name} 阳性等级`}
+              className="border border-border rounded p-1" value={option.positive_level || ''}
+              disabled={!diagnostic || diagnostic.levels.length !== 2}
+              onChange={event => updateOption(name, { positive_level: event.target.value || null })}>
+              <option value="">请选择阳性等级</option>{diagnostic?.levels.length === 2 && diagnostic.levels.map(level =>
+                <option key={level.value} value={level.value}>{level.label || level.value} ({level.value})</option>)}
+            </select></label>}
+            {!numeric && diagnostic?.levels.length === 2 && !option.positive_level && option.show_smd &&
+              <p>未选阳性等级，二分类 SMD 将显示 N/A；描述统计仍可生成。</p>}
+            {!numeric && diagnostic && diagnostic.levels.length > 2 && <p>多类别 SMD 待下一版。</p>}
             <label className="block"><input type="checkbox" checked={option.p_enabled}
               onChange={event => updateOption(name, { p_enabled: event.target.checked })} /> 开启 P</label>
             {option.p_enabled && <>

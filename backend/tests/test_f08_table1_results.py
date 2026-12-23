@@ -1,6 +1,7 @@
 """F08-R1 SYN-only black-box contract with frozen independent SciPy 1.15.3 oracle."""
 
 import hashlib
+import json
 import math
 import stat
 
@@ -58,6 +59,13 @@ def test_syn_table1_01a_numeric_oracle_confirmation_and_digest(syn_env):
     assert age["smd"]["valid_n"] == {"SYN-A": 4, "SYN-B": 4}
     assert age["p"]["value"] is None and age["p"]["status"] == "not_requested"
     assert len({m["metric_id"] for m in body["metrics"]}) == len(body["metrics"])
+    canonical = {key: body[key] for key in (
+        "schema_version", "kind", "method_spec_version", "source", "configuration",
+        "subject_key", "total_n", "groups", "variables", "engine",
+    )}
+    independent_id = hashlib.sha256(json.dumps(canonical, ensure_ascii=False, sort_keys=True,
+                                               separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
+    assert body["result_id"] == f"sha256:{independent_id}"
     assert request(client, pid, ds, fid, [option("AGE")]).json()["result_id"] == body["result_id"]
     assert request(client, pid, ds, fid, [option("AGE")], design="RCT").json()["variables"][0]["smd"]["status"] == "not_requested"
     welch = request(client, pid, ds, fid, [option("AGE", p_enabled=True, p_method="welch_t", method_confirmed=True)]).json()
@@ -77,9 +85,23 @@ def test_syn_table1_01a_numeric_oracle_confirmation_and_digest(syn_env):
 def test_syn_table1_01b_binary_fisher_and_independent_status(syn_env):
     client, _, _ = syn_env
     pid, ds, fid, _ = make_table(client, syn_rows())
-    binary = request(client, pid, ds, fid, [option("ECOG")]).json()["variables"][0]
+    unselected_result = request(client, pid, ds, fid, [option("ECOG")]).json()
+    unselected = unselected_result["variables"][0]
+    assert unselected["statistics"][0]["valid_n"] == 8
+    assert unselected["smd"]["value"] is None
+    assert unselected["smd"]["status"] == "not_estimable"
+    assert unselected["smd"]["reason"] == "positive_level_required"
+    assert unselected["smd"]["positive_level"] is None
+    assert unselected_result["configuration"]["variable_options"][0]["positive_level"] is None
+    assert request(client, pid, ds, fid, [option("ECOG")], design="RCT").json()["variables"][0]["smd"]["status"] == "not_requested"
+    selected_result = request(client, pid, ds, fid, [option("ECOG", positive_level="1")]).json()
+    binary = selected_result["variables"][0]
     close(binary["smd"]["value"], 0.5345224838248488)
     assert binary["smd"]["positive_level"] == "1"
+    assert selected_result["configuration"]["variable_options"][0]["positive_level"] == "1"
+    assert selected_result["result_id"] != unselected_result["result_id"]
+    flipped = request(client, pid, ds, fid, [option("ECOG", positive_level="0")]).json()["variables"][0]
+    close(flipped["smd"]["value"], -0.5345224838248488)
     assert binary["available_p_methods"] == ["fisher_2x2"]
     assert min(v for row in binary["expected_counts"] for v in row) < 5
     rare = syn_rows(tuple(range(30)), tuple(range(30)),
@@ -92,11 +114,12 @@ def test_syn_table1_01b_binary_fisher_and_independent_status(syn_env):
     assert sparse["variables"][0]["p"]["status"] == "not_estimable_sparse_table"
     separated = syn_rows(cats=(["1"] * 4, ["0"] * 4))
     pid3, ds3, fid3, _ = make_table(client, separated, "SYN_SEPARATED")
-    result3 = request(client, pid3, ds3, fid3, [option("ECOG", p_enabled=True, p_method="fisher_2x2", method_confirmed=True)]).json()
+    result3 = request(client, pid3, ds3, fid3, [option("ECOG", positive_level="1", p_enabled=True, p_method="fisher_2x2", method_confirmed=True)]).json()
     var3 = result3["variables"][0]
     close(var3["p"]["value"], 0.028571428571428567)
     assert var3["smd"]["status"] == "not_estimable" and var3["smd"]["reason"] == "zero_variance"
-    assert request(client, pid3, ds3, fid3, [option("ECOG")], design="RCT").json()["variables"][0]["smd"]["reason"] == "zero_variance"
+    assert request(client, pid3, ds3, fid3, [option("ECOG", positive_level="1")], design="RCT").json()["variables"][0]["smd"]["reason"] == "zero_variance"
+    assert request(client, pid, ds, fid, [option("ECOG", positive_level="bogus")]).status_code == 422
 
 
 def test_syn_table1_01c_chi2_and_01d_three_groups(syn_env):
@@ -192,11 +215,33 @@ def test_syn_table1_02_sparse_2xk_and_source_revision(syn_env):
     assert revised["result_id"] != baseline["result_id"]
 
 
+def test_syn_table1_02_lexical_nan_matches_c26_missing_policy(syn_env):
+    client, _, _ = syn_env
+    rows = syn_rows()
+    rows[0]["AGE"] = "nan"
+    rows[4]["AGE"] = "NaN"
+    pid, ds, fid, _ = make_table(client, rows, "SYN_LEXICAL_NAN")
+    outcome = request(client, pid, ds, fid, [option("AGE", p_enabled=True, p_method="welch_t", method_confirmed=True)])
+    assert outcome.status_code == 200, outcome.text
+    summaries = outcome.json()["variables"][0]["statistics"]
+    assert [(s["valid_n"], s["missing_n"], s["missing_percent"]) for s in summaries] == [
+        (6, 2, 25.0), (3, 1, 25.0), (3, 1, 25.0),
+    ]
+    assert outcome.json()["variables"][0]["p"]["valid_n"] == {"SYN-A": 3, "SYN-B": 3}
+    c26 = client.post(f"/api/datasets/{ds}/baseline-preview?project_id={pid}", json={
+        "group_column": "ARM", "analysis_columns": ["AGE"], "file_id": fid,
+    })
+    assert c26.status_code == 200, c26.text
+    assert [s["valid_n"] for s in c26.json()["variables"][0]["statistics"]] == [6, 3, 3]
+
+
 @pytest.mark.parametrize("column,value,code", [
     ("ARM", "", "MISSING_GROUP_VALUES"),
     ("SUBJID", "", "MISSING_SUBJECT_KEY_VALUES"),
     ("SUBJID", "SYN-002", "DUPLICATE_SUBJECT_KEY"),
     ("AGE", "inf", "INVALID_NUMERIC_VALUE"),
+    ("AGE", "+inf", "INVALID_NUMERIC_VALUE"),
+    ("AGE", "-inf", "INVALID_NUMERIC_VALUE"),
 ])
 def test_syn_table1_02_bad_source_never_echoes_cells(syn_env, column, value, code):
     client, upload, db_path = syn_env
