@@ -27,6 +27,15 @@ export function ReportWorkspace({ projectId }: { projectId: string }) {
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const selectTicket = useRef(0);
+  const commitDetail = (detail: ReportDetail) => {
+    setReport(detail);
+    setItems(previous => previous.map(item => item.id === detail.id
+      ? { ...item, status: detail.status, revision: detail.revision } : item));
+  };
+  const refreshAfterFailure = async (reportId: string) => {
+    try { commitDetail(await reportApi.get(projectId, reportId)); }
+    catch { setReport(previous => previous ? { ...previous, status: 'invalid', verified_revision: null } : previous); }
+  };
 
   useEffect(() => {
     selectTicket.current += 1;
@@ -36,7 +45,7 @@ export function ReportWorkspace({ projectId }: { projectId: string }) {
       setItems(rows);
       if (rows[0]) {
         const detail = await reportApi.get(projectId, rows[0].id, controller.signal);
-        if (!controller.signal.aborted) { setReport(detail); setBody(detail.body); }
+        if (!controller.signal.aborted) { commitDetail(detail); setBody(detail.body); }
       }
     }).catch(cause => { if (!controller.signal.aborted) setError(String(cause)); });
     return () => { selectTicket.current += 1; controller.abort(); };
@@ -47,7 +56,7 @@ export function ReportWorkspace({ projectId }: { projectId: string }) {
     setError(''); setNotice(''); setSelectedToken(''); setCellInfo('');
     try {
       const detail = await reportApi.get(projectId, id);
-      if (ticket === selectTicket.current) { setReport(detail); setBody(detail.body); }
+      if (ticket === selectTicket.current) { commitDetail(detail); setBody(detail.body); }
     } catch (cause) { if (ticket === selectTicket.current) setError(String(cause)); }
   };
   const save = async () => {
@@ -55,7 +64,7 @@ export function ReportWorkspace({ projectId }: { projectId: string }) {
     setBusy(true); setError(''); setNotice('');
     try {
       const changed = await reportApi.save(projectId, report.id, report.revision, body);
-      setReport(changed); setNotice('已保存草稿；请核验数字与来源。');
+      commitDetail(changed); setNotice('已保存草稿；请核验数字与来源。');
     } catch (cause) { setError(String(cause)); }
     finally { setBusy(false); }
   };
@@ -66,7 +75,7 @@ export function ReportWorkspace({ projectId }: { projectId: string }) {
       const inserted = `${body}\n{{${selectedToken}}}`;
       const changed = await reportApi.save(projectId, report.id, report.revision, inserted);
       const bound = await reportApi.bind(projectId, report.id, changed.revision, selectedToken);
-      setBody(inserted); setReport(bound); setNotice('已插入并绑定来源数字。');
+      setBody(inserted); commitDetail(bound); setNotice('已插入并绑定来源数字。');
     } catch (cause) { setError(String(cause)); }
     finally { setBusy(false); }
   };
@@ -76,8 +85,8 @@ export function ReportWorkspace({ projectId }: { projectId: string }) {
     try {
       if (body !== report.body) throw new Error('请先保存正文再核验。');
       const verified = await reportApi.verify(projectId, report.id);
-      setReport(verified); setNotice('来源与数字核验通过，可下载当前修订。');
-    } catch (cause) { setError(String(cause)); setReport(previous => previous ? { ...previous, status: 'invalid' } : previous); }
+      commitDetail(verified); setNotice('来源与数字核验通过，可下载当前修订。');
+    } catch (cause) { setError(String(cause)); await refreshAfterFailure(report.id); }
     finally { setBusy(false); }
   };
   const inspect = async (id: string) => {
@@ -87,7 +96,7 @@ export function ReportWorkspace({ projectId }: { projectId: string }) {
       const detail = await reportApi.cells(projectId, report.id, id);
       setCellInfo(`Numerator ${detail.source_cell_set_digest}\n${detail.cells.map(cell => `${cell.subject_id} / ${cell.column_name}`).join('\n')}` +
         (detail.denominator_cell_set_digest ? `\nDenominator ${detail.denominator_cell_set_digest}\n${detail.denominator_cells.map(cell => `${cell.subject_id} / ${cell.column_name}`).join('\n')}` : ''));
-    } catch (cause) { setCellInfo(String(cause)); }
+    } catch (cause) { setCellInfo(String(cause)); await refreshAfterFailure(report.id); }
   };
   const download = async (format: 'docx' | 'pdf') => {
     if (!report) return;
@@ -98,7 +107,7 @@ export function ReportWorkspace({ projectId }: { projectId: string }) {
       const link = document.createElement('a');
       link.href = url; link.download = `icde-report-${report.id}.${format}`;
       document.body.appendChild(link); link.click(); link.remove(); URL.revokeObjectURL(url);
-    } catch (cause) { setError(String(cause)); setReport(previous => previous ? { ...previous, status: 'stale' } : previous); }
+    } catch (cause) { setError(String(cause)); await refreshAfterFailure(report.id); }
     finally { setBusy(false); }
   };
 
@@ -114,6 +123,9 @@ export function ReportWorkspace({ projectId }: { projectId: string }) {
     {error && <p role="alert" className="text-red-700">{error}</p>}
     {notice && <p role="status">{notice}</p>}
     {report && <>
+      {report.status === 'stale' && <p role="alert" className="border border-red-700 rounded p-2 text-red-700">
+        报告来源已变化；先前核验已失效，下载已关闭。请重新检查 F06/F08 来源。
+      </p>}
       <div className="text-xs text-muted space-y-1"><p>状态：{report.status} · 修订 {report.revision} · {report.template_version} · {report.format_version}</p>
         <p>F06 {report.cohort.snapshot_id} · F08 {report.table1.result_id}</p>
         <p>源 SHA {report.cohort.source_sha256} · 派生 SHA {report.cohort.derived_sha256}</p></div>

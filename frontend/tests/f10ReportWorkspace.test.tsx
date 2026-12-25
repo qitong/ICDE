@@ -71,4 +71,18 @@ describe('F10 report workspace', () => {
     expect(host.querySelector('select')?.value).toBe('SYN-NEW-report');
     await act(async () => root.unmount());
   });
+
+  it('shows stale source on reopen and keeps downloads disabled even when list was formerly verified', async () => {
+    api.list.mockResolvedValue([{ ...summaries('SYN-P')[0], status: 'verified' }]);
+    api.get.mockResolvedValue({ ...detail('SYN-P'), status: 'stale', verified_revision: null });
+    const host = document.createElement('div'); document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(<ReportWorkspace projectId="SYN-P" />));
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('来源已变化');
+    expect(host.textContent).toContain('状态：stale');
+    expect([...host.querySelectorAll('button')].find(button => button.textContent === '下载 PDF')?.disabled).toBe(true);
+    expect([...host.querySelectorAll('button')].find(button => button.textContent === '下载 DOCX')?.disabled).toBe(true);
+    expect(api.export).not.toHaveBeenCalled();
+    await act(async () => root.unmount());
+  });
 });

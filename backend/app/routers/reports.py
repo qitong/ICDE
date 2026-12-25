@@ -126,6 +126,17 @@ def _replay(report: Report, db: Session) -> SourceBundle:
     return bundle
 
 
+def _refresh_reopen_status(report: Report, db: Session) -> None:
+    """Revalidate the saved source before a normal list/detail reopen advertises verification."""
+    if report.status == "stale":
+        return
+    try:
+        _replay(report, db)
+    except HTTPException as exc:
+        if exc.status_code != 409 or not str(exc.detail).startswith("STALE_SOURCE"):
+            raise
+
+
 @router.get("/{project_id}/report-sources")
 def list_report_sources(project_id: str, dataset_id: str = Query(...), db: Session = Depends(get_db)):
     _project(db, project_id)
@@ -168,17 +179,24 @@ def create_report(project_id: str, payload: CreateReportRequest, db: Session = D
 
 
 @router.get("/{project_id}/reports")
-def list_reports(project_id: str, db: Session = Depends(get_db)):
+def list_reports(project_id: str, response: Response, db: Session = Depends(get_db)):
     _project(db, project_id)
     rows = db.query(Report).filter(Report.project_id == project_id).order_by(Report.created_at.desc()).all()
+    for item in rows:
+        _refresh_reopen_status(item, db)
+    response.headers["Cache-Control"] = "no-store"
     return [{"id": item.id, "title": item.title, "locale": item.locale, "status": item.status,
              "revision": item.revision, "dataset_id": item.dataset_id,
              "created_at": item.created_at} for item in rows]
 
 
 @router.get("/{project_id}/reports/{report_id}")
-def get_report(project_id: str, report_id: str, db: Session = Depends(get_db)):
-    return _payload(_report(db, project_id, report_id))
+def get_report(project_id: str, report_id: str, response: Response,
+               db: Session = Depends(get_db)):
+    report = _report(db, project_id, report_id)
+    _refresh_reopen_status(report, db)
+    response.headers["Cache-Control"] = "no-store"
+    return _payload(report)
 
 
 @router.patch("/{project_id}/reports/{report_id}")
@@ -195,7 +213,7 @@ def update_report(project_id: str, report_id: str, payload: UpdateReportRequest,
         report.binding_allowances = counts
         report.binding_sequence = sequence
     report.revision += 1
-    report.status = "draft"
+    report.status = "stale" if report.status == "stale" else "draft"
     report.verified_revision = None
     db.commit()
     db.refresh(report)
@@ -222,7 +240,7 @@ def bind_report_token(project_id: str, report_id: str, payload: BindReportTokenR
     report.binding_allowances = counts
     report.binding_sequence = sequence
     report.revision += 1
-    report.status = "draft"
+    report.status = "stale" if report.status == "stale" else "draft"
     report.verified_revision = None
     db.commit()
     db.refresh(report)

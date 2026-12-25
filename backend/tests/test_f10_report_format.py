@@ -2,7 +2,8 @@
 
 import pytest
 
-from app.services.report_format import ReportNumberError, format_report_number, render_bound_text
+from app.services.report_format import (ReportNumberError, format_report_number,
+                                        render_bound_text, render_report_title)
 
 
 @pytest.mark.parametrize(
@@ -37,3 +38,12 @@ def test_bound_prose_rejects_forged_p_and_uncomputed_hr():
 def test_token_must_resolve_to_one_authoritative_source():
     with pytest.raises(ReportNumberError, match="AMBIGUOUS_TOKEN"):
         render_bound_text("N={{n}}", {"n": {"display": "8", "source": ["a", "b"]}})
+
+
+def test_typed_title_ordinals_do_not_allow_unbound_statistics():
+    assert render_report_title("Table 1 SYN baseline") == "Table 1 SYN baseline"
+    assert render_report_title("表1：基线特征") == "表1：基线特征"
+    assert render_report_title("Report 2. SYN analysis") == "Report 2. SYN analysis"
+    for hostile in ("Table 1 P=0.012", "Report 1 HR=0.51", "P=0.012", "Table 1.2"):
+        with pytest.raises(ReportNumberError, match="UNBOUND_NUMBER"):
+            render_report_title(hostile)

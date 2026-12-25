@@ -54,9 +54,9 @@ export const reportApi = {
       method: 'POST', ...json({ cohort_draft_id: draftId, table1_request: table1Request, locale, title }),
     }))).json(),
   list: async (projectId: string, signal?: AbortSignal): Promise<ReportSummary[]> =>
-    (await checked(await authenticatedFetch(`${path(projectId)}/reports`, { signal }))).json(),
+    (await checked(await authenticatedFetch(`${path(projectId)}/reports`, { signal, cache: 'no-store' }))).json(),
   get: async (projectId: string, reportId: string, signal?: AbortSignal): Promise<ReportDetail> =>
-    (await checked(await authenticatedFetch(`${path(projectId)}/reports/${encodeURIComponent(reportId)}`, { signal }))).json(),
+    (await checked(await authenticatedFetch(`${path(projectId)}/reports/${encodeURIComponent(reportId)}`, { signal, cache: 'no-store' }))).json(),
   save: async (projectId: string, reportId: string, expectedRevision: number, body: string): Promise<ReportDetail> =>
     (await checked(await authenticatedFetch(`${path(projectId)}/reports/${encodeURIComponent(reportId)}`, {
       method: 'PATCH', ...json({ expected_revision: expectedRevision, body }),

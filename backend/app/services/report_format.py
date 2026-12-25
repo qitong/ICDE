@@ -11,6 +11,11 @@ class ReportNumberError(ValueError):
 
 TOKEN_RE = re.compile(r"\{\{([a-z][a-z0-9_]*)\}\}")
 UNBOUND_DIGIT_RE = re.compile(r"\d")
+TITLE_ORDINAL_RE = re.compile(
+    r"^(?P<ordinal>(?:(?:Table|Report)\s+|(?:表|报告)\s*)[1-9][0-9]{0,2})"
+    r"(?P<tail>(?:[.:：、]\s*|\s+|$).*)$",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 def format_report_number(value: int | float, kind: str) -> str:
@@ -62,3 +67,15 @@ def render_bound_text(template: str, catalog: Mapping[str, Mapping[str, Any]]) -
         return display
 
     return TOKEN_RE.sub(replace, template)
+
+
+def render_report_title(title: str) -> str:
+    """Allow a typed document/table ordinal while keeping all statistical digits bound."""
+    if not isinstance(title, str) or not title.strip() or len(title) > 255:
+        raise ReportNumberError("INVALID_TITLE")
+    if "{{" in title or "}}" in title:
+        raise ReportNumberError("TITLE_TOKEN_UNSUPPORTED")
+    match = TITLE_ORDINAL_RE.fullmatch(title)
+    if match:
+        return match.group("ordinal") + render_bound_text(match.group("tail"), {})
+    return render_bound_text(title, {})

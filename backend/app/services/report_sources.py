@@ -14,6 +14,14 @@ from app.services.cohort_engine import CohortEngine
 from app.services.report_format import format_report_number
 from app.services.table1_statistics import _digest, _file_sha256, build_table1_result
 
+METHOD_DISPLAY = {
+    "welch_t": ("Welch 双侧 t 检验", "two-sided Welch t test"),
+    "mann_whitney_u": ("Mann–Whitney U 双侧渐近检验", "two-sided asymptotic Mann–Whitney U test"),
+    "fisher_2x2": ("Fisher 双侧精确检验", "two-sided Fisher exact test"),
+    "pearson_chi2": ("Pearson 卡方检验（不作 Yates 校正）",
+                     "Pearson chi-square test without Yates correction"),
+}
+
 
 class ReportSourceError(ValueError):
     def __init__(self, code: str, status_code: int = 422):
@@ -201,6 +209,7 @@ def build_report_sources(db: Session, project_id: str, draft_id: str,
     if show_p:
         headers.append("P")
     rows: list[dict[str, Any]] = []
+    method_sentences = []
     result_sentences = []
     options = {option.column_name: option for option in table1_model.configuration.variable_options}
 
@@ -209,6 +218,30 @@ def build_report_sources(db: Session, project_id: str, draft_id: str,
         spec = derived_ctx.column_specs[col]
         values = df[col].tolist()
         label = add(variable.label or col, "label", f"table1/{col}/label", [])
+        p_option = options[col]
+        if p_option.p_enabled and p_option.method_confirmed:
+            method_id = variable.p.method or p_option.p_method
+            if method_id not in METHOD_DISPLAY:
+                raise ReportSourceError("UNSUPPORTED_F08_METHOD")
+            method_name = METHOD_DISPLAY[method_id][0 if locale == "zh" else 1]
+            method_token = add(method_name, "label", f"{variable.p.metric_id}/method", [],
+                               status=variable.p.status, method=method_id)
+            if variable.p.status == "ok":
+                method_sentences.append((f"对 {label} 使用 {method_token}。" if locale == "zh" else
+                                         f"For {label}, the confirmed method was the {method_token}."))
+            else:
+                reason = add(variable.p.reason or variable.p.status, "label",
+                             f"{variable.p.metric_id}/reason", [], status=variable.p.status,
+                             method=method_id)
+                method_sentences.append((f"对 {label} 选定 {method_token}，但 P 不可估计（{reason}）。"
+                                         if locale == "zh" else
+                                         f"For {label}, the {method_token} was confirmed, but P was unavailable ({reason})."))
+        elif p_option.p_enabled:
+            method_sentences.append((f"{label} 的 P 方法尚未确认，未生成 P 数值。" if locale == "zh" else
+                                     f"The P method for {label} was unconfirmed; no P value was generated."))
+        else:
+            method_sentences.append((f"{label} 未请求 P 检验。" if locale == "zh" else
+                                     f"P testing was not requested for {label}."))
         selected: list[list[int]] = [list(range(len(ids)))] + [
             [i for i, group_value in enumerate(group_values) if group_value == group.value]
             for group in table1_model.groups
@@ -309,6 +342,7 @@ def build_report_sources(db: Session, project_id: str, draft_id: str,
         (f"方法：源队列 {c_n0} 例，按已确认入排规则筛选后纳入 {c_final} 例。" if locale == "zh" else
          f"Methods: {c_n0} entered the source cohort and {c_final} remained after confirmed criteria."),
         *step_sentences,
+        *method_sentences,
         (f"结果：基线表纳入 {t_total} 例。" if locale == "zh" else
          f"Results: the baseline table included {t_total} participants."),
         *result_sentences,

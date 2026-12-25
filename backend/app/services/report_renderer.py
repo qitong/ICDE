@@ -12,7 +12,7 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfgen import canvas
 
-from app.services.report_format import render_bound_text
+from app.services.report_format import render_bound_text, render_report_title
 
 
 class ReportRenderError(ValueError):
@@ -21,7 +21,7 @@ class ReportRenderError(ValueError):
 
 def render_report_content(title: str, body: str, table: dict, catalog: dict,
                           cohort: dict, table1: dict) -> dict:
-    rendered_title = render_bound_text(title, catalog)
+    rendered_title = render_report_title(title)
     rendered_body = [render_bound_text(line, catalog) for line in body.splitlines() if line.strip()]
     headers = [render_bound_text(cell, catalog) for cell in table["headers"]]
     rows = [{"label": render_bound_text(row["label"], catalog),

@@ -6,17 +6,18 @@ import sqlite3
 import zipfile
 from pathlib import Path
 
+import pytest
 from pypdf import PdfReader
 
 from tests.test_c26_baseline_preview import make_table, syn_env  # noqa: F401
 from tests.test_f08_table1_results import syn_rows
 
 
-def _confirmed_chain(client):
-    pid, source_ds, source_fid, _ = make_table(client, syn_rows(), "SYN_F10_SOURCE")
+def _confirmed_chain(client, rows=None, criteria=None, age_missing_codes=None):
+    pid, source_ds, source_fid, _ = make_table(client, rows if rows is not None else syn_rows(), "SYN_F10_SOURCE")
     draft_response = client.post(f"/api/datasets/{source_ds}/cohorts/drafts?project_id={pid}", json={
         "project_id": pid, "file_id": source_fid, "subject_key": "SUBJID",
-        "name": "SYN F10 all eligible", "criteria": [
+        "name": "SYN F10 all eligible", "criteria": criteria if criteria is not None else [
             {"step_id": "inc_age", "criterion_type": "inclusion", "column_name": "AGE",
              "operator": "gte", "value": 0},
         ],
@@ -32,7 +33,8 @@ def _confirmed_chain(client):
         "variables": [
             {"column_name": "SUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
             {"column_name": "ARM", "effective_data_type": "categorical"},
-            {"column_name": "AGE", "effective_data_type": "numeric"},
+            {"column_name": "AGE", "effective_data_type": "numeric",
+             **({"missing_codes": age_missing_codes} if age_missing_codes is not None else {})},
             {"column_name": "ECOG", "effective_data_type": "categorical"},
         ],
     })
@@ -45,10 +47,10 @@ def _confirmed_chain(client):
     return pid, draft_id, request
 
 
-def _create(client, pid, draft_id, table1_request, locale="zh"):
+def _create(client, pid, draft_id, table1_request, locale="zh", title="SYN first report"):
     return client.post(f"/api/projects/{pid}/reports", json={
         "cohort_draft_id": draft_id, "table1_request": table1_request,
-        "locale": locale, "title": "SYN first report",
+        "locale": locale, "title": title,
     })
 
 
@@ -252,3 +254,142 @@ def test_syn_report_03_categorical_denominator_and_not_estimable_reason(syn_env)
     assert any("N/A" in cell and "{{l_" in cell for row in report["table"]["rows"]
                for cell in row["cells"])
     assert client.post(f"/api/projects/{pid}/reports/{report['id']}/verify").status_code == 200
+
+
+@pytest.mark.parametrize("mutation", ["codebook", "raw"])
+@pytest.mark.parametrize("entry", ["detail", "list"])
+def test_syn_report_03_reopen_immediately_marks_source_drift_stale(syn_env, mutation, entry):
+    client, _, db_path = syn_env
+    pid, draft_id, request = _confirmed_chain(client)
+    created = _create(client, pid, draft_id, request).json()
+    rid = created["id"]
+    assert client.post(f"/api/projects/{pid}/reports/{rid}/verify").status_code == 200
+    if mutation == "codebook":
+        changed = client.patch(f"/api/datasets/{request['dataset_id']}/variables?project_id={pid}&file_id={request['file_id']}", json={
+            "variables": [{"column_name": "AGE", "label": "SYN reopened label"}],
+        })
+        assert changed.status_code == 200
+    else:
+        with sqlite3.connect(db_path) as db:
+            raw_path = Path(db.execute("SELECT file_path FROM dataset_files WHERE id = ?",
+                                       (request["file_id"],)).fetchone()[0])
+        original = raw_path.read_bytes()
+        changed = original.replace(b",10,", b",11,", 1)
+        assert changed != original
+        raw_path.chmod(0o644)
+        raw_path.write_bytes(changed)
+        raw_path.chmod(0o444)
+    if entry == "list":
+        listed = client.get(f"/api/projects/{pid}/reports")
+        assert listed.status_code == 200
+        assert listed.json()[0]["status"] == "stale"
+    reopened = client.get(f"/api/projects/{pid}/reports/{rid}")
+    assert reopened.status_code == 200
+    assert reopened.json()["status"] == "stale"
+    assert reopened.json()["verified_revision"] is None
+    assert reopened.headers["Cache-Control"] == "no-store"
+    assert client.get(f"/api/projects/{pid}/reports/{rid}/export?format=pdf").status_code == 409
+    other = client.post("/api/projects", json={"name": "SYN-OTHER-REOPEN"}).json()["id"]
+    assert client.get(f"/api/projects/{other}/reports/{rid}").status_code == 404
+    assert client.get(f"/api/projects/{other}/reports").json() == []
+
+
+def test_syn_report_03_stale_reopen_cannot_be_revived_by_concurrent_edit(syn_env):
+    client, _, _ = syn_env
+    pid, draft_id, request = _confirmed_chain(client)
+    report = _create(client, pid, draft_id, request).json()
+    rid = report["id"]
+    assert client.post(f"/api/projects/{pid}/reports/{rid}/verify").status_code == 200
+    changed = client.patch(f"/api/datasets/{request['dataset_id']}/variables?project_id={pid}&file_id={request['file_id']}", json={
+        "variables": [{"column_name": "AGE", "label": "SYN stale concurrent"}],
+    })
+    assert changed.status_code == 200
+    assert client.get(f"/api/projects/{pid}/reports/{rid}").json()["status"] == "stale"
+    edited = client.patch(f"/api/projects/{pid}/reports/{rid}", json={
+        "expected_revision": report["revision"], "body": report["body"] + "\nSYN text edit.",
+    })
+    assert edited.status_code == 200
+    assert edited.json()["status"] == "stale" and edited.json()["verified_revision"] is None
+    conflict = client.patch(f"/api/projects/{pid}/reports/{rid}", json={
+        "expected_revision": report["revision"], "body": report["body"],
+    })
+    assert conflict.status_code == 409
+    assert client.get(f"/api/projects/{pid}/reports/{rid}/export?format=docx").status_code == 409
+
+
+def test_syn_report_01_typed_title_allows_table_number_only(syn_env):
+    client, _, _ = syn_env
+    pid, draft_id, request = _confirmed_chain(client)
+    titled = _create(client, pid, draft_id, request, title="Table 1 SYN baseline")
+    assert titled.status_code == 201, titled.text
+    rid = titled.json()["id"]
+    assert client.post(f"/api/projects/{pid}/reports/{rid}/verify").status_code == 200
+    pdf = client.get(f"/api/projects/{pid}/reports/{rid}/export?format=pdf")
+    assert pdf.status_code == 200
+    assert "Table 1 SYN baseline" in "\n".join(page.extract_text() for page in PdfReader(io.BytesIO(pdf.content)).pages)
+    for hostile in ("Table 1 P=0.012", "P=0.012", "Report 1 HR=0.51"):
+        rejected = _create(client, pid, draft_id, request, title=hostile)
+        assert rejected.status_code == 422 and "UNBOUND_NUMBER" in rejected.text
+
+
+def test_syn_report_01_methods_use_confirmed_f08_method_and_preserve_unrequested(syn_env):
+    client, _, _ = syn_env
+    pid, draft_id, request = _confirmed_chain(client)
+    zh = _create(client, pid, draft_id, request).json()
+    en = _create(client, pid, draft_id, request, locale="en").json()
+    assert "Welch" in zh["rendered_body"] and "Welch" in en["rendered_body"]
+    assert any(token["method"] == "welch_t" and token["source"].endswith("/method")
+               for token in zh["catalog"].values())
+    no_p = dict(request, variables=[{"column_name": "AGE", "p_enabled": False,
+                                     "p_method": None, "method_confirmed": False}])
+    unrequested = _create(client, pid, draft_id, no_p).json()
+    assert unrequested["table1"]["variables"][0]["p"]["status"] == "not_requested"
+    assert "未请求" in unrequested["rendered_body"]
+    assert "Welch" not in unrequested["rendered_body"]
+
+
+def test_syn_report_03_pending_partial_date_cannot_form_report_source(syn_env):
+    client, _, _ = syn_env
+    rows = syn_rows()
+    for row in rows:
+        row["RANDDT"] = "2025-06-01"
+    rows[0]["RANDDT"] = "2025-06"
+    pid, source_ds, source_fid, _ = make_table(client, rows, "SYN_F10_PENDING")
+    patched = client.patch(f"/api/datasets/{source_ds}/variables?project_id={pid}&file_id={source_fid}", json={
+        "variables": [{"column_name": "RANDDT", "effective_data_type": "date"}],
+    })
+    assert patched.status_code == 200
+    draft = client.post(f"/api/datasets/{source_ds}/cohorts/drafts?project_id={pid}", json={
+        "project_id": pid, "file_id": source_fid, "subject_key": "SUBJID", "name": "SYN pending date",
+        "criteria": [{"step_id": "inc_dt", "criterion_type": "inclusion",
+                      "column_name": "RANDDT", "operator": "not_null"}],
+    })
+    assert draft.status_code == 201
+    assert draft.json()["consort"]["total_pending_adjudication_count"] >= 1
+    assert client.post(f"/api/cohorts/drafts/{draft.json()['id']}/confirm?project_id={pid}").status_code == 422
+    assert client.get(f"/api/projects/{pid}/report-sources?dataset_id={source_ds}").json() == []
+
+
+def test_syn_report_03_constant_and_all_missing_p_remain_unavailable(syn_env):
+    client, _, _ = syn_env
+    constant = syn_rows(a=(10, 10, 10, 10), b=(10, 10, 10, 10))
+    pid, draft_id, request = _confirmed_chain(client, rows=constant)
+    report = _create(client, pid, draft_id, request).json()
+    assert report["table1"]["variables"][0]["p"]["value"] is None
+    assert report["table1"]["variables"][0]["p"]["status"] == "not_estimable"
+    assert "zero_variance" in report["rendered_body"] and "Welch" in report["rendered_body"]
+    assert not any(token["kind"] == "p" for token in report["catalog"].values())
+    missing = syn_rows()
+    for row in missing:
+        row["AGE"] = "999"
+    criteria = [{"step_id": "inc_arm", "criterion_type": "inclusion",
+                 "column_name": "ARM", "operator": "not_null"}]
+    pid2, draft_id2, request2 = _confirmed_chain(client, rows=missing, criteria=criteria,
+                                                  age_missing_codes=["999"])
+    all_missing = _create(client, pid2, draft_id2, request2)
+    assert all_missing.status_code == 201, all_missing.text
+    data = all_missing.json()
+    assert data["table1"]["variables"][0]["statistics"][0]["mean"] is None
+    assert data["table1"]["variables"][0]["p"]["value"] is None
+    assert "N/A" in str(data["table"])
+    assert client.post(f"/api/projects/{pid2}/reports/{data['id']}/verify").status_code == 200
