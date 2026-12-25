@@ -1,0 +1,74 @@
+import { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ReportWorkspace } from '../src/components/workspace/ReportWorkspace';
+import type { ReportDetail, ReportSummary } from '../src/services/reportApi';
+
+(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+
+const api = vi.hoisted(() => ({
+  list: vi.fn(), get: vi.fn(), save: vi.fn(), bind: vi.fn(),
+  verify: vi.fn(), cells: vi.fn(), export: vi.fn(),
+}));
+vi.mock('../src/services/reportApi', () => ({ reportApi: api }));
+
+const detail = (projectId: string): ReportDetail => ({
+  id: `${projectId}-report`, project_id: projectId, title: 'SYN report', locale: 'en',
+  body: 'Methods: {{n_0}} enrolled.', rendered_body: 'Methods: 8 enrolled.',
+  revision: 1, status: 'draft', verified_revision: null, source_digest: 'sha256:SYN',
+  template_version: 'en-academic-v1', format_version: 'f10-display-v1',
+  cohort: { snapshot_id: 'sha256:SYN-F06', source_sha256: 'sha256:SYN-RAW',
+    derived_sha256: 'sha256:SYN-DERIVED', n0: 8, n_final: 8 },
+  table1: { result_id: 'sha256:SYN-F08', total_n: 8 },
+  catalog: { n_0: { display: '8', source: 'cohort/n0', kind: 'count', raw_value: 8,
+    status: 'ok', method: null, denominator: null,
+    source_cell_set_digest: 'sha256:SYN-CELLS', source_cell_count: 8,
+    denominator_cell_set_digest: null } },
+  table: { caption: 'Table 1. Baseline characteristics', headers: ['Variable', 'Total (N={{n_0}})'],
+    rows: [{ label: 'Age', cells: ['{{n_0}}'] }] },
+  binding_allowances: { n_0: 1 },
+});
+const summaries = (projectId: string): ReportSummary[] => [{ id: `${projectId}-report`,
+  title: 'SYN report', locale: 'en', status: 'draft', revision: 1,
+  dataset_id: `${projectId}-dataset`, created_at: '2026-12-25' }];
+
+afterEach(() => { document.body.innerHTML = ''; vi.clearAllMocks(); });
+
+describe('F10 report workspace', () => {
+  it('previews bound values and blocks download until server verification', async () => {
+    api.list.mockResolvedValue(summaries('SYN-P'));
+    api.get.mockResolvedValue(detail('SYN-P'));
+    api.verify.mockResolvedValue({ ...detail('SYN-P'), status: 'verified', verified_revision: 1 });
+    api.cells.mockResolvedValue({ source_cell_set_digest: 'sha256:SYN-CELLS',
+      cells: [{ subject_id: 'SYN-001', column_name: 'SUBJID' }],
+      denominator_cell_set_digest: null, denominator_cells: [] });
+    const host = document.createElement('div'); document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(<ReportWorkspace projectId="SYN-P" />));
+    expect(host.textContent).toContain('Methods: 8 enrolled.');
+    const download = [...host.querySelectorAll('button')].find(button => button.textContent === '下载 PDF')!;
+    expect(download.disabled).toBe(true);
+    await act(async () => { [...host.querySelectorAll('button')].find(button => button.textContent === '8')!.click(); });
+    expect(host.textContent).toContain('SYN-001 / SUBJID');
+    await act(async () => { [...host.querySelectorAll('button')].find(button => button.textContent === '核验来源与数字')!.click(); });
+    expect(api.verify).toHaveBeenCalledWith('SYN-P', 'SYN-P-report');
+    expect(download.disabled).toBe(false);
+    await act(async () => root.unmount());
+  });
+
+  it('does not populate the next project from a late previous response', async () => {
+    let resolveOld!: (rows: ReportSummary[]) => void;
+    api.list.mockImplementation((projectId: string) => projectId === 'SYN-OLD'
+      ? new Promise(resolve => { resolveOld = resolve; }) : Promise.resolve(summaries('SYN-NEW')));
+    api.get.mockResolvedValue(detail('SYN-NEW'));
+    const host = document.createElement('div'); document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(<ReportWorkspace key="SYN-OLD" projectId="SYN-OLD" />));
+    await act(async () => root.render(<ReportWorkspace key="SYN-NEW" projectId="SYN-NEW" />));
+    await act(async () => resolveOld(summaries('SYN-OLD')));
+    expect(api.get).toHaveBeenCalledWith('SYN-NEW', 'SYN-NEW-report', expect.any(AbortSignal));
+    expect(api.get).not.toHaveBeenCalledWith('SYN-OLD', 'SYN-OLD-report', expect.anything());
+    expect(host.querySelector('select')?.value).toBe('SYN-NEW-report');
+    await act(async () => root.unmount());
+  });
+});

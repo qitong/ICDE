@@ -9,10 +9,14 @@ import { ScriptMetadataView } from './ScriptMetadataView';
 import { FilePreviewView } from './FilePreviewView';
 import { ReferenceReaderView } from './ReferenceReaderView';
 import { VariablesCodebookView } from './VariablesCodebookView';
+import { ReportWorkspace } from './ReportWorkspace';
 
 export function Canvas() {
   const { state } = useApp();
   const { activeTab, selectedScriptId, selectedFilePreview, selectedDatasetId } = state;
+  if (activeTab === 'reports' && state.currentProjectId) {
+    return <ReportWorkspace key={state.currentProjectId} projectId={state.currentProjectId} />;
+  }
 
   // Variables (Clinical Codebook) tab
   if (activeTab === 'variables') {

@@ -63,6 +63,7 @@ from app.models.dataset import Dataset, DatasetFile, DatasetLineage, DatasetType
 from app.models.dataset_variable import DatasetVariable
 from app.models.project import Project
 from app.models.reference import ReferenceDocument, ReferenceSection
+from app.models.report import Report
 from app.models.script import Script, ScriptRevision
 
 logger = logging.getLogger(__name__)
@@ -1192,6 +1193,12 @@ class DeletionCoordinator:
         if scope == "dataset":
             dataset = datasets[0]
             ds_id = dataset.id
+            if self._session_has_table(Report.__tablename__):
+                self.db.query(Report).filter(
+                    or_(Report.dataset_id == ds_id, Report.cohort_draft_id.in_(
+                        self.db.query(CohortDraft.id).filter(CohortDraft.dataset_id == ds_id)
+                    ))
+                ).delete(synchronize_session="fetch")
             if self._session_has_table(CohortDraft.__tablename__):
                 draft_ids = [
                     row[0]
@@ -1241,6 +1248,10 @@ class DeletionCoordinator:
 
         # 1. Dataset / Cohort / Script subtree in strict FK topological order:
         #    CohortDateAdjudication -> CohortDraft -> DatasetVariable -> DatasetLineage -> DatasetFile -> Dataset -> ScriptRevision -> Script
+        if self._session_has_table(Report.__tablename__):
+            self.db.query(Report).filter(Report.project_id == target_id).delete(
+                synchronize_session="fetch"
+            )
         if self._session_has_table(CohortDateAdjudication.__tablename__):
             adj_filters = [CohortDateAdjudication.project_id == target_id]
             if self._session_has_table(CohortDraft.__tablename__):

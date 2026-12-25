@@ -43,6 +43,9 @@ export function TabBar() {
           },
         ]
       : []),
+    ...(state.currentProjectId
+      ? [{ type: 'reports' as const, label: 'Reports', title: 'F06/F08 溯源报告', icon: FileText }]
+      : []),
     { type: 'metadata', label: 'Metadata', icon: GitBranch },
   ];
 

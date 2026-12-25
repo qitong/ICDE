@@ -90,7 +90,7 @@ export interface Message {
 }
 
 // Tab Types
-export type TabType = 'content' | 'variables' | 'cohort' | 'reference' | 'metadata';
+export type TabType = 'content' | 'variables' | 'cohort' | 'reference' | 'reports' | 'metadata';
 
 export interface Tab {
   id: string;

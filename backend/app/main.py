@@ -18,6 +18,7 @@ from .routers import (
     event_timelines_router,
     dataset_variables_router,
     table1_results_router,
+    reports_router,
     projects_router,
     references_router,
     scripts_router,
@@ -87,6 +88,7 @@ def create_app(static_dir: Optional[Path] = None) -> FastAPI:
     application.include_router(datasets_router)
     application.include_router(dataset_variables_router)
     application.include_router(table1_results_router)
+    application.include_router(reports_router)
     application.include_router(cohorts_router)
     application.include_router(event_timelines_router)
     application.include_router(projects_router)

@@ -74,7 +74,7 @@ function comparedFieldText(profile: DatasetVariableProfile | undefined, field: s
 }
 
 export function VariablesCodebookView() {
-  const { state, projectEpochCoordinator, loadDatasets } = useApp();
+  const { state, projectEpochCoordinator, loadDatasets, setActiveTab } = useApp();
   const target = useMemo(
     () =>
       resolveActiveCodebookTarget({
@@ -820,6 +820,7 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
             datasetId={effectiveScope.datasetId}
             fileId={codebookData.file_id}
             variables={codebookData.variables}
+            onReportCreated={() => setActiveTab('reports')}
           />
         ) : baselineMode && codebookData ? (
           <BaselinePreviewPanel

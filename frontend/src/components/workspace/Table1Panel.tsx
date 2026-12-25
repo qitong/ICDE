@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { DatasetVariableProfile } from '../../types';
-import type { Table1Method, Table1ResultV1, Table1VariableOption } from '../../types/table1Result';
+import type { Table1Method, Table1Request, Table1ResultV1, Table1VariableOption } from '../../types/table1Result';
 import { getTable1Result } from '../../services/table1Api';
+import { reportApi, type ReportSource } from '../../services/reportApi';
 import { buildTable1Display, table1ToHtml, table1ToTsv } from '../../utils/table1Presentation';
 
 interface Props {
@@ -9,6 +10,7 @@ interface Props {
   datasetId: string;
   fileId: string;
   variables: DatasetVariableProfile[];
+  onReportCreated?: () => void;
 }
 
 const methodLabels: Record<Table1Method, string> = {
@@ -16,7 +18,7 @@ const methodLabels: Record<Table1Method, string> = {
   fisher_2x2: 'Fisher 2×2（双侧）', pearson_chi2: 'Pearson χ²（无 Yates 校正）',
 };
 
-export function Table1Panel({ projectId, datasetId, fileId, variables }: Props) {
+export function Table1Panel({ projectId, datasetId, fileId, variables, onReportCreated }: Props) {
   const [studyDesign, setStudyDesign] = useState<'RCT' | 'RWS'>('RCT');
   const [groupColumn, setGroupColumn] = useState('');
   const [selected, setSelected] = useState<string[]>([]);
@@ -29,6 +31,13 @@ export function Table1Panel({ projectId, datasetId, fileId, variables }: Props) 
   const [error, setError] = useState('');
   const [copyNotice, setCopyNotice] = useState('');
   const [loading, setLoading] = useState(false);
+  const [resultRequest, setResultRequest] = useState<Table1Request | null>(null);
+  const [reportSources, setReportSources] = useState<ReportSource[] | null>(null);
+  const [reportDraftId, setReportDraftId] = useState('');
+  const [reportLocale, setReportLocale] = useState<'zh' | 'en'>('zh');
+  const [reportTitle, setReportTitle] = useState('Cohort and baseline table');
+  const [reportBusy, setReportBusy] = useState(false);
+  const [reportError, setReportError] = useState('');
   const active = useRef<{ controller: AbortController; ticket: number } | null>(null);
   const ticketRef = useRef(0);
   const sourceKey = JSON.stringify([projectId, datasetId, fileId, variables]);
@@ -44,6 +53,9 @@ export function Table1Panel({ projectId, datasetId, fileId, variables }: Props) 
     active.current?.controller.abort();
     active.current = null;
     setResult(null);
+    setResultRequest(null);
+    setReportSources(null);
+    setReportDraftId('');
     if (clearDiagnostics) setDiagnostics({});
     setError('');
     setCopyNotice('');
@@ -57,6 +69,9 @@ export function Table1Panel({ projectId, datasetId, fileId, variables }: Props) 
     active.current?.controller.abort();
     active.current = null;
     setResult(null);
+    setResultRequest(null);
+    setReportSources(null);
+    setReportDraftId('');
     setDiagnostics({});
     setError('');
     setCopyNotice('');
@@ -87,11 +102,13 @@ export function Table1Panel({ projectId, datasetId, fileId, variables }: Props) 
     active.current = { controller, ticket };
     setLoading(true);
     try {
-      const response = await getTable1Result({ project_id: projectId, dataset_id: datasetId,
+      const request: Table1Request = { project_id: projectId, dataset_id: datasetId,
         file_id: fileId, study_design: studyDesign, group_column: groupColumn,
-        variables: selected.map(name => optionFor(name)) }, controller.signal);
+        variables: selected.map(name => optionFor(name)) };
+      const response = await getTable1Result(request, controller.signal);
       if (active.current?.ticket === ticket && !controller.signal.aborted) {
         setResult(response);
+        setResultRequest(request);
         setDiagnostics(Object.fromEntries(response.variables.map(variable => [variable.column_name, {
           validN: response.groups.map(group => `${group.label || group.value}=${variable.statistics.find(s =>
             s.group_value === group.value)?.valid_n}`).join(' / '),
@@ -110,6 +127,32 @@ export function Table1Panel({ projectId, datasetId, fileId, variables }: Props) 
     }
   };
   const display = useMemo(() => result ? buildTable1Display(result) : null, [result]);
+  const openReportForm = async () => {
+    const ticket = ticketRef.current;
+    setReportError('');
+    setReportBusy(true);
+    try {
+      const sources = await reportApi.sources(projectId, datasetId);
+      if (ticket === ticketRef.current) {
+        setReportSources(sources);
+        setReportDraftId(sources[0]?.draft_id || '');
+      }
+    } catch (cause) {
+      if (ticket === ticketRef.current) setReportError(cause instanceof Error ? cause.message : '无法读取已确认队列');
+    } finally { if (ticket === ticketRef.current) setReportBusy(false); }
+  };
+  const createReport = async () => {
+    if (!resultRequest || !reportDraftId) return;
+    const ticket = ticketRef.current;
+    setReportBusy(true);
+    setReportError('');
+    try {
+      await reportApi.create(projectId, reportDraftId, resultRequest, reportLocale, reportTitle);
+      if (ticket === ticketRef.current) onReportCreated?.();
+    } catch (cause) {
+      if (ticket === ticketRef.current) setReportError(cause instanceof Error ? cause.message : '报告创建失败');
+    } finally { if (ticket === ticketRef.current) setReportBusy(false); }
+  };
   const copy = async (format: 'HTML' | 'TSV') => {
     if (!display) return;
     try {
@@ -202,7 +245,20 @@ export function Table1Panel({ projectId, datasetId, fileId, variables }: Props) 
           {row.cells.map((cell, j) => <td key={j} className="p-2 text-center">{cell}</td>)}</tr>)}</tbody>
       </table></div>
       <div className="flex gap-2"><button type="button" onClick={() => void copy('HTML')} className="border rounded px-2 py-1">复制 HTML</button>
-        <button type="button" onClick={() => void copy('TSV')} className="border rounded px-2 py-1">复制 TSV</button></div>
+        <button type="button" onClick={() => void copy('TSV')} className="border rounded px-2 py-1">复制 TSV</button>
+        <button type="button" onClick={() => void openReportForm()} disabled={reportBusy} className="border rounded px-2 py-1">创建溯源报告</button></div>
+      {reportSources && <div className="border border-border rounded p-3 space-y-2" aria-label="创建 F10 报告">
+        {reportSources.length === 0 ? <p>此分析数据集没有已确认 F06 队列。</p> : <>
+          <label className="block">已确认队列 <select value={reportDraftId} onChange={event => setReportDraftId(event.target.value)}>
+            {reportSources.map(source => <option key={source.draft_id} value={source.draft_id}>{source.name}</option>)}
+          </select></label>
+          <label className="block">报告语言 <select value={reportLocale} onChange={event => setReportLocale(event.target.value as 'zh' | 'en')}>
+            <option value="zh">中文</option><option value="en">English</option></select></label>
+          <label className="block">标题 <input value={reportTitle} onChange={event => setReportTitle(event.target.value)} className="border rounded p-1" /></label>
+          <button type="button" onClick={() => void createReport()} disabled={reportBusy || !reportTitle.trim()} className="rounded bg-primary text-white px-3 py-1">生成报告草稿</button>
+        </>}
+      </div>}
+      {reportError && <p role="alert" className="text-red-700">{reportError}</p>}
       {copyNotice && <p role="status">{copyNotice}</p>}
       <div className="text-xs text-muted space-y-1">{display.notes.map((note, i) => <p key={i}>{note}</p>)}</div>
     </div>}
