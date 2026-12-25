@@ -9,7 +9,7 @@ from app.models.cohort import CohortDateAdjudication, CohortDraft
 from app.models.dataset import Dataset, DatasetType
 from app.schemas.table1_result import Table1Request
 from app.services.codebook_service import CodebookService
-from app.services.cohort_compiler import is_column_missing_cell
+from app.services.cohort_compiler import format_atomic_condition_label, is_column_missing_cell
 from app.services.cohort_engine import CohortEngine
 from app.services.report_format import format_report_number
 from app.services.table1_statistics import _digest, _file_sha256, build_table1_result
@@ -40,6 +40,22 @@ class SourceBundle:
     denominator_cells: dict[str, list[dict[str, str]]]
     source_digest: str
     default_body: str
+
+
+def _report_step_label(step: Any, column_specs: dict[str, Any], locale: str) -> str:
+    """Translate only F06's generated step wording, retaining custom labels verbatim."""
+    if locale != "en":
+        return step.label
+    condition_labels = [format_atomic_condition_label(condition, column_specs[condition.column_name])
+                        for condition in step.conditions]
+    generated_joiner = " 且 " if step.logic == "AND" else " 或 "
+    generated_prefix = "纳入" if step.criterion_type == "inclusion" else "排除"
+    generated = f"{generated_prefix}：{generated_joiner.join(condition_labels)}"
+    if step.label != generated:
+        return step.label
+    english_joiner = " and " if step.logic == "AND" else " or "
+    english_prefix = "Inclusion" if step.criterion_type == "inclusion" else "Exclusion"
+    return f"{english_prefix}: {english_joiner.join(condition_labels)}"
 
 
 def build_report_sources(db: Session, project_id: str, draft_id: str,
@@ -168,7 +184,8 @@ def build_report_sources(db: Session, project_id: str, draft_id: str,
                       "partial_date_excluded_subjects"):
             removed.update(str(item.subject_id) for item in getattr(step, field))
         remaining -= removed
-        name = add(step.label, "label", f"cohort/{step.step_id}/label", [])
+        name = add(_report_step_label(step, source_ctx.column_specs, locale), "label",
+                   f"cohort/{step.step_id}/label", [])
         n_out = add(step.n_out, "count", f"cohort/{step.step_id}/n_out",
                     predicate_cells(remaining))
         rule_ids = [str(item.subject_id) for item in step.rule_excluded_subjects]
@@ -209,6 +226,7 @@ def build_report_sources(db: Session, project_id: str, draft_id: str,
     if show_p:
         headers.append("P")
     rows: list[dict[str, Any]] = []
+    row_separator = "：" if locale == "zh" else ":"
     method_sentences = []
     result_sentences = []
     options = {option.column_name: option for option in table1_model.configuration.variable_options}
@@ -264,7 +282,7 @@ def build_report_sources(db: Session, project_id: str, draft_id: str,
         missing_cells = [f"{stat_cell('missing_n', 'count', i, cells_by_stat[i])} "
                          f"({stat_cell('missing_percent', 'percent', i, cells_by_stat[i])}%)"
                          for i in range(len(selected))]
-        rows.append({"label": f"{label} · Missing n (%)", "cells": missing_cells +
+        rows.append({"label": f"{label}{row_separator} Missing n (%)", "cells": missing_cells +
                      ([""] if show_smd else []) + ([""] if show_p else [])})
         rows.append({"label": "有效分母 n" if locale == "zh" else "Valid denominator n",
                      "cells": [stat_cell("valid_n", "count", i, valid_by_stat[i]) for i in range(len(selected))] +
@@ -292,7 +310,7 @@ def build_report_sources(db: Session, project_id: str, draft_id: str,
                      f"{stat_cell('mean', 'description', i, valid_by_stat[i])} "
                      f"({stat_cell('sd', 'description', i, valid_by_stat[i])})"
                      for i, stat in enumerate(variable.statistics)]
-            rows.append({"label": f"{label} · Mean (SD)", "cells": means +
+            rows.append({"label": f"{label}{row_separator} Mean (SD)", "cells": means +
                          ([smd_token] if show_smd else []) + ([p_token] if show_p else [])})
             medians = ["N/A" if stat.median is None else
                        f"{stat_cell('median', 'description', i, valid_by_stat[i])} "
@@ -328,7 +346,7 @@ def build_report_sources(db: Session, project_id: str, draft_id: str,
                                          matched, denominator=stat.valid_n,
                                          denominator_pairs=valid_by_stat[stat_index]) if stat.valid_n else "N/A")
                     level_cells.append(f"{count_token} ({percent_token}%)")
-                rows.append({"label": f"{label} · {level_token} n (%)", "cells": level_cells +
+                rows.append({"label": f"{label}{row_separator} {level_token} n (%)", "cells": level_cells +
                              ([smd_token if row_index == 0 else ""] if show_smd else []) +
                              ([p_token if row_index == 0 else ""] if show_p else [])})
         if variable.smd.status == "ok" and options[col].show_smd:

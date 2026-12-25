@@ -6,6 +6,7 @@ import re
 from docx import Document
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
+from docx.shared import Mm, Pt
 from pypdf import PdfReader
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfbase import pdfmetrics
@@ -40,26 +41,55 @@ def render_report_content(title: str, body: str, table: dict, catalog: dict,
 
 def _docx_border(table) -> None:
     borders = OxmlElement("w:tblBorders")
-    for side in ("top", "bottom", "insideH"):
+    for side in ("top", "bottom"):
         edge = OxmlElement(f"w:{side}")
         edge.set(qn("w:val"), "single")
-        edge.set(qn("w:sz"), "12" if side != "insideH" else "6")
+        edge.set(qn("w:sz"), "12")
         borders.append(edge)
-    for side in ("left", "right", "insideV"):
+    for side in ("left", "right", "insideH", "insideV"):
         edge = OxmlElement(f"w:{side}")
         edge.set(qn("w:val"), "nil")
         borders.append(edge)
     table._tbl.tblPr.append(borders)
+    header_row = table.rows[0]
+    header = OxmlElement("w:tblHeader")
+    header.set(qn("w:val"), "true")
+    header_row._tr.get_or_add_trPr().append(header)
+    for cell in header_row.cells:
+        cell_borders = OxmlElement("w:tcBorders")
+        bottom = OxmlElement("w:bottom")
+        bottom.set(qn("w:val"), "single")
+        bottom.set(qn("w:sz"), "6")
+        cell_borders.append(bottom)
+        cell._tc.get_or_add_tcPr().append(cell_borders)
 
 
 def build_docx(content: dict) -> bytes:
     doc = Document()
+    section = doc.sections[0]
+    section.page_width = Mm(297 if len(content["headers"]) > 6 else 210)
+    section.page_height = Mm(210 if len(content["headers"]) > 6 else 297)
+    section.left_margin = section.right_margin = Mm(15)
+    section.top_margin = section.bottom_margin = Mm(15)
     doc.add_heading(content["title"], level=1)
     for line in content["body"]:
-        doc.add_paragraph(line)
+        paragraph = doc.add_paragraph(line)
+        paragraph.paragraph_format.space_after = Pt(6)
     if content.get("caption"):
-        doc.add_paragraph(content["caption"])
+        caption = doc.add_paragraph(content["caption"])
+        caption.paragraph_format.keep_with_next = True
+        caption.paragraph_format.space_after = Pt(4)
     table = doc.add_table(rows=1 + len(content["rows"]), cols=len(content["headers"]))
+    table.autofit = False
+    available_width = section.page_width - section.left_margin - section.right_margin
+    first_width = Mm(52)
+    metric_width = (available_width - first_width) // (len(content["headers"]) - 1)
+    widths = [first_width] + [metric_width] * (len(content["headers"]) - 1)
+    for column, width in zip(table.columns, widths):
+        column.width = width
+    for row in table.rows:
+        for cell, width in zip(row.cells, widths):
+            cell.width = width
     _docx_border(table)
     for index, text in enumerate(content["headers"]):
         table.cell(0, index).text = text
@@ -67,7 +97,17 @@ def build_docx(content: dict) -> bytes:
         table.cell(row_index, 0).text = row["label"]
         for col_index, text in enumerate(row["cells"], 1):
             table.cell(row_index, col_index).text = text
-    doc.add_paragraph(content["footer"])
+    for row in table.rows:
+        for cell in row.cells:
+            for paragraph in cell.paragraphs:
+                paragraph.paragraph_format.space_after = Pt(0)
+                for run in paragraph.runs:
+                    run.font.size = Pt(9.5)
+    footer = doc.add_paragraph(content["footer"])
+    footer.paragraph_format.keep_together = True
+    footer.paragraph_format.space_before = Pt(6)
+    for run in footer.runs:
+        run.font.size = Pt(8)
     output = BytesIO()
     doc.save(output)
     return output.getvalue()

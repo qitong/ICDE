@@ -5,6 +5,7 @@ import re
 import sqlite3
 import zipfile
 from pathlib import Path
+from xml.etree import ElementTree as ET
 
 import pytest
 from pypdf import PdfReader
@@ -393,3 +394,63 @@ def test_syn_report_03_constant_and_all_missing_p_remain_unavailable(syn_env):
     assert data["table1"]["variables"][0]["p"]["value"] is None
     assert "N/A" in str(data["table"])
     assert client.post(f"/api/projects/{pid2}/reports/{data['id']}/verify").status_code == 200
+
+
+def test_syn_report_01_small_p_export_has_three_docx_rules_and_readable_separator(syn_env):
+    client, _, _ = syn_env
+    rows = syn_rows(a=(10, 12, 14, 16), b=(30, 32, 34, 36))
+    pid, draft_id, request = _confirmed_chain(client, rows=rows)
+    for locale, title, sentence in (
+        ("zh", "表1：SYN 基线特征", "P 为 <0.001"),
+        ("en", "Table 1 SYN baseline", "P for AGE was <0.001"),
+    ):
+        created = _create(client, pid, draft_id, request, locale=locale, title=title)
+        assert created.status_code == 201, created.text
+        report = created.json()
+        assert sentence in report["rendered_body"]
+        assert "-7.746" in report["rendered_body"]
+        assert "Welch" in report["rendered_body"]
+        assert all("·" not in row["label"] for row in report["table"]["rows"])
+        assert client.post(f"/api/projects/{pid}/reports/{report['id']}/verify").status_code == 200
+        docx = client.get(f"/api/projects/{pid}/reports/{report['id']}/export?format=docx")
+        pdf = client.get(f"/api/projects/{pid}/reports/{report['id']}/export?format=pdf")
+        assert docx.status_code == pdf.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(docx.content)) as archive:
+            root = ET.fromstring(archive.read("word/document.xml"))
+        ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+        borders = root.find(".//w:tbl/w:tblPr/w:tblBorders", ns)
+        assert borders is not None
+        assert {side.tag.split("}")[-1]: side.attrib.get(f"{{{ns['w']}}}val") for side in borders} == {
+            "top": "single", "bottom": "single", "left": "nil", "right": "nil",
+            "insideH": "nil", "insideV": "nil",
+        }
+        header_cells = root.findall(".//w:tbl/w:tr[1]/w:tc", ns)
+        assert len(header_cells) == len(report["table"]["headers"])
+        assert all(cell.find("w:tcPr/w:tcBorders/w:bottom", ns) is not None
+                   for cell in header_cells)
+        pdf_text = "\n".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(pdf.content)).pages)
+        assert sentence in pdf_text and "-7.746" in pdf_text
+        expected_label = "AGE： Mean (SD)" if locale == "zh" else "AGE: Mean (SD)"
+        assert expected_label in pdf_text
+
+
+def test_syn_report_01_english_localizes_only_generated_f06_step_labels(syn_env):
+    client, _, _ = syn_env
+    generated = [
+        {"step_id": "inc_age", "criterion_type": "inclusion", "logic": "AND",
+         "conditions": [
+             {"column_name": "AGE", "operator": "gte", "value": 0},
+             {"column_name": "ECOG", "operator": "neq", "value": "9"},
+         ]},
+        {"step_id": "exc_age", "criterion_type": "exclusion", "column_name": "AGE",
+         "operator": "lt", "value": 0},
+    ]
+    pid, draft_id, request = _confirmed_chain(client, criteria=generated)
+    report = _create(client, pid, draft_id, request, locale="en").json()
+    assert "After Inclusion: AGE >= 0 and ECOG != 9" in report["rendered_body"]
+    assert "After Exclusion: AGE < 0" in report["rendered_body"]
+    assert "纳入：" not in report["rendered_body"] and "排除：" not in report["rendered_body"]
+    custom = [{**generated[0], "label": "纳入：SYN 自命名标签"}]
+    pid2, draft_id2, request2 = _confirmed_chain(client, criteria=custom)
+    preserved = _create(client, pid2, draft_id2, request2, locale="en").json()
+    assert "After 纳入：SYN 自命名标签" in preserved["rendered_body"]
