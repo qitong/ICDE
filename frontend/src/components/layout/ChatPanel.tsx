@@ -3,6 +3,7 @@ import { MessageList } from '../chat/MessageList';
 import { ChatInput } from '../chat/ChatInput';
 import { CapabilitiesDrawer } from '../chat/CapabilitiesDrawer';
 import { SessionAuditDrawer } from '../chat/SessionAuditDrawer';
+import { GovernanceAuditDrawer } from '../workspace/GovernanceAuditDrawer';
 import { LLMSettingsModal } from '../modals/LLMSettingsModal';
 import {
   Activity,
@@ -27,6 +28,7 @@ import type { HarnessStatus } from '../../types';
 
 export function ChatPanel() {
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [governanceOpen, setGovernanceOpen] = useState(false);
   const [harnessStatusEntry, setHarnessStatusEntry] = useState<{
     projectId: string | null;
     status: HarnessStatus | null;
@@ -186,6 +188,11 @@ export function ChatPanel() {
           </div>
         </div>
         <div className="flex items-center gap-1">
+          <button type="button" aria-label="打开课题级数据治理审计" title="课题级数据治理审计"
+            disabled={!state.currentProjectId} onClick={() => setGovernanceOpen(true)}
+            className="p-2 rounded-lg text-muted hover:text-foreground hover:bg-surface disabled:opacity-40">
+            <ShieldCheck size={16} />
+          </button>
           <button
             type="button"
             onClick={() => setHistoryDrawerOpen(!state.historyDrawerOpen)}
@@ -269,6 +276,7 @@ export function ChatPanel() {
         conversationId={state.currentConversationId}
         coordinator={projectEpochCoordinator}
       />
+      <GovernanceAuditDrawer isOpen={governanceOpen} onClose={() => setGovernanceOpen(false)} projectId={state.currentProjectId} />
 
       {/* Right-panel Capabilities & Synthetic Demo Drawer */}
       <CapabilitiesDrawer

@@ -1133,6 +1133,12 @@ def re_derive_dataset(
         if raw_snapshot is not None:
             guard.verify_raw_files_unchanged(raw_snapshot)
 
+        from app.services.governance_audit_service import append_event, digest_structured
+        append_event(db, project_id=bound_project_id, event_type="dataset_rederived",
+                     asset_id=target_dataset.id, asset_sha256=digest_structured({
+                         "dataset_id": target_dataset.id, "source_id": target_source.id,
+                         "script_sha256": executed_code_sha,
+                     }))
         db.commit()
     except Exception as exc:
         db.rollback()

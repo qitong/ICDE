@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 
 import app.config as app_config
 from ..database import get_db
+from ..services.governance_audit_service import append_event, digest_structured
 from ..harness.workspace_guard import WorkspaceGuard
 from ..models.cohort import CohortDateAdjudication, CohortDraft
 from ..models.dataset import Dataset
@@ -781,6 +782,10 @@ async def upsert_cohort_date_adjudications(
         if draft.status == "confirmed":
             draft.status = "draft"
 
+        append_event(db, project_id=draft.project_id, event_type="cohort_adjudication_updated",
+                     asset_id=draft.id, asset_sha256=digest_structured({
+                         "draft_id": draft.id, "decision_count": len(staged_upserts),
+                     }))
         db.commit()
         db.refresh(draft)
         return _evaluate_draft_detail(db, draft, dataset, ctx_override=ctx)
@@ -1140,6 +1145,11 @@ async def confirm_cohort_draft(
 
         guard.verify_raw_files_unchanged(raw_snapshot)
 
+        append_event(db, project_id=required_pid, event_type="cohort_confirmed",
+                     asset_id=draft.id, asset_sha256=digest_structured({
+                         "dataset_id": exec_res.dataset.id, "script_id": script.id,
+                         "criteria": draft.criteria_json,
+                     }))
         db.commit()
         committed = True
         db.refresh(draft)

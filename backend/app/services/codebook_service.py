@@ -41,6 +41,7 @@ from app.services.file_parser import (
     _detect_csv_file_encoding,
     _detect_csv_leading_zero_columns,
 )
+from app.services.governance_audit_service import append_event, digest_structured
 
 STANDARD_NA_STRINGS = ["", "NaN", "nan", "NAN", "null", "NULL"]
 NON_NUMERIC_STRING_LITERALS = {
@@ -1168,6 +1169,8 @@ class CodebookService:
             if raw_snapshot is not None:
                 guard.verify_raw_files_unchanged(raw_snapshot)
 
+            append_event(db, project_id=dataset.project_id, event_type="codebook_updated",
+                         asset_id=dataset.id, asset_sha256=digest_structured(staged_changes))
             db.commit()
         except Exception:
             db.rollback()
@@ -1247,6 +1250,10 @@ class CodebookService:
             if raw_snapshot is not None:
                 guard.verify_raw_files_unchanged(raw_snapshot)
 
+            append_event(db, project_id=dataset.project_id, event_type="codebook_updated",
+                         asset_id=dataset.id, asset_sha256=digest_structured({
+                             "reset_columns": sorted(target_cols), "type_only": reset_type_only,
+                         }))
             db.commit()
         except Exception:
             db.rollback()

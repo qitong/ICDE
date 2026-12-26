@@ -62,6 +62,7 @@ from app.models.cohort import CohortDateAdjudication, CohortDraft
 from app.models.dataset import Dataset, DatasetFile, DatasetLineage, DatasetType
 from app.models.dataset_variable import DatasetVariable
 from app.models.project import Project
+from app.models.governance_audit import GovernanceAuditEvent
 from app.models.reference import ReferenceDocument, ReferenceSection
 from app.models.report import Report
 from app.models.script import Script, ScriptRevision
@@ -1383,6 +1384,11 @@ class DeletionCoordinator:
         if self._session_has_table(ReferenceDocument.__tablename__):
             self.db.query(ReferenceDocument).filter(
                 ReferenceDocument.project_id == target_id
+            ).delete(synchronize_session="fetch")
+
+        if self._session_has_table(GovernanceAuditEvent.__tablename__):
+            self.db.query(GovernanceAuditEvent).filter(
+                GovernanceAuditEvent.project_id == target_id
             ).delete(synchronize_session="fetch")
 
         self.db.expire(project)

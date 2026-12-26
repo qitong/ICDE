@@ -144,8 +144,11 @@ class TestTrustedDataSpaceAcceptanceSuite:
     """Verify end-to-end `TDS-SYN-01..04` execution, zero host side-effects, and R1 hardenings."""
 
     def test_run_acceptance_suite_in_process_restores_globals_and_verifies_r1_assertions(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        # Scope temporary-directory leak detection to this test process. Other
+        # worktrees may run the same acceptance suite concurrently on the host.
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
         uploads_before = (
             sorted(p.name for p in WORKSPACE_UPLOADS_DIR.iterdir())
             if WORKSPACE_UPLOADS_DIR.exists()

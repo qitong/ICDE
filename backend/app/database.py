@@ -581,6 +581,7 @@ def init_db(target_engine: Optional[Engine] = None) -> None:
         lineage,
         script,
         chat,
+        governance_audit,
     )
     from .harness import approval_store  # noqa: F401
 

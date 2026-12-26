@@ -1,0 +1,176 @@
+"""C31 synthetic acceptance: closed audit chain, isolation, tamper and disclosure scan."""
+
+import hashlib
+import sqlite3
+import stat
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+
+from app.services.governance_audit_service import append_event
+from tests.test_c26_baseline_preview import make_table, syn_env  # noqa: F401
+from tests.test_f08_table1_results import syn_rows
+
+
+def _path(pid):
+    return f"/api/projects/{pid}/governance-audit"
+
+
+def test_syn_audit_01_real_upload_codebook_and_cohort_with_chain_and_scan(syn_env):
+    client, upload, db_path = syn_env
+    rows = syn_rows()
+    rows[0]["NOTE"] = "SYN-CANARY-PATIENT-SAMPLE"
+    pid, ds, fid, filename = make_table(client, rows, "SYN_ADSL")
+    raw = upload / ds / filename
+    raw_sha = hashlib.sha256(raw.read_bytes()).hexdigest()
+    draft = client.post(f"/api/datasets/{ds}/cohorts/drafts?project_id={pid}", json={
+        "project_id": pid, "file_id": fid, "subject_key": "SUBJID",
+        "name": "SYN eligible", "criteria": [{
+            "step_id": "age", "criterion_type": "inclusion", "column_name": "AGE",
+            "operator": "gte", "value": 0,
+        }],
+    })
+    assert draft.status_code == 201, draft.text
+    confirmed = client.post(f"/api/cohorts/drafts/{draft.json()['id']}/confirm?project_id={pid}")
+    assert confirmed.status_code == 201, confirmed.text
+    page = client.get(_path(pid)).json()
+    assert [event["event_type"] for event in reversed(page["events"])] == [
+        "raw_upload_locked", "codebook_updated", "cohort_confirmed",
+    ]
+    assert page["total"] == 3
+    assert page["events"][0]["sequence"] == 3
+
+    # Table 1 confirmation is persisted through report creation, once source data is ready.
+    derived = confirmed.json()["derived_dataset"]
+    d_id, d_fid = derived["id"], derived["files"][0]["id"]
+    patch = client.patch(f"/api/datasets/{d_id}/variables?project_id={pid}&file_id={d_fid}", json={
+        "variables": [
+            {"column_name": "SUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+            {"column_name": "ARM", "effective_data_type": "categorical"},
+            {"column_name": "AGE", "effective_data_type": "numeric"},
+        ],
+    })
+    assert patch.status_code == 200, patch.text
+    table1 = {"project_id": pid, "dataset_id": d_id, "file_id": d_fid,
+              "study_design": "RWS", "group_column": "ARM", "variables": [
+                  {"column_name": "AGE", "p_enabled": True, "p_method": "welch_t",
+                   "method_confirmed": True},
+              ]}
+    report = client.post(f"/api/projects/{pid}/reports", json={
+        "cohort_draft_id": draft.json()["id"], "table1_request": table1,
+        "locale": "zh", "title": "SYN report",
+    })
+    assert report.status_code == 201, report.text
+    page = client.get(_path(pid)).json()
+    assert [e["event_type"] for e in reversed(page["events"])] == [
+        "raw_upload_locked", "codebook_updated", "cohort_confirmed",
+        "codebook_updated", "table1_confirmed",
+    ]
+    assert client.get(f"{_path(pid)}/verify").json() == {
+        "chain_valid": True, "checked_events": 5, "first_broken_event_id": None,
+    }
+    exported = client.get(f"{_path(pid)}/export")
+    assert exported.status_code == 200, exported.text
+    assert exported.json()["verification"]["chain_valid"] is True
+    assert set(exported.json()["events"][0]) == {
+        "id", "project_id", "sequence", "event_type", "asset_id", "asset_sha256",
+        "occurred_at", "prev_hash", "event_hash",
+    }
+    assert "SYN-CANARY" not in exported.text and "SYN-001" not in exported.text
+    assert "21 CFR Part 11" in exported.text
+    off = client.post(f"{_path(pid)}/disclosure-scan", json={"cells": [[3, 8]]}).json()
+    assert off["enabled"] is False and off["small_cell_warning_count"] == 0
+    scan = client.post(f"{_path(pid)}/disclosure-scan", json={
+        "enabled": True, "k": 5, "cells": [[3, 8], [0, 5]],
+    }).json()
+    assert scan["small_cell_warning_count"] == 1 and scan["positions"] == [[0, 0]]
+    assert "3" not in str(scan["positions"])
+    assert stat.S_IMODE(raw.stat().st_mode) == 0o444
+    assert hashlib.sha256(raw.read_bytes()).hexdigest() == raw_sha
+
+
+def test_syn_audit_02_empty_export_and_project_deletion(syn_env):
+    client, _, db_path = syn_env
+    pid = client.post("/api/projects", json={"name": "SYN-GOV-EMPTY"}).json()["id"]
+    assert client.get(f"{_path(pid)}/verify").json() == {
+        "chain_valid": True, "checked_events": 0, "first_broken_event_id": None,
+    }
+    with sqlite3.connect(db_path) as db:
+        db.execute("UPDATE projects SET description = ? WHERE id = ?", ("SYN-CANARY-SECRET-KEY", pid))
+    assert "SYN-CANARY" not in client.get(f"{_path(pid)}/export").text
+    assert client.delete(f"/api/projects/{pid}").status_code == 204
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT COUNT(*) FROM governance_audit_events WHERE project_id = ?", (pid,)).fetchone()[0] == 0
+
+
+def test_syn_audit_03_tamper_precise_break_and_cross_project_404(syn_env):
+    client, _, db_path = syn_env
+    pid = client.post("/api/projects", json={"name": "SYN-GOV-P1"}).json()["id"]
+    other = client.post("/api/projects", json={"name": "SYN-GOV-P2"}).json()["id"]
+    with sqlite3.connect(db_path) as connection:
+        for event_type in ("raw_upload_locked", "codebook_updated", "cohort_confirmed", "table1_confirmed"):
+            # Direct service invocation tests the canonical four-link sequence independently of upstream fixtures.
+            from sqlalchemy import create_engine
+            from sqlalchemy.orm import Session
+            engine = create_engine(f"sqlite:///{db_path}")
+            with Session(engine) as db:
+                append_event(db, project_id=pid, event_type=event_type,
+                             asset_id=str(uuid.uuid4()), asset_sha256="a" * 64)
+                db.commit()
+            engine.dispose()
+        assert client.get(f"{_path(pid)}/verify").json() == {
+            "chain_valid": True, "checked_events": 4, "first_broken_event_id": None,
+        }
+        middle_id = connection.execute(
+            "SELECT id FROM governance_audit_events WHERE project_id = ? AND sequence = 2", (pid,)
+        ).fetchone()[0]
+        connection.execute("UPDATE governance_audit_events SET occurred_at = ? WHERE id = ?",
+                           ("2026-01-01T00:00:00.000Z", middle_id))
+    broken = client.get(f"{_path(pid)}/verify").json()
+    assert broken == {"chain_valid": False, "checked_events": 2,
+                      "first_broken_event_id": middle_id}
+    with sqlite3.connect(db_path) as db:
+        db.execute("UPDATE governance_audit_events SET event_type = ? WHERE id = ?",
+                   ("SYN-CANARY-SECRET-KEY", middle_id))
+    assert client.get(f"{_path(pid)}/export").status_code == 409
+    assert "SYN-CANARY" not in client.get(f"{_path(pid)}/export").text
+    assert client.get(f"{_path(other)}/verify").json()["chain_valid"] is True
+    assert client.get(_path(str(uuid.uuid4()))).status_code == 404
+    for method in (client.patch, client.put, client.delete):
+        assert method(f"{_path(pid)}/{middle_id}").status_code in (404, 405)
+    assert client.delete(f"/api/projects/{pid}").status_code == 204
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT COUNT(*) FROM governance_audit_events WHERE project_id = ?", (pid,)).fetchone()[0] == 0
+
+
+def test_syn_audit_concurrent_appends_serialize_without_forks(syn_env):
+    client, _, db_path = syn_env
+    pid = client.post("/api/projects", json={"name": "SYN-GOV-CONCURRENT"}).json()["id"]
+
+    def write(index):
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import Session
+        engine = create_engine(f"sqlite:///{db_path}", connect_args={"timeout": 30})
+        try:
+            with Session(engine) as db:
+                append_event(db, project_id=pid, event_type="codebook_updated",
+                             asset_id=str(uuid.uuid4()), asset_sha256=f"{index:064x}")
+                db.commit()
+        finally:
+            engine.dispose()
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(write, range(12)))
+    verified = client.get(f"{_path(pid)}/verify").json()
+    assert verified == {"chain_valid": True, "checked_events": 12,
+                        "first_broken_event_id": None}
+
+
+def test_syn_audit_scan_rejects_free_text_or_negative_counts(syn_env):
+    client, _, _ = syn_env
+    pid = client.post("/api/projects", json={"name": "SYN-GOV-SCAN"}).json()["id"]
+    for cells in ([["SYN-CANARY-SECRET"]], [[-1]], [[True]]):
+        response = client.post(f"{_path(pid)}/disclosure-scan", json={
+            "enabled": True, "k": 5, "cells": cells,
+        })
+        assert response.status_code == 422
+        assert "SYN-CANARY" not in response.text
