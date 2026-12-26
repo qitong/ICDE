@@ -1151,3 +1151,159 @@ def test_r2_p2_3_api_rejects_non_boolean_zero_time_valid(syn_env, bad_zero_flag)
         json=_sap_payload(pid, ds, fid, zero_time_valid=bad_zero_flag),
     )
     assert resp.status_code == 422, resp.text
+
+
+def test_r3_p1_1_lossless_high_precision_decimal_csv_and_parquet_decimal128(syn_env, tmp_path):
+    from decimal import Decimal
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    client, _, _ = syn_env
+    code_81 = "0.12345678901234567890123456781"
+    code_82 = "0.12345678901234567890123456782"
+    code_81_zeros = "0.1234567890123456789012345678100"
+
+    # --- A. CSV numeric column (>28-digit precision) ---
+    csv_undecl = [
+        {"USUBJID": "SYN-1", "ARM": "A", "AVAL": "1", "CNSR": code_81},
+        {"USUBJID": "SYN-2", "ARM": "A", "AVAL": "2", "CNSR": code_82},
+        {"USUBJID": "SYN-3", "ARM": "B", "AVAL": "1", "CNSR": "1"},
+        {"USUBJID": "SYN-4", "ARM": "B", "AVAL": "2", "CNSR": "1"},
+    ]
+    pid_c1, ds_c1, fid_c1, _, _ = _upload_survival_table(
+        client,
+        csv_undecl,
+        name="SYN_CSV_DEC29_UNDECL",
+        codebook_patch=[
+            {"column_name": "USUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+            {"column_name": "ARM", "effective_data_type": "categorical"},
+            {"column_name": "AVAL", "effective_data_type": "numeric"},
+            {"column_name": "CNSR", "effective_data_type": "numeric"},
+        ],
+    )
+    # 1. Undeclared 29th-digit neighbor -> 422 UNDECLARED_STATUS_CODE
+    r1 = client.post(
+        f"/api/datasets/{ds_c1}/survival-results",
+        json=_sap_payload(pid_c1, ds_c1, fid_c1, event_code=code_81, censor_code="1", covariates=[]),
+    )
+    assert r1.status_code == 422, r1.text
+    assert r1.json()["code"] == "UNDECLARED_STATUS_CODE"
+
+    # 2. Trailing-zero numerically equivalent codes (...81 vs ...8100) -> 422 AMBIGUOUS_EQUIVALENT_STATUS_CODES
+    r2 = client.post(
+        f"/api/datasets/{ds_c1}/survival-results",
+        json=_sap_payload(pid_c1, ds_c1, fid_c1, event_code=code_81, censor_code=code_81_zeros, covariates=[]),
+    )
+    assert r2.status_code == 422, r2.text
+    assert r2.json()["code"] == "AMBIGUOUS_EQUIVALENT_STATUS_CODES"
+
+    # 3. Both adjacent 29-digit decimals explicitly declared -> 200 with exact 2 events / 2 censors
+    csv_pair = [
+        {"USUBJID": "SYN-1", "ARM": "A", "AVAL": "1", "CNSR": code_81},
+        {"USUBJID": "SYN-2", "ARM": "A", "AVAL": "2", "CNSR": code_82},
+        {"USUBJID": "SYN-3", "ARM": "B", "AVAL": "1", "CNSR": code_81},
+        {"USUBJID": "SYN-4", "ARM": "B", "AVAL": "2", "CNSR": code_82},
+    ]
+    pid_c2, ds_c2, fid_c2, _, _ = _upload_survival_table(
+        client,
+        csv_pair,
+        name="SYN_CSV_DEC29_PAIR",
+        codebook_patch=[
+            {"column_name": "USUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+            {"column_name": "ARM", "effective_data_type": "categorical"},
+            {"column_name": "AVAL", "effective_data_type": "numeric"},
+            {"column_name": "CNSR", "effective_data_type": "numeric"},
+        ],
+    )
+    r3 = client.post(
+        f"/api/datasets/{ds_c2}/survival-results",
+        json=_sap_payload(pid_c2, ds_c2, fid_c2, event_code=code_81, censor_code=code_82, covariates=[]),
+    )
+    assert r3.status_code == 200, r3.text
+    assert r3.json()["total_events"] == 2 and r3.json()["total_censored"] == 2
+
+    # --- B. Parquet physical decimal128(38, 29) column ---
+    def upload_dec128_parquet(name: str, status_decimals: list[Decimal]):
+        table = pa.table({
+            "USUBJID": pa.array(["SYN-1", "SYN-2", "SYN-3", "SYN-4"], type=pa.string()),
+            "ARM": pa.array(["A", "A", "B", "B"], type=pa.string()),
+            "AVAL": pa.array([1.0, 2.0, 1.0, 2.0], type=pa.float64()),
+            "CNSR": pa.array(status_decimals, type=pa.decimal128(38, 29)),
+        })
+        path = tmp_path / f"{name}.parquet"
+        pq.write_table(table, path)
+        ds_id = client.post(
+            "/api/datasets",
+            json={"name": name, "project_id": pid_c1, "patient_id_column": "USUBJID"},
+        ).json()["id"]
+        up = client.post(
+            f"/api/datasets/{ds_id}/files?project_id={pid_c1}",
+            files=[("files", (f"{name}.parquet", io.BytesIO(path.read_bytes()), "application/octet-stream"))],
+        )
+        assert up.status_code == 200, up.text
+        fid = up.json()[0]["id"]
+        patch = client.patch(
+            f"/api/datasets/{ds_id}/variables?project_id={pid_c1}&file_id={fid}",
+            json={"variables": [
+                {"column_name": "USUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+                {"column_name": "ARM", "effective_data_type": "categorical"},
+                {"column_name": "AVAL", "effective_data_type": "numeric"},
+                {"column_name": "CNSR", "effective_data_type": "numeric"},
+            ]},
+        )
+        assert patch.status_code == 200, patch.text
+        return ds_id, fid
+
+    ds_d1, fid_d1 = upload_dec128_parquet(
+        "syn_dec128_undecl",
+        [Decimal(code_81), Decimal(code_82), Decimal("1"), Decimal("1")],
+    )
+    # 1. Undeclared 29th-digit neighbor -> 422 UNDECLARED_STATUS_CODE
+    rd1 = client.post(
+        f"/api/datasets/{ds_d1}/survival-results",
+        json=_sap_payload(pid_c1, ds_d1, fid_d1, event_code=code_81, censor_code="1", covariates=[]),
+    )
+    assert rd1.status_code == 422, rd1.text
+    assert rd1.json()["code"] == "UNDECLARED_STATUS_CODE"
+
+    # 2. Trailing-zero equivalent -> 422 AMBIGUOUS_EQUIVALENT_STATUS_CODES
+    rd2 = client.post(
+        f"/api/datasets/{ds_d1}/survival-results",
+        json=_sap_payload(pid_c1, ds_d1, fid_d1, event_code=code_81, censor_code=code_81_zeros, covariates=[]),
+    )
+    assert rd2.status_code == 422, rd2.text
+    assert rd2.json()["code"] == "AMBIGUOUS_EQUIVALENT_STATUS_CODES"
+
+    # 3. Distinct adjacent 29-digit decimal128 codes -> 200 with exact 2 events / 2 censors
+    ds_d2, fid_d2 = upload_dec128_parquet(
+        "syn_dec128_pair",
+        [Decimal(code_81), Decimal(code_82), Decimal(code_81), Decimal(code_82)],
+    )
+    rd3 = client.post(
+        f"/api/datasets/{ds_d2}/survival-results",
+        json=_sap_payload(pid_c1, ds_d2, fid_d2, event_code=code_81, censor_code=code_82, covariates=[]),
+    )
+    assert rd3.status_code == 200, rd3.text
+    assert rd3.json()["total_events"] == 2 and rd3.json()["total_censored"] == 2
+
+
+def test_r3_p2_1_api_risk_table_times_finite_float64_upper_bound(syn_env):
+    client, _, _ = syn_env
+    pid, ds, fid, _, _ = _upload_survival_table(client, _syn16_rows(), name="SYN_RISK_MAX")
+
+    # 10**400 (valid JSON 401-digit integer, exceeds float64 max) -> 422
+    raw_overflow = json.dumps(_sap_payload(pid, ds, fid, risk_table_times=[10**400]))
+    r_over = client.post(
+        f"/api/datasets/{ds}/survival-results",
+        content=raw_overflow,
+        headers={"Content-Type": "application/json"},
+    )
+    assert r_over.status_code == 422, r_over.text
+
+    # 1e308 (within finite float64 max) -> 200
+    r_ok = client.post(
+        f"/api/datasets/{ds}/survival-results",
+        json=_sap_payload(pid, ds, fid, risk_table_times=[0, 1e308]),
+    )
+    assert r_ok.status_code == 200, r_ok.text
+    assert r_ok.json()["risk_table"]["times"] == [0.0, 1e308]

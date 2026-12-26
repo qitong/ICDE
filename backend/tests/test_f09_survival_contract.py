@@ -71,9 +71,11 @@ def _validate_json_schema(instance, schema: dict, root: dict) -> bool:
     if expected_type == "number":
         if isinstance(instance, bool) or not isinstance(instance, (int, float)):
             return False
-        if not math.isfinite(float(instance)):
+        if isinstance(instance, float) and not math.isfinite(instance):
             return False
-        if "minimum" in schema and float(instance) < schema["minimum"]:
+        if "minimum" in schema and instance < schema["minimum"]:
+            return False
+        if "maximum" in schema and instance > schema["maximum"]:
             return False
     if expected_type == "integer":
         if isinstance(instance, bool) or not isinstance(instance, int):
@@ -176,6 +178,10 @@ def test_survival_request_bidirectional_schema_and_runtime_consistency():
         },
         {
             **_base_valid_request(),
+            "risk_table_times": [0, 1e308],
+        },
+        {
+            **_base_valid_request(),
             "covariates": [{"column_name": "X", "kind": "numeric", "reference_level": None}],
             "risk_table_times": None,
         },
@@ -203,6 +209,7 @@ def test_survival_request_bidirectional_schema_and_runtime_consistency():
         {**_base_valid_request(), "risk_table_times": ["1"]},  # Strict numeric: string coercion rejected by both!
         {**_base_valid_request(), "risk_table_times": [True]},
         {**_base_valid_request(), "risk_table_times": [-1.0]},
+        {**_base_valid_request(), "risk_table_times": [10**400]},  # Overflow beyond finite float64 max rejected by both!
         {**_base_valid_request(), "risk_table_times": []},
         {**_base_valid_request(), "unexpected_extra": "forbid"},
     ]

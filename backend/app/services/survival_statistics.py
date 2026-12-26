@@ -1054,26 +1054,51 @@ def _column_numeric_mode(file_path: Path, col_name: str, effective_data_type: st
     return "lexical"
 
 
+def _decimal_lossless_parts(dec: Decimal) -> Optional[Tuple[int, str, int]]:
+    """
+    Extract lossless `(sign, trimmed_digits, adjusted_exponent)` from a finite `Decimal` purely via
+    `as_tuple()` without ever calling `Decimal.normalize()` or context-precision-limited operations.
+    Returns `(0, "0", 0)` for any signed/scaled zero (`0`, `-0.00`, `0e5`), or `None` if non-finite.
+    """
+    tup = dec.as_tuple()
+    if not isinstance(tup.exponent, int):
+        return None
+    digits = tup.digits
+    start = 0
+    n_digits = len(digits)
+    while start < n_digits and digits[start] == 0:
+        start += 1
+    if start == n_digits:
+        return (0, "0", 0)
+    end = n_digits
+    while end > start and digits[end - 1] == 0:
+        end -= 1
+    trailing_zeros = n_digits - end
+    trimmed = "".join(str(d) for d in digits[start:end])
+    adj_exp = tup.exponent + trailing_zeros
+    return (int(tup.sign), trimmed, adj_exp)
+
+
 def _canonicalize_decimal_exact(text: str) -> Optional[str]:
-    """Parse `text` as exact finite Decimal and return canonical string preserving full int64 precision."""
+    """
+    Parse `text` as an arbitrary-precision finite Decimal and return a 100% lossless canonical key.
+    Preserves all significant digits (beyond 28-digit Decimal context, 38-digit decimal128, or 100+
+    digits) while equating numerically equivalent trailing-zero / signed-zero / exponent forms.
+    """
     if not text or text.lower() in NON_NUMERIC_STRING_LITERALS:
         return None
     try:
         dec = Decimal(text)
     except InvalidOperation:
         return None
-    if not dec.is_finite():
+    parts = _decimal_lossless_parts(dec)
+    if parts is None:
         return None
-    if dec == 0:
+    sign, trimmed, adj_exp = parts
+    if trimmed == "0":
         return "0"
-    if abs(dec.adjusted()) > 308:
-        return format(dec.normalize(), "E")
-    if dec == dec.to_integral_value():
-        return str(int(dec))
-    rendered = format(dec.normalize(), "f")
-    if "." in rendered:
-        rendered = rendered.rstrip("0").rstrip(".")
-    return rendered
+    sign_prefix = "-" if sign else ""
+    return f"{sign_prefix}{trimmed}e{adj_exp}"
 
 
 def _canonicalize_sap_code(
@@ -1085,7 +1110,7 @@ def _canonicalize_sap_code(
     """
     Canonicalize a SAP code or cell string under the column's physical/governed mode.
     - `"lexical"`: exact stripped string literal.
-    - `"exact_numeric"`: exact `Decimal` canonical string (zero binary64 precision loss!).
+    - `"exact_numeric"`: 100% lossless arbitrary-precision Decimal canonical key (never rounds!).
     - `"float64"`: validates representability on declared SAP codes (rejecting e.g. >2^53 integers
       that lose precision in IEEE-754 double) and canonicalizes to binary64 key matching pandas/pyarrow.
     """
@@ -1104,8 +1129,10 @@ def _canonicalize_sap_code(
         dec = Decimal(text)
     except InvalidOperation:
         return text
-    if not dec.is_finite():
+    parts = _decimal_lossless_parts(dec)
+    if parts is None:
         return text
+    _, trimmed, adj_exp = parts
     try:
         fv = float(dec)
     except OverflowError:
@@ -1116,8 +1143,8 @@ def _canonicalize_sap_code(
         if strict_sap_declaration:
             _reject("UNREPRESENTABLE_NUMERIC_CODE", "SAP 声明编码超出浮点列 float64 表示范围")
         return text
-    # On physical float64 columns, integers outside exact 53-bit significand cannot be safely distinguished
-    if strict_sap_declaration and abs(dec.adjusted()) <= 308 and dec == dec.to_integral_value():
+    # On physical float64 columns, integers (adj_exp >= 0) outside exact 53-bit significand cannot be safely distinguished
+    if strict_sap_declaration and trimmed != "0" and adj_exp >= 0:
         if Decimal.from_float(fv) != dec:
             _reject(
                 "UNREPRESENTABLE_NUMERIC_CODE",

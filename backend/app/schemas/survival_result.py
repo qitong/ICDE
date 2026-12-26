@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import sys
 from typing import Annotated, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, model_validator
@@ -12,8 +13,12 @@ SurvivalStatus = Literal["ok", "not_estimable"]
 MedianStatus = Literal["reached", "not_reached"]
 CovariateKind = Literal["numeric", "categorical"]
 
+MAX_FINITE_FLOAT64 = sys.float_info.max
 NonBlankStr = Annotated[str, Field(strict=True, min_length=1, pattern=r".*\S.*")]
-StrictNonNegNumber = Annotated[float, Field(strict=True, ge=0.0, allow_inf_nan=False)]
+StrictNonNegNumber = Annotated[
+    float,
+    Field(strict=True, ge=0.0, le=MAX_FINITE_FLOAT64, allow_inf_nan=False),
+]
 
 
 class SurvivalCovariateSpec(BaseModel):
