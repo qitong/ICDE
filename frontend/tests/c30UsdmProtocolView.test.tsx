@@ -471,4 +471,94 @@ describe('PIS-C30 CDISC USDM v4.0 reader view and dual-version structural diff',
     await act(async () => resolveDelayed?.(usdmDiffV1ToV2));
     expect(container.querySelector('[data-testid="usdm-protocol-diff-view"]')).toBeNull();
   });
+
+  it('preserves Clauses & TOC view and scrolls target clause when jumping across JSON documents via BM25 hit (P2-1)', async () => {
+    const scrollSpy = vi.fn();
+    Element.prototype.scrollIntoView = scrollSpy;
+
+    vi.spyOn(api, 'searchReferences').mockResolvedValueOnce({
+      project_id: 'syn-project-c30',
+      query: 'QTcF',
+      reference_id: null,
+      top_k: 5,
+      max_total_chars: 4000,
+      total_chars_returned: 48,
+      hit_count: 1,
+      hits: [
+        {
+          reference_id: 'syn-usdm-v2',
+          filename: 'SYN_PROTOCOL_USDM_v2.json',
+          file_type: 'json',
+          section_id: 'syn-usdm-v2-sec-0',
+          section_index: 0,
+          section_number: '1',
+          heading_title: '1 Study Overview',
+          section_path: '1 Study Overview',
+          page_start: null,
+          page_end: null,
+          score: 3.45,
+          excerpt: 'SYN overview clause mentioning QTcF criterion.',
+          citation: '[SYN_PROTOCOL_USDM_v2.json §1 Study Overview]',
+        },
+      ],
+      degraded_references: [],
+      warning: null,
+    });
+
+    app.viewReference.mockImplementation((nextId: string) => {
+      app.selected = nextId;
+    });
+
+    await act(async () => root.render(<ReferenceReaderView />));
+    await settle();
+
+    // Initially structured view on syn-usdm-v1
+    expect(
+      container.querySelector('[data-testid="usdm-view-structured-btn"]')?.getAttribute('aria-pressed')
+    ).toBe('true');
+
+    // Run project-wide BM25 search
+    const input = container.querySelector('[data-testid="reference-bm25-search-input"]') as HTMLInputElement;
+    const nativeInputSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    await act(async () => {
+      nativeInputSetter?.call(input, 'QTcF');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const form = input.closest('form') as HTMLFormElement;
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await settle();
+
+    // Click cross-document BM25 hit pointing to syn-usdm-v2
+    const hitBtn = container.querySelector('[data-testid="bm25-hit-syn-usdm-v2-sec-0"]') as HTMLButtonElement;
+    expect(hitBtn).not.toBeNull();
+    await act(async () => {
+      hitBtn.click();
+    });
+    // Re-render to reflect AppContext selectedReferenceId change from viewReference('syn-usdm-v2')
+    await act(async () => root.render(<ReferenceReaderView />));
+    await settle();
+
+    expect(app.selected).toBe('syn-usdm-v2');
+    expect(
+      container.querySelector('[data-testid="usdm-view-clauses-btn"]')?.getAttribute('aria-pressed')
+    ).toBe('true');
+    expect(container.querySelector('[data-testid="reference-toc-outline"]')).not.toBeNull();
+    expect(
+      container.querySelector('[data-testid="reference-section-card-syn-usdm-v2-sec-0"]')
+    ).not.toBeNull();
+    expect(scrollSpy).toHaveBeenCalled();
+
+    // Subsequent normal document switch back to syn-usdm-v1 resets cleanly to structured view
+    await act(async () => {
+      changeSelect(container, 'reference-doc-selector', 'syn-usdm-v1');
+    });
+    await act(async () => root.render(<ReferenceReaderView />));
+    await settle();
+    expect(
+      container.querySelector('[data-testid="usdm-view-structured-btn"]')?.getAttribute('aria-pressed')
+    ).toBe('true');
+    expect(container.querySelector('[data-testid="usdm-protocol-view"]')).not.toBeNull();
+  });
 });

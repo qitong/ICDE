@@ -1619,6 +1619,7 @@ export interface UsdmStudyMetadata {
 export interface UsdmArmItem {
   key: string;
   id?: string | null;
+  identifier?: string | null;
   name: string;
   label?: string | null;
   description?: string | null;
@@ -1630,6 +1631,7 @@ export interface UsdmArmItem {
 export interface UsdmEpochItem {
   key: string;
   id?: string | null;
+  identifier?: string | null;
   name: string;
   label?: string | null;
   description?: string | null;
@@ -1641,6 +1643,7 @@ export interface UsdmEpochItem {
 export interface UsdmEncounterItem {
   key: string;
   id?: string | null;
+  identifier?: string | null;
   name: string;
   label?: string | null;
   description?: string | null;
@@ -1669,6 +1672,7 @@ export interface UsdmEligibilityCriterionItem {
 export interface UsdmEndpointItem {
   key: string;
   id?: string | null;
+  identifier?: string | null;
   name: string;
   label?: string | null;
   description?: string | null;
@@ -1688,6 +1692,7 @@ export interface UsdmIntercurrentEventItem {
 export interface UsdmEstimandItem {
   key: string;
   id?: string | null;
+  identifier?: string | null;
   name: string;
   label?: string | null;
   description?: string | null;

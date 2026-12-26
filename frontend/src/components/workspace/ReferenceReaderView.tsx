@@ -92,6 +92,9 @@ export function ReferenceReaderView() {
   const [searchError, setSearchError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const pendingJumpSectionIdRef = useRef<string | null>(null);
+  const pendingClausesTabRefIdRef = useRef<string | null>(null);
+  const didCrossDocJumpRef = useRef<boolean>(false);
+  const lastUsdmDocKeyRef = useRef<string | null>(null);
   const [compareMode, setCompareMode] = useState(false);
   const [baselineSelection, setBaselineSelection] = useState<string | null>(null);
   const [targetSelection, setTargetSelection] = useState<string | null>(null);
@@ -208,7 +211,9 @@ export function ReferenceReaderView() {
   const openComparisonSection = useCallback((referenceId: string, sectionId: string) => {
     compareGuardRef.current.abort();
     pendingJumpSectionIdRef.current = sectionId;
+    pendingClausesTabRefIdRef.current = referenceId;
     didCrossDocJumpRef.current = true;
+    setUsdmReaderTab('clauses');
     setCompareMode(false);
     viewReference(referenceId);
   }, [viewReference]);
@@ -304,13 +309,24 @@ export function ReferenceReaderView() {
       selectedReferenceSummary?.file_type !== 'json'
     ) {
       usdmGuard.abort();
+      lastUsdmDocKeyRef.current = null;
       setUsdmLoadingSlot(null);
       setUsdmStructure(null);
       setUsdmLoadError(null);
       return;
     }
 
-    setUsdmReaderTab('structured');
+    const docKey = `${activeProjectId}:${effectiveReferenceId}`;
+    if (lastUsdmDocKeyRef.current !== docKey) {
+      lastUsdmDocKeyRef.current = docKey;
+      if (pendingClausesTabRefIdRef.current === effectiveReferenceId) {
+        pendingClausesTabRefIdRef.current = null;
+        setUsdmReaderTab('clauses');
+      } else {
+        pendingClausesTabRefIdRef.current = null;
+        setUsdmReaderTab('structured');
+      }
+    }
     const req = usdmGuard.begin(activeProjectId, effectiveReferenceId);
     setUsdmLoadingSlot(req.slot);
     setUsdmLoadError(null);
@@ -368,19 +384,20 @@ export function ReferenceReaderView() {
     }
   }, []);
 
-  // Scroll ONLY when a cross-reference BM25 hit switched documents and just finished loading
-  const didCrossDocJumpRef = useRef<boolean>(false);
+  // Scroll after a cross-reference BM25 hit (or structured->clauses jump) renders the target clause DOM
   useEffect(() => {
     if (!detail || !activeSectionId || !didCrossDocJumpRef.current) return;
-    didCrossDocJumpRef.current = false;
+    if (detail.id !== effectiveReferenceId) return;
+    if (isSelectedUsdmJson && usdmReaderTab !== 'clauses') return;
     const targetId = buildSectionDomId(activeSectionId);
     if (typeof document !== 'undefined') {
       const el = document.getElementById(targetId);
       if (el && typeof el.scrollIntoView === 'function') {
+        didCrossDocJumpRef.current = false;
         el.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }
     }
-  }, [activeSectionId, detail]);
+  }, [activeSectionId, detail, effectiveReferenceId, isSelectedUsdmJson, usdmReaderTab]);
 
   const executeClauseSearch = useCallback(
     async (rawQuery?: string) => {
@@ -442,17 +459,34 @@ export function ReferenceReaderView() {
   const handleJumpToSearchHit = useCallback(
     (hit: ReferenceSearchHit) => {
       const q = searchResponse?.query || searchInput;
-      setUsdmReaderTab('clauses');
       if (hit.reference_id !== effectiveReferenceId) {
         pendingJumpSectionIdRef.current = hit.section_id;
+        pendingClausesTabRefIdRef.current = hit.reference_id;
         didCrossDocJumpRef.current = true;
+        setUsdmReaderTab('clauses');
         setHighlightedQuery(q);
         viewReference(hit.reference_id);
         return;
       }
+      pendingClausesTabRefIdRef.current = null;
+      if (isSelectedUsdmJson && usdmReaderTab !== 'clauses') {
+        didCrossDocJumpRef.current = true;
+        setUsdmReaderTab('clauses');
+        setActiveSectionId(hit.section_id);
+        setHighlightedQuery(q);
+        return;
+      }
       scrollToSection(hit.section_id, q);
     },
-    [effectiveReferenceId, scrollToSection, searchInput, searchResponse?.query, viewReference]
+    [
+      effectiveReferenceId,
+      isSelectedUsdmJson,
+      scrollToSection,
+      searchInput,
+      searchResponse?.query,
+      usdmReaderTab,
+      viewReference,
+    ]
   );
 
   const handleCopyText = useCallback(async (key: string, text: string) => {

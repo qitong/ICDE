@@ -812,3 +812,369 @@ def test_syn_usdm_03_fail_closed_security_nesting_bomb_isolation_and_trial_auth(
         headers={"Authorization": "Bearer syn-c30-trial-token"},
     )
     assert authed.status_code == 200
+
+
+def test_syn_usdm_04_r1_review_regressions_multipass_matching_reorder_overflow_version_and_sorting(
+    c30_env,
+):
+    """
+    Codex PR #67 R1 review regression suite (`P1-1`, `P1-2`, `P2-2`, `P2-3`, `P2-4`):
+    - P1-1: Multi-pass fallback matching (`id -> identifier -> normalized name`) across both
+      `eligibilityCriteria` and `arms` when `id` changes (`old-id -> new-id`) while `identifier`
+      stays `"SYN-A"` and `description`/`text` is modified -> `modified=1, added=0, removed=0`.
+    - P1-2: Duplicate unnamed/no-ID entities reordered (`Dose A`/`Dose B` swapped) -> `unchanged=2, modified=0`;
+      duplicate group with 1 genuine edit + bidirectional symmetry -> `unchanged=1, modified=1` both ways;
+      genuinely ambiguous duplicate group -> deterministic `removed`/`added` + ambiguity warning.
+    - P2-2: Exponential float overflow (`1e1000` and `-1e1000`) rejected pre-persistence with `400 MALFORMED_USDM_JSON`.
+    - P2-3: Bare `usdmVersion="4"` rejected with `422 INVALID_USDM_SCHEMA`; `"4.0"` and `"4.0.0"` accepted.
+    - P2-4: Deterministic diff `items` ordering (`(key, status)`) invariant when input arrays are reordered.
+    """
+    client: TestClient = c30_env["client"]
+    SessionFactory = c30_env["SessionFactory"]
+    upload_dir: Path = c30_env["upload_dir"]
+    pid = _create_project(client, "SYN-C30-R1-REG")
+
+    # ---- P2-2: Positive & negative exponential overflow -> 400 MALFORMED_USDM_JSON, zero residue ----
+    pos_overflow_raw = (
+        b'{"usdmVersion":"4.0.0","study":{"name":"SYN-OVF","versions":[{"studyDesigns":'
+        b'[{"name":"D1","arms":[{"name":1e1000}]}]}]}}'
+    )
+    neg_overflow_raw = (
+        b'{"usdmVersion":"4.0.0","study":{"name":"SYN-OVF","versions":[{"studyDesigns":'
+        b'[{"name":"D1","arms":[{"name":"Arm","description":-1e1000}]}]}]}}'
+    )
+    for fname, raw_payload in (
+        ("SYN_POS_OVERFLOW.json", pos_overflow_raw),
+        ("SYN_NEG_OVERFLOW.json", neg_overflow_raw),
+    ):
+        resp = client.post(
+            "/api/references/upload",
+            data={"project_id": pid},
+            files={"file": (fname, raw_payload, "application/json")},
+        )
+        assert resp.status_code == 400, f"{fname}: expected 400, got {resp.status_code} {resp.text}"
+        assert resp.json().get("code") == "MALFORMED_USDM_JSON"
+
+    # ---- P2-3: Bare "4" rejected with 422 INVALID_USDM_SCHEMA; "4.0" & "4.0.0" accepted ----
+    bare_v4 = {
+        "usdmVersion": "4",
+        "study": {"name": "SYN-BARE-V4", "versions": [{"studyDesigns": [{"name": "D1"}]}]},
+    }
+    bare_resp = client.post(
+        "/api/references/upload",
+        data={"project_id": pid},
+        files={"file": ("SYN_BARE_V4.json", json.dumps(bare_v4).encode("utf-8"), "application/json")},
+    )
+    assert bare_resp.status_code == 422, bare_resp.text
+    assert bare_resp.json().get("code") == "INVALID_USDM_SCHEMA"
+
+    with SessionFactory() as db:
+        assert db.query(ReferenceDocument).count() == 0
+    assert [p for p in upload_dir.rglob("*") if p.is_file()] == []
+
+    for ver_str, fname in (("4.0", "SYN_V4_0.json"), ("4.0.0", "SYN_V4_0_0.json")):
+        ok_payload = {
+            "usdmVersion": ver_str,
+            "study": {"name": f"SYN-OK-{ver_str}", "versions": [{"studyDesigns": [{"name": "D1"}]}]},
+        }
+        ok_resp = client.post(
+            "/api/references/upload",
+            data={"project_id": pid},
+            files={"file": (fname, json.dumps(ok_payload).encode("utf-8"), "application/json")},
+        )
+        assert ok_resp.status_code == 201, ok_resp.text
+
+    def _upload(fname: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        res = client.post(
+            "/api/references/upload",
+            data={"project_id": pid},
+            files={"file": (fname, json.dumps(payload).encode("utf-8"), "application/json")},
+        )
+        assert res.status_code == 201, res.text
+        return res.json()
+
+    # ---- P1-1: Multi-pass fallback matching when `id` changes (`old-id -> new-id`) & `identifier="SYN-A"` ----
+    p1_1_v1 = {
+        "usdmVersion": "4.0.0",
+        "study": {
+            "name": "SYN-P1-1",
+            "versions": [
+                {
+                    "studyDesigns": [
+                        {
+                            "name": "D1",
+                            "arms": [
+                                {
+                                    "id": "arm-old-id",
+                                    "identifier": "SYN-A",
+                                    "name": "SYN-Arm",
+                                    "description": "Original arm dose 50mg",
+                                }
+                            ],
+                            "eligibilityCriteria": [
+                                {
+                                    "id": "old-id",
+                                    "identifier": "SYN-A",
+                                    "name": "SYN-Arm",
+                                    "category": "Inclusion",
+                                    "text": "Original inclusion text.",
+                                }
+                            ],
+                        }
+                    ]
+                }
+            ],
+        },
+    }
+    p1_1_v2 = {
+        "usdmVersion": "4.0.0",
+        "study": {
+            "name": "SYN-P1-1",
+            "versions": [
+                {
+                    "studyDesigns": [
+                        {
+                            "name": "D1",
+                            "arms": [
+                                {
+                                    "id": "arm-new-id",
+                                    "identifier": "SYN-A",
+                                    "name": "SYN-Arm",
+                                    "description": "Updated arm dose 100mg",
+                                }
+                            ],
+                            "eligibilityCriteria": [
+                                {
+                                    "id": "new-id",
+                                    "identifier": "SYN-A",
+                                    "name": "SYN-Arm",
+                                    "category": "Inclusion",
+                                    "text": "Updated inclusion text.",
+                                }
+                            ],
+                        }
+                    ]
+                }
+            ],
+        },
+    }
+    r_p1_v1 = _upload("SYN_P1_1_v1.json", p1_1_v1)
+    r_p1_v2 = _upload("SYN_P1_1_v2.json", p1_1_v2)
+
+    # Confirm arm `identifier` is preserved in structured read view
+    struct_p1 = client.get(f"/api/projects/{pid}/references/{r_p1_v1['id']}/usdm").json()
+    assert struct_p1["arms"][0]["identifier"] == "SYN-A"
+
+    diff_p1 = client.get(
+        f"/api/projects/{pid}/references/usdm-diff",
+        params={"base_id": r_p1_v1["id"], "target_id": r_p1_v2["id"]},
+    ).json()
+    assert diff_p1["sections"]["arms"]["modified"] == 1
+    assert diff_p1["sections"]["arms"]["added"] == 0
+    assert diff_p1["sections"]["arms"]["removed"] == 0
+    assert diff_p1["sections"]["arms"]["items"][0]["key"] == "ident:syn-a"
+    assert diff_p1["sections"]["eligibility_criteria"]["modified"] == 1
+    assert diff_p1["sections"]["eligibility_criteria"]["added"] == 0
+    assert diff_p1["sections"]["eligibility_criteria"]["removed"] == 0
+    assert diff_p1["sections"]["eligibility_criteria"]["items"][0]["key"] == "ident:syn-a"
+    ec_fc = {fc["field"]: (fc["base_value"], fc["target_value"]) for fc in diff_p1["sections"]["eligibility_criteria"]["items"][0]["field_changes"]}
+    assert ec_fc["text"] == ("Original inclusion text.", "Updated inclusion text.")
+
+    # ---- P1-2: Duplicate unnamed/no-ID arms: reorder only, reorder + 1 genuine edit (symmetric), and ambiguous ----
+    dup_v1 = {
+        "usdmVersion": "4.0.0",
+        "study": {
+            "name": "SYN-DUP",
+            "versions": [
+                {
+                    "studyDesigns": [
+                        {
+                            "name": "D1",
+                            "arms": [
+                                {"name": "SYN-Arm", "description": "Dose A"},
+                                {"name": "SYN-Arm", "description": "Dose B"},
+                            ],
+                        }
+                    ]
+                }
+            ],
+        },
+    }
+    dup_v2_reordered = {
+        "usdmVersion": "4.0.0",
+        "study": {
+            "name": "SYN-DUP",
+            "versions": [
+                {
+                    "studyDesigns": [
+                        {
+                            "name": "D1",
+                            "arms": [
+                                {"name": "SYN-Arm", "description": "Dose B"},
+                                {"name": "SYN-Arm", "description": "Dose A"},
+                            ],
+                        }
+                    ]
+                }
+            ],
+        },
+    }
+    dup_v3_one_edited = {
+        "usdmVersion": "4.0.0",
+        "study": {
+            "name": "SYN-DUP",
+            "versions": [
+                {
+                    "studyDesigns": [
+                        {
+                            "name": "D1",
+                            "arms": [
+                                {"name": "SYN-Arm", "description": "Dose B"},
+                                {"name": "SYN-Arm", "description": "Dose A-modified"},
+                            ],
+                        }
+                    ]
+                }
+            ],
+        },
+    }
+    dup_v4_both_changed = {
+        "usdmVersion": "4.0.0",
+        "study": {
+            "name": "SYN-DUP",
+            "versions": [
+                {
+                    "studyDesigns": [
+                        {
+                            "name": "D1",
+                            "arms": [
+                                {"name": "SYN-Arm", "description": "Dose C"},
+                                {"name": "SYN-Arm", "description": "Dose D"},
+                            ],
+                        }
+                    ]
+                }
+            ],
+        },
+    }
+
+    r_dup1 = _upload("SYN_DUP_v1.json", dup_v1)
+    r_dup2 = _upload("SYN_DUP_v2_reordered.json", dup_v2_reordered)
+    r_dup3 = _upload("SYN_DUP_v3_one_edited.json", dup_v3_one_edited)
+    r_dup4 = _upload("SYN_DUP_v4_ambiguous.json", dup_v4_both_changed)
+
+    # Pure reorder -> unchanged=2, modified=0
+    diff_reorder = client.get(
+        f"/api/projects/{pid}/references/usdm-diff",
+        params={"base_id": r_dup1["id"], "target_id": r_dup2["id"]},
+    ).json()
+    assert diff_reorder["sections"]["arms"]["unchanged"] == 2
+    assert diff_reorder["sections"]["arms"]["modified"] == 0
+    assert diff_reorder["sections"]["arms"]["added"] == 0
+    assert diff_reorder["sections"]["arms"]["removed"] == 0
+
+    # Reorder + 1 genuinely modified item -> unchanged=1, modified=1 (symmetric both directions)
+    diff_one_fwd = client.get(
+        f"/api/projects/{pid}/references/usdm-diff",
+        params={"base_id": r_dup1["id"], "target_id": r_dup3["id"]},
+    ).json()
+    diff_one_rev = client.get(
+        f"/api/projects/{pid}/references/usdm-diff",
+        params={"base_id": r_dup3["id"], "target_id": r_dup1["id"]},
+    ).json()
+    for d in (diff_one_fwd, diff_one_rev):
+        assert d["sections"]["arms"]["unchanged"] == 1
+        assert d["sections"]["arms"]["modified"] == 1
+        assert d["sections"]["arms"]["added"] == 0
+        assert d["sections"]["arms"]["removed"] == 0
+    fwd_mod = next(i for i in diff_one_fwd["sections"]["arms"]["items"] if i["status"] == "modified")
+    rev_mod = next(i for i in diff_one_rev["sections"]["arms"]["items"] if i["status"] == "modified")
+    assert fwd_mod["field_changes"][0]["base_value"] == "Dose A"
+    assert fwd_mod["field_changes"][0]["target_value"] == "Dose A-modified"
+    assert rev_mod["field_changes"][0]["base_value"] == "Dose A-modified"
+    assert rev_mod["field_changes"][0]["target_value"] == "Dose A"
+
+    # Genuinely ambiguous duplicate group (both changed) -> deterministic removed/added + ambiguity warning
+    diff_ambig = client.get(
+        f"/api/projects/{pid}/references/usdm-diff",
+        params={"base_id": r_dup1["id"], "target_id": r_dup4["id"]},
+    ).json()
+    assert diff_ambig["sections"]["arms"]["modified"] == 0
+    assert diff_ambig["sections"]["arms"]["removed"] == 2
+    assert diff_ambig["sections"]["arms"]["added"] == 2
+    assert any("Ambiguous duplicate key" in w for w in diff_ambig["warnings"])
+
+    # ---- P2-4: Deterministic diff `items` ordering when distinct-ID arrays are swapped ----
+    sort_base = {
+        "usdmVersion": "4.0.0",
+        "study": {
+            "name": "SYN-SORT",
+            "versions": [
+                {
+                    "studyDesigns": [
+                        {
+                            "name": "D1",
+                            "arms": [
+                                {"id": "arm-a", "name": "Arm A", "description": "Desc A"},
+                                {"id": "arm-b", "name": "Arm B", "description": "Desc B"},
+                            ],
+                        }
+                    ]
+                }
+            ],
+        },
+    }
+    sort_target_ab = {
+        "usdmVersion": "4.0.0",
+        "study": {
+            "name": "SYN-SORT",
+            "versions": [
+                {
+                    "studyDesigns": [
+                        {
+                            "name": "D1",
+                            "arms": [
+                                {"id": "arm-a", "name": "Arm A", "description": "Desc A"},
+                                {"id": "arm-b", "name": "Arm B", "description": "Desc B"},
+                            ],
+                        }
+                    ]
+                }
+            ],
+        },
+    }
+    sort_target_ba = {
+        "usdmVersion": "4.0.0",
+        "study": {
+            "name": "SYN-SORT",
+            "versions": [
+                {
+                    "studyDesigns": [
+                        {
+                            "name": "D1",
+                            "arms": [
+                                {"id": "arm-b", "name": "Arm B", "description": "Desc B"},
+                                {"id": "arm-a", "name": "Arm A", "description": "Desc A"},
+                            ],
+                        }
+                    ]
+                }
+            ],
+        },
+    }
+    r_sort_base = _upload("SYN_SORT_base.json", sort_base)
+    r_sort_ab = _upload("SYN_SORT_ab.json", sort_target_ab)
+    r_sort_ba = _upload("SYN_SORT_ba.json", sort_target_ba)
+
+    diff_ab = client.get(
+        f"/api/projects/{pid}/references/usdm-diff",
+        params={"base_id": r_sort_base["id"], "target_id": r_sort_ab["id"]},
+    ).json()
+    diff_ba = client.get(
+        f"/api/projects/{pid}/references/usdm-diff",
+        params={"base_id": r_sort_base["id"], "target_id": r_sort_ba["id"]},
+    ).json()
+    keys_ab = [item["key"] for item in diff_ab["sections"]["arms"]["items"]]
+    keys_ba = [item["key"] for item in diff_ba["sections"]["arms"]["items"]]
+    assert keys_ab == ["id:arm-a", "id:arm-b"]
+    assert keys_ba == ["id:arm-a", "id:arm-b"]

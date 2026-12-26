@@ -19,13 +19,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 import re
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from app.schemas.usdm import (
     UsdmArmItem,
     UsdmDiffCounts,
     UsdmDiffItem,
+    UsdmDiffStatus,
     UsdmEligibilityCategory,
     UsdmEligibilityCriterionItem,
     UsdmEncounterItem,
@@ -51,7 +53,7 @@ USDM_READ_ONLY_NOTICE = (
     "and are NOT automatically compiled or solidified into F06 cohort rules."
 )
 
-_USDM_V4_VERSION_RE = re.compile(r"^4(?:\.\d+){0,2}$")
+_USDM_V4_VERSION_RE = re.compile(r"^4\.\d+(?:\.\d+)*$")
 _WHITESPACE_RE = re.compile(r"\s+")
 
 _OPTIONAL_SECTION_ORDER: Tuple[UsdmSectionName, ...] = (
@@ -64,9 +66,10 @@ _OPTIONAL_SECTION_ORDER: Tuple[UsdmSectionName, ...] = (
 )
 
 _SECTION_DIFF_FIELDS: Dict[UsdmSectionName, Tuple[str, ...]] = {
-    "arms": ("name", "label", "description", "arm_type", "data_origin_type", "design_name"),
-    "epochs": ("name", "label", "description", "epoch_type", "sequence_order", "design_name"),
+    "arms": ("identifier", "name", "label", "description", "arm_type", "data_origin_type", "design_name"),
+    "epochs": ("identifier", "name", "label", "description", "epoch_type", "sequence_order", "design_name"),
     "encounters": (
+        "identifier",
         "name",
         "label",
         "description",
@@ -89,6 +92,7 @@ _SECTION_DIFF_FIELDS: Dict[UsdmSectionName, Tuple[str, ...]] = {
         "design_name",
     ),
     "endpoints": (
+        "identifier",
         "name",
         "label",
         "description",
@@ -98,6 +102,7 @@ _SECTION_DIFF_FIELDS: Dict[UsdmSectionName, Tuple[str, ...]] = {
         "design_name",
     ),
     "estimands": (
+        "identifier",
         "name",
         "label",
         "description",
@@ -108,6 +113,15 @@ _SECTION_DIFF_FIELDS: Dict[UsdmSectionName, Tuple[str, ...]] = {
         "intercurrent_events",
         "design_name",
     ),
+}
+
+_SECTION_DISCRIMINATOR_FIELD: Dict[UsdmSectionName, Optional[str]] = {
+    "arms": "arm_type",
+    "epochs": "epoch_type",
+    "encounters": "encounter_type",
+    "eligibility_criteria": "category",
+    "endpoints": "level",
+    "estimands": None,
 }
 
 
@@ -206,6 +220,17 @@ def _reject_json_constant(constant_token: str) -> Any:
     )
 
 
+def _parse_finite_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise UsdmValidationError(
+            f"MALFORMED_USDM_JSON: Non-finite numeric literal '{token}' is forbidden.",
+            code="MALFORMED_USDM_JSON",
+            status_code=400,
+        )
+    return val
+
+
 def _reject_duplicate_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
     obj: Dict[str, Any] = {}
     for key, value in pairs:
@@ -264,6 +289,7 @@ def _parse_safe_json_object(raw_bytes: bytes) -> Dict[str, Any]:
         parsed = json.loads(
             stripped,
             parse_constant=_reject_json_constant,
+            parse_float=_parse_finite_float,
             object_pairs_hook=_reject_duplicate_keys,
         )
     except UsdmValidationError:
@@ -291,6 +317,8 @@ def _clean_str(value: Any) -> Optional[str]:
         cleaned = value.strip()
         return cleaned if cleaned else None
     if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
         return str(value)
     return None
 
@@ -405,7 +433,7 @@ def _resolve_active_study_version(
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any], List[Dict[str, Any]]]:
     """
     Strictly validate CDISC USDM v4.0 required root envelope keys (Option A):
-    - `usdmVersion`: string starting with `4` (`4.0`, `4.0.0`, etc.)
+    - `usdmVersion`: string matching `4.*` (`4.0`, `4.0.0`, etc.; bare `4` is rejected)
     - `study`: JSON object
     - `study.versions` OR `study.studyVersions` OR root `studyVersions`: non-empty list of objects
     - active studyVersion `studyDesigns`: non-empty list of objects
@@ -558,18 +586,21 @@ def parse_usdm_v4_bytes(
         # 1. Study Arms
         for raw_arm in _require_optional_list_of_dicts(design, "arms", context=design_ctx):
             arm_id = _clean_str(raw_arm.get("id"))
+            arm_identifier = _clean_str(raw_arm.get("identifier"))
             arm_name = _clean_str(raw_arm.get("name")) or _clean_str(raw_arm.get("label")) or "Unnamed Arm"
             arm_type = _extract_code_label(raw_arm.get("type"))
             arms.append(
                 UsdmArmItem(
                     key=_make_stable_key(
                         item_id=arm_id,
+                        identifier=arm_identifier,
                         name=arm_name,
                         discriminator=arm_type,
                         fallback_prefix="arm",
                         seen_counts=arm_keys,
                     ),
                     id=arm_id,
+                    identifier=arm_identifier,
                     name=arm_name,
                     label=_clean_str(raw_arm.get("label")),
                     description=_clean_str(raw_arm.get("description")),
@@ -584,6 +615,7 @@ def parse_usdm_v4_bytes(
         raw_epochs = _require_optional_list_of_dicts(design, "epochs", context=design_ctx)
         for seq_idx, raw_epoch in enumerate(raw_epochs, start=1):
             ep_id = _clean_str(raw_epoch.get("id"))
+            ep_identifier = _clean_str(raw_epoch.get("identifier"))
             ep_name = _clean_str(raw_epoch.get("name")) or _clean_str(raw_epoch.get("label")) or f"Epoch {seq_idx}"
             ep_type = _extract_code_label(raw_epoch.get("type"))
             seq_val = raw_epoch.get("sequenceOrder")
@@ -595,12 +627,14 @@ def parse_usdm_v4_bytes(
                 UsdmEpochItem(
                     key=_make_stable_key(
                         item_id=ep_id,
+                        identifier=ep_identifier,
                         name=ep_name,
                         discriminator=ep_type,
                         fallback_prefix="epoch",
                         seen_counts=epoch_keys,
                     ),
                     id=ep_id,
+                    identifier=ep_identifier,
                     name=ep_name,
                     label=_clean_str(raw_epoch.get("label")),
                     description=_clean_str(raw_epoch.get("description")),
@@ -674,6 +708,7 @@ def parse_usdm_v4_bytes(
 
         for raw_enc in _require_optional_list_of_dicts(design, "encounters", context=design_ctx):
             enc_id = _clean_str(raw_enc.get("id"))
+            enc_identifier = _clean_str(raw_enc.get("identifier"))
             enc_name = _clean_str(raw_enc.get("name")) or _clean_str(raw_enc.get("label")) or "Unnamed Encounter"
             enc_type = _extract_code_label(raw_enc.get("type"))
             direct_ep_id = _clean_str(raw_enc.get("epochId"))
@@ -740,12 +775,14 @@ def parse_usdm_v4_bytes(
                 UsdmEncounterItem(
                     key=_make_stable_key(
                         item_id=enc_id,
+                        identifier=enc_identifier,
                         name=enc_name,
                         discriminator=enc_type,
                         fallback_prefix="encounter",
                         seen_counts=encounter_keys,
                     ),
                     id=enc_id,
+                    identifier=enc_identifier,
                     name=enc_name,
                     label=_clean_str(raw_enc.get("label")),
                     description=_clean_str(raw_enc.get("description")),
@@ -822,6 +859,7 @@ def parse_usdm_v4_bytes(
                 raw_obj, "endpoints", context=f"{design_ctx}.objectives[{obj_idx}]"
             ):
                 ep_id = _clean_str(raw_ep.get("id"))
+                ep_identifier = _clean_str(raw_ep.get("identifier"))
                 ep_name = _clean_str(raw_ep.get("name")) or _clean_str(raw_ep.get("label")) or "Unnamed Endpoint"
                 ep_level = _extract_code_label(raw_ep.get("level")) or obj_level
                 if ep_id:
@@ -830,12 +868,14 @@ def parse_usdm_v4_bytes(
                     UsdmEndpointItem(
                         key=_make_stable_key(
                             item_id=ep_id,
+                            identifier=ep_identifier,
                             name=ep_name,
                             discriminator=ep_level,
                             fallback_prefix="endpoint",
                             seen_counts=endpoint_keys,
                         ),
                         id=ep_id,
+                        identifier=ep_identifier,
                         name=ep_name,
                         label=_clean_str(raw_ep.get("label")),
                         description=_clean_str(raw_ep.get("description")) or _clean_str(raw_ep.get("text")),
@@ -848,6 +888,7 @@ def parse_usdm_v4_bytes(
 
         for raw_ep in _require_optional_list_of_dicts(design, "endpoints", context=design_ctx):
             ep_id = _clean_str(raw_ep.get("id"))
+            ep_identifier = _clean_str(raw_ep.get("identifier"))
             ep_name = _clean_str(raw_ep.get("name")) or _clean_str(raw_ep.get("label")) or "Unnamed Endpoint"
             ep_level = _extract_code_label(raw_ep.get("level"))
             if ep_id:
@@ -856,12 +897,14 @@ def parse_usdm_v4_bytes(
                 UsdmEndpointItem(
                     key=_make_stable_key(
                         item_id=ep_id,
+                        identifier=ep_identifier,
                         name=ep_name,
                         discriminator=ep_level,
                         fallback_prefix="endpoint",
                         seen_counts=endpoint_keys,
                     ),
                     id=ep_id,
+                    identifier=ep_identifier,
                     name=ep_name,
                     label=_clean_str(raw_ep.get("label")),
                     description=_clean_str(raw_ep.get("description")) or _clean_str(raw_ep.get("text")),
@@ -875,6 +918,7 @@ def parse_usdm_v4_bytes(
         # 5. Estimands (ICH E9(R1) optional section in studyDesigns[].estimands[])
         for raw_est in _require_optional_list_of_dicts(design, "estimands", context=design_ctx):
             est_id = _clean_str(raw_est.get("id"))
+            est_identifier = _clean_str(raw_est.get("identifier"))
             est_name = _clean_str(raw_est.get("name")) or _clean_str(raw_est.get("label")) or "Unnamed Estimand"
 
             treatment_val = _clean_str(raw_est.get("treatment"))
@@ -912,11 +956,13 @@ def parse_usdm_v4_bytes(
                 UsdmEstimandItem(
                     key=_make_stable_key(
                         item_id=est_id,
+                        identifier=est_identifier,
                         name=est_name,
                         fallback_prefix="estimand",
                         seen_counts=estimand_keys,
                     ),
                     id=est_id,
+                    identifier=est_identifier,
                     name=est_name,
                     label=_clean_str(raw_est.get("label")),
                     description=_clean_str(raw_est.get("description")),
@@ -1158,96 +1204,232 @@ def _display_name_for_item(item_dict: Dict[str, Any]) -> str:
     return str(name)
 
 
+def _comparable_signature(item: Dict[str, Any], fields: Tuple[str, ...]) -> str:
+    """Order-independent canonical JSON signature of all semantic diff fields for an entity."""
+    payload = {field_name: _canonical_value(item.get(field_name)) for field_name in fields}
+    return json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _extract_id_match_key(item: Dict[str, Any]) -> Optional[str]:
+    raw_id = _clean_str(item.get("id"))
+    return f"id:{raw_id}" if raw_id else None
+
+
+def _extract_identifier_match_key(item: Dict[str, Any]) -> Optional[str]:
+    raw_ident = _clean_str(item.get("identifier"))
+    return f"ident:{_normalize_key_token(raw_ident)}" if raw_ident else None
+
+
+def _make_name_match_key_fn(section_name: UsdmSectionName) -> Callable[[Dict[str, Any]], Optional[str]]:
+    disc_field = _SECTION_DISCRIMINATOR_FIELD[section_name]
+
+    def _extract(item: Dict[str, Any]) -> Optional[str]:
+        norm_name = _normalize_key_token(_clean_str(item.get("name")))
+        if not norm_name:
+            return None
+        norm_disc = _normalize_key_token(_clean_str(item.get(disc_field))) if disc_field else ""
+        return f"name:{norm_name}|{norm_disc}" if norm_disc else f"name:{norm_name}"
+
+    return _extract
+
+
+def _intrinsic_unmatched_key(section_name: UsdmSectionName, item: Dict[str, Any]) -> str:
+    """Highest-priority intrinsic base key (without positional `#N` suffix) for an unmatched item."""
+    name_key_fn = _make_name_match_key_fn(section_name)
+    return (
+        _extract_id_match_key(item)
+        or _extract_identifier_match_key(item)
+        or name_key_fn(item)
+        or str(item.get("key") or f"{section_name}:unnamed").split("#", 1)[0]
+    )
+
+
 def _diff_section_items(
     section_name: UsdmSectionName,
     base_models: Sequence[Any],
     target_models: Sequence[Any],
-) -> UsdmSectionDiffSummary:
+) -> Tuple[UsdmSectionDiffSummary, List[str]]:
+    """
+    Multi-pass deterministic entity matcher & field-level differ:
+    - Pass 1: unique `id` match
+    - Pass 2: unique `identifier` match among unmatched items
+    - Pass 3: normalized `name (+ discriminator)` match among unmatched items
+    - Within any duplicate-key group: exact canonical payload matches pair first as `unchanged`
+      (eliminating false diffs on reordering), a single remaining 1-to-1 pair matches as `modified`,
+      and genuinely ambiguous multi-item remainders fall back deterministically to `removed`/`added`
+      with an explicit ambiguity warning (never positional guesswork).
+    - Final `items` are deterministically sorted by `(key, status)` independent of input array order.
+    """
     base_dicts = [m.model_dump(mode="json") for m in base_models]
     target_dicts = [m.model_dump(mode="json") for m in target_models]
-
-    base_by_key = {item["key"]: item for item in base_dicts}
-    target_by_key = {item["key"]: item for item in target_dicts}
     fields = _SECTION_DIFF_FIELDS[section_name]
 
-    diff_items: List[UsdmDiffItem] = []
+    base_sigs = [_comparable_signature(item, fields) for item in base_dicts]
+    target_sigs = [_comparable_signature(item, fields) for item in target_dicts]
+
+    unmatched_base = set(range(len(base_dicts)))
+    unmatched_target = set(range(len(target_dicts)))
+    # Tuples of (base_idx, target_idx, base_match_key)
+    matched_pairs: List[Tuple[int, int, str]] = []
+    ambiguity_warnings: List[str] = []
+
+    match_passes: Tuple[Tuple[Callable[[Dict[str, Any]], Optional[str]], bool], ...] = (
+        (_extract_id_match_key, False),
+        (_extract_identifier_match_key, False),
+        (_make_name_match_key_fn(section_name), True),
+    )
+
+    for key_fn, is_final_pass in match_passes:
+        b_groups: Dict[str, List[int]] = {}
+        for bi in sorted(unmatched_base):
+            k = key_fn(base_dicts[bi])
+            if k is not None:
+                b_groups.setdefault(k, []).append(bi)
+
+        t_groups: Dict[str, List[int]] = {}
+        for ti in sorted(unmatched_target):
+            k = key_fn(target_dicts[ti])
+            if k is not None:
+                t_groups.setdefault(k, []).append(ti)
+
+        for k in sorted(set(b_groups) & set(t_groups)):
+            b_list = b_groups[k]
+            t_list = t_groups[k]
+
+            if len(b_list) == 1 and len(t_list) == 1:
+                bi, ti = b_list[0], t_list[0]
+                matched_pairs.append((bi, ti, k))
+                unmatched_base.remove(bi)
+                unmatched_target.remove(ti)
+                continue
+
+            # Duplicate-key group: pair exact normalized payload matches first (`unchanged`)
+            b_by_sig: Dict[str, List[int]] = {}
+            for bi in b_list:
+                b_by_sig.setdefault(base_sigs[bi], []).append(bi)
+
+            t_by_sig: Dict[str, List[int]] = {}
+            for ti in t_list:
+                t_by_sig.setdefault(target_sigs[ti], []).append(ti)
+
+            for sig in sorted(set(b_by_sig) & set(t_by_sig)):
+                pair_count = min(len(b_by_sig[sig]), len(t_by_sig[sig]))
+                for idx in range(pair_count):
+                    bi = b_by_sig[sig][idx]
+                    ti = t_by_sig[sig][idx]
+                    matched_pairs.append((bi, ti, k))
+                    unmatched_base.remove(bi)
+                    unmatched_target.remove(ti)
+
+            rem_b = [bi for bi in b_list if bi in unmatched_base]
+            rem_t = [ti for ti in t_list if ti in unmatched_target]
+
+            if len(rem_b) == 1 and len(rem_t) == 1:
+                bi, ti = rem_b[0], rem_t[0]
+                matched_pairs.append((bi, ti, k))
+                unmatched_base.remove(bi)
+                unmatched_target.remove(ti)
+            elif is_final_pass and rem_b and rem_t:
+                ambiguity_warnings.append(
+                    f"Ambiguous duplicate key '{k}' in section '{section_name}' "
+                    f"({len(rem_b)} base vs {len(rem_t)} target unmatched items); "
+                    f"reported deterministically as removed/added without positional guessing."
+                )
+
+    # Build raw records with order-independent sort keys so duplicate base_keys receive
+    # deterministic `#2`, `#3` suffixes regardless of input array ordering.
+    # Each entry: (base_key, status, content_sig, base_item_or_none, target_item_or_none, raw_changes_tuples)
+    raw_entries: List[
+        Tuple[
+            str,
+            UsdmDiffStatus,
+            str,
+            Optional[Dict[str, Any]],
+            Optional[Dict[str, Any]],
+            List[Tuple[str, Any, Any]],
+        ]
+    ] = []
+
     added = removed = modified = unchanged = 0
 
-    for t_item in target_dicts:
-        key = t_item["key"]
-        b_item = base_by_key.get(key)
-        if b_item is None:
-            added += 1
-            diff_items.append(
-                UsdmDiffItem(
-                    section=section_name,
-                    key=key,
-                    display_name=_display_name_for_item(t_item),
-                    status="added",
-                    base_item=None,
-                    target_item=t_item,
-                    field_changes=[],
-                )
-            )
-            continue
-
-        changes: List[UsdmFieldChange] = []
+    for bi, ti, match_key in matched_pairs:
+        b_item = base_dicts[bi]
+        t_item = target_dicts[ti]
+        raw_changes: List[Tuple[str, Any, Any]] = []
         for field_name in fields:
             b_val = _canonical_value(b_item.get(field_name))
             t_val = _canonical_value(t_item.get(field_name))
             if b_val != t_val:
-                changes.append(
-                    UsdmFieldChange(
-                        field=field_name,
-                        path=f"/{section_name}/{key}/{field_name}",
-                        base_value=b_val,
-                        target_value=t_val,
-                    )
-                )
+                raw_changes.append((field_name, b_val, t_val))
 
-        if changes:
+        if raw_changes:
             modified += 1
-            status = "modified"
+            status: UsdmDiffStatus = "modified"
         else:
             unchanged += 1
             status = "unchanged"
 
+        content_sig = f"{base_sigs[bi]}||{target_sigs[ti]}"
+        raw_entries.append((match_key, status, content_sig, b_item, t_item, raw_changes))
+
+    for ti in sorted(unmatched_target):
+        t_item = target_dicts[ti]
+        base_key = _intrinsic_unmatched_key(section_name, t_item)
+        added += 1
+        raw_entries.append((base_key, "added", target_sigs[ti], None, t_item, []))
+
+    for bi in sorted(unmatched_base):
+        b_item = base_dicts[bi]
+        base_key = _intrinsic_unmatched_key(section_name, b_item)
+        removed += 1
+        raw_entries.append((base_key, "removed", base_sigs[bi], b_item, None, []))
+
+    # Deterministic content-based ordering before assigning collision suffixes (`#2`, `#3`, ...)
+    raw_entries.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
+
+    key_counts: Dict[str, int] = {}
+    diff_items: List[UsdmDiffItem] = []
+    for base_key, status, _content_sig, b_item, t_item, raw_changes in raw_entries:
+        seen = key_counts.get(base_key, 0) + 1
+        key_counts[base_key] = seen
+        final_key = base_key if seen == 1 else f"{base_key}#{seen}"
+
+        display_source = t_item if t_item is not None else b_item
+        assert display_source is not None
+        field_changes = [
+            UsdmFieldChange(
+                field=field_name,
+                path=f"/{section_name}/{final_key}/{field_name}",
+                base_value=b_val,
+                target_value=t_val,
+            )
+            for field_name, b_val, t_val in raw_changes
+        ]
         diff_items.append(
             UsdmDiffItem(
                 section=section_name,
-                key=key,
-                display_name=_display_name_for_item(t_item),
+                key=final_key,
+                display_name=_display_name_for_item(display_source),
                 status=status,
                 base_item=b_item,
                 target_item=t_item,
-                field_changes=changes,
+                field_changes=field_changes,
             )
         )
 
-    for b_item in base_dicts:
-        key = b_item["key"]
-        if key not in target_by_key:
-            removed += 1
-            diff_items.append(
-                UsdmDiffItem(
-                    section=section_name,
-                    key=key,
-                    display_name=_display_name_for_item(b_item),
-                    status="removed",
-                    base_item=b_item,
-                    target_item=None,
-                    field_changes=[],
-                )
-            )
+    diff_items.sort(key=lambda item: (item.key, item.status))
 
-    return UsdmSectionDiffSummary(
-        section=section_name,
-        added=added,
-        removed=removed,
-        modified=modified,
-        unchanged=unchanged,
-        total=len(diff_items),
-        items=diff_items,
+    return (
+        UsdmSectionDiffSummary(
+            section=section_name,
+            added=added,
+            removed=removed,
+            modified=modified,
+            unchanged=unchanged,
+            total=len(diff_items),
+            items=diff_items,
+        ),
+        ambiguity_warnings,
     )
 
 
@@ -1274,11 +1456,13 @@ def diff_usdm_protocols(
     }
 
     sections: Dict[UsdmSectionName, UsdmSectionDiffSummary] = {}
+    section_warnings: List[str] = []
     total_added = total_removed = total_modified = total_unchanged = 0
     for sec_name in _OPTIONAL_SECTION_ORDER:
         b_list, t_list = section_pairs[sec_name]
-        summary = _diff_section_items(sec_name, b_list, t_list)
+        summary, sec_warns = _diff_section_items(sec_name, b_list, t_list)
         sections[sec_name] = summary
+        section_warnings.extend(sec_warns)
         total_added += summary.added
         total_removed += summary.removed
         total_modified += summary.modified
@@ -1293,6 +1477,7 @@ def diff_usdm_protocols(
         warnings.append(
             f"Target ({target_filename}) missing optional section(s): {', '.join(target_parsed.missing_optional_sections)}."
         )
+    warnings.extend(section_warnings)
 
     return UsdmProtocolDiffResponse(
         project_id=project_id,

@@ -42,6 +42,7 @@ class UsdmArmItem(BaseModel):
 
     key: str
     id: Optional[str] = None
+    identifier: Optional[str] = None
     name: str
     label: Optional[str] = None
     description: Optional[str] = None
@@ -57,6 +58,7 @@ class UsdmEpochItem(BaseModel):
 
     key: str
     id: Optional[str] = None
+    identifier: Optional[str] = None
     name: str
     label: Optional[str] = None
     description: Optional[str] = None
@@ -72,6 +74,7 @@ class UsdmEncounterItem(BaseModel):
 
     key: str
     id: Optional[str] = None
+    identifier: Optional[str] = None
     name: str
     label: Optional[str] = None
     description: Optional[str] = None
@@ -108,6 +111,7 @@ class UsdmEndpointItem(BaseModel):
 
     key: str
     id: Optional[str] = None
+    identifier: Optional[str] = None
     name: str
     label: Optional[str] = None
     description: Optional[str] = None
@@ -135,6 +139,7 @@ class UsdmEstimandItem(BaseModel):
 
     key: str
     id: Optional[str] = None
+    identifier: Optional[str] = None
     name: str
     label: Optional[str] = None
     description: Optional[str] = None
