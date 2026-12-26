@@ -454,3 +454,93 @@ def test_syn_report_01_english_localizes_only_generated_f06_step_labels(syn_env)
     pid2, draft_id2, request2 = _confirmed_chain(client, criteria=custom)
     preserved = _create(client, pid2, draft_id2, request2, locale="en").json()
     assert "After 纳入：SYN 自命名标签" in preserved["rendered_body"]
+
+
+@pytest.mark.parametrize("version_field,obsolete", [
+    ("template_version", "zh-academic-v0"),
+    ("format_version", "f10-display-v0"),
+])
+@pytest.mark.parametrize("entry", ["list", "detail", "verify", "export"])
+def test_syn_report_03_obsolete_version_fail_closes_at_normal_entry(
+        syn_env, version_field, obsolete, entry):
+    client, _, db_path = syn_env
+    pid, draft_id, request = _confirmed_chain(client)
+    created = _create(client, pid, draft_id, request).json()
+    rid = created["id"]
+    assert client.post(f"/api/projects/{pid}/reports/{rid}/verify").status_code == 200
+    with sqlite3.connect(db_path) as db:
+        db.execute(f"UPDATE reports SET {version_field} = ? WHERE id = ?", (obsolete, rid))
+    if entry == "list":
+        reopened = client.get(f"/api/projects/{pid}/reports")
+        assert reopened.status_code == 200 and reopened.json()[0]["status"] == "stale"
+    elif entry == "detail":
+        reopened = client.get(f"/api/projects/{pid}/reports/{rid}")
+        assert reopened.status_code == 200 and reopened.json()["status"] == "stale"
+    elif entry == "verify":
+        rejected = client.post(f"/api/projects/{pid}/reports/{rid}/verify")
+        assert rejected.status_code == 409 and rejected.json()["detail"] == "STALE_REPORT_VERSION"
+    else:
+        rejected = client.get(f"/api/projects/{pid}/reports/{rid}/export?format=pdf")
+        assert rejected.status_code == 409 and rejected.json()["detail"] == "STALE_REPORT_VERSION"
+    stale = client.get(f"/api/projects/{pid}/reports/{rid}").json()
+    assert stale["status"] == "stale" and stale["verified_revision"] is None
+    assert stale["revision"] == created["revision"] and stale["body"] == created["body"]
+    conflict = client.patch(f"/api/projects/{pid}/reports/{rid}", json={
+        "expected_revision": created["revision"] + 1, "body": created["body"]})
+    assert conflict.status_code == 409 and conflict.json()["detail"] == "REPORT_REVISION_CONFLICT"
+    edit = client.patch(f"/api/projects/{pid}/reports/{rid}", json={
+        "expected_revision": created["revision"], "body": created["body"]})
+    assert edit.status_code == 409 and edit.json()["detail"] == "STALE_REPORT_VERSION"
+    assert client.post(f"/api/projects/{pid}/reports/{rid}/verify").status_code == 409
+    assert client.get(f"/api/projects/{pid}/reports/{rid}/export?format=docx").status_code == 409
+    rebuilt = _create(client, pid, draft_id, request)
+    assert rebuilt.status_code == 201
+    fresh = rebuilt.json()
+    assert fresh[version_field] != obsolete
+    assert client.post(f"/api/projects/{pid}/reports/{fresh['id']}/verify").status_code == 200
+    assert client.get(f"/api/projects/{pid}/reports/{fresh['id']}/export?format=pdf").status_code == 200
+
+
+@pytest.mark.parametrize("version_field,obsolete", [
+    ("template_version", "zh-academic-v0"),
+    ("format_version", "f10-display-v0"),
+])
+def test_syn_report_03_unverified_saved_draft_also_stales_on_reopen(syn_env, version_field, obsolete):
+    client, _, db_path = syn_env
+    pid, draft_id, request = _confirmed_chain(client)
+    created = _create(client, pid, draft_id, request).json()
+    with sqlite3.connect(db_path) as db:
+        db.execute(f"UPDATE reports SET {version_field} = ? WHERE id = ?", (obsolete, created["id"]))
+    reopened = client.get(f"/api/projects/{pid}/reports/{created['id']}")
+    assert reopened.status_code == 200
+    assert reopened.json()["status"] == "stale" and reopened.json()["verified_revision"] is None
+    assert reopened.json()["revision"] == created["revision"]
+    assert reopened.json()["body"] == created["body"]
+
+
+@pytest.mark.parametrize("group_count", [3, 6])
+def test_syn_report_01_multiarm_wide_pdf_matches_docx_landscape_and_unavailable_status(syn_env, group_count):
+    client, _, _ = syn_env
+    rows = [dict(SUBJID=f"SYN-{index+1:03d}", ARM=f"SYN-G{index // 2 + 1}",
+                 AGE=str(20 + index), ALT=str(index), ECOG=str(index % 2), NOTE="SYN note")
+            for index in range(group_count * 2)]
+    pid, draft_id, request = _confirmed_chain(client, rows=rows)
+    created = _create(client, pid, draft_id, request, locale="en")
+    assert created.status_code == 201, created.text
+    report = created.json()
+    variable = report["table1"]["variables"][0]
+    assert variable["p"]["status"] == variable["smd"]["status"] == "deferred_multiarm"
+    assert variable["p"]["value"] is None and variable["smd"]["value"] is None
+    assert "P was unavailable" in report["rendered_body"]
+    assert all(token["kind"] not in {"p", "smd"} for token in report["catalog"].values())
+    assert client.post(f"/api/projects/{pid}/reports/{report['id']}/verify").status_code == 200
+    pdf = client.get(f"/api/projects/{pid}/reports/{report['id']}/export?format=pdf")
+    docx = client.get(f"/api/projects/{pid}/reports/{report['id']}/export?format=docx")
+    assert pdf.status_code == docx.status_code == 200
+    pdf_pages = PdfReader(io.BytesIO(pdf.content)).pages
+    assert len(pdf_pages) >= 1
+    assert all(float(page.mediabox.width) > float(page.mediabox.height) for page in pdf_pages)
+    assert "N/A (multiarm)" in "\n".join(page.extract_text() or "" for page in pdf_pages)
+    from docx import Document
+    section = Document(io.BytesIO(docx.content)).sections[0]
+    assert section.page_width > section.page_height

@@ -15,7 +15,8 @@ from app.schemas.table1_result import Table1Request
 from app.services.codebook_service import CodebookValidationError
 from app.services.cohort_compiler import CohortValidationError
 from app.services.report_format import ReportNumberError, TOKEN_RE, render_bound_text
-from app.services.report_renderer import (ReportRenderError, build_docx, build_pdf,
+from app.services.report_renderer import (CURRENT_FORMAT_VERSION, CURRENT_TEMPLATE_VERSIONS,
+                                           ReportRenderError, build_docx, build_pdf,
                                            render_report_content, verify_exported_bytes)
 from app.services.report_sources import ReportSourceError, SourceBundle, build_report_sources
 
@@ -98,6 +99,13 @@ def _mark(report: Report, db: Session, status: str) -> None:
     db.commit()
 
 
+def _ensure_current_versions(report: Report, db: Session) -> None:
+    if (report.template_version != CURRENT_TEMPLATE_VERSIONS.get(report.locale) or
+            report.format_version != CURRENT_FORMAT_VERSION):
+        _mark(report, db, "stale")
+        raise HTTPException(status_code=409, detail="STALE_REPORT_VERSION")
+
+
 def _token_counts(body: str) -> dict[str, int]:
     return dict(Counter(TOKEN_RE.findall(body)))
 
@@ -113,6 +121,7 @@ def _is_subsequence(shorter: list[str], longer: list[str]) -> bool:
 
 
 def _replay(report: Report, db: Session) -> SourceBundle:
+    _ensure_current_versions(report, db)
     request = Table1Request.model_validate(report.table1_request)
     try:
         bundle = _source_bundle(db, report.project_id, report.cohort_draft_id,
@@ -133,7 +142,7 @@ def _refresh_reopen_status(report: Report, db: Session) -> None:
     try:
         _replay(report, db)
     except HTTPException as exc:
-        if exc.status_code != 409 or not str(exc.detail).startswith("STALE_SOURCE"):
+        if exc.status_code != 409 or not str(exc.detail).startswith(("STALE_SOURCE", "STALE_REPORT_VERSION")):
             raise
 
 
@@ -168,8 +177,8 @@ def create_report(project_id: str, payload: CreateReportRequest, db: Session = D
         title=payload.title.strip(), locale=payload.locale,
         table1_request=payload.table1_request.model_dump(mode="json"),
         body=bundle.default_body, revision=1, status="draft", source_digest=bundle.source_digest,
-        snapshot=_snapshot(bundle), template_version=f"{payload.locale}-academic-v1",
-        format_version="f10-display-v1", binding_allowances=_token_counts(bundle.default_body),
+        snapshot=_snapshot(bundle), template_version=CURRENT_TEMPLATE_VERSIONS[payload.locale],
+        format_version=CURRENT_FORMAT_VERSION, binding_allowances=_token_counts(bundle.default_body),
         binding_sequence=TOKEN_RE.findall(bundle.default_body),
     )
     db.add(report)
@@ -205,6 +214,7 @@ def update_report(project_id: str, report_id: str, payload: UpdateReportRequest,
     report = _report(db, project_id, report_id)
     if report.revision != payload.expected_revision:
         raise HTTPException(status_code=409, detail="REPORT_REVISION_CONFLICT")
+    _ensure_current_versions(report, db)
     report.body = payload.body
     counts = _token_counts(payload.body)
     sequence = TOKEN_RE.findall(payload.body)
@@ -226,6 +236,7 @@ def bind_report_token(project_id: str, report_id: str, payload: BindReportTokenR
     report = _report(db, project_id, report_id)
     if report.revision != payload.expected_revision:
         raise HTTPException(status_code=409, detail="REPORT_REVISION_CONFLICT")
+    _ensure_current_versions(report, db)
     if payload.token_id not in report.snapshot["catalog"]:
         raise HTTPException(status_code=422, detail="UNKNOWN_TOKEN")
     counts = _token_counts(report.body)
@@ -288,6 +299,7 @@ def get_token_cells(project_id: str, report_id: str, token_id: str,
 def export_report(project_id: str, report_id: str,
                   format: str = Query(pattern="^(docx|pdf)$"), db: Session = Depends(get_db)):
     report = _report(db, project_id, report_id)
+    _ensure_current_versions(report, db)
     if report.status != "verified" or report.verified_revision != report.revision:
         raise HTTPException(status_code=409, detail="REPORT_NOT_VERIFIED")
     bundle = _replay(report, db)

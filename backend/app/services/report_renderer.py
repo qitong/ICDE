@@ -9,6 +9,7 @@ from docx.oxml.ns import qn
 from docx.shared import Mm, Pt
 from pypdf import PdfReader
 from reportlab.lib.pagesizes import A4
+from reportlab.lib.pagesizes import landscape
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfgen import canvas
@@ -18,6 +19,10 @@ from app.services.report_format import render_bound_text, render_report_title
 
 class ReportRenderError(ValueError):
     pass
+
+
+CURRENT_TEMPLATE_VERSIONS = {"zh": "zh-academic-v1", "en": "en-academic-v1"}
+CURRENT_FORMAT_VERSION = "f10-display-v1"
 
 
 def render_report_content(title: str, body: str, table: dict, catalog: dict,
@@ -31,10 +36,9 @@ def render_report_content(title: str, body: str, table: dict, catalog: dict,
     caption = table.get("caption")
     if caption not in {"表 1. 基线特征", "Table 1. Baseline characteristics"}:
         raise ReportRenderError("INVALID_TABLE_CAPTION")
-    template_version = ("zh-academic-v1" if caption == "表 1. 基线特征"
-                        else "en-academic-v1")
+    template_version = CURRENT_TEMPLATE_VERSIONS["zh" if caption == "表 1. 基线特征" else "en"]
     footer = (f"F06 {cohort['snapshot_id']} | F08 {table1['result_id']} | "
-              f"{template_version} | f10-display-v1 | SYN only")
+              f"{template_version} | {CURRENT_FORMAT_VERSION} | SYN only")
     return {"title": rendered_title, "body": rendered_body, "caption": caption, "headers": headers,
             "rows": rows, "footer": footer}
 
@@ -136,9 +140,10 @@ def build_pdf(content: dict) -> bytes:
     except KeyError:
         pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
     output = BytesIO()
-    page = canvas.Canvas(output, pagesize=A4, pageCompression=0)
+    page_size = landscape(A4) if len(content["headers"]) > 6 else A4
+    page = canvas.Canvas(output, pagesize=page_size, pageCompression=0)
     page.setTitle(content["title"])
-    width, height = A4
+    width, height = page_size
     left = 42
     right = width - 42
     y = height - 52
