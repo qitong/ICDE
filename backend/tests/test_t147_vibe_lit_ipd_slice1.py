@@ -11,7 +11,8 @@ from pathlib import Path
 
 import pytest
 
-from app.experimental.vibe_lit_ipd.common import GateError, canonical_json, content_hash, sha256_bytes
+from app.experimental.vibe_lit_ipd.backcalc import verify_csv
+from app.experimental.vibe_lit_ipd.common import GateError, canonical_json, content_hash, json_file_bytes, sha256_bytes
 from app.experimental.vibe_lit_ipd.pipeline import FIXTURE_PATH, _offline_guard
 
 BACKEND = Path(__file__).parents[1]
@@ -55,6 +56,17 @@ def csv_mutation(source: Path, target: Path, mutate) -> None:
         writer.writerows(rows)
 
 
+def reseal_bundle(bundle: Path) -> None:
+    manifest_path = bundle / "bundle_manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    for path in manifest["files"]:
+        manifest["files"][path] = sha256_bytes((bundle / path).read_bytes())
+    manifest["manifest_sha256"] = content_hash(manifest, "manifest_sha256")
+    manifest_data = json_file_bytes(manifest)
+    manifest_path.write_bytes(manifest_data)
+    (bundle / "bundle_manifest.sha256").write_bytes((sha256_bytes(manifest_data) + "\n").encode("ascii"))
+
+
 def test_ac01_generate_and_exact_offline_replay(tmp_path: Path) -> None:
     bundle = tmp_path / "bundle"
     result, payload = cli("generate", "--output", bundle)
@@ -67,10 +79,12 @@ def test_ac01_generate_and_exact_offline_replay(tmp_path: Path) -> None:
     contract = json.loads((bundle / "inputs/generation_contract.json").read_text())
     assert contract["zero_llm_in_sampling"] is True
     assert contract["state"] == "LOCKED" and contract["synthetic_only_enforcement"] is True
+    assert contract["semantic_snapshot_sha256"] == json.loads((bundle / "inputs/semantic_snapshot.json").read_text())["snapshot_sha256"]
+    assert contract["fixture_content_sha256"] == json.loads((bundle / "inputs/pseudo_literature.json").read_text())["fixture_content_sha256"]
     assert manifest["schema_version"] == "vd.replay/0.1"
     assert set(manifest["files"]) == expected_paths
     assert manifest["manifest_sha256"] == content_hash(manifest, "manifest_sha256")
-    assert (bundle / "bundle_manifest.sha256").read_text().strip() == sha256_bytes((bundle / "bundle_manifest.json").read_bytes())
+    assert (bundle / "bundle_manifest.sha256").read_bytes() == (sha256_bytes((bundle / "bundle_manifest.json").read_bytes()) + "\n").encode("ascii")
     for path, digest in manifest["files"].items():
         assert sha256_bytes((bundle / path).read_bytes()) == digest
     assert json.loads((bundle / "outputs/backcalc_receipt.json").read_text())["passed"] is True
@@ -137,21 +151,253 @@ def test_ac04_independent_backcalc_halts_on_excess(tmp_path: Path, kind: str, ex
 
 
 @pytest.mark.parametrize("relative_path", [
-    "inputs/pseudo_literature.json", "outputs/syn_ipd.csv", "bundle_manifest.json",
+    "inputs/pseudo_literature.json", "inputs/semantic_snapshot.json", "inputs/generation_contract.json",
+    "outputs/syn_ipd.csv", "outputs/.vd_dataset_manifest.json", "outputs/backcalc_receipt.json",
+    "bundle_manifest.json", "bundle_manifest.sha256",
 ])
 def test_ac05_single_byte_tampering_halts_before_replay(tmp_path: Path, relative_path: str) -> None:
     bundle = tmp_path / "valid"
     assert cli("generate", "--output", bundle)[0].returncode == 0
     path = bundle / relative_path
     original = path.read_bytes()
-    path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+    if relative_path == "bundle_manifest.sha256":
+        assert original.endswith(b"\n")
+        path.write_bytes(original[:-1] + b"\x0b")
+    else:
+        path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
     result, payload = cli("replay", "--bundle", bundle)
     assert result.returncode != 0
     diagnostic = payload["diagnostic"]
     assert diagnostic["error_code"] == "HASH_TAMPERED"
     assert diagnostic["field_path"] == relative_path
     assert diagnostic["evidence"]["expected"] != diagnostic["evidence"]["actual"]
-    assert diagnostic["evidence"]["actual"].startswith("sha256:")
+    if relative_path != "bundle_manifest.sha256":
+        assert diagnostic["evidence"]["actual"].startswith("sha256:")
+
+
+@pytest.mark.parametrize("kind,expected_field", [
+    ("csv_file", "outputs/syn_ipd.csv"), ("inputs_dir", "inputs"),
+    ("manifest_file", "bundle_manifest.json"), ("bundle_root", None),
+    ("bundle_ancestor", None),
+])
+def test_replay_rejects_symlink_before_external_read(tmp_path: Path, kind: str, expected_field: str | None) -> None:
+    bundle = tmp_path / "valid"
+    assert cli("generate", "--output", bundle)[0].returncode == 0
+    if kind == "csv_file":
+        target = bundle / "outputs/syn_ipd.csv"
+        outside = tmp_path / "outside.csv"
+        outside.write_bytes(target.read_bytes())
+        target.unlink()
+        target.symlink_to(outside)
+        replay_path = bundle
+    elif kind == "inputs_dir":
+        target = bundle / "inputs"
+        outside = tmp_path / "outside_inputs"
+        target.rename(outside)
+        target.symlink_to(outside, target_is_directory=True)
+        replay_path = bundle
+    elif kind == "manifest_file":
+        target = bundle / "bundle_manifest.json"
+        outside = tmp_path / "outside_manifest.json"
+        target.rename(outside)
+        target.symlink_to(outside)
+        replay_path = bundle
+    elif kind == "bundle_root":
+        replay_path = tmp_path / "bundle_link"
+        replay_path.symlink_to(bundle, target_is_directory=True)
+        outside = bundle / "bundle_manifest.json"
+    else:
+        alias = tmp_path / "parent_link"
+        alias.symlink_to(tmp_path, target_is_directory=True)
+        replay_path = alias / bundle.name
+        outside = bundle / "bundle_manifest.json"
+    result, payload = cli("replay", "--bundle", replay_path)
+    assert result.returncode != 0
+    diagnostic = payload["diagnostic"]
+    assert diagnostic["error_code"] == "HASH_TAMPERED"
+    if expected_field is not None:
+        assert diagnostic["field_path"] == expected_field
+    outside_file = outside / "pseudo_literature.json" if outside.is_dir() else outside
+    assert diagnostic["evidence"]["actual"] != sha256_bytes(outside_file.read_bytes())
+
+
+@pytest.mark.parametrize("command", ["generate", "demo"])
+def test_dangling_output_symlink_halts_without_external_write(tmp_path: Path, command: str) -> None:
+    target = tmp_path / "outside_dir" / "escaped_bundle"
+    output = tmp_path / "dangling_link"
+    output.symlink_to(target, target_is_directory=True)
+    result, payload = cli(command, "--output", output)
+    assert result.returncode != 0 and payload["diagnostic"]["error_code"] == "CTR_SCHEMA_INVALID"
+    assert output.is_symlink() and not target.parent.exists() and not target.exists()
+    assert not list(tmp_path.glob(".t147-stage-*"))
+
+
+def test_output_symlink_ancestor_halts_before_write(tmp_path: Path) -> None:
+    real_parent = tmp_path / "outside_parent"
+    real_parent.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(real_parent, target_is_directory=True)
+    result, payload = cli("generate", "--output", alias / "bundle")
+    assert result.returncode != 0 and payload["diagnostic"]["error_code"] == "CTR_SCHEMA_INVALID"
+    assert not (real_parent / "bundle").exists()
+
+
+@pytest.mark.parametrize("relative_path", ["inputs/pseudo_literature.json", "outputs/syn_ipd.csv"])
+def test_missing_frozen_file_halts_at_hash_step(tmp_path: Path, relative_path: str) -> None:
+    bundle = tmp_path / "valid"
+    assert cli("generate", "--output", bundle)[0].returncode == 0
+    (bundle / relative_path).unlink()
+    result, payload = cli("replay", "--bundle", bundle)
+    assert result.returncode != 0
+    diagnostic = payload["diagnostic"]
+    assert diagnostic["error_code"] == "HASH_TAMPERED"
+    assert diagnostic["field_path"] == relative_path
+    assert "missing or unreadable file" in diagnostic["evidence"]["actual"]
+    assert diagnostic["evidence"]["actual"] != sha256_bytes(b"")
+
+
+def test_missing_file_cannot_pass_step_one_with_resealed_empty_hash(tmp_path: Path) -> None:
+    bundle = tmp_path / "valid"
+    assert cli("generate", "--output", bundle)[0].returncode == 0
+    target = bundle / "outputs/syn_ipd.csv"
+    target.unlink()
+    manifest_path = bundle / "bundle_manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    manifest["files"]["outputs/syn_ipd.csv"] = sha256_bytes(b"")
+    manifest["manifest_sha256"] = content_hash(manifest, "manifest_sha256")
+    manifest_data = json_file_bytes(manifest)
+    manifest_path.write_bytes(manifest_data)
+    (bundle / "bundle_manifest.sha256").write_bytes((sha256_bytes(manifest_data) + "\n").encode("ascii"))
+    result, payload = cli("replay", "--bundle", bundle)
+    assert result.returncode != 0
+    assert payload["diagnostic"]["error_code"] == "HASH_TAMPERED"
+    assert payload["diagnostic"]["field_path"] == "outputs/syn_ipd.csv"
+    assert "missing or unreadable file" in payload["diagnostic"]["evidence"]["actual"]
+
+
+def test_detached_seal_rejects_appended_whitespace(tmp_path: Path) -> None:
+    bundle = tmp_path / "valid"
+    assert cli("generate", "--output", bundle)[0].returncode == 0
+    seal = bundle / "bundle_manifest.sha256"
+    seal.write_bytes(seal.read_bytes() + b" ")
+    result, payload = cli("replay", "--bundle", bundle)
+    assert result.returncode != 0
+    assert payload["diagnostic"]["error_code"] == "HASH_TAMPERED"
+    assert payload["diagnostic"]["field_path"] == "bundle_manifest.sha256"
+
+
+@pytest.mark.parametrize("column,value,expected_code", [
+    ("event", "2", "LIT_BACKCALC_SURVIVAL_EXCEEDED"),
+    ("event", "+2", "LIT_BACKCALC_SURVIVAL_EXCEEDED"),
+    ("event", "-2", "LIT_BACKCALC_SURVIVAL_EXCEEDED"),
+    ("time", "inf", "LIT_BACKCALC_SURVIVAL_EXCEEDED"),
+    ("time", "-1", "LIT_BACKCALC_SURVIVAL_EXCEEDED"),
+    ("age_years", "inf", "LIT_BACKCALC_TABLE1_EXCEEDED"),
+    ("age_years", "nan", "LIT_BACKCALC_TABLE1_EXCEEDED"),
+    ("sex_female", "2", "LIT_BACKCALC_TABLE1_EXCEEDED"),
+    ("ecog_1", "-1", "LIT_BACKCALC_TABLE1_EXCEEDED"),
+    ("subject_id", "duplicate", "LIT_BACKCALC_TABLE1_EXCEEDED"),
+    ("subject_id", "blank", "LIT_BACKCALC_TABLE1_EXCEEDED"),
+])
+def test_backcalc_rejects_invalid_rows_with_structured_json(tmp_path: Path, column: str, value: str, expected_code: str) -> None:
+    bundle = tmp_path / "valid"
+    assert cli("generate", "--output", bundle)[0].returncode == 0
+    altered = tmp_path / "altered.csv"
+
+    def change_row(rows):
+        if column == "subject_id":
+            rows[1]["subject_id"] = rows[0]["subject_id"] if value == "duplicate" else ""
+        else:
+            rows[0][column] = value
+
+    csv_mutation(bundle / "outputs/syn_ipd.csv", altered, change_row)
+    result, payload = cli("backcalc", "--csv", altered)
+    assert result.returncode != 0
+    diagnostic = payload["diagnostic"]
+    assert diagnostic["error_code"] == expected_code
+    assert diagnostic["field_path"].endswith(f".{column}")
+    assert "NaN" not in result.stdout and "Infinity" not in result.stdout
+
+
+@pytest.mark.parametrize("alignment,rule,path_fragment", [
+    ("sex_female", "BC-05a", "age_years__sex_female"),
+    ("time", "BC-05b", "age_years__time"),
+])
+def test_backcalc_rejects_hallucinated_correlations(tmp_path: Path, alignment: str, rule: str, path_fragment: str) -> None:
+    bundle = tmp_path / "valid"
+    assert cli("generate", "--output", bundle)[0].returncode == 0
+    altered = tmp_path / "correlated.csv"
+
+    def align_age(rows):
+        arm_rows = [row for row in rows if row["arm"] == "arm_exp"]
+        ages = sorted((row["age_years"] for row in arm_rows), key=float)
+        for row, age in zip(sorted(arm_rows, key=lambda row: float(row[alignment])), ages):
+            row["age_years"] = age
+
+    csv_mutation(bundle / "outputs/syn_ipd.csv", altered, align_age)
+    result, payload = cli("backcalc", "--csv", altered)
+    assert result.returncode != 0
+    diagnostic = payload["diagnostic"]
+    assert diagnostic["error_code"] == "LIT_HALLUCINATED_CORRELATION"
+    assert diagnostic["rule_id"] == rule and path_fragment in diagnostic["field_path"]
+
+
+def test_generate_backcalc_excess_leaves_no_output_or_stage(tmp_path: Path) -> None:
+    def wrong_median(fixture):
+        fixture["arms"][0]["reported_median"] = 19
+        fixture["fixture_content_sha256"] = content_hash(fixture, "fixture_content_sha256")
+
+    fixture = write_fixture(tmp_path, wrong_median)
+    target = tmp_path / "rejected"
+    result, payload = cli("generate", "--output", target, "--fixture", fixture)
+    assert result.returncode != 0
+    assert payload["diagnostic"]["error_code"] == "LIT_BACKCALC_SURVIVAL_EXCEEDED"
+    assert not target.exists() and not list(tmp_path.glob(".t147-stage-*"))
+
+
+@pytest.mark.parametrize("field", ["semantic_snapshot_sha256", "fixture_content_sha256"])
+def test_replay_rejects_mismatched_contract_bindings_after_reseal(tmp_path: Path, field: str) -> None:
+    bundle = tmp_path / "valid"
+    assert cli("generate", "--output", bundle)[0].returncode == 0
+    contract_path = bundle / "inputs/generation_contract.json"
+    contract = json.loads(contract_path.read_bytes())
+    contract[field] = "sha256:" + "0" * 64
+    contract["contract_sha256"] = content_hash(contract, "contract_sha256")
+    contract_path.write_bytes(json_file_bytes(contract))
+    reseal_bundle(bundle)
+    result, payload = cli("replay", "--bundle", bundle)
+    assert result.returncode != 0
+    assert payload["diagnostic"]["field_path"] == f"generation_contract.{field}"
+    assert payload["diagnostic"]["error_code"] == "CTR_SCHEMA_INVALID"
+
+
+def test_replay_detects_resealed_csv_with_unchanged_summary_statistics(tmp_path: Path) -> None:
+    bundle = tmp_path / "valid"
+    assert cli("generate", "--output", bundle)[0].returncode == 0
+    csv_path = bundle / "outputs/syn_ipd.csv"
+    altered = tmp_path / "swapped.csv"
+
+    def swap_covariate_tuples(rows):
+        assert rows[0]["arm"] == rows[1]["arm"] and rows[0]["time"] == rows[1]["time"]
+        for name in ("age_years", "sex_female", "ecog_1"):
+            rows[0][name], rows[1][name] = rows[1][name], rows[0][name]
+
+    csv_mutation(csv_path, altered, swap_covariate_tuples)
+    csv_path.write_bytes(altered.read_bytes())
+    fixture = json.loads((bundle / "inputs/pseudo_literature.json").read_bytes())
+    receipt = verify_csv(csv_path.read_bytes(), fixture)
+    assert receipt["passed"] is True
+    (bundle / "outputs/backcalc_receipt.json").write_bytes(json_file_bytes(receipt))
+    dataset_path = bundle / "outputs/.vd_dataset_manifest.json"
+    dataset = json.loads(dataset_path.read_bytes())
+    dataset["dataset_sha256"] = sha256_bytes(csv_path.read_bytes())
+    dataset_path.write_bytes(json_file_bytes(dataset))
+    reseal_bundle(bundle)
+    result, payload = cli("replay", "--bundle", bundle)
+    assert result.returncode != 0
+    diagnostic = payload["diagnostic"]
+    assert diagnostic["error_code"] == "REPLAY_MISMATCH"
+    assert diagnostic["field_path"] == "outputs/syn_ipd.csv"
 
 
 def test_t147_repo_and_upload_boundary(tmp_path: Path) -> None:

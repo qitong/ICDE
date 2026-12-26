@@ -12,13 +12,16 @@ from .common import GateError
 
 
 def _check(rule: str, code: str, path: str, expected: object, actual: object, tolerance: float, action: str) -> dict:
-    difference = abs(actual - expected) if isinstance(actual, (int, float)) and isinstance(expected, (int, float)) else None
+    finite_numbers = (isinstance(actual, (int, float)) and isinstance(expected, (int, float))
+                      and math.isfinite(actual) and math.isfinite(expected))
+    difference = abs(actual - expected) if finite_numbers else None
+    safe_actual = repr(actual) if isinstance(actual, float) and not math.isfinite(actual) else actual
     result = {
-        "rule_id": rule, "field_path": path, "expected": expected, "actual": actual,
+        "rule_id": rule, "field_path": path, "expected": expected, "actual": safe_actual,
         "difference": difference, "tolerance": tolerance, "passed": difference is not None and difference <= tolerance + 1e-12,
     }
     if not result["passed"]:
-        raise GateError(code, "VD-MVP-03", rule, path, expected, actual, action, tolerance=tolerance)
+        raise GateError(code, "VD-MVP-03", rule, path, expected, safe_actual, action, tolerance=tolerance)
     return result
 
 
@@ -33,10 +36,44 @@ def _pearson(left: list[float], right: list[float]) -> float:
 
 def verify_csv(csv_bytes: bytes, fixture: dict) -> dict:
     """Recompute from serialized CSV; no generator counts or sampled arrays are trusted."""
+    columns = ["subject_id", "arm", "index_date", "time", "event", "age_years", "sex_female", "ecog_1"]
     try:
-        rows = list(csv.DictReader(io.StringIO(csv_bytes.decode("utf-8"))))
+        reader = csv.DictReader(io.StringIO(csv_bytes.decode("utf-8")))
+        rows = list(reader)
     except (UnicodeError, csv.Error) as exc:
         raise GateError("LIT_BACKCALC_TABLE1_EXCEEDED", "VD-MVP-03", "BC-CSV", "outputs/syn_ipd.csv", "valid UTF-8 CSV", str(exc), "Inspect the synthetic CSV serialization and rerun generation.") from exc
+    if reader.fieldnames != columns:
+        raise GateError("LIT_BACKCALC_TABLE1_EXCEEDED", "VD-MVP-03", "BC-CSV", "outputs/syn_ipd.csv.header", columns, reader.fieldnames, "Restore the controlled synthetic CSV columns and order.")
+    subject_ids: set[str] = set()
+    for index, row in enumerate(rows):
+        prefix = f"outputs/syn_ipd.csv.rows[{index}]"
+        if None in row:
+            raise GateError("LIT_BACKCALC_TABLE1_EXCEEDED", "VD-MVP-03", "BC-CSV", prefix, "exactly eight CSV fields", row[None], "Remove extra CSV fields and regenerate the synthetic dataset.")
+        subject_id = row.get("subject_id")
+        if not subject_id or not subject_id.strip() or subject_id in subject_ids:
+            raise GateError("LIT_BACKCALC_TABLE1_EXCEEDED", "VD-MVP-03", "BC-ID", f"{prefix}.subject_id", "nonempty globally unique subject_id", subject_id, "Assign a unique synthetic subject ID to every row and regenerate the dataset.")
+        subject_ids.add(subject_id)
+        if row.get("event") not in ("0", "1"):
+            raise GateError("LIT_BACKCALC_SURVIVAL_EXCEEDED", "VD-MVP-03", "BC-01b", f"{prefix}.event", "strict integer 0 or 1", row.get("event"), "Correct the synthetic event encoding to 0 or 1 and rerun back calculation.")
+        row["event"] = int(row["event"])
+        try:
+            time = float(row["time"])
+        except (TypeError, ValueError) as exc:
+            raise GateError("LIT_BACKCALC_SURVIVAL_EXCEEDED", "VD-MVP-03", "BC-02a", f"{prefix}.time", "finite nonnegative time", row.get("time"), "Correct the synthetic survival time and rerun back calculation.") from exc
+        if not math.isfinite(time) or time < 0:
+            raise GateError("LIT_BACKCALC_SURVIVAL_EXCEEDED", "VD-MVP-03", "BC-02a", f"{prefix}.time", "finite nonnegative time", row.get("time"), "Correct the synthetic survival time and rerun back calculation.")
+        row["time"] = time
+        try:
+            age = float(row["age_years"])
+        except (TypeError, ValueError) as exc:
+            raise GateError("LIT_BACKCALC_TABLE1_EXCEEDED", "VD-MVP-03", "BC-04a", f"{prefix}.age_years", "finite age_years", row.get("age_years"), "Correct the synthetic continuous covariate and rerun back calculation.") from exc
+        if not math.isfinite(age):
+            raise GateError("LIT_BACKCALC_TABLE1_EXCEEDED", "VD-MVP-03", "BC-04a", f"{prefix}.age_years", "finite age_years", row.get("age_years"), "Correct the synthetic continuous covariate and rerun back calculation.")
+        row["age_years"] = age
+        for name in ("sex_female", "ecog_1"):
+            if row.get(name) not in ("0", "1"):
+                raise GateError("LIT_BACKCALC_TABLE1_EXCEEDED", "VD-MVP-03", "BC-04c", f"{prefix}.{name}", "strict binary 0 or 1", row.get(name), "Correct the synthetic binary covariate and rerun back calculation.")
+            row[name] = int(row[name])
     checks: list[dict] = []
     for arm in fixture["arms"]:
         arm_id = arm["arm_id"]
@@ -86,7 +123,13 @@ def verify_csv(csv_bytes: bytes, fixture: dict) -> dict:
                 left = [float(row[left_name]) for row in arm_rows]
                 right = [float(row[right_name]) for row in arm_rows]
                 correlation = _pearson(left, right)
-                checks.append(_check("BC-05a", "LIT_BACKCALC_TABLE1_EXCEEDED", f"{prefix}.dependence_spec.{left_name}__{right_name}.abs_pearson_r", 0, abs(correlation), fixture["dependence_spec"]["max_abs_pearson_r"], "Review the independent sampling assumption and synthetic covariate assignment."))
+                checks.append(_check("BC-05a", "LIT_HALLUCINATED_CORRELATION", f"{prefix}.dependence_spec.{left_name}__{right_name}.abs_pearson_r", 0, abs(correlation), fixture["dependence_spec"]["max_abs_pearson_r"], "Review the independent sampling assumption and synthetic covariate assignment."))
+        for name in names:
+            covariate = [float(row[name]) for row in arm_rows]
+            for outcome in ("time", "event"):
+                outcomes = [float(row[outcome]) for row in arm_rows]
+                correlation = _pearson(covariate, outcomes)
+                checks.append(_check("BC-05b", "LIT_HALLUCINATED_CORRELATION", f"{prefix}.dependence_spec.{name}__{outcome}.abs_pearson_r", 0, abs(correlation), fixture["dependence_spec"]["max_abs_pearson_r"], "Review the no-covariate-outcome-link assumption and synthetic row assignment."))
     unknown_arms = sorted(set(row["arm"] for row in rows) - {arm["arm_id"] for arm in fixture["arms"]})
     if unknown_arms:
         raise GateError("LIT_BACKCALC_N_OR_EVENTS_EXCEEDED", "VD-MVP-03", "BC-01a", "outputs/syn_ipd.csv.arm", "registered synthetic arms", unknown_arms, "Remove unknown arm rows and regenerate the bundle.")

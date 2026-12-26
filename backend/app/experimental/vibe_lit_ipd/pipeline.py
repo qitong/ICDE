@@ -9,6 +9,7 @@ import os
 import platform
 import shutil
 import socket
+import stat
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -84,11 +85,13 @@ def validate_fixture(fixture: dict) -> None:
 
 
 def generation_contract(fixture: dict, metric_id: str, seed: int) -> dict:
+    snapshot_hash = semantic_snapshot()["snapshot_sha256"]
     contract = {
         "schema_version": "vd.contract/0.1", "contract_id": "ctr.syn_lit_ipd.slice1", "contract_version": "1.0.0",
         "state": "LOCKED", "mode": "generation", "rigor": "confirmatory", "regulatory_scope": "INTERNAL_SIMULATION_ONLY",
         "synthetic_only_enforcement": True, "zero_llm_in_sampling": True,
         "metric_ref": metric_id, "seed": seed, "dependence_spec": fixture["dependence_spec"],
+        "semantic_snapshot_sha256": snapshot_hash, "fixture_content_sha256": fixture["fixture_content_sha256"],
         "watermarks": WATERMARKS, "disclaimer": DISCLAIMER,
     }
     contract["contract_sha256"] = content_hash(contract, "contract_sha256")
@@ -105,6 +108,7 @@ def validate_locks(snapshot: dict, contract: dict, fixture: dict) -> None:
         "schema_version": "vd.contract/0.1", "state": "LOCKED", "mode": "generation", "rigor": "confirmatory",
         "regulatory_scope": "INTERNAL_SIMULATION_ONLY", "synthetic_only_enforcement": True,
         "zero_llm_in_sampling": True, "dependence_spec": fixture["dependence_spec"], "watermarks": WATERMARKS,
+        "semantic_snapshot_sha256": snapshot["snapshot_sha256"], "fixture_content_sha256": fixture["fixture_content_sha256"],
     }
     for key, expected in expected_fields.items():
         if contract.get(key) != expected:
@@ -140,20 +144,23 @@ def _arm_survival_records(arm: dict) -> list[tuple[float, int]]:
     return records
 
 
-def _covariates(arm: dict, rng: np.random.Generator, limit: float) -> dict[str, np.ndarray]:
+def _covariates(arm: dict, rng: np.random.Generator, limit: float, records: list[tuple[float, int]]) -> dict[str, np.ndarray]:
     n = arm["n"]
     age_spec = arm["table1"]["age_years"]
-    age = rng.standard_normal(n)
-    age = (age - age.mean()) / age.std(ddof=1) * age_spec["sd"] + age_spec["mean"]
+    base_age = rng.standard_normal(n)
+    base_age = (base_age - base_age.mean()) / base_age.std(ddof=1) * age_spec["sd"] + age_spec["mean"]
+    outcomes = {"time": np.array([time for time, _ in records]), "event": np.array([event for _, event in records])}
     for _ in range(10000):
-        variables = {"age_years": age}
+        variables = {"age_years": rng.permutation(base_age)}
         for name in ("sex_female", "ecog_1"):
             positives = round(n * arm["table1"][name]["proportion"])
             values = np.array([1] * positives + [0] * (n - positives))
             variables[name] = rng.permutation(values)
-        if all(abs(float(np.corrcoef(variables[left], variables[right])[0, 1])) <= limit for left, right in (("age_years", "sex_female"), ("age_years", "ecog_1"), ("sex_female", "ecog_1"))):
+        covariate_pairs_pass = all(abs(float(np.corrcoef(variables[left], variables[right])[0, 1])) <= limit - .001 for left, right in (("age_years", "sex_female"), ("age_years", "ecog_1"), ("sex_female", "ecog_1")) )
+        outcome_pairs_pass = all(abs(float(np.corrcoef(values, outcome_values)[0, 1])) <= limit - .001 for values in variables.values() for outcome_values in outcomes.values())
+        if covariate_pairs_pass and outcome_pairs_pass:
             return variables
-    raise GateError("LIT_BACKCALC_TABLE1_EXCEEDED", "VD-MVP-03", "BC-05a", f"arms.{arm['arm_id']}.dependence_spec", f"abs Pearson r <= {limit}", "sampling search exhausted", "Review the explicit independence specification or synthetic seed.")
+    raise GateError("LIT_HALLUCINATED_CORRELATION", "VD-MVP-03", "BC-05a/BC-05b", f"arms.{arm['arm_id']}.dependence_spec", f"abs Pearson r <= {limit}", "sampling search exhausted", "Review the explicit independence and no-covariate-outcome-link assumptions or synthetic seed.")
 
 
 def make_csv(fixture: dict, seed: int) -> bytes:
@@ -163,7 +170,7 @@ def make_csv(fixture: dict, seed: int) -> bytes:
     rng = np.random.default_rng(seed)
     for arm in fixture["arms"]:
         records = _arm_survival_records(arm)
-        variables = _covariates(arm, rng, fixture["dependence_spec"]["max_abs_pearson_r"])
+        variables = _covariates(arm, rng, fixture["dependence_spec"]["max_abs_pearson_r"], records)
         for index, (time, event) in enumerate(records):
             writer.writerow([f"SYN-{arm['arm_id']}-{index + 1:03d}", arm["arm_id"], "2020-01-01", f"{time:.6f}", event, f"{variables['age_years'][index]:.6f}", int(variables["sex_female"][index]), int(variables["ecog_1"][index])])
     return buffer.getvalue().encode("utf-8")
@@ -204,12 +211,27 @@ def build_bundle_files(fixture: dict, metric_id: str, seed: int) -> dict[str, by
     return files
 
 
+def _assert_safe_output_path(output: Path) -> Path:
+    """Reject an existing target or a user-controlled symlink before resolving it."""
+    if ".." in output.parts or output.is_symlink() or output.exists():
+        raise GateError("CTR_SCHEMA_INVALID", "VD-MVP-02", "CTR-OUTPUT", str(output), "new nonexistent non-symlink bundle directory", "existing target, symlink, or parent traversal", "Choose a fresh output path without symlinks or parent traversal.")
+    absolute = Path(os.path.abspath(output))
+    for ancestor in absolute.parents:
+        if ancestor.is_symlink():
+            # macOS uses these fixed system aliases for its physical temp roots.
+            system_alias = platform.system() == "Darwin" and str(ancestor) in ("/tmp", "/var") and str(ancestor.resolve()) == "/private" + str(ancestor)
+            if not system_alias:
+                raise GateError("CTR_SCHEMA_INVALID", "VD-MVP-02", "CTR-OUTPUT", str(ancestor), "non-symlink output ancestor", "symlink ancestor", "Choose a fresh path under a real directory, not a symlink.")
+    resolved = absolute.resolve(strict=False)
+    if resolved.is_symlink() or resolved.exists():
+        raise GateError("CTR_SCHEMA_INVALID", "VD-MVP-02", "CTR-OUTPUT", str(output), "new nonexistent bundle directory", "already exists", "Choose a fresh output directory; never overwrite a frozen bundle.")
+    return resolved
+
+
 def generate(output: Path, fixture_path: Path = FIXTURE_PATH, metric_id: str = VERIFIED_METRIC, seed: int = 2026122691) -> dict:
     fixture = load_fixture(fixture_path)
     files = build_bundle_files(fixture, metric_id, seed)  # All gates before disk writes.
-    output = output.resolve()
-    if output.exists():
-        raise GateError("CTR_SCHEMA_INVALID", "VD-MVP-02", "CTR-OUTPUT", str(output), "new nonexistent bundle directory", "already exists", "Choose a fresh output directory; never overwrite a frozen bundle.")
+    output = _assert_safe_output_path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=".t147-stage-", dir=output.parent))
     try:
@@ -217,6 +239,8 @@ def generate(output: Path, fixture_path: Path = FIXTURE_PATH, metric_id: str = V
             destination = stage / path
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(data)
+        if output.is_symlink() or output.exists():
+            raise GateError("CTR_SCHEMA_INVALID", "VD-MVP-02", "CTR-OUTPUT", str(output), "new nonexistent bundle directory", "target appeared during staging", "Choose a fresh output directory; never overwrite a frozen bundle.")
         os.rename(stage, output)
     finally:
         if stage.exists():
@@ -226,7 +250,7 @@ def generate(output: Path, fixture_path: Path = FIXTURE_PATH, metric_id: str = V
 
 @contextmanager
 def _offline_guard():
-    """Deny socket egress for the replay computation in this process."""
+    """Deny process-local TCP socket connects; this is not an OS network sandbox."""
     original_connect = socket.socket.connect
     original_connect_ex = socket.socket.connect_ex
 
@@ -242,37 +266,91 @@ def _offline_guard():
         socket.socket.connect_ex = original_connect_ex
 
 
-def replay(bundle: Path) -> dict:
-    bundle = bundle.resolve()
-    manifest_path = bundle / "bundle_manifest.json"
-    seal_path = bundle / "bundle_manifest.sha256"
+def _bundle_root(bundle: Path) -> Path:
+    if ".." in bundle.parts or bundle.is_symlink():
+        raise GateError("HASH_TAMPERED", "VD-MVP-04", "RPL-R01", str(bundle), "real bundle directory without symlink", "symlink or parent traversal", "Use a self-contained regular Replay Bundle directory.")
+    root = Path(os.path.abspath(bundle))
+    for ancestor in root.parents:
+        if ancestor.is_symlink():
+            system_alias = platform.system() == "Darwin" and str(ancestor) in ("/tmp", "/var") and str(ancestor.resolve()) == "/private" + str(ancestor)
+            if not system_alias:
+                raise GateError("HASH_TAMPERED", "VD-MVP-04", "RPL-R01", str(ancestor), "non-symlink bundle ancestor", "symlink ancestor", "Use a self-contained Replay Bundle under a real directory.")
     try:
-        manifest_data = manifest_path.read_bytes()
-        expected_raw = seal_path.read_text(encoding="ascii").strip()
+        mode = root.lstat().st_mode
     except OSError as exc:
-        raise GateError("HASH_TAMPERED", "VD-MVP-04", "RPL-R01", "bundle_manifest.json", "sealed manifest and detached SHA-256", str(exc), "Restore or regenerate the entire frozen bundle.") from exc
+        raise GateError("HASH_TAMPERED", "VD-MVP-04", "RPL-R01", str(bundle), "existing regular bundle directory", f"missing or unreadable directory: {exc}", "Restore or regenerate the complete frozen bundle.") from exc
+    if not stat.S_ISDIR(mode):
+        raise GateError("HASH_TAMPERED", "VD-MVP-04", "RPL-R01", str(bundle), "regular bundle directory", "not a regular directory", "Use a self-contained regular Replay Bundle directory.")
+    return root.resolve()
+
+
+def _read_bundle_file(root: Path, relative: str, expected: object) -> bytes:
+    """Check every in-bundle component, then open each with O_NOFOLLOW."""
+    path = Path(relative)
+    if path.is_absolute() or ".." in path.parts or not path.parts:
+        raise GateError("HASH_TAMPERED", "VD-MVP-04", "RPL-R01", relative, "safe relative file path", relative, "Regenerate the bundle from trusted inputs.")
+    current = root
+    for index, component in enumerate(path.parts):
+        current = current / component
+        field = str(current.relative_to(root))
+        try:
+            mode = current.lstat().st_mode
+        except OSError as exc:
+            raise GateError("HASH_TAMPERED", "VD-MVP-04", "RPL-R01", relative, expected, f"missing or unreadable file: {exc}", "Restore or regenerate the complete frozen bundle.") from exc
+        if stat.S_ISLNK(mode):
+            raise GateError("HASH_TAMPERED", "VD-MVP-04", "RPL-R01", field, "regular in-bundle path without symlinks", "symlink component", "Remove the symlink and regenerate the complete frozen bundle.")
+        required_type = stat.S_ISREG if index == len(path.parts) - 1 else stat.S_ISDIR
+        if not required_type(mode):
+            raise GateError("HASH_TAMPERED", "VD-MVP-04", "RPL-R01", field, "regular file" if index == len(path.parts) - 1 else "directory", "unexpected file type", "Regenerate a bundle with regular files and directories only.")
+    if not current.resolve().is_relative_to(root):
+        raise GateError("HASH_TAMPERED", "VD-MVP-04", "RPL-R01", relative, "file inside bundle", "path outside bundle", "Regenerate the complete frozen bundle.")
+    directory_fd = None
+    file_fd = None
+    try:
+        directory_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        for component in path.parts[:-1]:
+            next_fd = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory_fd)
+            os.close(directory_fd)
+            directory_fd = next_fd
+        file_fd = os.open(path.parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd)
+        if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+            raise OSError("not a regular file")
+        with os.fdopen(file_fd, "rb") as file:
+            file_fd = None
+            return file.read()
+    except OSError as exc:
+        raise GateError("HASH_TAMPERED", "VD-MVP-04", "RPL-R01", relative, expected, f"missing or unreadable file: {exc}", "Restore or regenerate the complete frozen bundle.") from exc
+    finally:
+        if file_fd is not None:
+            os.close(file_fd)
+        if directory_fd is not None:
+            os.close(directory_fd)
+
+
+def replay(bundle: Path) -> dict:
+    bundle = _bundle_root(bundle)
+    manifest_data = _read_bundle_file(bundle, "bundle_manifest.json", "sealed manifest JSON")
+    seal_bytes = _read_bundle_file(bundle, "bundle_manifest.sha256", "detached manifest SHA-256 bytes")
     actual_raw = sha256_bytes(manifest_data)
-    if expected_raw != actual_raw:
-        raise GateError("HASH_TAMPERED", "VD-MVP-04", "RPL-R01", "bundle_manifest.json", expected_raw, actual_raw, "Regenerate the frozen bundle from reviewed inputs; do not edit it in place.")
     try:
         manifest = json.loads(manifest_data)
         expected_seal = content_hash(manifest, "manifest_sha256")
     except (ValueError, TypeError) as exc:
-        raise GateError("HASH_TAMPERED", "VD-MVP-04", "RPL-R01", "bundle_manifest.json", "valid internally sealed JSON", str(exc), "Regenerate the frozen bundle.") from exc
+        raise GateError("HASH_TAMPERED", "VD-MVP-04", "RPL-R01", "bundle_manifest.json", seal_bytes.decode("ascii", errors="replace").rstrip("\n"), actual_raw, "Regenerate the frozen bundle.") from exc
     if manifest.get("manifest_sha256") != expected_seal:
+        raw_expected = seal_bytes[:-1].decode("ascii", errors="replace") if seal_bytes.endswith(b"\n") else None
+        if raw_expected and raw_expected.startswith("sha256:") and len(raw_expected) == 71 and raw_expected != actual_raw:
+            raise GateError("HASH_TAMPERED", "VD-MVP-04", "RPL-R01", "bundle_manifest.json", raw_expected, actual_raw, "Regenerate the frozen bundle from reviewed inputs; do not edit it in place.")
         raise GateError("HASH_TAMPERED", "VD-MVP-04", "RPL-R01", "bundle_manifest.json", expected_seal, manifest.get("manifest_sha256"), "Regenerate the frozen bundle.")
+    expected_seal_bytes = (actual_raw + "\n").encode("ascii")
+    if seal_bytes != expected_seal_bytes:
+        raise GateError("HASH_TAMPERED", "VD-MVP-04", "RPL-R01", "bundle_manifest.sha256", expected_seal_bytes.hex(), seal_bytes.hex(), "Restore the exact detached SHA-256 seal bytes; do not edit the frozen bundle.")
     required_paths = {"inputs/pseudo_literature.json", "inputs/semantic_snapshot.json", "inputs/generation_contract.json", "outputs/syn_ipd.csv", "outputs/.vd_dataset_manifest.json", "outputs/backcalc_receipt.json"}
     if manifest.get("schema_version") != "vd.replay/0.1" or set(manifest.get("files", {})) != required_paths:
         raise GateError("REPLAY_MISMATCH", "VD-MVP-04", "RPL-R01", "bundle_manifest.json.files", sorted(required_paths), sorted(manifest.get("files", {})), "Regenerate a complete Slice 1 Replay Bundle.")
     frozen: dict[str, bytes] = {}
     for path, expected in manifest["files"].items():
-        safe_path = Path(path)
-        if safe_path.is_absolute() or ".." in safe_path.parts:
-            raise GateError("HASH_TAMPERED", "VD-MVP-04", "RPL-R01", path, "safe relative path", path, "Regenerate the bundle from trusted inputs.")
-        try:
-            data = (bundle / safe_path).read_bytes()
-        except OSError:
-            data = b""
+        data = _read_bundle_file(bundle, path, expected)
         actual = sha256_bytes(data)
         if actual != expected:
             raise GateError("HASH_TAMPERED", "VD-MVP-04", "RPL-R01", path, expected, actual, "Restore or regenerate the complete frozen bundle; do not edit files in place.")

@@ -45,18 +45,18 @@ def main(argv: list[str] | None = None) -> int:
             fixture = load_fixture(args.fixture)
             receipt = verify_csv(args.csv.read_bytes(), fixture)
             result = {"status": "PASS", "command": "backcalc", "receipt": receipt}
-        print(json.dumps(output_envelope(disclaimer=DISCLAIMER, **result), ensure_ascii=False, sort_keys=True))
+        print(json.dumps(output_envelope(disclaimer=DISCLAIMER, **result), ensure_ascii=False, sort_keys=True, allow_nan=False))
         return 0
     except GateError as exc:
         payload = output_envelope(status="HALT", passed=False, disclaimer=DISCLAIMER, diagnostic=exc.diagnostic)
-        rendered = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        rendered = json.dumps(payload, ensure_ascii=False, sort_keys=True, allow_nan=False)
         print(rendered, file=sys.stderr)
         print(rendered)
         return 2
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as exc:
         diagnostic = GateError("CTR_SCHEMA_INVALID", "VD-MVP-02", "CTR-R01", "cli.input", "valid signed fixture, CSV, and arguments", str(exc), "Inspect the supplied synthetic input shape and rerun with a fresh bundle path.").diagnostic
         payload = output_envelope(status="HALT", passed=False, disclaimer=DISCLAIMER, diagnostic=diagnostic)
-        rendered = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        rendered = json.dumps(payload, ensure_ascii=False, sort_keys=True, allow_nan=False)
         print(rendered, file=sys.stderr)
         print(rendered)
         return 2
