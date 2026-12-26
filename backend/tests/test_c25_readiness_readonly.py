@@ -19,7 +19,7 @@ from app.models.script import Script
 
 def _snapshot_all_tables(db):
     names = sorted(inspect(db.bind).get_table_names())
-    assert len(names) == 17
+    assert len(names) == 18  # F10 adds project-scoped reports.
     return {name: sorted(repr(row) for row in db.execute(text(f'SELECT * FROM "{name}"')).all()) for name in names}
 
 

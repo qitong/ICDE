@@ -1,0 +1,158 @@
+import { useEffect, useRef, useState } from 'react';
+import { reportApi, type ReportDetail, type ReportSummary } from '../../services/reportApi';
+
+const tokenPattern = /(\{\{[a-z][a-z0-9_]*\}\})/g;
+
+function BoundText({ text, report, onToken }: {
+  text: string; report: ReportDetail; onToken: (id: string) => void;
+}) {
+  return <>{text.split(tokenPattern).map((part, index) => {
+    const match = /^\{\{([a-z][a-z0-9_]*)\}\}$/.exec(part);
+    if (!match) return <span key={index}>{part}</span>;
+    const token = report.catalog[match[1]];
+    return token ? <button type="button" key={index} onClick={() => onToken(match[1])}
+      title={`${token.source} · ${token.method || token.status} · n=${token.denominator ?? '—'} · numerator ${token.source_cell_set_digest} · denominator ${token.denominator_cell_set_digest || '—'} · ${token.source.startsWith('cohort/') ? report.cohort.source_sha256 : report.cohort.derived_sha256}`}
+      className="underline decoration-dotted text-primary">{token.display}</button>
+      : <span key={index} className="text-red-700">{part}</span>;
+  })}</>;
+}
+
+export function ReportWorkspace({ projectId }: { projectId: string }) {
+  const [items, setItems] = useState<ReportSummary[]>([]);
+  const [report, setReport] = useState<ReportDetail | null>(null);
+  const [body, setBody] = useState('');
+  const [selectedToken, setSelectedToken] = useState('');
+  const [cellInfo, setCellInfo] = useState('');
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState(false);
+  const selectTicket = useRef(0);
+  const commitDetail = (detail: ReportDetail) => {
+    setReport(detail);
+    setItems(previous => previous.map(item => item.id === detail.id
+      ? { ...item, status: detail.status, revision: detail.revision } : item));
+  };
+  const refreshAfterFailure = async (reportId: string) => {
+    try { commitDetail(await reportApi.get(projectId, reportId)); }
+    catch { setReport(previous => previous ? { ...previous, status: 'invalid', verified_revision: null } : previous); }
+  };
+
+  useEffect(() => {
+    selectTicket.current += 1;
+    const controller = new AbortController();
+    reportApi.list(projectId, controller.signal).then(async rows => {
+      if (controller.signal.aborted) return;
+      setItems(rows);
+      if (rows[0]) {
+        const detail = await reportApi.get(projectId, rows[0].id, controller.signal);
+        if (!controller.signal.aborted) { commitDetail(detail); setBody(detail.body); }
+      }
+    }).catch(cause => { if (!controller.signal.aborted) setError(String(cause)); });
+    return () => { selectTicket.current += 1; controller.abort(); };
+  }, [projectId]);
+
+  const select = async (id: string) => {
+    const ticket = ++selectTicket.current;
+    setError(''); setNotice(''); setSelectedToken(''); setCellInfo('');
+    try {
+      const detail = await reportApi.get(projectId, id);
+      if (ticket === selectTicket.current) { commitDetail(detail); setBody(detail.body); }
+    } catch (cause) { if (ticket === selectTicket.current) setError(String(cause)); }
+  };
+  const save = async () => {
+    if (!report) return;
+    setBusy(true); setError(''); setNotice('');
+    try {
+      const changed = await reportApi.save(projectId, report.id, report.revision, body);
+      commitDetail(changed); setNotice('已保存草稿；请核验数字与来源。');
+    } catch (cause) { setError(String(cause)); }
+    finally { setBusy(false); }
+  };
+  const insertToken = async () => {
+    if (!report || !selectedToken) return;
+    setBusy(true); setError(''); setNotice('');
+    try {
+      const inserted = `${body}\n{{${selectedToken}}}`;
+      const changed = await reportApi.save(projectId, report.id, report.revision, inserted);
+      const bound = await reportApi.bind(projectId, report.id, changed.revision, selectedToken);
+      setBody(inserted); commitDetail(bound); setNotice('已插入并绑定来源数字。');
+    } catch (cause) { setError(String(cause)); }
+    finally { setBusy(false); }
+  };
+  const verify = async () => {
+    if (!report) return;
+    setBusy(true); setError(''); setNotice('');
+    try {
+      if (body !== report.body) throw new Error('请先保存正文再核验。');
+      const verified = await reportApi.verify(projectId, report.id);
+      commitDetail(verified); setNotice('来源与数字核验通过，可下载当前修订。');
+    } catch (cause) { setError(String(cause)); await refreshAfterFailure(report.id); }
+    finally { setBusy(false); }
+  };
+  const inspect = async (id: string) => {
+    if (!report) return;
+    setSelectedToken(id); setCellInfo('加载参与单元格…');
+    try {
+      const detail = await reportApi.cells(projectId, report.id, id);
+      setCellInfo(`Numerator ${detail.source_cell_set_digest}\n${detail.cells.map(cell => `${cell.subject_id} / ${cell.column_name}`).join('\n')}` +
+        (detail.denominator_cell_set_digest ? `\nDenominator ${detail.denominator_cell_set_digest}\n${detail.denominator_cells.map(cell => `${cell.subject_id} / ${cell.column_name}`).join('\n')}` : ''));
+    } catch (cause) { setCellInfo(String(cause)); await refreshAfterFailure(report.id); }
+  };
+  const download = async (format: 'docx' | 'pdf') => {
+    if (!report) return;
+    setBusy(true); setError('');
+    try {
+      const data = await reportApi.export(projectId, report.id, format);
+      const url = URL.createObjectURL(data);
+      const link = document.createElement('a');
+      link.href = url; link.download = `icde-report-${report.id}.${format}`;
+      document.body.appendChild(link); link.click(); link.remove(); URL.revokeObjectURL(url);
+    } catch (cause) { setError(String(cause)); await refreshAfterFailure(report.id); }
+    finally { setBusy(false); }
+  };
+
+  return <section className="flex-1 overflow-auto p-5 space-y-4" aria-label="溯源报告工作区">
+    <header><h2 className="text-lg font-semibold">F06 队列 + F08 Table 1 溯源报告</h2>
+      <p className="text-sm text-muted">仅 SYN 合成数据。正文可编辑；统计数字须由来源 token 插入。F09 生存内容留待另审。</p></header>
+    <label className="block text-sm">项目报告
+      <select className="block border rounded p-2 bg-background" value={report?.id || ''}
+        onChange={event => void select(event.target.value)}>
+        {items.length === 0 && <option value="">暂无报告；请从 Table 1 结果创建</option>}
+        {items.map(item => <option key={item.id} value={item.id}>{item.title} · {item.locale} · {item.status}</option>)}
+      </select></label>
+    {error && <p role="alert" className="text-red-700">{error}</p>}
+    {notice && <p role="status">{notice}</p>}
+    {report && <>
+      {report.status === 'stale' && <p role="alert" className="border border-red-700 rounded p-2 text-red-700">
+        报告来源已变化；先前核验已失效，下载已关闭。请重新检查 F06/F08 来源。
+      </p>}
+      <div className="text-xs text-muted space-y-1"><p>状态：{report.status} · 修订 {report.revision} · {report.template_version} · {report.format_version}</p>
+        <p>F06 {report.cohort.snapshot_id} · F08 {report.table1.result_id}</p>
+        <p>源 SHA {report.cohort.source_sha256} · 派生 SHA {report.cohort.derived_sha256}</p></div>
+      <label className="block text-sm">正文草稿（使用 {'{{token}}'} 保留数字绑定）
+        <textarea className="block border rounded p-2 w-full min-h-48 font-mono text-sm bg-background"
+          value={body} onChange={event => setBody(event.target.value)} /></label>
+      <div className="flex gap-2 flex-wrap">
+        <button type="button" className="border rounded px-3 py-1" disabled={busy || body === report.body} onClick={() => void save()}>保存修订</button>
+        <select aria-label="插入来源数字" value={selectedToken} onChange={event => setSelectedToken(event.target.value)} className="border rounded p-1 bg-background">
+          <option value="">选择来源数字</option>{Object.entries(report.catalog).filter(([, token]) => token.kind !== 'label').map(([id, token]) =>
+            <option key={id} value={id}>{token.display} · {token.source}</option>)}</select>
+        <button type="button" className="border rounded px-3 py-1" disabled={busy || !selectedToken || body !== report.body} onClick={() => void insertToken()}>插入并绑定</button>
+        <button type="button" className="border rounded px-3 py-1" disabled={busy || body !== report.body} onClick={() => void verify()}>核验来源与数字</button>
+        <button type="button" className="border rounded px-3 py-1" disabled={busy || report.status !== 'verified' || body !== report.body} onClick={() => void download('docx')}>下载 DOCX</button>
+        <button type="button" className="border rounded px-3 py-1" disabled={busy || report.status !== 'verified' || body !== report.body} onClick={() => void download('pdf')}>下载 PDF</button>
+      </div>
+      <div className="space-y-2"><h3 className="font-semibold">正文预览</h3>
+        {report.body.split('\n').map((line, index) => <p key={index}><BoundText text={line} report={report} onToken={id => void inspect(id)} /></p>)}
+      </div>
+      <div className="overflow-x-auto"><table className="min-w-full border-y-2 border-foreground text-sm">
+        <caption className="text-left font-semibold py-2">{report.table.caption}</caption>
+        <thead className="border-b border-foreground"><tr>{report.table.headers.map((cell, index) =>
+          <th key={index} className="p-2 text-left"><BoundText text={cell} report={report} onToken={id => void inspect(id)} /></th>)}</tr></thead>
+        <tbody>{report.table.rows.map((row, index) => <tr key={index}><th className="p-2 text-left font-normal"><BoundText text={row.label} report={report} onToken={id => void inspect(id)} /></th>
+          {row.cells.map((cell, cellIndex) => <td key={cellIndex} className="p-2 text-center"><BoundText text={cell} report={report} onToken={id => void inspect(id)} /></td>)}</tr>)}</tbody>
+      </table></div>
+      {selectedToken && <aside className="border rounded p-3 text-xs whitespace-pre-wrap"><h3 className="font-semibold">{selectedToken} · {report.catalog[selectedToken]?.source}</h3>{cellInfo}</aside>}
+    </>}
+  </section>;
+}

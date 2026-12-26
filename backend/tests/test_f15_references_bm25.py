@@ -1053,7 +1053,7 @@ def test_f15_5_isolation_17_table_cascade_delete_secret_scrubber_manifest_and_tr
                     )
                 ).fetchall()
             }
-            assert actual_tables == expected_17_tables
+            assert actual_tables == expected_17_tables | {"reports"}
             for populated_tbl in expected_17_tables - {"llm_settings"}:
                 cnt = conn.execute(text(f'SELECT COUNT(*) FROM "{populated_tbl}"')).scalar()
                 assert cnt and cnt >= 1, f"Expected populated table {populated_tbl} before delete"
@@ -1785,7 +1785,7 @@ def test_f15_7_joint_f22_lineage_write_path_references_bm25_and_17_table_cascade
                     )
                 ).fetchall()
             }
-            assert actual_tables == expected_17_tables
+            assert actual_tables == expected_17_tables | {"reports"}
 
         del_joint = client.delete(f"/api/projects/{pid_joint}")
         assert del_joint.status_code == 204, del_joint.text

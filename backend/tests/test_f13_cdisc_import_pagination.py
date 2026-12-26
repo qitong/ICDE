@@ -1186,12 +1186,12 @@ def test_f13_7_joint_lineage_f22_manifest_f18_references_f15_and_17_table_cascad
                 )
             ).fetchall()
         ]
-    assert len(table_names) == 17, f"Expected 17 SQLite business tables, got {len(table_names)}: {table_names}"
+    assert len(table_names) == 18, f"Expected 18 SQLite business tables, got {len(table_names)}: {table_names}"
 
     del_proj = client.delete(f"/api/projects/{pid}")
     assert del_proj.status_code == 204, del_proj.text
 
-    # All 16 project-scoped tables (everything except global `llm_settings`) must have 0 rows!
+    # All 17 project-scoped tables (everything except global `llm_settings`) must have 0 rows.
     with f13_env["SessionFactory"]() as db:
         for tbl in table_names:
             if tbl == "llm_settings":

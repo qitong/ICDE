@@ -575,6 +575,7 @@ def init_db(target_engine: Optional[Engine] = None) -> None:
         cohort,
         project,
         reference,
+        report,
         dataset,
         dataset_variable,
         lineage,

@@ -1186,6 +1186,7 @@ export function FileTree() {
     uploadReferenceDocument,
     deleteReferenceDocument,
     toggleFolder,
+    setActiveTab,
   } = useApp();
   const [showScriptModal, setShowScriptModal] = useState(false);
   const [refUploading, setRefUploading] = useState(false);
@@ -1565,12 +1566,11 @@ export function FileTree() {
                 effectiveExpandedFolders={filteredTree.effectiveExpandedFolders}
                 isSearching={false}
               >
-                <div
-                  className="px-3 py-2 text-xs text-muted italic"
-                  style={{ paddingLeft: 8 + INDENT_SIZE }}
-                >
-                  No reports yet
-                </div>
+                <button type="button" onClick={() => setActiveTab('reports')}
+                  className="px-3 py-2 text-xs text-primary text-left"
+                  style={{ paddingLeft: 8 + INDENT_SIZE }}>
+                  打开溯源报告工作区
+                </button>
               </FolderCategory>
             )}
           </>

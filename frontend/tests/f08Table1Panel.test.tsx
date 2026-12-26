@@ -10,9 +10,11 @@ import { buildTable1Display, table1ToHtml, table1ToTsv } from '../src/utils/tabl
 const calls = vi.hoisted(() => ({
   requests: [] as Array<{ payload: unknown; resolve: (result: unknown) => void }>,
 }));
+const reportCalls = vi.hoisted(() => ({ sources: vi.fn(), create: vi.fn() }));
 vi.mock('../src/services/table1Api', () => ({
   getTable1Result: (payload: unknown) => new Promise(resolve => calls.requests.push({ payload, resolve })),
 }));
+vi.mock('../src/services/reportApi', () => ({ reportApi: reportCalls }));
 
 const variable = (name: string, type: string, unique = 8): DatasetVariableProfile => ({
   id: name, dataset_id: 'SYN-D', file_id: 'SYN-F', column_name: name, column_order: 0,
@@ -96,7 +98,7 @@ function binaryResult(selected = false): Table1ResultV1 {
   return body;
 }
 
-afterEach(() => { document.body.innerHTML = ''; calls.requests.length = 0; });
+afterEach(() => { document.body.innerHTML = ''; calls.requests.length = 0; reportCalls.sources.mockReset(); reportCalls.create.mockReset(); });
 
 describe('F08-R1 SYN panel and copy', () => {
   it('renders RCT default columns and blocks P confirmation before the first descriptive result', async () => {
@@ -216,5 +218,29 @@ describe('F08-R1 SYN panel and copy', () => {
     const hostile = { ...display, rows: [{ label: '=1+1', cells: ['<script>', '-3+4'] }] };
     expect(table1ToTsv(hostile)).toContain("'=1+1\t<script>\t'-3+4");
     expect(table1ToHtml(hostile)).toContain('&lt;script&gt;');
+  });
+
+  it('creates F10 draft from the exact F08 request and a confirmed F06 source', async () => {
+    reportCalls.sources.mockResolvedValue([{ draft_id: 'SYN-F06', name: 'Confirmed cohort',
+      confirmed_dataset_id: 'SYN-D', confirmed_at: '2026-12-25' }]);
+    reportCalls.create.mockResolvedValue({ id: 'SYN-F10' });
+    const onReportCreated = vi.fn();
+    const host = document.createElement('div'); document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(<Table1Panel projectId="SYN-P" datasetId="SYN-D" fileId="SYN-F"
+      variables={variables} onReportCreated={onReportCreated} />));
+    await act(async () => { const group = host.querySelector<HTMLSelectElement>('select[aria-label="Table 1 分组列"]')!;
+      group.value = 'ARM'; group.dispatchEvent(new Event('change', { bubbles: true })); });
+    await act(async () => { [...host.querySelectorAll('label')].find(x => x.textContent?.includes('AGE (numeric)'))!
+      .querySelector('input')!.click(); });
+    await act(async () => { [...host.querySelectorAll('button')].find(x => x.textContent === '生成 Table 1')!.click(); });
+    const request = calls.requests[0].payload;
+    await act(async () => calls.requests[0].resolve(rctResult()));
+    await act(async () => { [...host.querySelectorAll('button')].find(x => x.textContent === '创建溯源报告')!.click(); });
+    expect(host.textContent).toContain('Confirmed cohort');
+    await act(async () => { [...host.querySelectorAll('button')].find(x => x.textContent === '生成报告草稿')!.click(); });
+    expect(reportCalls.create).toHaveBeenCalledWith('SYN-P', 'SYN-F06', request, 'zh', 'Cohort and baseline table');
+    expect(onReportCreated).toHaveBeenCalledOnce();
+    await act(async () => root.unmount());
   });
 });
