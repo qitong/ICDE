@@ -19,8 +19,8 @@
 ### 2.1 版本化合成扩展夹具 `SYN-ONCO-2026-V2`
 
 - **隔离键**: `Project.synthetic_seed_key = "SYN-ONCO-2026-v2"`，`Project.name = "SYN-ONCO-2026-V2"`。与 `SYN-ONCO-2026-v1` 完全正交，零修改旧表字节与 SHA-256。
-- **入口**:
-  - HTTP: `POST /api/projects/seed-synthetic-demo-v2`（严格 fail-closed：携带 `reset` 或未知参数/字段返回 `HTTP 422`；存在非合成同名项目返回 `HTTP 409 SYNTHETIC_V2_PROJECT_NAME_CONFLICT`；重复调用幂等返回 `already_seeded`）。
+- **入口与非破坏性自修复**:
+  - HTTP: `POST /api/projects/seed-synthetic-demo-v2`（严格 fail-closed：携带 `reset` 或未知参数/字段返回 `HTTP 422`；存在非合成同名项目返回 `HTTP 409 SYNTHETIC_V2_PROJECT_NAME_CONFLICT`；重复调用幂等返回 `already_seeded`；若官方 v2 资产或字典缺失则在同一事务中原位、原 ID 修复并保留用户额外脚本/数据集/报告；若 `synthetic_seed_manifest` 损坏或存在非官方同名冲突资产则 fail-closed 返回 `HTTP 409`，绝不销毁项目）。
   - CLI: `python -m scripts.seed_syn_trial_data --include-v2`（同时播种 v1+v2）与 `--v2-only`（仅播种 v2）；默认不带参数仍保持 100% 向后兼容的 v1 行为。
   - 容器启动脚本 `deploy/spark-e420/entrypoint.sh` 升级为 `python -m scripts.seed_syn_trial_data --include-v2`。
 - **数据表清单（全部 `SYN-SUBJ-*`，RAW 文件 `0o444`、目录 `0o555` 只读锁定）**:
@@ -32,20 +32,21 @@
 ### 2.2 `smoke_trial.sh` 升级（支持离线/本地试跑与全链路新功能冒烟）
 
 - 完整保留原有核心 `1/9..9/9` 正反冒烟项及输出锚点，确保既有回归测试零破坏。
-- 新增离线/本地参数：`--local` / `--offline`、`--base-url <URL>`、`--no-auth`、`--skip-spa`、`--skip-ext`、`-h/--help`。
+- 新增离线/本地参数：`--local` / `--offline`、`--base-url <URL>`（严格拒绝含凭据 `@`、查询参数 `?` 或片段 `#` 的 URL，且终端/CI 日志仅输出脱敏后的 `scheme://host[:port]`）、`--no-auth`、`--skip-spa`、`--skip-ext`、`-h/--help`。
 - 新增 `EXT 1/6..EXT 6/6` 合成工作流正反冒烟：
   - `EXT 1/6`：`seed-synthetic-demo-v2` 负例 `?reset=true`（`422`）与正例幂等播种；
   - `EXT 2/6`：`#17` 变量字典核验（`CLINICAL_NOTE=text`、`NOTE_DT=date`、`ARM=categorical`、`AGE=numeric`）；
   - `EXT 3/6`：合法 `F06` 已确认演示队列守恒及 `GET /report-sources` 挂载核验；
   - `EXT 4/6`：`F07-R2` 本地文本召回（正例覆盖 `hit`/`negation`/`manual`/`miss` 与 `SYN-SUBJ-*`，负例覆盖非文本列 `422`、空词 `422`、跨项目 scope 冲突 `422`）；
   - `EXT 5/6`：`F08` Table 1 计算（Welch t + Fisher 精确检验 + SMD，`total_n == n_final`）与未指定方法 `422` 负例；
-  - `EXT 6/6`：`F10-R1a` 报告创建、核验、DOCX/PDF 导出魔数检查、篡改未绑定数字（`HR=0.51`）触发 `422 UNBOUND_NUMBER` 与导出 `409` 负例，并恢复干净已核验态。
+  - `EXT 6/6`：`F10-R1a` 报告创建、核验、DOCX/PDF 导出魔数检查、篡改未绑定数字（`HR=0.51`）触发 `422 UNBOUND_NUMBER` 与导出 `409` 负例，并恢复该报告至已核验状态。**持久化披露**：因 F10-R1a 报告按审计追踪设计不提供删除接口，每次运行会在隔离的 `SYN-ONCO-2026-V2` 项目中净增并保留 `1` 条已核验合成冒烟报告，同时显式断言 `SYN-ONCO-2026`（v1）数据集数量与 RAW 文件零变动。
 
 ### 2.3 `rollback_trial.sh` 安全数据卷快照保护
 
 - 默认严格保留数据卷 `icde_trial_8613_data`（`PURGE_DATA=0`），绝不静默删卷。
-- 新增 `--snapshot-before-rollback` + 显式 `--snapshot-dir <DIR>`（或 `ICDE_ROLLBACK_SNAPSHOT_DIR`），拒绝空路径、`/` 或符号链接目录；在停服/回滚前以只读挂载（`:ro`）使用固定镜像 `python:3.11-slim-bookworm` 打包 `.tar.gz` 并生成 `.sha256` 校验文件；若与 `--purge-data` 联用，快照失败立即中止，严禁进入删卷步骤。
-- 新增 `--dry-run` 支持本地/CI 无副作用参数与回执校验。
+- **固定卷强绑定与白名单校验**：卷名强制与 `docker-compose.trial.yml` 声明的固定卷 `icde_trial_8613_data` 一致并满足 `^[A-Za-z0-9][A-Za-z0-9_.-]*$`；传入任何不等或非法 `ICDE_DATA_VOLUME` 立即 fail-closed（退出码 2），绝不发生“快照错卷后删真卷”。
+- **完整路径防护与独占归档**：`--snapshot-before-rollback` 必须显式配合 `--snapshot-dir <DIR>`（或 `ICDE_ROLLBACK_SNAPSHOT_DIR`），逐级检查从根目录至目标路径的全部祖先分量（拒绝 `/`、`..` 及任意符号链接祖先）；绝不将卷名或路径拼入 `sh -c` 字符串（改用单引号常量脚本 + 位置参数 `$1`）；归档采用 `UTC + 16 位随机 hex` 不可预测命名并以 `set -C`（`noclobber`）及宿主 `O_CREAT|O_EXCL|O_NOFOLLOW` 独占写入 `.tar.gz` 与 `.sha256`（拒绝覆盖已有文件或跟随预置符号链接）；若与 `--purge-data` 联用，快照失败立即中止，严禁进入删卷步骤。
+- 新增 `--dry-run` 支持本地/CI 无副作用参数、卷绑定与回执校验。
 
 ### 2.4 GitHub Actions CI 固定镜像构建验证
 

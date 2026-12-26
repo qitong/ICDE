@@ -18,6 +18,14 @@ Purpose (`T142-GAP-03` / `qitong/ICDE#54`):
   conservation check, deterministic Python script generation, isolated subprocess execution, and
   lineage binding flow, with complete `#17` codebooks so `F08` Table 1 and `F10-R1a` report
   verification & DOCX/PDF export work out of the box.
+- Atomic, ID-preserving, non-destructive in-place repair (`reset=False`):
+  - NEVER purges or commits deletion of an existing `SYN-ONCO-2026-V2` project during normal
+    re-seeding or self-healing repair; preserves `project_id` and all user-added scripts,
+    datasets, cohorts, reports, and conversations.
+  - Fails closed (`HTTP 409`) without mutating user data if `synthetic_seed_manifest` is missing
+    or malformed (`SYNTHETIC_V2_MANIFEST_INVALID`), or if any unregistered non-manifest asset
+    occupies a reserved official v2 dataset/script/cohort name (`SYNTHETIC_V2_ASSET_CONFLICT`).
+  - Only explicit CLI `reset=True` purges and recreates the v2 demo project.
 """
 
 from __future__ import annotations
@@ -162,7 +170,6 @@ def _build_syn_events_v2_dataframe(adsl_v2_df: pd.DataFrame) -> pd.DataFrame:
         term, cat, default_grade = event_catalog[idx % len(event_catalog)]
         grade = int(rng.choice([1, 2, 3], p=[0.35, 0.45, 0.20])) if idx >= 6 else default_grade
 
-        # Post-baseline structured hit (YYYY-MM-DD strictly after RANDDT)
         hit_dt = (rand_dt + timedelta(days=int(10 + (idx % 25)))).isoformat()
         records.append(
             {
@@ -179,7 +186,6 @@ def _build_syn_events_v2_dataframe(adsl_v2_df: pd.DataFrame) -> pd.DataFrame:
         )
         seq += 1
 
-        # Deterministic partial YYYY-MM date (same month as RANDDT -> manual review in F07)
         if idx < 8:
             records.append(
                 {
@@ -196,7 +202,6 @@ def _build_syn_events_v2_dataframe(adsl_v2_df: pd.DataFrame) -> pd.DataFrame:
             )
             seq += 1
 
-        # Deterministic pre-baseline miss (YYYY-MM-DD strictly before RANDDT)
         if idx < 8:
             miss_dt = (rand_dt - timedelta(days=12)).isoformat()
             records.append(
@@ -237,7 +242,6 @@ def _build_syn_notes_v2_dataframe(adsl_v2_df: pd.DataFrame) -> pd.DataFrame:
         rand_dt = date.fromisoformat(str(subj["RANDDT"]))
 
         if idx < 8:
-            # 1) Positive post-baseline hit (Chinese "发热" & English "fever")
             records.append(
                 {
                     "STUDYID": SYN_V2_STUDY_ID,
@@ -254,7 +258,6 @@ def _build_syn_notes_v2_dataframe(adsl_v2_df: pd.DataFrame) -> pd.DataFrame:
             )
             seq += 1
 
-            # 2) Negation-blocked post-baseline note (Chinese "否认发热" / English "denies fever")
             records.append(
                 {
                     "STUDYID": SYN_V2_STUDY_ID,
@@ -271,7 +274,6 @@ def _build_syn_notes_v2_dataframe(adsl_v2_df: pd.DataFrame) -> pd.DataFrame:
             )
             seq += 1
 
-            # 3) Partial-date (YYYY-MM same month as RANDDT) -> date_disposition="manual"
             records.append(
                 {
                     "STUDYID": SYN_V2_STUDY_ID,
@@ -288,7 +290,6 @@ def _build_syn_notes_v2_dataframe(adsl_v2_df: pd.DataFrame) -> pd.DataFrame:
             )
             seq += 1
 
-            # 4) Pre-baseline miss (YYYY-MM-DD before RANDDT) -> date_disposition="miss"
             records.append(
                 {
                     "STUDYID": SYN_V2_STUDY_ID,
@@ -305,7 +306,6 @@ def _build_syn_notes_v2_dataframe(adsl_v2_df: pd.DataFrame) -> pd.DataFrame:
             )
             seq += 1
         elif idx < 16:
-            # Additional post-baseline notes featuring dermatologic / respiratory keywords + negation
             records.append(
                 {
                     "STUDYID": SYN_V2_STUDY_ID,
@@ -322,7 +322,6 @@ def _build_syn_notes_v2_dataframe(adsl_v2_df: pd.DataFrame) -> pd.DataFrame:
             )
             seq += 1
         else:
-            # Routine follow-up notes without target fever keyword
             records.append(
                 {
                     "STUDYID": SYN_V2_STUDY_ID,
@@ -564,6 +563,30 @@ def _notes_v2_codebook_specs() -> List[Dict[str, Any]]:
     ]
 
 
+def _codebook_matches_specs(
+    session: Session,
+    *,
+    dataset_id: str,
+    file_id: str,
+    specs: List[Dict[str, Any]],
+) -> bool:
+    """Return True iff every required column in `specs` exists with matching effective_data_type."""
+    rows = (
+        session.query(DatasetVariable)
+        .filter(
+            DatasetVariable.dataset_id == dataset_id,
+            DatasetVariable.file_id == file_id,
+        )
+        .all()
+    )
+    by_name = {row.column_name: row for row in rows}
+    for spec in specs:
+        row = by_name.get(spec["column_name"])
+        if row is None or row.effective_data_type != spec["effective_data_type"]:
+            return False
+    return True
+
+
 def _upsert_codebook_variables_no_commit(
     session: Session,
     *,
@@ -654,6 +677,13 @@ def canonical_v2_raw_sha256_by_name() -> Dict[str, str]:
 
 
 def _parse_v2_manifest_strict(project: Project) -> Optional[Dict[str, Any]]:
+    """
+    Parse `project.synthetic_seed_manifest` into validated official v2 ID mappings.
+
+    Returns `None` when the manifest is missing, malformed, has wrong version, or has invalid/
+    duplicate ID mappings so callers fail closed (`HTTP 409 SYNTHETIC_V2_MANIFEST_INVALID`)
+    instead of heuristically claiming or purging user data.
+    """
     raw_str = (project.synthetic_seed_manifest or "").strip()
     if not raw_str:
         return None
@@ -661,7 +691,7 @@ def _parse_v2_manifest_strict(project: Project) -> Optional[Dict[str, Any]]:
         parsed = json.loads(raw_str)
     except json.JSONDecodeError:
         return None
-    if not isinstance(parsed, dict) or parsed.get("version") != 2:
+    if not isinstance(parsed, dict) or type(parsed.get("version")) is not int or parsed.get("version") != 2:
         return None
 
     raw_map = parsed.get("raw")
@@ -694,12 +724,14 @@ def _parse_v2_manifest_strict(project: Project) -> Optional[Dict[str, Any]]:
             return None
         clean_derived[name] = val.strip()
 
+    all_ds_ids = list(clean_raw.values()) + list(clean_derived.values())
+    if len(set(all_ds_ids)) != len(all_ds_ids):
+        return None
+
     clean_shas: Dict[str, str] = {}
-    for name in (*EXPECTED_V2_RAW_DATASETS, *EXPECTED_V2_DERIVED_DATASETS):
-        val = sha_map.get(name)
-        if not _is_valid_sha256_hex(val):
-            return None
-        clean_shas[name] = val
+    for k, v in sha_map.items():
+        if isinstance(k, str) and _is_valid_sha256_hex(v):
+            clean_shas[k] = v
 
     return {
         "version": 2,
@@ -709,6 +741,51 @@ def _parse_v2_manifest_strict(project: Project) -> Optional[Dict[str, Any]]:
         "cohort_script_id": cohort_script_id.strip(),
         "sha256": clean_shas,
     }
+
+
+def _assert_no_unregistered_v2_asset_collisions(
+    session: Session,
+    project_id: str,
+    manifest: Optional[Dict[str, Any]],
+) -> None:
+    """
+    Fail closed (`HTTP 409 SYNTHETIC_V2_ASSET_CONFLICT`) if any unregistered dataset, script,
+    or cohort draft occupies a reserved official v2 name in `project_id`.
+    """
+    manifest_ds_ids = (
+        set(manifest["raw"].values()) | set(manifest["derived"].values())
+        if manifest is not None
+        else set()
+    )
+    reserved_ds_names = set(EXPECTED_V2_RAW_DATASETS) | set(EXPECTED_V2_DERIVED_DATASETS)
+    for ds in session.query(Dataset).filter(Dataset.project_id == project_id).all():
+        if ds.id not in manifest_ds_ids and ds.name in reserved_ds_names:
+            raise SyntheticSeedConflictError(
+                f"SYNTHETIC_V2_ASSET_CONFLICT: Dataset '{ds.name}' (id={ds.id}) occupies a "
+                f"reserved official v2 dataset name without manifest registration. "
+                f"Refusing to delete, overwrite, or lock user dataset.",
+                code="SYNTHETIC_V2_ASSET_CONFLICT",
+            )
+
+    manifest_script_id = manifest["cohort_script_id"] if manifest is not None else None
+    for sc in session.query(Script).filter(Script.project_id == project_id).all():
+        if sc.id != manifest_script_id and sc.name == SYN_V2_COHORT_SCRIPT_NAME:
+            raise SyntheticSeedConflictError(
+                f"SYNTHETIC_V2_ASSET_CONFLICT: Script '{sc.name}' (id={sc.id}) occupies the "
+                f"reserved official v2 cohort script name without manifest registration. "
+                f"Refusing to overwrite user script.",
+                code="SYNTHETIC_V2_ASSET_CONFLICT",
+            )
+
+    manifest_draft_id = manifest["cohort_draft_id"] if manifest is not None else None
+    for draft in session.query(CohortDraft).filter(CohortDraft.project_id == project_id).all():
+        if draft.id != manifest_draft_id and draft.name == SYN_V2_COHORT_DRAFT_NAME:
+            raise SyntheticSeedConflictError(
+                f"SYNTHETIC_V2_ASSET_CONFLICT: CohortDraft '{draft.name}' (id={draft.id}) occupies "
+                f"the reserved official v2 cohort draft name without manifest registration. "
+                f"Refusing to overwrite user cohort draft.",
+                code="SYNTHETIC_V2_ASSET_CONFLICT",
+            )
 
 
 def _assert_no_v2_name_conflict(session: Session) -> None:
@@ -732,6 +809,9 @@ def _assert_no_v2_name_conflict(session: Session) -> None:
 
 
 def _purge_existing_v2_project(db: Session, project: Project, upload_dir: Path) -> None:
+    """
+    Strictly reserved for explicit CLI `reset=True` — NEVER called during HTTP or `reset=False` repair.
+    """
     if project.synthetic_seed_key != SYN_V2_SEED_KEY:
         raise SyntheticSeedConflictError(
             f"SYNTHETIC_V2_PROJECT_NAME_CONFLICT: Refusing to purge non-v2 project '{project.name}'",
@@ -768,6 +848,7 @@ def _purge_existing_v2_project(db: Session, project: Project, upload_dir: Path) 
 
 def _build_v2_summary_payload(
     *,
+    session: Session,
     status: str,
     project: Project,
     raw_by_name: Dict[str, Dataset],
@@ -780,16 +861,28 @@ def _build_v2_summary_payload(
     events_ds = raw_by_name["SYN_EVENTS_V2"]
     notes_ds = raw_by_name["SYN_NOTES_V2"]
     v1_adsl_v2_sha = _canonical_raw_sha256_by_name()["SYN_ADSL_v2"]
+    all_datasets = (
+        session.query(Dataset)
+        .filter(Dataset.project_id == project.id)
+        .order_by(Dataset.created_at.asc())
+        .all()
+    )
+    all_scripts = (
+        session.query(Script)
+        .filter(Script.project_id == project.id)
+        .order_by(Script.created_at.asc())
+        .all()
+    )
     return {
         "status": status,
         "synthetic_badge": SYN_DEMO_BADGE,
         "seed_key": SYN_V2_SEED_KEY,
         "project_id": project.id,
         "project_name": project.name,
-        "dataset_count": len(raw_by_name) + 1,
-        "raw_datasets": list(EXPECTED_V2_RAW_DATASETS),
-        "derived_datasets": list(EXPECTED_V2_DERIVED_DATASETS),
-        "scripts": [cohort_script.name],
+        "dataset_count": len(all_datasets),
+        "raw_datasets": [d.name for d in all_datasets if d.type == DatasetType.RAW],
+        "derived_datasets": [d.name for d in all_datasets if d.type != DatasetType.RAW],
+        "scripts": [s.name for s in all_scripts],
         "baseline_dataset_id": adsl_ds.id,
         "baseline_file_id": adsl_ds.files[0].id,
         "events_dataset_id": events_ds.id,
@@ -810,13 +903,33 @@ def _verify_complete_v2_seed(
     project: Project,
     upload_dir: Path,
 ) -> Optional[Dict[str, Any]]:
+    """
+    Verify all official v2 manifest-registered assets, canonical SHA-256 digests, `#17` codebooks,
+    legal F06 confirmation link, and `0o444`/`0o555` RAW locks.
+
+    Raises `SyntheticSeedConflictError` (`HTTP 409`) immediately when `synthetic_seed_manifest`
+    is invalid/corrupted or when any unregistered user asset collides with a reserved v2 name.
+    Returns `None` only when the manifest is valid and an official manifest-bound asset needs
+    in-place atomic repair.
+    """
     if project.synthetic_seed_key != SYN_V2_SEED_KEY:
         return None
+
     manifest = _parse_v2_manifest_strict(project)
     if manifest is None:
-        return None
+        raise SyntheticSeedConflictError(
+            f"SYNTHETIC_V2_MANIFEST_INVALID: Existing '{SYN_V2_STUDY_ID}' project ({project.id}) "
+            f"has a missing or invalid v2 manifest. Refusing destructive rebuild to protect workspace data.",
+            code="SYNTHETIC_V2_MANIFEST_INVALID",
+        )
+    _assert_no_unregistered_v2_asset_collisions(session, project.id, manifest)
 
     canonical_shas = canonical_v2_raw_sha256_by_name()
+    codebook_by_raw = {
+        "SYN_ADSL_v2": _adsl_codebook_specs(),
+        "SYN_EVENTS_V2": _events_v2_codebook_specs(),
+        "SYN_NOTES_V2": _notes_v2_codebook_specs(),
+    }
     raw_by_name: Dict[str, Dataset] = {}
     for raw_name in EXPECTED_V2_RAW_DATASETS:
         raw_id = manifest["raw"][raw_name]
@@ -837,22 +950,14 @@ def _verify_complete_v2_seed(
         ):
             return None
         assert ds is not None
+        if not _codebook_matches_specs(
+            session,
+            dataset_id=ds.id,
+            file_id=ds.files[0].id,
+            specs=codebook_by_raw[raw_name],
+        ):
+            return None
         raw_by_name[raw_name] = ds
-
-    # Confirm CLINICAL_NOTE codebook entry is present and marked effective_data_type == "text"
-    notes_ds = raw_by_name["SYN_NOTES_V2"]
-    note_var = (
-        session.query(DatasetVariable)
-        .filter(
-            DatasetVariable.dataset_id == notes_ds.id,
-            DatasetVariable.file_id == notes_ds.files[0].id,
-            DatasetVariable.column_name == "CLINICAL_NOTE",
-            DatasetVariable.effective_data_type == "text",
-        )
-        .first()
-    )
-    if note_var is None:
-        return None
 
     derived_name = EXPECTED_V2_DERIVED_DATASETS[0]
     derived_id = manifest["derived"][derived_name]
@@ -872,6 +977,13 @@ def _verify_complete_v2_seed(
         return None
     assert derived_ds is not None
     if derived_ds.is_stale or derived_ds.source_dataset_id != raw_by_name["SYN_ADSL_v2"].id:
+        return None
+    if not _codebook_matches_specs(
+        session,
+        dataset_id=derived_ds.id,
+        file_id=derived_ds.files[0].id,
+        specs=_adsl_codebook_specs(),
+    ):
         return None
 
     cohort_draft = (
@@ -914,6 +1026,7 @@ def _verify_complete_v2_seed(
             return None
 
     return _build_v2_summary_payload(
+        session=session,
         status="already_seeded",
         project=project,
         raw_by_name=raw_by_name,
@@ -924,33 +1037,68 @@ def _verify_complete_v2_seed(
     )
 
 
-def _seed_v2_project_atomic(
+def _seed_or_repair_v2_project_atomic(
     session: Session,
     *,
     upload_dir: Path,
     existing_project: Optional[Project] = None,
 ) -> Dict[str, Any]:
     """
-    Atomically seed `SYN-ONCO-2026-V2` with 3 canonical locked RAW tables + legal F06 confirmed
-    demo cohort (`SYN_ADSL_V2_FAS_CONFIRMED`) + `#17` variable codebooks.
+    Stage-first, ID-preserving, single-transaction atomic seeding and in-place repair for
+    `SYN-ONCO-2026-V2`.
+
+    - Never deletes or recreates `existing_project`, and never touches user-added scripts,
+      datasets, cohort drafts, reports, or conversations.
+    - Fails closed (`HTTP 409`) if `existing_project` has an invalid manifest or unregistered
+      asset name collision.
+    - Executes a single final `session.commit()` after swapping staged folders and enforcing
+      `0o444`/`0o555` RAW locks; any pre-commit failure rolls back DB and restores disk backups.
     """
-    if existing_project is not None:
-        _purge_existing_v2_project(session, existing_project, upload_dir)
+    if existing_project is not None and existing_project.synthetic_seed_key != SYN_V2_SEED_KEY:
+        raise SyntheticSeedConflictError(
+            f"SYNTHETIC_V2_PROJECT_NAME_CONFLICT: Refusing to repair non-v2 project '{existing_project.name}'",
+            code="SYNTHETIC_V2_PROJECT_NAME_CONFLICT",
+        )
 
     staging_root = Path(tempfile.mkdtemp(prefix="icde-syn-v2-stage-"))
     swapped_targets: List[Tuple[Path, Optional[Path]]] = []
+    pre_existing_intact_raw_ids: List[str] = []
     committed = False
 
     try:
-        project = Project(
-            id=str(uuid.uuid4()),
-            name=SYN_V2_STUDY_ID,
-            description=SYN_V2_PROJECT_DESCRIPTION,
-            synthetic_seed_key=SYN_V2_SEED_KEY,
-        )
-        session.add(project)
+        if existing_project is None:
+            project = Project(
+                id=str(uuid.uuid4()),
+                name=SYN_V2_STUDY_ID,
+                description=SYN_V2_PROJECT_DESCRIPTION,
+                synthetic_seed_key=SYN_V2_SEED_KEY,
+            )
+            session.add(project)
+            manifest: Dict[str, Any] = {
+                "version": 2,
+                "raw": {name: str(uuid.uuid4()) for name in EXPECTED_V2_RAW_DATASETS},
+                "derived": {name: str(uuid.uuid4()) for name in EXPECTED_V2_DERIVED_DATASETS},
+                "cohort_draft_id": str(uuid.uuid4()),
+                "cohort_script_id": str(uuid.uuid4()),
+                "sha256": {},
+            }
+        else:
+            project = existing_project
+            parsed_manifest = _parse_v2_manifest_strict(project)
+            if parsed_manifest is None:
+                raise SyntheticSeedConflictError(
+                    f"SYNTHETIC_V2_MANIFEST_INVALID: Existing '{SYN_V2_STUDY_ID}' project ({project.id}) "
+                    f"has a missing or invalid v2 manifest. Refusing destructive rebuild.",
+                    code="SYNTHETIC_V2_MANIFEST_INVALID",
+                )
+            _assert_no_unregistered_v2_asset_collisions(session, project.id, parsed_manifest)
+            manifest = parsed_manifest
+            if SYN_DEMO_BADGE not in (project.description or ""):
+                project.description = SYN_V2_PROJECT_DESCRIPTION
+
         session.flush()
 
+        canonical_raw_shas = canonical_v2_raw_sha256_by_name()
         adsl_v2_df = _build_v2_adsl_dataframe()
         events_v2_df = _build_syn_events_v2_dataframe(adsl_v2_df)
         notes_v2_df = _build_syn_notes_v2_dataframe(adsl_v2_df)
@@ -980,75 +1128,171 @@ def _seed_v2_project_atomic(
             ),
         ]
 
-        raw_id_map: Dict[str, str] = {}
         raw_by_name: Dict[str, Dataset] = {}
-        sha_map: Dict[str, str] = {}
+        new_sha_map: Dict[str, str] = {}
         staged_raw_ids: List[str] = []
 
         for name, desc, ver, df, cb_specs in raw_defs:
-            ds_id = str(uuid.uuid4())
-            file_id = str(uuid.uuid4())
-            staged_dir = staging_root / ds_id
-            staged_dir.mkdir(parents=True, exist_ok=True)
-            csv_filename = f"{name}.csv"
-            staged_csv = staged_dir / csv_filename
-            df.to_csv(staged_csv, index=False)
-
-            row_count, col_count, _, col_info_json = FileParser.parse_file(staged_csv)
-            file_size = staged_csv.stat().st_size
-            sha_map[name] = WorkspaceGuard.compute_sha256(staged_csv)
-
+            ds_id = manifest["raw"][name]
             target_folder = upload_dir / ds_id
+            csv_filename = f"{name}.csv"
             target_csv = target_folder / csv_filename
 
-            ds_obj = Dataset(
-                id=ds_id,
-                name=name,
-                description=desc,
-                type=DatasetType.RAW,
-                project_id=project.id,
-                study_name=SYN_V2_STUDY_ID,
-                version_name=ver,
-                crf_version=ver,
-                patient_id_column="SUBJID",
-                row_count=row_count,
-                column_count=col_count,
-                folder_path=str(target_folder),
-                file_count=1,
-                total_size=file_size,
-                created_at=t_v2,
-                updated_at=t_v2,
+            existing_ds = (
+                session.query(Dataset)
+                .filter(Dataset.id == ds_id, Dataset.project_id == project.id)
+                .first()
+                if existing_project is not None
+                else None
             )
-            session.add(ds_obj)
-            session.add(
-                DatasetFile(
-                    id=file_id,
-                    dataset_id=ds_id,
-                    file_name=csv_filename,
-                    original_name=csv_filename,
-                    file_path=str(target_csv),
-                    file_type="csv",
-                    file_size=file_size,
-                    row_count=row_count,
-                    column_count=col_count,
-                    column_info=col_info_json,
-                    parse_status="parsed",
-                    created_at=t_v2,
-                )
-            )
-            session.flush()
-            _upsert_codebook_variables_no_commit(
-                session,
-                dataset_id=ds_id,
-                file_id=file_id,
-                column_info_json=col_info_json,
-                specs=cb_specs,
-            )
-            raw_id_map[name] = ds_id
-            raw_by_name[name] = ds_obj
-            staged_raw_ids.append(ds_id)
+            recorded_sha = manifest["sha256"].get(name)
+            canonical_sha = canonical_raw_shas[name]
 
-        # Swap staged RAW directories into upload_dir & enforce 0o444/0o555 BEFORE F06 evaluation
+            if (
+                _is_valid_sha256_hex(recorded_sha)
+                and recorded_sha == canonical_sha
+                and _is_official_dataset_intact(
+                    existing_ds,
+                    DatasetType.RAW,
+                    expected_name=name,
+                    expected_folder=target_folder,
+                    expected_sha256=canonical_sha,
+                )
+            ):
+                assert existing_ds is not None
+                pre_existing_intact_raw_ids.append(ds_id)
+                existing_ds.description = desc
+                existing_ds.study_name = SYN_V2_STUDY_ID
+                existing_ds.version_name = ver
+                existing_ds.crf_version = ver
+                existing_ds.patient_id_column = "SUBJID"
+                new_sha_map[name] = canonical_sha
+                raw_ds_obj = existing_ds
+                primary_file = existing_ds.files[0]
+                if not _codebook_matches_specs(
+                    session,
+                    dataset_id=existing_ds.id,
+                    file_id=primary_file.id,
+                    specs=cb_specs,
+                ):
+                    _upsert_codebook_variables_no_commit(
+                        session,
+                        dataset_id=existing_ds.id,
+                        file_id=primary_file.id,
+                        column_info_json=primary_file.column_info or "[]",
+                        specs=cb_specs,
+                    )
+            else:
+                if existing_ds is not None and target_folder.exists():
+                    pre_existing_intact_raw_ids.append(ds_id)
+
+                staged_dir = staging_root / ds_id
+                staged_dir.mkdir(parents=True, exist_ok=True)
+                staged_csv = staged_dir / csv_filename
+                df.to_csv(staged_csv, index=False)
+
+                row_count, col_count, _, col_info_json = FileParser.parse_file(staged_csv)
+                file_size = staged_csv.stat().st_size
+                new_sha_map[name] = WorkspaceGuard.compute_sha256(staged_csv)
+                staged_raw_ids.append(ds_id)
+
+                if existing_ds is not None:
+                    existing_ds.name = name
+                    existing_ds.description = desc
+                    existing_ds.type = DatasetType.RAW
+                    existing_ds.project_id = project.id
+                    existing_ds.study_name = SYN_V2_STUDY_ID
+                    existing_ds.version_name = ver
+                    existing_ds.crf_version = ver
+                    existing_ds.patient_id_column = "SUBJID"
+                    existing_ds.row_count = row_count
+                    existing_ds.column_count = col_count
+                    existing_ds.folder_path = str(target_folder)
+                    existing_ds.file_count = 1
+                    existing_ds.total_size = file_size
+                    existing_ds.updated_at = datetime.utcnow()
+
+                    if existing_ds.files:
+                        primary_file = existing_ds.files[0]
+                        primary_file.file_name = csv_filename
+                        primary_file.original_name = csv_filename
+                        primary_file.file_path = str(target_csv)
+                        primary_file.file_type = "csv"
+                        primary_file.file_size = file_size
+                        primary_file.row_count = row_count
+                        primary_file.column_count = col_count
+                        primary_file.column_info = col_info_json
+                        primary_file.parse_status = "parsed"
+                        for extra_file in list(existing_ds.files[1:]):
+                            session.delete(extra_file)
+                    else:
+                        primary_file = DatasetFile(
+                            id=str(uuid.uuid4()),
+                            dataset_id=ds_id,
+                            file_name=csv_filename,
+                            original_name=csv_filename,
+                            file_path=str(target_csv),
+                            file_type="csv",
+                            file_size=file_size,
+                            row_count=row_count,
+                            column_count=col_count,
+                            column_info=col_info_json,
+                            parse_status="parsed",
+                            created_at=t_v2,
+                        )
+                        session.add(primary_file)
+                    raw_ds_obj = existing_ds
+                else:
+                    file_id = str(uuid.uuid4())
+                    raw_ds_obj = Dataset(
+                        id=ds_id,
+                        name=name,
+                        description=desc,
+                        type=DatasetType.RAW,
+                        project_id=project.id,
+                        study_name=SYN_V2_STUDY_ID,
+                        version_name=ver,
+                        crf_version=ver,
+                        patient_id_column="SUBJID",
+                        row_count=row_count,
+                        column_count=col_count,
+                        folder_path=str(target_folder),
+                        file_count=1,
+                        total_size=file_size,
+                        created_at=t_v2,
+                        updated_at=t_v2,
+                    )
+                    session.add(raw_ds_obj)
+                    primary_file = DatasetFile(
+                        id=file_id,
+                        dataset_id=ds_id,
+                        file_name=csv_filename,
+                        original_name=csv_filename,
+                        file_path=str(target_csv),
+                        file_type="csv",
+                        file_size=file_size,
+                        row_count=row_count,
+                        column_count=col_count,
+                        column_info=col_info_json,
+                        parse_status="parsed",
+                        created_at=t_v2,
+                    )
+                    session.add(primary_file)
+
+                session.flush()
+                _upsert_codebook_variables_no_commit(
+                    session,
+                    dataset_id=ds_id,
+                    file_id=primary_file.id,
+                    column_info_json=col_info_json,
+                    specs=cb_specs,
+                )
+
+            raw_by_name[name] = raw_ds_obj
+
+        session.flush()
+
+        # Swap newly staged RAW directories into upload_dir & enforce 0o444/0o555 BEFORE F06 evaluation
         backup_root = staging_root / "_backups"
         for ds_id in staged_raw_ids:
             staged_dir = staging_root / ds_id
@@ -1065,7 +1309,7 @@ def _seed_v2_project_atomic(
         guard = WorkspaceGuard(session, workspace_root=upload_dir)
         locked_paths: List[Path] = []
         for raw_name in EXPECTED_V2_RAW_DATASETS:
-            raw_id = raw_id_map[raw_name]
+            raw_id = manifest["raw"][raw_name]
             locked_paths.extend(guard.lock_raw_dataset_files(dataset_id=raw_id))
             raw_folder = upload_dir / raw_id
             raw_csv = raw_folder / f"{raw_name}.csv"
@@ -1074,151 +1318,259 @@ def _seed_v2_project_atomic(
             if stat.S_IMODE(raw_folder.stat().st_mode) != 0o555:
                 raise OSError(f"Failed to enforce 0o555 on {raw_folder}")
 
-        # Legal F06 Cohort Draft + Compilation + CONSORT Conservation + Subprocess Confirmation
         adsl_v2_ds = raw_by_name["SYN_ADSL_v2"]
         adsl_v2_file = adsl_v2_ds.files[0]
-        raw_snapshot = guard.snapshot_raw_files([adsl_v2_ds.id])
 
-        ctx = CohortEngine.load_context(
-            session,
-            adsl_v2_ds,
-            file_id=adsl_v2_file.id,
-            explicit_subject_key="SUBJID",
-        )
-        compiled_steps = CohortCompiler.compile_criteria(
-            SYN_V2_COHORT_RAW_CRITERIA,
-            ctx.column_specs,
-            require_non_empty=True,
-        )
-        consort, _ = CohortEngine.evaluate_consort(ctx, compiled_steps, adjudications=[])
-        if (
-            not consort.conservation_holds
-            or consort.total_pending_adjudication_count != 0
-            or consort.n_final <= 0
-        ):
-            raise RuntimeError(
-                "Legal F06 cohort preflight failed on SYN_ADSL_v2 "
-                f"(conservation={consort.conservation_holds}, pending={consort.total_pending_adjudication_count}, "
-                f"n_final={consort.n_final})"
-            )
-
-        cohort_draft = CohortDraft(
-            id=str(uuid.uuid4()),
-            project_id=project.id,
-            dataset_id=adsl_v2_ds.id,
-            file_id=adsl_v2_file.id,
-            name=SYN_V2_COHORT_DRAFT_NAME,
-            description=(
-                "[SYNTHETIC DEMO] Legal F06 confirmed Full Analysis Set from SYN_ADSL_v2 "
-                "(RANDFL == 'Y', excluding PPROTFL == 'Y')"
-            ),
-            subject_key="SUBJID",
-            criteria_json=[step.model_dump() for step in consort.normalized_criteria],
-            nl_prompt="纳入已随机受试者(RANDFL=Y)，排除重大方案偏离(PPROTFL=Y)",
-            status="draft",
-        )
-        session.add(cohort_draft)
-        session.flush()
-
-        python_code = CohortEngine.generate_cohort_python_script(
-            ctx=ctx,
-            compiled_steps=compiled_steps,
-            active_adjudications={},
-            draft_name=cohort_draft.name,
-        )
-        cohort_script = Script(
-            id=str(uuid.uuid4()),
-            project_id=project.id,
-            name=SYN_V2_COHORT_SCRIPT_NAME,
-            display_name="Cohort: SYN-V2 FAS Confirmed Cohort",
-            description=(
-                f"CONSORT cohort derivation from 'SYN_ADSL_v2' "
-                f"(N0={consort.n0} -> N_final={consort.n_final})"
-            ),
-            language="python",
-            code=python_code,
-            current_revision_number=1,
-            code_sha256=compute_code_sha256(python_code),
-            input_requirements="Source dataset 'SYN_ADSL_v2' with primary key 'SUBJID'",
-            output_description=(
-                f"Derived confirmed cohort 'SYN_ADSL_V2_FAS_CONFIRMED' ({consort.n_final}/{consort.n0} subjects)"
-            ),
-            created_by="user",
-            created_from_prompt=cohort_draft.nl_prompt,
-            version=1,
-        )
-        session.add(cohort_script)
-        ScriptRevisionService.ensure_initial_revision(session, cohort_script)
-        session.flush()
-
-        derived_ds_id = str(uuid.uuid4())
         derived_name = EXPECTED_V2_DERIVED_DATASETS[0]
-        exec_res = ScriptExecutor().execute_and_save(
-            script=cohort_script,
-            source_dataset=adsl_v2_ds,
-            output_name=derived_name,
-            output_dir=staging_root,
-            db=session,
-            dataset_id=derived_ds_id,
-            input_path_override=Path(adsl_v2_file.file_path),
-            final_output_dir=upload_dir,
-            commit=False,
+        derived_ds_id = manifest["derived"][derived_name]
+        cohort_draft_id = manifest["cohort_draft_id"]
+        cohort_script_id = manifest["cohort_script_id"]
+
+        existing_derived = (
+            session.query(Dataset)
+            .filter(Dataset.id == derived_ds_id, Dataset.project_id == project.id)
+            .first()
+            if existing_project is not None
+            else None
         )
-        if not exec_res.success or exec_res.dataset is None or exec_res.output_df is None:
-            raise RuntimeError(
-                f"Failed legal F06 subprocess execution for {derived_name}: {exec_res.error}"
+        existing_draft = (
+            session.query(CohortDraft)
+            .filter(CohortDraft.id == cohort_draft_id, CohortDraft.project_id == project.id)
+            .first()
+            if existing_project is not None
+            else None
+        )
+        existing_script = (
+            session.query(Script)
+            .filter(Script.id == cohort_script_id, Script.project_id == project.id)
+            .first()
+            if existing_project is not None
+            else None
+        )
+        recorded_derived_sha = manifest["sha256"].get(derived_name)
+
+        derived_intact = (
+            adsl_v2_ds.id not in staged_raw_ids
+            and _is_valid_sha256_hex(recorded_derived_sha)
+            and _is_official_dataset_intact(
+                existing_derived,
+                DatasetType.DERIVED,
+                expected_name=derived_name,
+                expected_folder=upload_dir / derived_ds_id,
+                expected_sha256=recorded_derived_sha,
+            )
+            and existing_derived is not None
+            and not existing_derived.is_stale
+            and existing_derived.source_dataset_id == adsl_v2_ds.id
+            and existing_script is not None
+            and existing_derived.script_id == existing_script.id
+            and existing_draft is not None
+            and existing_draft.status == "confirmed"
+            and existing_draft.confirmed_at is not None
+            and existing_draft.confirmed_dataset_id == existing_derived.id
+            and existing_draft.confirmed_script_id == existing_script.id
+        )
+
+        if derived_intact:
+            assert existing_derived is not None
+            assert existing_draft is not None
+            assert existing_script is not None
+            assert recorded_derived_sha is not None
+            derived_ds = existing_derived
+            cohort_draft = existing_draft
+            cohort_script = existing_script
+            new_sha_map[derived_name] = recorded_derived_sha
+            derived_file = derived_ds.files[0]
+            if not _codebook_matches_specs(
+                session,
+                dataset_id=derived_ds.id,
+                file_id=derived_file.id,
+                specs=_adsl_codebook_specs(),
+            ):
+                _upsert_codebook_variables_no_commit(
+                    session,
+                    dataset_id=derived_ds.id,
+                    file_id=derived_file.id,
+                    column_info_json=derived_file.column_info or "[]",
+                    specs=_adsl_codebook_specs(),
+                )
+        else:
+            raw_snapshot = guard.snapshot_raw_files([adsl_v2_ds.id])
+            ctx = CohortEngine.load_context(
+                session,
+                adsl_v2_ds,
+                file_id=adsl_v2_file.id,
+                explicit_subject_key="SUBJID",
+            )
+            compiled_steps = CohortCompiler.compile_criteria(
+                SYN_V2_COHORT_RAW_CRITERIA,
+                ctx.column_specs,
+                require_non_empty=True,
+            )
+            consort, _ = CohortEngine.evaluate_consort(ctx, compiled_steps, adjudications=[])
+            if (
+                not consort.conservation_holds
+                or consort.total_pending_adjudication_count != 0
+                or consort.n_final <= 0
+            ):
+                raise RuntimeError(
+                    "Legal F06 cohort preflight failed on SYN_ADSL_v2 "
+                    f"(conservation={consort.conservation_holds}, pending={consort.total_pending_adjudication_count}, "
+                    f"n_final={consort.n_final})"
+                )
+
+            if existing_draft is not None:
+                cohort_draft = existing_draft
+                cohort_draft.dataset_id = adsl_v2_ds.id
+                cohort_draft.file_id = adsl_v2_file.id
+                cohort_draft.name = SYN_V2_COHORT_DRAFT_NAME
+                cohort_draft.description = (
+                    "[SYNTHETIC DEMO] Legal F06 confirmed Full Analysis Set from SYN_ADSL_v2 "
+                    "(RANDFL == 'Y', excluding PPROTFL == 'Y')"
+                )
+                cohort_draft.subject_key = "SUBJID"
+                cohort_draft.criteria_json = [step.model_dump() for step in consort.normalized_criteria]
+                cohort_draft.nl_prompt = "纳入已随机受试者(RANDFL=Y)，排除重大方案偏离(PPROTFL=Y)"
+                cohort_draft.status = "draft"
+            else:
+                cohort_draft = CohortDraft(
+                    id=cohort_draft_id,
+                    project_id=project.id,
+                    dataset_id=adsl_v2_ds.id,
+                    file_id=adsl_v2_file.id,
+                    name=SYN_V2_COHORT_DRAFT_NAME,
+                    description=(
+                        "[SYNTHETIC DEMO] Legal F06 confirmed Full Analysis Set from SYN_ADSL_v2 "
+                        "(RANDFL == 'Y', excluding PPROTFL == 'Y')"
+                    ),
+                    subject_key="SUBJID",
+                    criteria_json=[step.model_dump() for step in consort.normalized_criteria],
+                    nl_prompt="纳入已随机受试者(RANDFL=Y)，排除重大方案偏离(PPROTFL=Y)",
+                    status="draft",
+                )
+                session.add(cohort_draft)
+            session.flush()
+
+            python_code = CohortEngine.generate_cohort_python_script(
+                ctx=ctx,
+                compiled_steps=compiled_steps,
+                active_adjudications={},
+                draft_name=cohort_draft.name,
+            )
+            if existing_script is not None:
+                cohort_script = existing_script
+                cohort_script.name = SYN_V2_COHORT_SCRIPT_NAME
+                cohort_script.display_name = "Cohort: SYN-V2 FAS Confirmed Cohort"
+                cohort_script.description = (
+                    f"CONSORT cohort derivation from 'SYN_ADSL_v2' "
+                    f"(N0={consort.n0} -> N_final={consort.n_final})"
+                )
+                cohort_script.input_requirements = "Source dataset 'SYN_ADSL_v2' with primary key 'SUBJID'"
+                cohort_script.output_description = (
+                    f"Derived confirmed cohort 'SYN_ADSL_V2_FAS_CONFIRMED' ({consort.n_final}/{consort.n0} subjects)"
+                )
+                ScriptRevisionService.record_edit_if_changed(session, cohort_script, python_code)
+            else:
+                cohort_script = Script(
+                    id=cohort_script_id,
+                    project_id=project.id,
+                    name=SYN_V2_COHORT_SCRIPT_NAME,
+                    display_name="Cohort: SYN-V2 FAS Confirmed Cohort",
+                    description=(
+                        f"CONSORT cohort derivation from 'SYN_ADSL_v2' "
+                        f"(N0={consort.n0} -> N_final={consort.n_final})"
+                    ),
+                    language="python",
+                    code=python_code,
+                    current_revision_number=1,
+                    code_sha256=compute_code_sha256(python_code),
+                    input_requirements="Source dataset 'SYN_ADSL_v2' with primary key 'SUBJID'",
+                    output_description=(
+                        f"Derived confirmed cohort 'SYN_ADSL_V2_FAS_CONFIRMED' ({consort.n_final}/{consort.n0} subjects)"
+                    ),
+                    created_by="user",
+                    created_from_prompt=cohort_draft.nl_prompt,
+                    version=1,
+                )
+                session.add(cohort_script)
+                ScriptRevisionService.ensure_initial_revision(session, cohort_script)
+            session.flush()
+
+            exec_res = ScriptExecutor().execute_and_save(
+                script=cohort_script,
+                source_dataset=adsl_v2_ds,
+                output_name=derived_name,
+                output_dir=staging_root,
+                db=session,
+                dataset_id=derived_ds_id,
+                existing_dataset=existing_derived,
+                input_path_override=Path(adsl_v2_file.file_path),
+                final_output_dir=upload_dir,
+                commit=False,
+            )
+            if not exec_res.success or exec_res.dataset is None or exec_res.output_df is None:
+                raise RuntimeError(
+                    f"Failed legal F06 subprocess execution for {derived_name}: {exec_res.error}"
+                )
+
+            actual_subjids = [str(x).strip() for x in exec_res.output_df["SUBJID"].tolist()]
+            if actual_subjids != consort.final_subject_ids:
+                raise RuntimeError(
+                    "Legal F06 cohort reproducibility mismatch between CONSORT preview and subprocess output"
+                )
+
+            ScriptRevisionService.lock_dataset_lineage_to_script(
+                session,
+                child_dataset_id=derived_ds_id,
+                script=cohort_script,
+                commit=False,
             )
 
-        actual_subjids = [str(x).strip() for x in exec_res.output_df["SUBJID"].tolist()]
-        if actual_subjids != consort.final_subject_ids:
-            raise RuntimeError(
-                "Legal F06 cohort reproducibility mismatch between CONSORT preview and subprocess output"
+            staged_derived_dir = staging_root / derived_ds_id
+            staged_derived_csv = staged_derived_dir / f"{derived_ds_id}.csv"
+            new_sha_map[derived_name] = WorkspaceGuard.compute_sha256(staged_derived_csv)
+
+            derived_target_dir = upload_dir / derived_ds_id
+            derived_backup_dir: Optional[Path] = None
+            if derived_target_dir.exists() or derived_target_dir.is_symlink():
+                WorkspaceGuard.unlock_for_deletion(derived_target_dir)
+                backup_root.mkdir(parents=True, exist_ok=True)
+                derived_backup_dir = backup_root / derived_ds_id
+                shutil.move(str(derived_target_dir), str(derived_backup_dir))
+            swapped_targets.append((derived_target_dir, derived_backup_dir))
+            shutil.move(str(staged_derived_dir), str(derived_target_dir))
+
+            derived_ds = exec_res.dataset
+            derived_ds.patient_id_column = "SUBJID"
+            derived_ds.study_name = SYN_V2_STUDY_ID
+            derived_ds.version_name = "v2.0"
+            derived_ds.is_stale = False
+            derived_ds.stale_reason = None
+            derived_file = derived_ds.files[0]
+            _upsert_codebook_variables_no_commit(
+                session,
+                dataset_id=derived_ds.id,
+                file_id=derived_file.id,
+                column_info_json=derived_file.column_info or "[]",
+                specs=_adsl_codebook_specs(),
             )
 
-        ScriptRevisionService.lock_dataset_lineage_to_script(
-            session,
-            child_dataset_id=derived_ds_id,
-            script=cohort_script,
-            commit=False,
-        )
+            now_utc = datetime.utcnow()
+            cohort_draft.status = "confirmed"
+            cohort_draft.confirmed_dataset_id = derived_ds.id
+            cohort_draft.confirmed_script_id = cohort_script.id
+            cohort_draft.confirmed_at = now_utc
+            cohort_draft.updated_at = now_utc
 
-        staged_derived_dir = staging_root / derived_ds_id
-        staged_derived_csv = staged_derived_dir / f"{derived_ds_id}.csv"
-        sha_map[derived_name] = WorkspaceGuard.compute_sha256(staged_derived_csv)
-
-        derived_target_dir = upload_dir / derived_ds_id
-        swapped_targets.append((derived_target_dir, None))
-        shutil.move(str(staged_derived_dir), str(derived_target_dir))
-
-        derived_ds = exec_res.dataset
-        derived_ds.patient_id_column = "SUBJID"
-        derived_ds.study_name = SYN_V2_STUDY_ID
-        derived_ds.version_name = "v2.0"
-        derived_file = derived_ds.files[0]
-        _upsert_codebook_variables_no_commit(
-            session,
-            dataset_id=derived_ds.id,
-            file_id=derived_file.id,
-            column_info_json=derived_file.column_info or "[]",
-            specs=_adsl_codebook_specs(),
-        )
-
-        now_utc = datetime.utcnow()
-        cohort_draft.status = "confirmed"
-        cohort_draft.confirmed_dataset_id = derived_ds.id
-        cohort_draft.confirmed_script_id = cohort_script.id
-        cohort_draft.confirmed_at = now_utc
-        cohort_draft.updated_at = now_utc
-
-        guard.verify_raw_files_unchanged(raw_snapshot)
+            guard.verify_raw_files_unchanged(raw_snapshot)
 
         persisted_manifest = {
             "version": 2,
-            "raw": raw_id_map,
-            "derived": {derived_name: derived_ds.id},
+            "raw": manifest["raw"],
+            "derived": manifest["derived"],
             "cohort_draft_id": cohort_draft.id,
             "cohort_script_id": cohort_script.id,
-            "sha256": sha_map,
+            "sha256": new_sha_map,
         }
         project.synthetic_seed_manifest = json.dumps(
             persisted_manifest,
@@ -1228,6 +1580,7 @@ def _seed_v2_project_atomic(
         session.flush()
 
         summary_payload = _build_v2_summary_payload(
+            session=session,
             status="seeded",
             project=project,
             raw_by_name=raw_by_name,
@@ -1255,6 +1608,13 @@ def _seed_v2_project_atomic(
                 _cleanup_registered_folders([target_dir], upload_dir)
                 if backup_dir is not None and (backup_dir.exists() or backup_dir.is_symlink()):
                     shutil.move(str(backup_dir), str(target_dir))
+            if existing_project is not None and pre_existing_intact_raw_ids:
+                restore_guard = WorkspaceGuard(session, workspace_root=upload_dir)
+                for raw_id in pre_existing_intact_raw_ids:
+                    try:
+                        restore_guard.lock_raw_dataset_files(dataset_id=raw_id)
+                    except OSError as relock_exc:
+                        logger.warning("Pre-commit rollback v2 re-lock warning for %s: %s", raw_id, relock_exc)
         raise
     finally:
         if staging_root.exists():
@@ -1285,11 +1645,21 @@ def _execute_v2_seed_locked(
                 verified = _verify_complete_v2_seed(session, existing, effective_upload_dir)
                 if verified is not None:
                     return verified
+                # In-place, ID-preserving, single-commit atomic repair (zero user asset deletion)
+                return _seed_or_repair_v2_project_atomic(
+                    session,
+                    upload_dir=effective_upload_dir,
+                    existing_project=existing,
+                )
 
-            return _seed_v2_project_atomic(
+            if existing is not None and reset:
+                _purge_existing_v2_project(session, existing, effective_upload_dir)
+                existing = None
+
+            return _seed_or_repair_v2_project_atomic(
                 session,
                 upload_dir=effective_upload_dir,
-                existing_project=existing,
+                existing_project=None,
             )
         except (IntegrityError, OperationalError) as db_exc:
             last_db_err = db_exc
@@ -1318,7 +1688,7 @@ def seed_synthetic_trial_v2_data(
     reset: bool = False,
 ) -> Dict[str, Any]:
     """
-    Idempotently seed the `SYN-ONCO-2026-V2` extended synthetic demo project with:
+    Idempotently seed or atomically repair the `SYN-ONCO-2026-V2` extended synthetic demo project:
     - `SYN_ADSL_v2` (identical SHA-256 to `SYN-ONCO-2026-v1`),
     - `SYN_EVENTS_V2` (`YYYY-MM-DD` & partial `YYYY-MM`),
     - `SYN_NOTES_V2` (`YYYY-MM-DD`, partial `YYYY-MM`, explicit free-text `CLINICAL_NOTE`),

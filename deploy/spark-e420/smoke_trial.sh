@@ -102,6 +102,42 @@ AUTH_USER="${CLI_USER:-${ICDE_AUTH_USER:-icde-trial}}"
 AUTH_PASSWORD="${CLI_PASS:-${ICDE_AUTH_PASSWORD:-}}"
 AUTH_TOKEN="${CLI_TOKEN:-${ICDE_AUTH_TOKEN:-}}"
 
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+
+# P2-2: Reject userinfo (@), query (?), or fragment (#) in BASE_URL without echoing raw input,
+# and derive sanitized scheme://host[:port] for all log output.
+if ! DISPLAY_BASE_URL="$("$PYTHON_BIN" - "$BASE_URL" <<'PY'
+import sys
+from urllib.parse import urlsplit
+
+raw = sys.argv[1]
+if not raw or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in raw):
+    sys.stderr.write("[FAIL] Invalid --base-url/BASE_URL: must be a clean http(s)://host[:port] URL without whitespace.\n")
+    raise SystemExit(2)
+
+parsed = urlsplit(raw)
+if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+    sys.stderr.write("[FAIL] Invalid --base-url/BASE_URL: only http:// or https:// URLs with an explicit host are permitted.\n")
+    raise SystemExit(2)
+
+if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+    sys.stderr.write("[FAIL] Refusing --base-url/BASE_URL containing embedded credentials/userinfo ('@'); pass credentials via ICDE_AUTH_* env vars.\n")
+    raise SystemExit(2)
+
+if parsed.query or "?" in raw or parsed.fragment or "#" in raw:
+    sys.stderr.write("[FAIL] Refusing --base-url/BASE_URL containing query ('?') or fragment ('#') parameters.\n")
+    raise SystemExit(2)
+
+host = parsed.hostname
+if ":" in host and not host.startswith("["):
+    host = f"[{host}]"
+port_part = f":{parsed.port}" if parsed.port is not None else ""
+print(f"{parsed.scheme}://{host}{port_part}")
+PY
+)"; then
+  exit 2
+fi
+
 if [[ "$NO_AUTH" != "1" && -z "$AUTH_PASSWORD" && -z "$AUTH_TOKEN" ]]; then
   echo "[FAIL] Neither ICDE_AUTH_PASSWORD nor ICDE_AUTH_TOKEN is set for smoke verification (use --no-auth only for unauthenticated local dev servers)." >&2
   exit 1
@@ -129,9 +165,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-PYTHON_BIN="${PYTHON_BIN:-python3}"
-
-echo "=== ICDE Synthetic Trial Positive & Negative Smoke Verification (${BASE_URL}) ==="
+echo "=== ICDE Synthetic Trial Positive & Negative Smoke Verification (${DISPLAY_BASE_URL}) ==="
 
 # 1. Positive: Unauthenticated /healthz -> 200
 healthz_code="$(curl -sS -o "$TMP_DIR/healthz.json" -w "%{http_code}" "${BASE_URL}/healthz")"
@@ -452,7 +486,7 @@ else
 fi
 
 if [[ "$SKIP_EXT" == "1" ]]; then
-  echo "=== SMOKE_TRIAL_PASS (${BASE_URL}) ==="
+  echo "=== SMOKE_TRIAL_PASS (${DISPLAY_BASE_URL}) ==="
   exit 0
 fi
 
@@ -664,6 +698,15 @@ fi
 echo "[PASS] [EXT 5/6] Verified F08 Table 1 (Welch t + Fisher exact + SMD, total_n=${v2_n_final}) + 422 negative guard"
 
 # EXT 6/6: F10-R1a Report Create, Verify, Export DOCX/PDF + Negative Unbound Number Guard
+# Note (P2-1): F10-R1a reports are append-only (no DELETE endpoint); each run appends and
+# verifies exactly 1 synthetic smoke report inside SYN-ONCO-2026-V2 while leaving SYN-ONCO-2026 (v1) untouched.
+reports_before_code="$(auth_curl -o "$TMP_DIR/reports_before.json" -w "%{http_code}" "${BASE_URL}/api/projects/${v2_proj_id}/reports")"
+if [[ "$reports_before_code" != "200" ]]; then
+  echo "[FAIL] Expected HTTP 200 listing v2 reports before EXT 6/6, got ${reports_before_code}" >&2
+  exit 1
+fi
+v2_reports_before="$("$PYTHON_BIN" -c 'import json, pathlib, sys; print(len(json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))))' "$TMP_DIR/reports_before.json")"
+
 rep_create_code="$(auth_curl -o "$TMP_DIR/rep_create.json" -w "%{http_code}" -X POST \
   -H "Content-Type: application/json" \
   -d "{\"cohort_draft_id\":\"${v2_draft_id}\",\"table1_request\":${table1_payload},\"locale\":\"zh\",\"title\":\"SYN Extended Smoke Report\"}" \
@@ -742,16 +785,41 @@ if ! grep -q "UNBOUND_NUMBER" "$TMP_DIR/rep_tamper_verify.json"; then
   exit 1
 fi
 
-# Restore clean verified report body so workspace remains spotless
+# Restore this smoke report to clean verified state (retained as an append-only audit record in SYN-ONCO-2026-V2)
 restore_patch_code="$(auth_curl -o /dev/null -w "%{http_code}" -X PATCH \
   -H "Content-Type: application/json" \
   --data-binary "@$TMP_DIR/restore_payload.json" \
   "${BASE_URL}/api/projects/${v2_proj_id}/reports/${rep_id}")"
 restore_verify_code="$(auth_curl -o /dev/null -w "%{http_code}" -X POST "${BASE_URL}/api/projects/${v2_proj_id}/reports/${rep_id}/verify")"
 if [[ "$restore_patch_code" != "200" || "$restore_verify_code" != "200" ]]; then
-  echo "[FAIL] Failed to restore clean verified state on smoke report" >&2
+  echo "[FAIL] Failed to restore verified state on synthetic smoke report" >&2
   exit 1
 fi
-echo "[PASS] [EXT 6/6] Verified F10-R1a report create/verify/export (DOCX+PDF) + 422 UNBOUND_NUMBER / 409 export guard"
 
-echo "=== SMOKE_TRIAL_PASS (${BASE_URL}) ==="
+reports_after_code="$(auth_curl -o "$TMP_DIR/reports_after.json" -w "%{http_code}" "${BASE_URL}/api/projects/${v2_proj_id}/reports")"
+v1_ds_after_code="$(auth_curl -o "$TMP_DIR/v1_ds_after.json" -w "%{http_code}" "${BASE_URL}/api/datasets?project_id=${syn_project_id}")"
+if [[ "$reports_after_code" != "200" || "$v1_ds_after_code" != "200" ]]; then
+  echo "[FAIL] Post-smoke asset count verification failed: reports=${reports_after_code} v1_ds=${v1_ds_after_code}" >&2
+  exit 1
+fi
+
+v2_reports_after="$("$PYTHON_BIN" - "$TMP_DIR/reports_after.json" "$TMP_DIR/v1_ds_after.json" "$v2_reports_before" "$baseline_ds_count" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+reports = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+v1_datasets = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+before_cnt = int(sys.argv[3])
+expected_v1 = int(sys.argv[4])
+
+if len(reports) != before_cnt + 1:
+    raise SystemExit(f"Expected exactly +1 retained v2 smoke report ({before_cnt} -> {before_cnt + 1}), got {len(reports)}")
+if len(v1_datasets) != expected_v1:
+    raise SystemExit(f"Unexpected SYN-ONCO-2026 v1 dataset count drift: {len(v1_datasets)} != {expected_v1}")
+print(len(reports))
+PY
+)"
+echo "[PASS] [EXT 6/6] Verified F10-R1a report create/verify/export (DOCX+PDF) + 422 UNBOUND_NUMBER / 409 guard (retained +1 verified synthetic report in SYN-ONCO-2026-V2: ${v2_reports_before}->${v2_reports_after}; SYN-ONCO-2026 v1 datasets unchanged=${baseline_ds_count})"
+
+echo "=== SMOKE_TRIAL_PASS (${DISPLAY_BASE_URL}) ==="

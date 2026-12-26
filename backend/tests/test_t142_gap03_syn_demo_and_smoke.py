@@ -40,8 +40,10 @@ from app.harness.workspace_guard import WorkspaceGuard
 from app.main import create_app
 from app.models.base import Base
 from app.models.cohort import CohortDraft
-from app.models.dataset import Dataset, DatasetLineage, DatasetType
+from app.models.dataset import Dataset, DatasetFile, DatasetLineage, DatasetType
+from app.models.dataset_variable import DatasetVariable
 from app.models.project import Project
+from app.models.script import Script
 import app.routers.datasets as datasets_router_mod
 from app.services.synthetic_demo_seeder import (
     SYN_SEED_KEY,
@@ -433,6 +435,158 @@ class TestSyntheticV2FixturesAndV1Immutability:
         assert "UNBOUND_NUMBER" in bad_verify.text
         assert client.get(f"/api/projects/{pid}/reports/{rep_id}/export?format=pdf").status_code == 409
 
+    def test_p1_1_v2_in_place_repair_preserves_project_id_and_user_assets_and_fails_closed_409(
+        self, gap03_env
+    ):
+        """
+        P1-1 regression (Codex PoC):
+        1) Seed v2 -> add user script `SYN_USER_SCRIPT` & custom dataset -> delete `CLINICAL_NOTE`
+           codebook row -> re-seed v2: MUST preserve `project_id`, preserve `SYN_USER_SCRIPT` and
+           custom dataset, and repair `CLINICAL_NOTE` in place within a single transaction.
+        2) Corrupted/missing manifest -> fail closed HTTP 409 (`SYNTHETIC_V2_MANIFEST_INVALID`)
+           with zero deletion of user assets.
+        3) Unregistered dataset occupying reserved official name `SYN_NOTES_V2` -> fail closed
+           HTTP 409 (`SYNTHETIC_V2_ASSET_CONFLICT`) leaving user dataset untouched & unlocked.
+        """
+        client: TestClient = gap03_env["client"]
+        db = gap03_env["db"]
+        upload_dir = gap03_env["upload_dir"]
+
+        s1 = client.post("/api/projects/seed-synthetic-demo-v2")
+        assert s1.status_code == 200, s1.text
+        b1 = s1.json()
+        first_project_id = b1["project"]["id"]
+        notes_ds_id = b1["notes_dataset_id"]
+        notes_fid = b1["notes_file_id"]
+
+        # Investigator adds custom script SYN_USER_SCRIPT and custom dataset inside SYN-ONCO-2026-V2
+        user_sc = client.post(
+            "/api/scripts",
+            json={
+                "project_id": first_project_id,
+                "name": "SYN_USER_SCRIPT",
+                "display_name": "Investigator Custom v2 Script",
+                "description": "Must survive v2 self-healing repair",
+                "language": "python",
+                "code": "def transform(df):\n    return df.copy()\n",
+            },
+        )
+        assert user_sc.status_code == 201, user_sc.text
+        user_sc_id = user_sc.json()["id"]
+
+        user_ds = client.post(
+            "/api/datasets",
+            json={"project_id": first_project_id, "name": "SYN_USER_CUSTOM_V2_TABLE"},
+        )
+        assert user_ds.status_code == 201, user_ds.text
+        user_ds_id = user_ds.json()["id"]
+
+        # Delete CLINICAL_NOTE codebook variable row to trigger v2 self-healing repair
+        db.expire_all()
+        deleted_cnt = (
+            db.query(DatasetVariable)
+            .filter(
+                DatasetVariable.dataset_id == notes_ds_id,
+                DatasetVariable.file_id == notes_fid,
+                DatasetVariable.column_name == "CLINICAL_NOTE",
+            )
+            .delete(synchronize_session=False)
+        )
+        assert deleted_cnt == 1
+        db.commit()
+
+        # Re-seed v2 -> atomic in-place repair preserving project_id and user assets
+        repaired = client.post("/api/projects/seed-synthetic-demo-v2")
+        assert repaired.status_code == 200, repaired.text
+        rep_body = repaired.json()
+        assert rep_body["status"] == "seeded"
+        assert rep_body["project"]["id"] == first_project_id
+        assert rep_body["notes_dataset_id"] == notes_ds_id
+
+        db.expire_all()
+        assert db.query(Script).filter(Script.id == user_sc_id).first() is not None
+        assert db.query(Dataset).filter(Dataset.id == user_ds_id).first() is not None
+        repaired_note_var = (
+            db.query(DatasetVariable)
+            .filter(
+                DatasetVariable.dataset_id == notes_ds_id,
+                DatasetVariable.file_id == notes_fid,
+                DatasetVariable.column_name == "CLINICAL_NOTE",
+            )
+            .first()
+        )
+        assert repaired_note_var is not None
+        assert repaired_note_var.effective_data_type == "text"
+
+        # Next call verifies as already_seeded with same project_id
+        verify_again = client.post("/api/projects/seed-synthetic-demo-v2")
+        assert verify_again.status_code == 200
+        assert verify_again.json()["status"] == "already_seeded"
+        assert verify_again.json()["project"]["id"] == first_project_id
+
+        # 2) Corrupt manifest -> MUST fail closed HTTP 409 without deleting project or SYN_USER_SCRIPT
+        proj_row = db.query(Project).filter(Project.id == first_project_id).first()
+        assert proj_row is not None
+        saved_manifest = proj_row.synthetic_seed_manifest
+        proj_row.synthetic_seed_manifest = "{corrupted-json"
+        db.commit()
+
+        corrupt_resp = client.post("/api/projects/seed-synthetic-demo-v2")
+        assert corrupt_resp.status_code == 409
+        assert corrupt_resp.json()["code"] == "SYNTHETIC_V2_MANIFEST_INVALID"
+        db.expire_all()
+        assert db.query(Project).filter(Project.id == first_project_id).first() is not None
+        assert db.query(Script).filter(Script.id == user_sc_id).first() is not None
+
+        # Restore manifest, delete official SYN_NOTES_V2, and insert unregistered colliding SYN_NOTES_V2
+        proj_row = db.query(Project).filter(Project.id == first_project_id).first()
+        proj_row.synthetic_seed_manifest = saved_manifest
+        db.commit()
+
+        del_official = client.delete(f"/api/datasets/{notes_ds_id}?project_id={first_project_id}")
+        assert del_official.status_code == 204
+
+        colliding_dir = upload_dir / "user-colliding-notes"
+        colliding_dir.mkdir(parents=True, exist_ok=True)
+        colliding_csv = colliding_dir / "user_notes.csv"
+        colliding_csv.write_bytes(b"SUBJID,NOTE_DT,CLINICAL_NOTE\nSYN-USER-01,2026-04-01,custom\n")
+        os.chmod(colliding_csv, 0o644)
+        colliding_ds = Dataset(
+            name="SYN_NOTES_V2",
+            type=DatasetType.DERIVED,
+            project_id=first_project_id,
+            folder_path=str(colliding_dir),
+            row_count=1,
+            column_count=3,
+            file_count=1,
+            total_size=colliding_csv.stat().st_size,
+        )
+        db.add(colliding_ds)
+        db.flush()
+        colliding_ds_id = colliding_ds.id
+        db.add(
+            DatasetFile(
+                dataset_id=colliding_ds_id,
+                file_name="user_notes.csv",
+                original_name="user_notes.csv",
+                file_path=str(colliding_csv),
+                file_type="csv",
+                file_size=colliding_csv.stat().st_size,
+                row_count=1,
+                column_count=3,
+                parse_status="parsed",
+            )
+        )
+        db.commit()
+
+        collision_resp = client.post("/api/projects/seed-synthetic-demo-v2")
+        assert collision_resp.status_code == 409
+        assert collision_resp.json()["code"] == "SYNTHETIC_V2_ASSET_CONFLICT"
+        db.expire_all()
+        assert db.query(Dataset).filter(Dataset.id == colliding_ds_id).first() is not None
+        assert colliding_csv.exists()
+        assert (colliding_csv.stat().st_mode & stat.S_IWUSR) != 0
+
 
 class TestScriptsRollbackSnapshotAndCIValidation:
     """Verify smoke_trial.sh local/offline mode, rollback_trial.sh snapshot safety, CLI, and CI config."""
@@ -471,7 +625,11 @@ class TestScriptsRollbackSnapshotAndCIValidation:
         rollback_script = DEPLOY_DIR / "rollback_trial.sh"
 
         # 1. Missing --snapshot-dir when --snapshot-before-rollback is passed -> fail closed (exit 2)
-        env_clean = {k: v for k, v in os.environ.items() if k != "ICDE_ROLLBACK_SNAPSHOT_DIR"}
+        env_clean = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"ICDE_ROLLBACK_SNAPSHOT_DIR", "ICDE_DATA_VOLUME"}
+        }
         missing_dir = subprocess.run(
             ["bash", str(rollback_script), "--snapshot-before-rollback", "--dry-run"],
             env=env_clean,
@@ -480,7 +638,33 @@ class TestScriptsRollbackSnapshotAndCIValidation:
         )
         assert missing_dir.returncode == 2
 
-        # 2. Unsafe '/' or symlinked --snapshot-dir -> fail closed (exit 2)
+        # P1-2: Mismatched or invalid ICDE_DATA_VOLUME MUST fail closed (exit 2) on both snapshot & purge
+        for bad_vol in ("SYN_wrong_volume", "icde;rm -rf /", "../escape"):
+            bad_vol_proc = subprocess.run(
+                [
+                    "bash",
+                    str(rollback_script),
+                    "--snapshot-before-rollback",
+                    "--snapshot-dir",
+                    str(tmp_path / "snap_bad_vol"),
+                    "--purge-data",
+                    "--dry-run",
+                ],
+                env={**env_clean, "ICDE_DATA_VOLUME": bad_vol},
+                capture_output=True,
+                text=True,
+            )
+            assert bad_vol_proc.returncode == 2, f"Expected exit 2 for ICDE_DATA_VOLUME={bad_vol!r}"
+
+            bad_purge_only = subprocess.run(
+                ["bash", str(rollback_script), "--purge-data", "--dry-run"],
+                env={**env_clean, "ICDE_DATA_VOLUME": bad_vol},
+                capture_output=True,
+                text=True,
+            )
+            assert bad_purge_only.returncode == 2
+
+        # 2. Unsafe '/', '..', symlinked leaf, OR symlinked ancestor in --snapshot-dir -> fail closed (exit 2)
         root_dir = subprocess.run(
             ["bash", str(rollback_script), "--snapshot-before-rollback", "--snapshot-dir", "/", "--dry-run"],
             env=env_clean,
@@ -489,17 +673,46 @@ class TestScriptsRollbackSnapshotAndCIValidation:
         )
         assert root_dir.returncode == 2
 
-        real_dir = tmp_path / "real_snap"
-        real_dir.mkdir()
-        sym_dir = tmp_path / "sym_snap"
-        sym_dir.symlink_to(real_dir)
-        sym_proc = subprocess.run(
-            ["bash", str(rollback_script), "--snapshot-before-rollback", "--snapshot-dir", str(sym_dir), "--dry-run"],
+        traversal_dir = subprocess.run(
+            [
+                "bash",
+                str(rollback_script),
+                "--snapshot-before-rollback",
+                "--snapshot-dir",
+                f"{tmp_path}/nested/../escape",
+                "--dry-run",
+            ],
             env=env_clean,
             capture_output=True,
             text=True,
         )
-        assert sym_proc.returncode == 2
+        assert traversal_dir.returncode == 2
+
+        real_dir = tmp_path / "real_snap"
+        real_dir.mkdir()
+        sym_dir = tmp_path / "sym_snap"
+        sym_dir.symlink_to(real_dir)
+        for sym_target in (sym_dir, sym_dir / "nested_child"):
+            sym_proc = subprocess.run(
+                [
+                    "bash",
+                    str(rollback_script),
+                    "--snapshot-before-rollback",
+                    "--snapshot-dir",
+                    str(sym_target),
+                    "--dry-run",
+                ],
+                env=env_clean,
+                capture_output=True,
+                text=True,
+            )
+            assert sym_proc.returncode == 2, f"Expected exit 2 for symlink path {sym_target}"
+
+        # Static audit: rollback_trial.sh must never interpolate $VOLUME_NAME into sh -c and must enforce noclobber/O_EXCL
+        rb_source = rollback_script.read_text(encoding="utf-8")
+        assert "set -C" in rb_source
+        assert "O_EXCL" in rb_source
+        assert 'sh -c "tar' not in rb_source
 
         # 3. Default dry-run strictly retains volume (purge_data_volume: 0)
         dry_default = subprocess.run(
@@ -513,7 +726,7 @@ class TestScriptsRollbackSnapshotAndCIValidation:
         assert "purge_data_volume: 0" in dry_default.stdout
         assert "snapshot_before_rollback: 0" in dry_default.stdout
 
-        # 4. Mocked docker binary verifies end-to-end snapshot archive + .sha256 + retained volume
+        # 4. Mocked docker binary verifies exclusive unpredictable archive + .sha256 + retained volume
         fake_bin = tmp_path / "fake_bin"
         fake_bin.mkdir()
         docker_log = tmp_path / "docker_calls.log"
@@ -529,13 +742,14 @@ class TestScriptsRollbackSnapshotAndCIValidation:
             "  archive_name=''\n"
             '  for arg in "$@"; do\n'
             '    if [[ "$arg" == *":/backup" ]]; then backup_dir="${arg%:/backup}"; fi\n'
-            '    if [[ "$arg" == *"tar -czf"* ]]; then\n'
-            '      archive_name="$(echo "$arg" | sed -E \'s|.*/backup/([^"]+).*|\\1|\')"\n'
-            "    fi\n"
             "  done\n"
+            '  archive_name="${@: -1}"\n'
+            '  dest="${backup_dir}/${archive_name}"\n'
+            '  if [[ -e "$dest" || -L "$dest" ]]; then exit 1; fi\n'
             '  tmp_src="$(mktemp -d)"\n'
             '  echo "SYN_VOLUME_SNAPSHOT_OK" > "$tmp_src/icde.db"\n'
-            '  tar -czf "${backup_dir}/${archive_name}" -C "$tmp_src" .\n'
+            "  set -C\n"
+            '  tar -cz -C "$tmp_src" . > "$dest"\n'
             '  rm -rf "$tmp_src"\n'
             "  exit 0\n"
             'elif [[ "$1" == "compose" ]]; then\n'
@@ -558,7 +772,7 @@ class TestScriptsRollbackSnapshotAndCIValidation:
             "DOCKER_BIN": str(fake_docker),
             "ICDE_PORT": str(free_port),
         }
-        rb_run = subprocess.run(
+        rb_run_1 = subprocess.run(
             [
                 "bash",
                 str(rollback_script),
@@ -571,17 +785,36 @@ class TestScriptsRollbackSnapshotAndCIValidation:
             text=True,
             timeout=60,
         )
-        assert rb_run.returncode == 0, f"STDOUT:\n{rb_run.stdout}\nSTDERR:\n{rb_run.stderr}"
-        assert "purge_data_volume: 0" in rb_run.stdout
-        assert "snapshot_before_rollback: 1" in rb_run.stdout
+        assert rb_run_1.returncode == 0, f"STDOUT:\n{rb_run_1.stdout}\nSTDERR:\n{rb_run_1.stderr}"
+        assert "purge_data_volume: 0" in rb_run_1.stdout
+        assert "snapshot_before_rollback: 1" in rb_run_1.stdout
 
-        archives = list(snap_out_dir.glob("icde_trial_8613_data_*.tar.gz"))
-        assert len(archives) == 1
-        sha_files = list(snap_out_dir.glob("icde_trial_8613_data_*.tar.gz.sha256"))
-        assert len(sha_files) == 1
+        # Second immediate run MUST create a distinct non-clobbering archive (unpredictable 16-hex nonce)
+        rb_run_2 = subprocess.run(
+            [
+                "bash",
+                str(rollback_script),
+                "--snapshot-before-rollback",
+                "--snapshot-dir",
+                str(snap_out_dir),
+            ],
+            env=mock_env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert rb_run_2.returncode == 0, f"STDOUT:\n{rb_run_2.stdout}\nSTDERR:\n{rb_run_2.stderr}"
+
+        archives = sorted(snap_out_dir.glob("icde_trial_8613_data_*.tar.gz"))
+        assert len(archives) == 2
+        assert re.fullmatch(
+            r"icde_trial_8613_data_\d{8}T\d{6}Z_[0-9a-f]{16}\.tar\.gz",
+            archives[0].name,
+        )
+        sha_files = sorted(snap_out_dir.glob("icde_trial_8613_data_*.tar.gz.sha256"))
+        assert len(sha_files) == 2
         expected_sha = _file_sha256(archives[0])
         assert expected_sha in sha_files[0].read_text(encoding="utf-8")
-        assert expected_sha in rb_run.stdout
         with tarfile.open(archives[0], "r:gz") as tf:
             assert any("icde.db" in m.name for m in tf.getmembers())
 
@@ -590,6 +823,25 @@ class TestScriptsRollbackSnapshotAndCIValidation:
         assert "compose " in logged_calls
         assert "down --remove-orphans" in logged_calls
         assert "down -v" not in logged_calls
+
+    def test_p2_2_smoke_trial_rejects_url_credentials_query_fragment_without_leaking_secrets(self):
+        smoke_script = DEPLOY_DIR / "smoke_trial.sh"
+        bad_cases = [
+            ("http://icde-trial:SUPER_SECRET_PASS_99@127.0.0.1:8613", "SUPER_SECRET_PASS_99"),
+            ("http://127.0.0.1:8613/?token=SECRET_QUERY_TOKEN_88", "SECRET_QUERY_TOKEN_88"),
+            ("http://127.0.0.1:8613/#SECRET_FRAGMENT_77", "SECRET_FRAGMENT_77"),
+        ]
+        for bad_url, secret_marker in bad_cases:
+            proc = subprocess.run(
+                ["bash", str(smoke_script), "--local", "--no-auth", "--base-url", bad_url],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            assert proc.returncode == 2, f"Expected exit 2 rejecting unsafe URL {bad_url}"
+            assert secret_marker not in proc.stdout
+            assert secret_marker not in proc.stderr
 
     def test_smoke_trial_local_offline_no_auth_mode_runs_all_extended_checks(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -670,9 +922,32 @@ class TestScriptsRollbackSnapshotAndCIValidation:
                 "[EXT 4/6]",
                 "[EXT 5/6]",
                 "[EXT 6/6]",
+                "retained +1 verified synthetic report in SYN-ONCO-2026-V2: 0->1",
+                "SYN-ONCO-2026 v1 datasets unchanged=5",
                 "SMOKE_TRIAL_PASS",
             ):
                 assert marker in proc.stdout, f"Missing marker {marker} in smoke output"
+
+            # P2-1: Repeat run confirms predictable +1 v2 report append and 0 v1 dataset drift
+            proc2 = subprocess.run(
+                [
+                    "bash",
+                    str(DEPLOY_DIR / "smoke_trial.sh"),
+                    "--local",
+                    "--no-auth",
+                    "--skip-spa",
+                    "--base-url",
+                    f"http://127.0.0.1:{port}",
+                ],
+                env=smoke_env,
+                capture_output=True,
+                text=True,
+                timeout=45,
+                check=False,
+            )
+            assert proc2.returncode == 0, f"STDOUT:\n{proc2.stdout}\nSTDERR:\n{proc2.stderr}"
+            assert "retained +1 verified synthetic report in SYN-ONCO-2026-V2: 1->2" in proc2.stdout
+            assert "SYN-ONCO-2026 v1 datasets unchanged=5" in proc2.stdout
         finally:
             server.should_exit = True
             thread.join(timeout=5)

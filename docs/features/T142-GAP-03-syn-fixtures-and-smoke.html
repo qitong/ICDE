@@ -339,7 +339,7 @@
         <tbody>
           <tr>
             <td><code>POST /api/projects/seed-synthetic-demo-v2</code></td>
-            <td>幂等创建/校验 <code>SYN-ONCO-2026-V2</code>；拒绝任何 <code>reset</code> 参数或未知字段（<code>422</code>）；遇同名非合成用户项目 fail-closed 返回 <code>409</code>。</td>
+            <td>幂等创建或单事务原位修复 <code>SYN-ONCO-2026-V2</code>（保留原 <code>project_id</code> 与用户额外脚本/数据集/报告）；拒绝 <code>reset</code> 或未知字段（<code>422</code>）；遇同名非合成项目、损坏 manifest 或非官方同名资产冲突 fail-closed 返回 <code>409</code>。</td>
           </tr>
           <tr>
             <td><code>python -m scripts.seed_syn_trial_data --include-v2</code></td>
@@ -446,8 +446,8 @@ bash deploy/spark-e420/smoke_trial.sh --local --no-auth --skip-spa --base-url ht
           <tr>
             <td><code>EXT 6/6</code></td>
             <td>F10-R1a 报告与导出</td>
-            <td>创建、核验、导出有效 <code>DOCX (PK)</code> 与 <code>PDF (%PDF-)</code> 并恢复干净态</td>
-            <td>注入 <code>HR=0.51</code> 触发 <code>422 UNBOUND_NUMBER</code> 且导出被 <code>409</code> 阻断</td>
+            <td>创建、核验、导出有效 <code>DOCX (PK)</code> 与 <code>PDF (%PDF-)</code> 并恢复该报告为已核验态；因 F10-R1a 为只追加审计模型，每次运行在隔离的 <code>SYN-ONCO-2026-V2</code> 中保留 <code>+1</code> 条已核验合成报告，并显式校验 <code>SYN-ONCO-2026</code>（v1）数据集零变动</td>
+            <td>注入 <code>HR=0.51</code> 触发 <code>422 UNBOUND_NUMBER</code> 且导出被 <code>409</code> 阻断；<code>--base-url</code> 含 <code>@</code>/<code>?</code>/<code>#</code> 立即退出码 <code>2</code> 且零密钥回显</td>
           </tr>
         </tbody>
       </table>
@@ -458,15 +458,19 @@ bash deploy/spark-e420/smoke_trial.sh --local --no-auth --skip-spa --base-url ht
       <div class="callout warn">
         <strong>安全红线：</strong>本任务仅修改仓库代码、脚本与 CI 配置，严禁连接或部署共享主机（如 <code>spark-e420:8613</code>）。
       </div>
-      <h3><code>rollback_trial.sh</code> 快照保护选项</h3>
-      <pre><code># 默认行为：停服删容器，严格保留数据卷 icde_trial_8613_data（purge_data_volume: 0）
+      <h3><code>rollback_trial.sh</code> 固定卷绑定与独占快照保护</h3>
+      <ul>
+        <li><strong>固定卷强绑定</strong>：卷名严格锁定 <code>docker-compose.trial.yml</code> 声明的 <code>icde_trial_8613_data</code> 并校验白名单 <code>^[A-Za-z0-9][A-Za-z0-9_.-]*$</code>；任何不匹配的 <code>ICDE_DATA_VOLUME</code> 在快照、清卷或 <code>--dry-run</code> 路径立即 fail-closed 退出码 <code>2</code>。</li>
+        <li><strong>路径与独占写入防线</strong>：逐级检查快照目录全部祖先分量（拒绝 <code>/</code>、<code>..</code> 与任意符号链接祖先）；单引号常量 <code>sh -ceu</code> 经位置参数传入 <code>UTC + 16位随机hex</code> 文件名，配合 <code>set -C</code>（<code>noclobber</code>）与宿主 <code>O_CREAT|O_EXCL|O_NOFOLLOW</code> 独占写入 <code>.tar.gz</code> 与 <code>.sha256</code>，杜绝覆盖旧备份或符号链接跟随。</li>
+      </ul>
+      <pre><code># 默认行为：停服删容器，严格保留固定数据卷 icde_trial_8613_data（purge_data_volume: 0）
 bash deploy/spark-e420/rollback_trial.sh
 
-# 回滚前对数据卷只读打包快照（生成 .tar.gz + .sha256 校验文件，必须指定显式目录）
+# 回滚前对固定数据卷只读独占打包快照（生成不可预测 .tar.gz + .sha256 校验文件，必须指定无符号链接显式目录）
 bash deploy/spark-e420/rollback_trial.sh --snapshot-before-rollback --snapshot-dir /var/backups/icde
 
-# 本地无副作用参数与回执预演
-bash deploy/spark-e420/rollback_trial.sh --dry-run --snapshot-before-rollback --snapshot-dir /tmp/icde-snap</code></pre>
+# 本地无副作用参数、卷绑定与回执预演
+bash deploy/spark-e420/rollback_trial.sh --dry-run --snapshot-before-rollback --snapshot-dir /private/tmp/icde-snap</code></pre>
       <h3>GitHub Actions CI（<code>docker-build</code> job）</h3>
       <ul>
         <li>静态门禁：校验 <code>deploy/spark-e420/*.sh</code> 语法、<code>Dockerfile</code> 锁定 <code>node:20-bookworm-slim</code> 与 <code>python:3.11-slim-bookworm</code>（禁止 <code>:latest</code>）、<code>docker-compose.trial.yml</code> 无 <code>0.0.0.0</code>。</li>
