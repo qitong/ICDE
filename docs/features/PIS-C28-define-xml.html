@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PIS-C28 · CDISC Define-XML v2.1/v2.0 规范核验与变量字典回填说明</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --ink: #0f172a;
+      --muted: #475569;
+      --border: #e2e8f0;
+      --primary: #1d4ed8;
+      --primary-soft: #eff6ff;
+      --ok: #047857;
+      --ok-soft: #ecfdf5;
+      --warn: #b45309;
+      --warn-soft: #fffbeb;
+      --danger: #b91c1c;
+      --danger-soft: #fef2f2;
+      --code-bg: #0f172a;
+      --code-ink: #e2e8f0;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 32px 20px 64px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.65;
+    }
+    main {
+      max-width: 1040px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+    }
+    header, section {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 24px 28px;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    }
+    h1 { margin: 0 0 8px; font-size: 24px; }
+    h2 { margin: 0 0 14px; font-size: 18px; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+    h3 { margin: 18px 0 8px; font-size: 15px; }
+    p { margin: 8px 0; color: var(--muted); }
+    .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    .badge {
+      display: inline-block;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid transparent;
+    }
+    .badge-primary { background: var(--primary-soft); color: var(--primary); border-color: #bfdbfe; }
+    .badge-ok { background: var(--ok-soft); color: var(--ok); border-color: #a7f3d0; }
+    .badge-warn { background: var(--warn-soft); color: var(--warn); border-color: #fde68a; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+      margin-top: 12px;
+    }
+    .card {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px;
+      background: #fcfdff;
+    }
+    .card strong { display: block; font-size: 13px; margin-bottom: 4px; color: var(--ink); }
+    .card span { font-size: 12px; color: var(--muted); }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+      margin-top: 10px;
+    }
+    th, td {
+      border: 1px solid var(--border);
+      padding: 8px 10px;
+      text-align: left;
+      vertical-align: top;
+    }
+    th { background: #f1f5f9; font-weight: 600; color: var(--ink); }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      background: #f1f5f9;
+      padding: 1px 5px;
+      border-radius: 4px;
+      color: #0f172a;
+    }
+    pre {
+      background: var(--code-bg);
+      color: var(--code-ink);
+      padding: 14px 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+      font-size: 12px;
+      line-height: 1.5;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+    .notice {
+      padding: 12px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      margin-top: 10px;
+    }
+    .notice-ok { background: var(--ok-soft); border: 1px solid #a7f3d0; color: #065f46; }
+    .notice-danger { background: var(--danger-soft); border: 1px solid #fecaca; color: #991b1b; }
+    ul { margin: 8px 0; padding-left: 20px; color: var(--muted); font-size: 13px; }
+    li { margin-bottom: 4px; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>PIS-C28 · CDISC Define-XML v2.1 / v2.0 规范核验与人工勾选回填 <code>#17</code> 字典</h1>
+      <p>
+        面向 <code>qitong/ICDE</code> 临床数据工作区的 CDISC Define-XML 元数据只读对齐体检与受控回填模块（<code>Refs #56</code>）。
+        零外部重依赖（纯 Python 标准库 <code>xml.etree.ElementTree</code>）、零新增 SQLite 业务表、零 RAW 源文件改写。
+      </p>
+      <div class="badges">
+        <span class="badge badge-primary">CDISC Define-XML v2.1 &amp; v2.0</span>
+        <span class="badge badge-ok">RAW 0o444 &amp; SHA-256 不可变</span>
+        <span class="badge badge-ok">Q2 零个体原始值回显</span>
+        <span class="badge badge-warn">默认保护既有 #17 人工纠偏</span>
+        <span class="badge badge-warn">仅限 SYN-* 合成数据验收</span>
+      </div>
+    </header>
+
+    <section>
+      <h2>1. 功能概览与适用前提</h2>
+      <div class="grid">
+        <div class="card">
+          <strong>双版本命名空间兼容（D2-B）</strong>
+          <span>同时支持 ODM v1.3 下的 <code>def/v2.1</code>（含 <code>@Source</code>）与 <code>def/v2.0</code>，并校验 <code>MetaDataVersion/@def:DefineVersion</code>。</span>
+        </div>
+        <div class="card">
+          <strong>只读对齐体检（D1-B）</strong>
+          <span>解析 <code>ItemGroupDef → ItemRef → ItemDef → CodeList / def:Origin</code>，自动匹配目标域并比对实表列与 <code>#17</code> 字典差异。</span>
+        </div>
+        <div class="card">
+          <strong>Q2 零原值泄露核对</strong>
+          <span>对声明 <code>CodeList</code> 的匹配列统计 <code>unmapped_code_count</code>（自动排除标准空值与 <code>#17</code> 声明 <code>missing_codes</code>），绝不回显个体单元格值。</span>
+        </div>
+        <div class="card">
+          <strong>人工勾选无损回填</strong>
+          <span>仅回填研究者显式勾选的匹配列，默认 <code>preserve_manual_overrides=true</code> 保护人工纠偏，并同步刷新下游同口径 <code>codebook_revision</code>。</span>
+        </div>
+      </div>
+
+      <h3>适用前提与安全红线</h3>
+      <ul>
+        <li><strong>项目强隔离</strong>：所有接口强制携带 <code>project_id</code>，跨项目或未归属数据集统一返回 <code>HTTP 404</code>。</li>
+        <li><strong>XML 安全预扫描（复用 <code>#15</code> 防线）</strong>：解析前校验 <code>.xml</code> 扩展名、体积上限（<code>&le; 10 MB</code>）、可执行魔数与双扩展、UTF-8/UTF-16 BOM 抗绕过扫描，fail-closed 阻断 <code>&lt;!DOCTYPE</code>、<code>&lt;!ENTITY</code>、DTD <code>SYSTEM</code>/<code>PUBLIC</code> 外部子集与自定义实体引用，节点上限 <code>100,000</code>。</li>
+        <li><strong>零磁盘残留与零表结构侵入</strong>：核验接口零 SQLite 写入、零文件落盘；回填复用现有 <code>dataset_variables</code> 表（保持 18 张 SQLite 表不变）。</li>
+        <li><strong>范围外</strong>：不生成或导出递交级 Define-XML，不调用外部 CDISC CT 在线接口，不修改任何 RAW 源文件。</li>
+      </ul>
+    </section>
+
+    <section>
+      <h2>2. 核心 API 契约</h2>
+
+      <h3>2.1 只读对齐体检：<code>POST /api/datasets/{dataset_id}/define-xml/inspect</code></h3>
+      <p>解析上传的 <code>define.xml</code> 并与当前数据集目标文件及 <code>#17</code> 变量字典执行只读比对。</p>
+      <table>
+        <thead>
+          <tr>
+            <th>位置</th>
+            <th>参数名</th>
+            <th>类型 / 必填</th>
+            <th>说明</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Path</td>
+            <td><code>dataset_id</code></td>
+            <td>string（必填）</td>
+            <td>目标数据集 ID（须隶属 <code>project_id</code>）。</td>
+          </tr>
+          <tr>
+            <td>Query</td>
+            <td><code>project_id</code></td>
+            <td>string（必填）</td>
+            <td>项目隔离作用域；缺失返 <code>422</code>，跨项目返 <code>404</code>。</td>
+          </tr>
+          <tr>
+            <td>Query</td>
+            <td><code>file_id</code></td>
+            <td>string（可选）</td>
+            <td>指定数据集内表格文件 ID；省略时使用主解析表。</td>
+          </tr>
+          <tr>
+            <td>Query / Form</td>
+            <td><code>item_group_oid</code></td>
+            <td>string（可选）</td>
+            <td>显式指定 Define-XML 内的 <code>ItemGroupDef/@OID</code>；省略时自动匹配。</td>
+          </tr>
+          <tr>
+            <td>Multipart / JSON</td>
+            <td><code>file</code> 或 <code>define_xml</code></td>
+            <td>文件 / UTF-8 字符串（必填）</td>
+            <td>支持 <code>multipart/form-data</code>（字段 <code>file</code>）或 <code>application/json</code>（字段 <code>define_xml</code>、<code>filename</code>）。</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <pre><code>// 200 OK 响应示例（节选）
+{
+  "schema_version": "icde.define-xml-inspect.v1",
+  "read_only": true,
+  "spec_version": "v2.1",
+  "define_version_attr": "2.1.0",
+  "matched_item_group_oid": "IG.ADSL",
+  "matched_item_group_name": "ADSL",
+  "codebook_revision": "sha256:...",
+  "matched_count": 4,
+  "dataset_only_count": 1,
+  "dataset_only_columns": ["EXTRA_COL"],
+  "define_only_count": 1,
+  "define_only_columns": ["RACE"],
+  "total_unmapped_code_count": 2,
+  "manual_override_count": 1,
+  "variables": [
+    {
+      "column_name": "SEX",
+      "alignment_status": "matched",
+      "dataset_label": null,
+      "define_label": "Sex of Subject",
+      "label_differs": true,
+      "origin": { "type": "Collected", "source": "Investigator", "badge": "Collected (Investigator)" },
+      "codelist": { "oid": "CL.SEX", "name": "Sex", "coded_values": { "M": "Male", "F": "Female" }, "declared_code_count": 2 },
+      "checked_non_missing_count": 3,
+      "unmapped_code_count": 2,
+      "has_manual_override": false,
+      "manual_override_fields": [],
+      "can_apply": true
+    }
+  ]
+}</code></pre>
+
+      <h3>2.2 显式勾选回填：<code>POST /api/datasets/{dataset_id}/define-xml/apply</code></h3>
+      <p>在数据集并发写锁保护下，仅对研究者显式勾选的匹配列将 Define-XML 的标签、<code>def:Origin</code> 说明及受控码表原子回填至 <code>#17</code> <code>dataset_variables</code>。</p>
+      <table>
+        <thead>
+          <tr>
+            <th>字段名</th>
+            <th>类型 / 默认值</th>
+            <th>说明</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>file</code> / <code>define_xml</code></td>
+            <td>必填</td>
+            <td>服务端重新执行 XXE 与命名空间安全校验，不信任客户端拼装元数据。</td>
+          </tr>
+          <tr>
+            <td><code>selected_columns</code></td>
+            <td><code>string[]</code>（必填，非空）</td>
+            <td>研究者显式勾选的匹配列名清单；含未匹配列或空数组时整批 <code>422</code> 原子回滚。</td>
+          </tr>
+          <tr>
+            <td><code>preserve_manual_overrides</code></td>
+            <td><code>boolean</code>（默认 <code>true</code>）</td>
+            <td>为 <code>true</code> 时跳过已有人工纠偏的 <code>label</code>/<code>value_labels</code>/<code>description</code> 并在 <code>skipped_manual_override_fields</code> 显式报告。</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="notice notice-ok">
+        <strong>下游指纹一致性</strong>：回填后响应返回 <code>previous_codebook_revision</code>、<code>codebook_revision</code> 与 <code>codebook_revision_changed</code>，与 F08 Table 1（<code>Table1ResultV1.source.codebook_revision</code>）及 F10 溯源报告采用同一套规范化 SHA-256 计算口径。
+      </div>
+    </section>
+
+    <section>
+      <h2>3. Fail-Closed 错误码契约</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>HTTP</th>
+            <th>错误码</th>
+            <th>触发条件与安全处置</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><code>400</code></td><td><code>XML_ENTITY_FORBIDDEN</code></td><td>检测到 <code>&lt;!DOCTYPE</code>、<code>&lt;!ENTITY</code>、DTD <code>SYSTEM</code>/<code>PUBLIC</code> 或自定义实体引用（含 UTF-16 BOM 变体）。</td></tr>
+          <tr><td><code>400</code></td><td><code>INVALID_DEFINE_XML_SYNTAX</code> / <code>EMPTY_DEFINE_XML</code> / <code>INVALID_DEFINE_XML_FILENAME</code></td><td>损坏 XML、空文件、可执行魔数/双扩展名或路径穿越文件名。</td></tr>
+          <tr><td><code>422</code></td><td><code>NOT_DEFINE_XML</code> / <code>AMBIGUOUS_DEFINE_XML_NAMESPACE</code> / <code>UNSUPPORTED_DEFINE_XML_VERSION</code></td><td>缺少 ODM v1.3 或 Define v2.0/v2.1 命名空间、混用双版本命名空间或 <code>def:DefineVersion</code> 不匹配。</td></tr>
+          <tr><td><code>422</code></td><td><code>DEFINE_XML_TOO_LARGE</code> / <code>DEFINE_XML_COMPLEXITY_EXCEEDED</code></td><td>上传体积超过 10 MB 或元素总数超过 100,000 安全上限。</td></tr>
+          <tr><td><code>422</code></td><td><code>EMPTY_SELECTED_COLUMNS</code> / <code>INVALID_SELECTED_COLUMNS</code></td><td>回填未勾选任何列，或勾选了不存在/仅存在于规范中的列（原子回滚零写入）。</td></tr>
+          <tr><td><code>404</code></td><td><code>CROSS_PROJECT_DATASET_ACCESS_DENIED</code></td><td>目标数据集不存在或不属于请求的 <code>project_id</code>。</td></tr>
+        </tbody>
+      </table>
+
+      <div class="notice notice-danger">
+        <strong>隐私与合规提醒</strong>：<code>unmapped_code_count</code> 仅输出整数计数；任何接口响应与错误提示均不得回显个体受试者原始单元格值。本能力当前仅完成 <code>SYN-DEFXML-01/02/03</code> 完全合成数据验证。
+      </div>
+    </section>
+  </main>
+</body>
+</html>
