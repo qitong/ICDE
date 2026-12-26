@@ -53,6 +53,8 @@ import type {
   ReferenceDocumentDetail,
   ReferenceDocumentSummary,
   ReferenceSearchResponse,
+  UsdmProtocolDiffResponse,
+  UsdmProtocolStructureResponse,
 } from '../types';
 import {
   authenticatedFetch,
@@ -1468,6 +1470,38 @@ export const api = {
       }
     );
     return handleResponse<void>(response);
+  },
+
+  // CDISC USDM v4.0 Digital Protocol Read-Only View & Structural Diff (PIS-C30 / ICDE#58)
+  async getReferenceUsdm(
+    referenceId: string,
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<UsdmProtocolStructureResponse> {
+    const scopedId = requireClientProjectScope(projectId, 'getReferenceUsdm');
+    const response = await authenticatedFetch(
+      `${API_BASE_URL}/api/projects/${encodeURIComponent(scopedId)}/references/${encodeURIComponent(referenceId)}/usdm`,
+      { signal }
+    );
+    return handleResponse<UsdmProtocolStructureResponse>(response);
+  },
+
+  async diffReferenceUsdm(
+    projectId: string,
+    baseId: string,
+    targetId: string,
+    signal?: AbortSignal
+  ): Promise<UsdmProtocolDiffResponse> {
+    const scopedId = requireClientProjectScope(projectId, 'diffReferenceUsdm');
+    const params = new URLSearchParams({
+      base_id: baseId,
+      target_id: targetId,
+    });
+    const response = await authenticatedFetch(
+      `${API_BASE_URL}/api/projects/${encodeURIComponent(scopedId)}/references/usdm-diff?${params.toString()}`,
+      { signal }
+    );
+    return handleResponse<UsdmProtocolDiffResponse>(response);
   },
 };
 

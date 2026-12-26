@@ -18,6 +18,8 @@ import type {
   ReferenceDocumentDetail,
   ReferenceSearchHit,
   ReferenceSearchResponse,
+  UsdmProtocolDiffResponse,
+  UsdmProtocolStructureResponse,
 } from '../../types';
 import {
   type ActiveReferenceRequestSlot,
@@ -37,6 +39,7 @@ import {
   splitTextWithQueryHighlights,
 } from '../../utils/referenceLibrary';
 import { isAbortError } from '../../utils/workspaceState';
+import { UsdmProtocolDiffView, UsdmProtocolView } from './UsdmProtocolView';
 
 export function ReferenceReaderView() {
   const { state, viewReference } = useApp();
@@ -66,6 +69,7 @@ export function ReferenceReaderView() {
   selectedReferenceIdRef.current = effectiveReferenceId;
 
   const docGuardRef = useRef(new ReferenceRequestGuard());
+  const usdmGuardRef = useRef(new ReferenceRequestGuard());
   const searchGuardRef = useRef(new ReferenceSearchGuard());
   const compareGuardRef = useRef(new ReferenceCompareGuard());
   const sectionContainerRef = useRef<HTMLDivElement | null>(null);
@@ -73,6 +77,11 @@ export function ReferenceReaderView() {
   const [loadingSlot, setLoadingSlot] = useState<ActiveReferenceRequestSlot | null>(null);
   const [detail, setDetail] = useState<ReferenceDocumentDetail | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+
+  const [usdmLoadingSlot, setUsdmLoadingSlot] = useState<ActiveReferenceRequestSlot | null>(null);
+  const [usdmStructure, setUsdmStructure] = useState<UsdmProtocolStructureResponse | null>(null);
+  const [usdmLoadError, setUsdmLoadError] = useState<string | null>(null);
+  const [usdmReaderTab, setUsdmReaderTab] = useState<'structured' | 'clauses'>('structured');
 
   const [activeSectionId, setActiveSectionId] = useState<string | null>(null);
   const [highlightedQuery, setHighlightedQuery] = useState<string>('');
@@ -90,6 +99,7 @@ export function ReferenceReaderView() {
   const [chapterQuery, setChapterQuery] = useState('');
   const [compareLoadingSlot, setCompareLoadingSlot] = useState<ActiveReferenceCompareSlot | null>(null);
   const [compareDocs, setCompareDocs] = useState<{ baseline: ReferenceDocumentDetail; target: ReferenceDocumentDetail } | null>(null);
+  const [usdmCompareDiff, setUsdmCompareDiff] = useState<UsdmProtocolDiffResponse | null>(null);
   const [compareError, setCompareError] = useState<string | null>(null);
   const baselineId = scopedReferences.some((refDoc) => refDoc.id === baselineSelection)
     ? baselineSelection : scopedReferences[0]?.id ?? null;
@@ -98,43 +108,81 @@ export function ReferenceReaderView() {
   const compareContextRef = useRef({ projectId: activeProjectId, baselineId, targetId, compareMode });
   compareContextRef.current = { projectId: activeProjectId, baselineId, targetId, compareMode };
 
+  const selectedReferenceSummary = useMemo(
+    () => scopedReferences.find((r) => r.id === effectiveReferenceId) ?? null,
+    [scopedReferences, effectiveReferenceId]
+  );
+  const isSelectedUsdmJson =
+    selectedReferenceSummary?.file_type === 'json' || detail?.file_type === 'json';
+
   useEffect(() => {
     const guard = compareGuardRef.current;
     if (!compareMode || !activeProjectId || !baselineId || !targetId || baselineId === targetId) {
       guard.abort();
       setCompareLoadingSlot(null);
       setCompareDocs(null);
+      setUsdmCompareDiff(null);
       setCompareError(null);
       return;
     }
     const baselineSummary = scopedReferences.find((refDoc) => refDoc.id === baselineId);
     const targetSummary = scopedReferences.find((refDoc) => refDoc.id === targetId);
-    if (!baselineSummary?.has_text_layer || !targetSummary?.has_text_layer ||
-        baselineSummary.parse_status !== 'parsed' || targetSummary.parse_status !== 'parsed') {
+    const bothUsdmJson =
+      baselineSummary?.file_type === 'json' && targetSummary?.file_type === 'json';
+
+    if (
+      !bothUsdmJson &&
+      (!baselineSummary?.has_text_layer ||
+        !targetSummary?.has_text_layer ||
+        baselineSummary.parse_status !== 'parsed' ||
+        targetSummary.parse_status !== 'parsed')
+    ) {
       guard.abort();
       setCompareLoadingSlot(null);
       setCompareDocs(null);
+      setUsdmCompareDiff(null);
       setCompareError('该资料无可用文本层，不支持正文条款对照');
       return;
     }
+
     const request = guard.begin(activeProjectId, baselineId, targetId);
     setCompareLoadingSlot(request.slot);
     setCompareDocs(null);
+    setUsdmCompareDiff(null);
     setCompareError(null);
     void (async () => {
       try {
-        const [baseline, target] = await Promise.all([
-          api.getReference(baselineId, activeProjectId, request.signal),
-          api.getReference(targetId, activeProjectId, request.signal),
-        ]);
-        const current = compareContextRef.current;
-        if (!request.isCurrent(current.projectId, current.baselineId, current.targetId, current.compareMode)) return;
-        if (baseline.project_id !== activeProjectId || target.project_id !== activeProjectId ||
-            baseline.id !== baselineId || target.id !== targetId) {
-          throw new Error('Reference response did not match the selected project and documents.');
+        if (bothUsdmJson) {
+          const diffPayload = await api.diffReferenceUsdm(
+            activeProjectId,
+            baselineId,
+            targetId,
+            request.signal
+          );
+          const current = compareContextRef.current;
+          if (!request.isCurrent(current.projectId, current.baselineId, current.targetId, current.compareMode)) return;
+          if (
+            diffPayload.project_id !== activeProjectId ||
+            diffPayload.base_reference_id !== baselineId ||
+            diffPayload.target_reference_id !== targetId
+          ) {
+            throw new Error('USDM diff response did not match the selected project and documents.');
+          }
+          setUsdmCompareDiff(diffPayload);
+        } else {
+          const [baseline, target] = await Promise.all([
+            api.getReference(baselineId, activeProjectId, request.signal),
+            api.getReference(targetId, activeProjectId, request.signal),
+          ]);
+          const current = compareContextRef.current;
+          if (!request.isCurrent(current.projectId, current.baselineId, current.targetId, current.compareMode)) return;
+          if (baseline.project_id !== activeProjectId || target.project_id !== activeProjectId ||
+              baseline.id !== baselineId || target.id !== targetId) {
+            throw new Error('Reference response did not match the selected project and documents.');
+          }
+          compareReferenceDocuments(baseline, target);
+          setCompareDocs({ baseline, target });
         }
-        compareReferenceDocuments(baseline, target);
-        setCompareDocs({ baseline, target });
       } catch (err) {
         const current = compareContextRef.current;
         if (!request.isCurrent(current.projectId, current.baselineId, current.targetId, current.compareMode) || isAbortError(err)) return;
@@ -246,6 +294,66 @@ export function ReferenceReaderView() {
     };
   }, [activeProjectId, effectiveReferenceId, compareMode]);
 
+  // Load structured CDISC USDM v4.0 protocol view whenever a `.json` reference is active
+  useEffect(() => {
+    const usdmGuard = usdmGuardRef.current;
+    if (
+      compareMode ||
+      !activeProjectId ||
+      !effectiveReferenceId ||
+      selectedReferenceSummary?.file_type !== 'json'
+    ) {
+      usdmGuard.abort();
+      setUsdmLoadingSlot(null);
+      setUsdmStructure(null);
+      setUsdmLoadError(null);
+      return;
+    }
+
+    setUsdmReaderTab('structured');
+    const req = usdmGuard.begin(activeProjectId, effectiveReferenceId);
+    setUsdmLoadingSlot(req.slot);
+    setUsdmLoadError(null);
+    setUsdmStructure((prev) =>
+      prev && prev.reference_id === effectiveReferenceId && prev.project_id === activeProjectId
+        ? prev
+        : null
+    );
+
+    void (async () => {
+      try {
+        const fetched = await api.getReferenceUsdm(
+          effectiveReferenceId,
+          activeProjectId,
+          req.signal
+        );
+        if (!req.isCurrent(activeProjectIdRef.current, selectedReferenceIdRef.current)) {
+          return;
+        }
+        if (
+          fetched.project_id !== activeProjectId ||
+          fetched.reference_id !== effectiveReferenceId
+        ) {
+          throw new Error('USDM response did not match the active project and reference.');
+        }
+        setUsdmStructure(fetched);
+      } catch (err) {
+        if (
+          !req.isCurrent(activeProjectIdRef.current, selectedReferenceIdRef.current) ||
+          isAbortError(err)
+        ) {
+          return;
+        }
+        setUsdmStructure(null);
+        setUsdmLoadError(err instanceof Error ? err.message : 'Failed to parse USDM v4.0 structure');
+      } finally {
+        setUsdmLoadingSlot((prev) => req.settle(prev));
+      }
+    })();
+
+    return () => usdmGuard.abort();
+  }, [activeProjectId, effectiveReferenceId, compareMode, selectedReferenceSummary?.file_type]);
+
   const scrollToSection = useCallback((sectionId: string, highlightTerms?: string) => {
     setActiveSectionId(sectionId);
     if (highlightTerms !== undefined) {
@@ -334,6 +442,7 @@ export function ReferenceReaderView() {
   const handleJumpToSearchHit = useCallback(
     (hit: ReferenceSearchHit) => {
       const q = searchResponse?.query || searchInput;
+      setUsdmReaderTab('clauses');
       if (hit.reference_id !== effectiveReferenceId) {
         pendingJumpSectionIdRef.current = hit.section_id;
         didCrossDocJumpRef.current = true;
@@ -375,9 +484,10 @@ export function ReferenceReaderView() {
           </h3>
           <p className="text-sm text-muted">
             Upload a clinical Protocol or Statistical Analysis Plan (<code>.md</code>,{' '}
-            <code>.txt</code>, text-layer <code>.pdf</code>, or <code>.docx</code>) under{' '}
-            <code>references/</code> in the left sidebar to browse chapters, run pure local Okapi
-            BM25 clause search, and cite <code>@references/...</code> in chat.
+            <code>.txt</code>, text-layer <code>.pdf</code>, <code>.docx</code>, or CDISC USDM v4.0{' '}
+            <code>.json</code>) under <code>references/</code> in the left sidebar to browse
+            chapters or structured study design views, run pure local Okapi BM25 clause search, and
+            cite <code>@references/...</code> in chat.
           </p>
         </div>
       </div>
@@ -393,6 +503,20 @@ export function ReferenceReaderView() {
     searchingSlot !== null &&
     searchingSlot.projectId === activeProjectId &&
     searchingSlot.referenceId === effectiveReferenceId;
+
+  const isUsdmLoading =
+    usdmLoadingSlot !== null &&
+    usdmLoadingSlot.projectId === activeProjectId &&
+    usdmLoadingSlot.referenceId === effectiveReferenceId;
+
+  const activeUsdmDiff =
+    usdmCompareDiff &&
+    compareMode &&
+    usdmCompareDiff.project_id === activeProjectId &&
+    usdmCompareDiff.base_reference_id === baselineId &&
+    usdmCompareDiff.target_reference_id === targetId
+      ? usdmCompareDiff
+      : null;
 
   return (
     <div
@@ -491,6 +615,36 @@ export function ReferenceReaderView() {
             className={`px-3 py-1.5 rounded-md text-xs border ${compareMode ? 'bg-primary text-white border-primary' : 'bg-background border-border text-foreground'}`}>
             Compare two revisions
           </button>
+          {!compareMode && isSelectedUsdmJson && (
+            <div className="ml-auto flex items-center gap-1" aria-label="USDM reader layout">
+              <button
+                type="button"
+                data-testid="usdm-view-structured-btn"
+                aria-pressed={usdmReaderTab === 'structured'}
+                onClick={() => setUsdmReaderTab('structured')}
+                className={`px-2.5 py-1 rounded-md text-xs border ${
+                  usdmReaderTab === 'structured'
+                    ? 'bg-indigo-600 text-white border-indigo-600'
+                    : 'bg-background border-border text-foreground'
+                }`}
+              >
+                USDM Structure
+              </button>
+              <button
+                type="button"
+                data-testid="usdm-view-clauses-btn"
+                aria-pressed={usdmReaderTab === 'clauses'}
+                onClick={() => setUsdmReaderTab('clauses')}
+                className={`px-2.5 py-1 rounded-md text-xs border ${
+                  usdmReaderTab === 'clauses'
+                    ? 'bg-indigo-600 text-white border-indigo-600'
+                    : 'bg-background border-border text-foreground'
+                }`}
+              >
+                Clauses & TOC
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Inline BM25 Clause Search Form */}
@@ -701,6 +855,12 @@ export function ReferenceReaderView() {
             <div role="alert" data-testid="compare-error" className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">{compareError}</div>
           ) : compareLoadingSlot?.projectId === activeProjectId && compareLoadingSlot.baselineId === baselineId && compareLoadingSlot.targetId === targetId ? (
             <div data-testid="compare-loading" className="flex items-center gap-2 text-sm text-muted"><Loader2 size={16} className="animate-spin" />Loading both references...</div>
+          ) : activeUsdmDiff ? (
+            <UsdmProtocolDiffView
+              diff={activeUsdmDiff}
+              onlyChanged={onlyChanged}
+              filterQuery={chapterQuery}
+            />
           ) : comparison && compareDocs ? (
             <>
               <div data-testid="compare-counts" className="flex flex-wrap gap-2 text-xs">
@@ -742,6 +902,30 @@ export function ReferenceReaderView() {
             </>
           ) : null}
         </div>
+      ) : isSelectedUsdmJson && usdmReaderTab === 'structured' ? (
+        isUsdmLoading && !usdmStructure ? (
+          <div
+            data-testid="usdm-reader-loading"
+            className="flex-1 flex items-center justify-center gap-2 text-sm text-muted"
+          >
+            <Loader2 size={18} className="animate-spin text-indigo-600" />
+            <span>Loading CDISC USDM v4.0 protocol structure...</span>
+          </div>
+        ) : usdmLoadError ? (
+          <div
+            role="alert"
+            data-testid="usdm-reader-error"
+            className="m-6 p-4 rounded-lg bg-red-50 border border-red-200 text-red-800 text-sm flex items-start gap-2.5"
+          >
+            <AlertTriangle size={18} className="shrink-0 mt-0.5 text-red-600" />
+            <div>
+              <div className="font-semibold">Unable to load CDISC USDM v4.0 structure</div>
+              <div className="text-xs mt-1">{usdmLoadError}</div>
+            </div>
+          </div>
+        ) : usdmStructure ? (
+          <UsdmProtocolView structure={usdmStructure} />
+        ) : null
       ) : isLoading && !detail ? (
         <div
           data-testid="reference-reader-loading"

@@ -21,6 +21,7 @@ from .routers import (
     reports_router,
     projects_router,
     references_router,
+    project_references_router,
     scripts_router,
     chat_router,
     settings_router,
@@ -93,6 +94,7 @@ def create_app(static_dir: Optional[Path] = None) -> FastAPI:
     application.include_router(event_timelines_router)
     application.include_router(projects_router)
     application.include_router(references_router)
+    application.include_router(project_references_router)
     application.include_router(scripts_router)
     application.include_router(chat_router)
     application.include_router(settings_router)

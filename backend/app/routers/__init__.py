@@ -5,7 +5,7 @@ from .dataset_variables import router as dataset_variables_router
 from .table1_results import router as table1_results_router
 from .reports import router as reports_router
 from .projects import router as projects_router
-from .references import router as references_router
+from .references import project_references_router, router as references_router
 from .scripts import router as scripts_router
 from .chat import router as chat_router
 from .settings import router as settings_router
@@ -20,6 +20,7 @@ __all__ = [
     "reports_router",
     "projects_router",
     "references_router",
+    "project_references_router",
     "scripts_router",
     "chat_router",
     "settings_router",

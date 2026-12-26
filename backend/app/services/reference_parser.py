@@ -3,7 +3,8 @@ Hardened multi-format validator, heading-aware clinical parser, and `0o444` immu
 persistence service for project-scoped `references/` documents (`PIS-F15` / `qitong/ICDE#15`).
 
 Supported formats: `.md`, `.txt`, `.pdf` (embedded text layer via pure-Python `pypdf`), `.docx`
-(stdlib `zipfile` + XXE/macro/ZIP-bomb hardened OOXML parser).
+(stdlib `zipfile` + XXE/macro/ZIP-bomb hardened OOXML parser), and `.json` (strictly validated
+CDISC USDM v4.0 digital protocol JSON via `usdm_parser.py`).
 Zero external network, cloud Embedding, or vision/OCR calls.
 """
 
@@ -24,7 +25,13 @@ import zipfile
 
 from pypdf import PdfReader
 
-ALLOWED_REFERENCE_EXTENSIONS = frozenset({".md", ".txt", ".pdf", ".docx"})
+from app.services.usdm_parser import (
+    UsdmValidationError,
+    parse_usdm_v4_bytes,
+    render_usdm_searchable_sections,
+)
+
+ALLOWED_REFERENCE_EXTENSIONS = frozenset({".md", ".txt", ".pdf", ".docx", ".json"})
 FORBIDDEN_EXECUTABLE_EXTENSIONS = frozenset(
     {
         ".exe",
@@ -235,7 +242,7 @@ def sanitize_reference_filename(raw_filename: Optional[str]) -> Tuple[str, str]:
     """
     Validate and sanitize an uploaded reference filename.
     Returns `(safe_filename, normalized_file_type)` where `normalized_file_type` is in
-    `{"md", "txt", "pdf", "docx"}`, or raises `ReferenceValidationError(400)`.
+    `{"md", "txt", "pdf", "docx", "json"}`, or raises `ReferenceValidationError(400)`.
     """
     if raw_filename is None:
         raise ReferenceValidationError(
@@ -269,7 +276,7 @@ def sanitize_reference_filename(raw_filename: Optional[str]) -> Tuple[str, str]:
     if dot_idx <= 0:
         raise ReferenceValidationError(
             f"UNSUPPORTED_REFERENCE_EXTENSION: Filename '{basename}' must end with "
-            f".md, .txt, .pdf, or .docx.",
+            f".md, .txt, .pdf, .docx, or .json (CDISC USDM v4.0).",
             code="UNSUPPORTED_REFERENCE_EXTENSION",
         )
 
@@ -283,7 +290,7 @@ def sanitize_reference_filename(raw_filename: Optional[str]) -> Tuple[str, str]:
             )
         raise ReferenceValidationError(
             f"UNSUPPORTED_REFERENCE_EXTENSION: Unsupported extension '{ext}'. "
-            f"Allowed formats: .md, .txt, .pdf, .docx.",
+            f"Allowed formats: .md, .txt, .pdf, .docx, .json (CDISC USDM v4.0).",
             code="UNSUPPORTED_REFERENCE_EXTENSION",
         )
 
@@ -1375,6 +1382,65 @@ def validate_and_parse_reference_bytes(
             parse_status="parsed" if sections else "no_text_layer",
             parse_warning=None if sections else EMPTY_TEXT_REFERENCE_WARNING,
             sections=sections,
+        )
+
+    if file_type == "json":
+        _assert_no_script_shebang(raw_bytes)
+        try:
+            usdm_doc = parse_usdm_v4_bytes(raw_bytes, fallback_title=fallback_title)
+        except UsdmValidationError as exc:
+            raise ReferenceValidationError(
+                exc.detail,
+                code=exc.code,
+                status_code=exc.status_code,
+            ) from exc
+
+        rendered_blocks = render_usdm_searchable_sections(usdm_doc)
+        drafts: List[ParsedSectionDraft] = []
+        sec_idx = 0
+        for lvl, sec_num, h_title, sec_path, body_text in rendered_blocks:
+            sub_chunks = _split_text_into_bounded_chunks(body_text, max_chars=MAX_SECTION_CHARS)
+            total_parts = len(sub_chunks)
+            for part_no, chunk_text in enumerate(sub_chunks, start=1):
+                part_title = (
+                    f"{h_title} (Part {part_no}/{total_parts})"
+                    if total_parts > 1 and part_no > 1
+                    else h_title
+                )
+                part_path = (
+                    f"{sec_path} (Part {part_no}/{total_parts})"
+                    if total_parts > 1 and part_no > 1
+                    else sec_path
+                )
+                drafts.append(
+                    ParsedSectionDraft(
+                        section_index=sec_idx,
+                        heading_level=lvl,
+                        section_number=sec_num,
+                        heading_title=part_title[:512],
+                        section_path=part_path,
+                        page_start=None,
+                        page_end=None,
+                        content=chunk_text,
+                        char_count=len(chunk_text),
+                    )
+                )
+                sec_idx += 1
+
+        total_chars = sum(s.char_count for s in drafts)
+        return ParsedReferenceResult(
+            safe_filename=safe_filename,
+            title=usdm_doc.title,
+            file_type="json",
+            file_size=file_size,
+            sha256=sha256_hex,
+            page_count=None,
+            section_count=len(drafts),
+            char_count=total_chars,
+            has_text_layer=len(drafts) > 0 and total_chars > 0,
+            parse_status="parsed",
+            parse_warning=usdm_doc.parse_warning,
+            sections=drafts,
         )
 
     raise ReferenceValidationError(

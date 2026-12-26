@@ -1507,7 +1507,7 @@ export interface SessionAuditExportDownload {
 
 // ============== Protocol & SAP References & Pure Local BM25 Types (PIS-F15 / ICDE#15) ==============
 
-export type ReferenceFileType = 'md' | 'txt' | 'pdf' | 'docx';
+export type ReferenceFileType = 'md' | 'txt' | 'pdf' | 'docx' | 'json';
 export type ReferenceParseStatus = 'parsed' | 'no_text_layer' | 'error';
 
 export interface ReferenceDocumentSummary {
@@ -1588,4 +1588,184 @@ export interface ReferenceSearchResponse {
   hits: ReferenceSearchHit[];
   degraded_references: string[];
   warning?: string | null;
+}
+
+// ============== CDISC USDM v4.0 Digital Protocol Types (PIS-C30 / ICDE#58) ==============
+
+export type UsdmSectionName =
+  | 'arms'
+  | 'epochs'
+  | 'encounters'
+  | 'eligibility_criteria'
+  | 'endpoints'
+  | 'estimands';
+
+export type UsdmDiffStatus = 'added' | 'removed' | 'modified' | 'unchanged';
+export type UsdmEligibilityCategory = 'inclusion' | 'exclusion' | 'other';
+
+export interface UsdmStudyMetadata {
+  usdm_version: string;
+  study_id?: string | null;
+  study_name: string;
+  study_label?: string | null;
+  study_description?: string | null;
+  version_identifier?: string | null;
+  rationale?: string | null;
+  system_name?: string | null;
+  system_version?: string | null;
+  study_design_count: number;
+}
+
+export interface UsdmArmItem {
+  key: string;
+  id?: string | null;
+  name: string;
+  label?: string | null;
+  description?: string | null;
+  arm_type?: string | null;
+  data_origin_type?: string | null;
+  design_name?: string | null;
+}
+
+export interface UsdmEpochItem {
+  key: string;
+  id?: string | null;
+  name: string;
+  label?: string | null;
+  description?: string | null;
+  epoch_type?: string | null;
+  sequence_order?: number | null;
+  design_name?: string | null;
+}
+
+export interface UsdmEncounterItem {
+  key: string;
+  id?: string | null;
+  name: string;
+  label?: string | null;
+  description?: string | null;
+  encounter_type?: string | null;
+  epoch_name?: string | null;
+  timing_value?: string | null;
+  window_before?: string | null;
+  window_after?: string | null;
+  window_label?: string | null;
+  activities: string[];
+  design_name?: string | null;
+}
+
+export interface UsdmEligibilityCriterionItem {
+  key: string;
+  id?: string | null;
+  identifier?: string | null;
+  name: string;
+  label?: string | null;
+  category: UsdmEligibilityCategory;
+  category_label?: string | null;
+  text: string;
+  design_name?: string | null;
+}
+
+export interface UsdmEndpointItem {
+  key: string;
+  id?: string | null;
+  name: string;
+  label?: string | null;
+  description?: string | null;
+  purpose?: string | null;
+  level?: string | null;
+  objective_name?: string | null;
+  design_name?: string | null;
+}
+
+export interface UsdmIntercurrentEventItem {
+  id?: string | null;
+  name: string;
+  text?: string | null;
+  strategy?: string | null;
+}
+
+export interface UsdmEstimandItem {
+  key: string;
+  id?: string | null;
+  name: string;
+  label?: string | null;
+  description?: string | null;
+  population_summary?: string | null;
+  treatment?: string | null;
+  variable_of_interest?: string | null;
+  summary_measure?: string | null;
+  intercurrent_events: UsdmIntercurrentEventItem[];
+  design_name?: string | null;
+}
+
+export interface UsdmProtocolStructureResponse {
+  schema_version: 'icde.usdm.v1';
+  reference_id: string;
+  project_id: string;
+  filename: string;
+  sha256: string;
+  file_size: number;
+  usdm_version: string;
+  study: UsdmStudyMetadata;
+  arms: UsdmArmItem[];
+  epochs: UsdmEpochItem[];
+  encounters: UsdmEncounterItem[];
+  eligibility_criteria: UsdmEligibilityCriterionItem[];
+  endpoints: UsdmEndpointItem[];
+  estimands: UsdmEstimandItem[];
+  missing_optional_sections: UsdmSectionName[];
+  warnings: string[];
+  read_only_notice: string;
+}
+
+export interface UsdmFieldChange {
+  field: string;
+  path: string;
+  base_value?: unknown;
+  target_value?: unknown;
+}
+
+export interface UsdmDiffItem {
+  section: UsdmSectionName;
+  key: string;
+  display_name: string;
+  status: UsdmDiffStatus;
+  base_item?: Record<string, unknown> | null;
+  target_item?: Record<string, unknown> | null;
+  field_changes: UsdmFieldChange[];
+}
+
+export interface UsdmSectionDiffSummary {
+  section: UsdmSectionName;
+  added: number;
+  removed: number;
+  modified: number;
+  unchanged: number;
+  total: number;
+  items: UsdmDiffItem[];
+}
+
+export interface UsdmDiffCounts {
+  added: number;
+  removed: number;
+  modified: number;
+  unchanged: number;
+}
+
+export interface UsdmProtocolDiffResponse {
+  schema_version: 'icde.usdm_diff.v1';
+  project_id: string;
+  base_reference_id: string;
+  base_filename: string;
+  base_sha256: string;
+  base_usdm_version: string;
+  target_reference_id: string;
+  target_filename: string;
+  target_sha256: string;
+  target_usdm_version: string;
+  counts: UsdmDiffCounts;
+  sections: Record<UsdmSectionName, UsdmSectionDiffSummary>;
+  warnings: string[];
+  read_only_notice: string;
 }
