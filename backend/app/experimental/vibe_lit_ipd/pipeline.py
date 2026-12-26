@@ -327,6 +327,16 @@ def _read_bundle_file(root: Path, relative: str, expected: object) -> bytes:
             os.close(directory_fd)
 
 
+def _parse_frozen_object(data: bytes, relative: str) -> dict:
+    try:
+        value = json.loads(data)
+    except (ValueError, TypeError) as exc:
+        raise GateError("REPLAY_MISMATCH", "VD-MVP-04", "RPL-R03", relative, "valid JSON object", f"invalid JSON: {exc}", "Restore or regenerate the frozen JSON file.") from exc
+    if not isinstance(value, dict):
+        raise GateError("REPLAY_MISMATCH", "VD-MVP-04", "RPL-R03", relative, "JSON object", type(value).__name__, "Restore or regenerate the frozen JSON file as an object.")
+    return value
+
+
 def replay(bundle: Path) -> dict:
     bundle = _bundle_root(bundle)
     manifest_data = _read_bundle_file(bundle, "bundle_manifest.json", "sealed manifest JSON")
@@ -334,6 +344,8 @@ def replay(bundle: Path) -> dict:
     actual_raw = sha256_bytes(manifest_data)
     try:
         manifest = json.loads(manifest_data)
+        if not isinstance(manifest, dict):
+            raise GateError("HASH_TAMPERED", "VD-MVP-04", "RPL-R01", "bundle_manifest.json", "JSON object", type(manifest).__name__, "Regenerate the frozen bundle manifest as a sealed JSON object.")
         expected_seal = content_hash(manifest, "manifest_sha256")
     except (ValueError, TypeError) as exc:
         raise GateError("HASH_TAMPERED", "VD-MVP-04", "RPL-R01", "bundle_manifest.json", seal_bytes.decode("ascii", errors="replace").rstrip("\n"), actual_raw, "Regenerate the frozen bundle.") from exc
@@ -345,25 +357,28 @@ def replay(bundle: Path) -> dict:
     expected_seal_bytes = (actual_raw + "\n").encode("ascii")
     if seal_bytes != expected_seal_bytes:
         raise GateError("HASH_TAMPERED", "VD-MVP-04", "RPL-R01", "bundle_manifest.sha256", expected_seal_bytes.hex(), seal_bytes.hex(), "Restore the exact detached SHA-256 seal bytes; do not edit the frozen bundle.")
+    manifest_files = manifest.get("files")
+    if not isinstance(manifest_files, dict):
+        raise GateError("REPLAY_MISMATCH", "VD-MVP-04", "RPL-R03", "bundle_manifest.json.files", "object mapping frozen paths to SHA-256 digests", type(manifest_files).__name__, "Regenerate a complete Slice 1 Replay Bundle with an object-valued files manifest.")
     required_paths = {"inputs/pseudo_literature.json", "inputs/semantic_snapshot.json", "inputs/generation_contract.json", "outputs/syn_ipd.csv", "outputs/.vd_dataset_manifest.json", "outputs/backcalc_receipt.json"}
-    if manifest.get("schema_version") != "vd.replay/0.1" or set(manifest.get("files", {})) != required_paths:
-        raise GateError("REPLAY_MISMATCH", "VD-MVP-04", "RPL-R01", "bundle_manifest.json.files", sorted(required_paths), sorted(manifest.get("files", {})), "Regenerate a complete Slice 1 Replay Bundle.")
+    if manifest.get("schema_version") != "vd.replay/0.1" or set(manifest_files) != required_paths:
+        raise GateError("REPLAY_MISMATCH", "VD-MVP-04", "RPL-R01", "bundle_manifest.json.files", sorted(required_paths), sorted(manifest_files), "Regenerate a complete Slice 1 Replay Bundle.")
     frozen: dict[str, bytes] = {}
-    for path, expected in manifest["files"].items():
+    for path, expected in manifest_files.items():
         data = _read_bundle_file(bundle, path, expected)
         actual = sha256_bytes(data)
         if actual != expected:
             raise GateError("HASH_TAMPERED", "VD-MVP-04", "RPL-R01", path, expected, actual, "Restore or regenerate the complete frozen bundle; do not edit files in place.")
         frozen[path] = data
-    fixture = json.loads(frozen["inputs/pseudo_literature.json"])
-    snapshot = json.loads(frozen["inputs/semantic_snapshot.json"])
-    contract = json.loads(frozen["inputs/generation_contract.json"])
+    fixture = _parse_frozen_object(frozen["inputs/pseudo_literature.json"], "inputs/pseudo_literature.json")
+    snapshot = _parse_frozen_object(frozen["inputs/semantic_snapshot.json"], "inputs/semantic_snapshot.json")
+    contract = _parse_frozen_object(frozen["inputs/generation_contract.json"], "inputs/generation_contract.json")
     validate_fixture(fixture)
     validate_locks(snapshot, contract, fixture)
     if manifest.get("SYNTHETIC_FIXTURE") is not True or manifest.get("watermarks") != WATERMARKS:
         raise GateError("CTR_SYNTHETIC_BOUNDARY_VIOLATION", "VD-MVP-04", "RPL-R02", "bundle_manifest.json.watermarks", WATERMARKS, manifest.get("watermarks"), "Regenerate a fully watermarked synthetic bundle.")
-    dataset = json.loads(frozen["outputs/.vd_dataset_manifest.json"])
-    receipt = json.loads(frozen["outputs/backcalc_receipt.json"])
+    dataset = _parse_frozen_object(frozen["outputs/.vd_dataset_manifest.json"], "outputs/.vd_dataset_manifest.json")
+    receipt = _parse_frozen_object(frozen["outputs/backcalc_receipt.json"], "outputs/backcalc_receipt.json")
     for path, item in (("outputs/.vd_dataset_manifest.json", dataset), ("outputs/backcalc_receipt.json", receipt)):
         if item.get("SYNTHETIC_FIXTURE") is not True or item.get("watermarks") != WATERMARKS:
             raise GateError("CTR_SYNTHETIC_BOUNDARY_VIOLATION", "VD-MVP-04", "RPL-R02", path, WATERMARKS, item.get("watermarks"), "Regenerate a fully watermarked synthetic bundle.")

@@ -56,15 +56,19 @@ def csv_mutation(source: Path, target: Path, mutate) -> None:
         writer.writerows(rows)
 
 
-def reseal_bundle(bundle: Path) -> None:
+def write_sealed_manifest(bundle: Path, manifest: dict) -> None:
     manifest_path = bundle / "bundle_manifest.json"
-    manifest = json.loads(manifest_path.read_bytes())
-    for path in manifest["files"]:
-        manifest["files"][path] = sha256_bytes((bundle / path).read_bytes())
     manifest["manifest_sha256"] = content_hash(manifest, "manifest_sha256")
     manifest_data = json_file_bytes(manifest)
     manifest_path.write_bytes(manifest_data)
     (bundle / "bundle_manifest.sha256").write_bytes((sha256_bytes(manifest_data) + "\n").encode("ascii"))
+
+
+def reseal_bundle(bundle: Path) -> None:
+    manifest = json.loads((bundle / "bundle_manifest.json").read_bytes())
+    for path in manifest["files"]:
+        manifest["files"][path] = sha256_bytes((bundle / path).read_bytes())
+    write_sealed_manifest(bundle, manifest)
 
 
 def test_ac01_generate_and_exact_offline_replay(tmp_path: Path) -> None:
@@ -284,6 +288,54 @@ def test_detached_seal_rejects_appended_whitespace(tmp_path: Path) -> None:
     assert result.returncode != 0
     assert payload["diagnostic"]["error_code"] == "HASH_TAMPERED"
     assert payload["diagnostic"]["field_path"] == "bundle_manifest.sha256"
+
+
+@pytest.mark.parametrize("nonobject", [[], None], ids=["array", "null"])
+def test_replay_rejects_nonobject_manifest_root_with_json_diagnostic(tmp_path: Path, nonobject) -> None:
+    bundle = tmp_path / "valid"
+    assert cli("generate", "--output", bundle)[0].returncode == 0
+    (bundle / "bundle_manifest.json").write_bytes(json_file_bytes(nonobject))
+    result, payload = cli("replay", "--bundle", bundle)
+    assert result.returncode != 0 and "Traceback" not in result.stderr
+    assert json.loads(result.stdout) == json.loads(result.stderr)
+    diagnostic = payload["diagnostic"]
+    assert diagnostic["error_code"] == "HASH_TAMPERED"
+    assert diagnostic["field_path"] == "bundle_manifest.json"
+    assert all(diagnostic[key] for key in ("error_code", "field_path", "detail", "recommended_human_action"))
+
+
+@pytest.mark.parametrize("nonobject", [[], None], ids=["array", "null"])
+def test_replay_rejects_resealed_nonobject_files_manifest(tmp_path: Path, nonobject) -> None:
+    bundle = tmp_path / "valid"
+    assert cli("generate", "--output", bundle)[0].returncode == 0
+    manifest = json.loads((bundle / "bundle_manifest.json").read_bytes())
+    manifest["files"] = nonobject
+    write_sealed_manifest(bundle, manifest)
+    result, payload = cli("replay", "--bundle", bundle)
+    assert result.returncode != 0 and "Traceback" not in result.stderr
+    assert json.loads(result.stdout) == json.loads(result.stderr)
+    diagnostic = payload["diagnostic"]
+    assert diagnostic["error_code"] == "REPLAY_MISMATCH"
+    assert diagnostic["field_path"] == "bundle_manifest.json.files"
+    assert all(diagnostic[key] for key in ("error_code", "field_path", "detail", "recommended_human_action"))
+
+
+@pytest.mark.parametrize("relative_path", [
+    "inputs/pseudo_literature.json", "inputs/semantic_snapshot.json", "inputs/generation_contract.json",
+    "outputs/.vd_dataset_manifest.json", "outputs/backcalc_receipt.json",
+])
+def test_replay_rejects_resealed_nonobject_frozen_json(tmp_path: Path, relative_path: str) -> None:
+    bundle = tmp_path / "valid"
+    assert cli("generate", "--output", bundle)[0].returncode == 0
+    (bundle / relative_path).write_bytes(b"[]\n")
+    reseal_bundle(bundle)
+    result, payload = cli("replay", "--bundle", bundle)
+    assert result.returncode != 0 and "Traceback" not in result.stderr
+    assert json.loads(result.stdout) == json.loads(result.stderr)
+    diagnostic = payload["diagnostic"]
+    assert diagnostic["error_code"] == "REPLAY_MISMATCH"
+    assert diagnostic["field_path"] == relative_path
+    assert all(diagnostic[key] for key in ("error_code", "field_path", "detail", "recommended_human_action"))
 
 
 @pytest.mark.parametrize("column,value,expected_code", [
