@@ -2,7 +2,7 @@
 
 import json
 import uuid
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
@@ -11,7 +11,7 @@ from app.models.governance_audit import GovernanceAuditEvent
 from app.models.project import Project
 from app.schemas.governance_audit import DisclosureScanRequest
 from app.services.governance_audit_service import (
-    DISCLAIMER, EVENT_TYPES, event_dict, scan_small_cells, verify_chain,
+    DISCLAIMER, EVENT_TYPES, event_dict, scan_small_cells, verify_chain, verify_rows,
 )
 from app.services.secret_scrubber import SecretScrubber
 
@@ -29,9 +29,11 @@ def _project(db: Session, project_id: str) -> None:
 
 
 @router.get("")
-def list_events(project_id: str, event_type: str | None = None, asset_id: str | None = None,
+def list_events(project_id: str, response: Response,
+                event_type: str | None = None, asset_id: str | None = None,
                 offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200),
                 db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
     _project(db, project_id)
     if event_type is not None and event_type not in EVENT_TYPES:
         raise HTTPException(status_code=422, detail="INVALID_EVENT_TYPE")
@@ -51,7 +53,8 @@ def list_events(project_id: str, event_type: str | None = None, asset_id: str | 
 
 
 @router.get("/verify")
-def verify(project_id: str, db: Session = Depends(get_db)):
+def verify(project_id: str, response: Response, db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
     _project(db, project_id)
     return verify_chain(db, project_id)
 
@@ -61,14 +64,14 @@ def export(project_id: str, db: Session = Depends(get_db)):
     _project(db, project_id)
     rows = (db.query(GovernanceAuditEvent)
             .filter(GovernanceAuditEvent.project_id == project_id)
-            .order_by(GovernanceAuditEvent.sequence).all())
+            .order_by(GovernanceAuditEvent.sequence, GovernanceAuditEvent.id).all())
     try:
         events = [event_dict(row) for row in rows]
     except ValueError:
         raise HTTPException(status_code=409, detail="AUDIT_METADATA_INVALID") from None
     result = {"schema_version": "icde.governance_audit.v1", "project_id": project_id,
               "events": events,
-              "verification": verify_chain(db, project_id), "disclaimer": DISCLAIMER}
+              "verification": verify_rows(rows), "disclaimer": DISCLAIMER}
     encoded = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     if SecretScrubber.scrub_string(encoded) != encoded:
         raise HTTPException(status_code=500, detail="AUDIT_EXPORT_SCRUB_FAILED")
@@ -77,7 +80,9 @@ def export(project_id: str, db: Session = Depends(get_db)):
 
 
 @router.post("/disclosure-scan")
-def disclosure_scan(project_id: str, request: DisclosureScanRequest, db: Session = Depends(get_db)):
+def disclosure_scan(project_id: str, request: DisclosureScanRequest,
+                    response: Response, db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
     _project(db, project_id)
     if not request.enabled:
         return {"enabled": False, "k": request.k, "small_cell_warning_count": 0,

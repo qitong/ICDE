@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { governanceAuditApi, type ChainVerification, type DisclosureScan, type GovernanceAuditPage } from '../../services/governanceAuditApi';
 
 const eventTypes = [
@@ -12,6 +12,13 @@ const disclaimer = '应用层哈希链不等同于监管认证 21 CFR Part 11 �
 export function GovernanceAuditDrawer({ isOpen, onClose, projectId }: {
   isOpen: boolean; onClose: () => void; projectId: string | null;
 }) {
+  if (!isOpen || !projectId) return null;
+  return <GovernanceAuditDrawerBody key={projectId} projectId={projectId} onClose={onClose} />;
+}
+
+function GovernanceAuditDrawerBody({ projectId, onClose }: {
+  projectId: string; onClose: () => void;
+}) {
   const [page, setPage] = useState<GovernanceAuditPage | null>(null);
   const [eventType, setEventType] = useState('');
   const [assetId, setAssetId] = useState('');
@@ -23,49 +30,86 @@ export function GovernanceAuditDrawer({ isOpen, onClose, projectId }: {
   const [scan, setScan] = useState<DisclosureScan | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const mountedRef = useRef(false);
+  const actionControllerRef = useRef<AbortController | null>(null);
+  const actionEpochRef = useRef(0);
 
   useEffect(() => {
-    if (!isOpen || !projectId) return;
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      actionEpochRef.current += 1;
+      actionControllerRef.current?.abort();
+      actionControllerRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
     const controller = new AbortController();
+    setError('');
     governanceAuditApi.list(projectId, { eventType, assetId, offset }, controller.signal)
-      .then(setPage).catch(err => { if (!controller.signal.aborted) setError(String(err)); });
+      .then(result => {
+        if (mountedRef.current && !controller.signal.aborted) {
+          setPage(result);
+          setError('');
+        }
+      }).catch(err => {
+        if (mountedRef.current && !controller.signal.aborted) setError(String(err));
+      });
     return () => controller.abort();
-  }, [isOpen, projectId, eventType, assetId, offset]);
+  }, [projectId, eventType, assetId, offset]);
 
-  useEffect(() => {
-    setPage(null); setVerification(null); setScan(null); setScanEnabled(false);
-    setEventType(''); setAssetId(''); setOffset(0); setError('');
-  }, [projectId]);
-
-  if (!isOpen || !projectId) return null;
+  const beginAction = () => {
+    actionControllerRef.current?.abort();
+    const controller = new AbortController();
+    actionControllerRef.current = controller;
+    const epoch = ++actionEpochRef.current;
+    setBusy(true);
+    setError('');
+    const isCurrent = () => mountedRef.current && !controller.signal.aborted && actionEpochRef.current === epoch;
+    const finish = () => {
+      if (isCurrent()) {
+        actionControllerRef.current = null;
+        setBusy(false);
+      }
+    };
+    return { signal: controller.signal, isCurrent, finish };
+  };
 
   const doVerify = async () => {
-    setBusy(true); setError('');
-    try { setVerification(await governanceAuditApi.verify(projectId)); }
-    catch (err) { setError(String(err)); }
-    finally { setBusy(false); }
+    const action = beginAction();
+    try {
+      const result = await governanceAuditApi.verify(projectId, action.signal);
+      if (action.isCurrent()) setVerification(result);
+    } catch (err) {
+      if (action.isCurrent()) setError(String(err));
+    } finally { action.finish(); }
   };
   const doExport = async () => {
-    setBusy(true); setError('');
+    const action = beginAction();
     try {
-      const blob = await governanceAuditApi.export(projectId);
+      const blob = await governanceAuditApi.export(projectId, action.signal);
+      if (!action.isCurrent()) return;
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = url; anchor.download = `governance-audit-${projectId}.json`;
       anchor.click(); URL.revokeObjectURL(url);
-    } catch (err) { setError(String(err)); }
-    finally { setBusy(false); }
+    } catch (err) {
+      if (action.isCurrent()) setError(String(err));
+    } finally { action.finish(); }
   };
   const doScan = async () => {
-    setBusy(true); setError('');
+    const action = beginAction();
     try {
       const parsed: unknown = JSON.parse(cellsJson);
       if (!Array.isArray(parsed) || !parsed.every(row => Array.isArray(row) && row.every(value => Number.isInteger(value) && value >= 0))) {
         throw new Error('仅接受非负整数计数矩阵。');
       }
-      setScan(await governanceAuditApi.scan(projectId, scanEnabled, k, parsed as number[][]));
-    } catch (err) { setError(String(err)); }
-    finally { setBusy(false); }
+      const result = await governanceAuditApi.scan(projectId, scanEnabled, k, parsed as number[][], action.signal);
+      if (action.isCurrent()) setScan(result);
+    } catch (err) {
+      if (action.isCurrent()) setError(String(err));
+    } finally { action.finish(); }
   };
 
   return <section aria-label="课题级数据治理审计轨迹" className="absolute inset-0 z-30 bg-background border-l border-border flex flex-col">

@@ -10,6 +10,13 @@ All fixtures are synthetic (`SYN-*`). No real patient content or credentials are
 | SYN-AUDIT-CONCURRENT | Twelve concurrent appends from separate SQLite sessions serialize into a 12-link valid chain. |
 | SYN-AUDIT-SCAN-INVALID | Free-text, negative, and boolean count leaves return 422 without echoing canary content. |
 
+## R1 review closure
+
+- An unassigned synthetic dataset can update and reset its codebook without attempting a project audit append; direct `append_event(project_id=None)` is a no-op.
+- Audit list, verify, export, and disclosure scan responses use `Cache-Control: no-store`. Export verifies the same ordered row snapshot that it serializes.
+- Scan controls require native JSON boolean `enabled` and integer `k`; string, floating-point, and boolean-to-integer coercions return 422.
+- Frontend regressions switch projects while verify, scan, or export is unresolved, assert old responses cannot update or download in the new project, and confirm default matrix, threshold, filters, and errors reset. A ChatPanel integration test checks right-side drawer mutual exclusion.
+
 Run `cd backend && .venv311/bin/python -m pytest tests/test_c31_governance_audit.py`, then the full backend suite. Run `cd frontend && npm test && npm run lint && npm run build`.
 
 Application-layer hashing is not a regulator-certified 21 CFR Part 11 electronic signature or a guarantee of actual patient anonymization.

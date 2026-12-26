@@ -1169,8 +1169,9 @@ class CodebookService:
             if raw_snapshot is not None:
                 guard.verify_raw_files_unchanged(raw_snapshot)
 
-            append_event(db, project_id=dataset.project_id, event_type="codebook_updated",
-                         asset_id=dataset.id, asset_sha256=digest_structured(staged_changes))
+            if dataset.project_id:
+                append_event(db, project_id=dataset.project_id, event_type="codebook_updated",
+                             asset_id=dataset.id, asset_sha256=digest_structured(staged_changes))
             db.commit()
         except Exception:
             db.rollback()
@@ -1250,10 +1251,11 @@ class CodebookService:
             if raw_snapshot is not None:
                 guard.verify_raw_files_unchanged(raw_snapshot)
 
-            append_event(db, project_id=dataset.project_id, event_type="codebook_updated",
-                         asset_id=dataset.id, asset_sha256=digest_structured({
-                             "reset_columns": sorted(target_cols), "type_only": reset_type_only,
-                         }))
+            if dataset.project_id:
+                append_event(db, project_id=dataset.project_id, event_type="codebook_updated",
+                             asset_id=dataset.id, asset_sha256=digest_structured({
+                                 "reset_columns": sorted(target_cols), "type_only": reset_type_only,
+                             }))
             db.commit()
         except Exception:
             db.rollback()

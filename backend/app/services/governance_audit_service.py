@@ -77,9 +77,11 @@ def valid_event_shape(event: GovernanceAuditEvent) -> bool:
     )
 
 
-def append_event(db: Session, *, project_id: str, event_type: str,
+def append_event(db: Session, *, project_id: str | None, event_type: str,
                  asset_id: str | None = None, asset_sha256: str | None = None) -> GovernanceAuditEvent | None:
     """Append before caller commit. A preceding business write/flush owns SQLite's writer lock."""
+    if project_id is None:
+        return None
     # Historic test fixtures sometimes bypass the API and use non-UUID primary keys.
     # Such rows cannot enter the strict outbound UUID-only audit contract.
     try:
@@ -111,10 +113,8 @@ def append_event(db: Session, *, project_id: str, event_type: str,
     return event
 
 
-def verify_chain(db: Session, project_id: str) -> dict:
-    rows = (db.query(GovernanceAuditEvent)
-            .filter(GovernanceAuditEvent.project_id == project_id)
-            .order_by(GovernanceAuditEvent.sequence, GovernanceAuditEvent.id).all())
+def verify_rows(rows: list[GovernanceAuditEvent]) -> dict:
+    """Verify one ordered snapshot, so an export and its summary describe identical rows."""
     previous = GENESIS_HASH
     for index, row in enumerate(rows, 1):
         if (row.sequence != index or not valid_event_shape(row) or
@@ -124,6 +124,13 @@ def verify_chain(db: Session, project_id: str) -> dict:
         previous = row.event_hash
     return {"chain_valid": True, "checked_events": len(rows),
             "first_broken_event_id": None}
+
+
+def verify_chain(db: Session, project_id: str) -> dict:
+    rows = (db.query(GovernanceAuditEvent)
+            .filter(GovernanceAuditEvent.project_id == project_id)
+            .order_by(GovernanceAuditEvent.sequence, GovernanceAuditEvent.id).all())
+    return verify_rows(rows)
 
 
 def event_dict(row: GovernanceAuditEvent) -> dict:

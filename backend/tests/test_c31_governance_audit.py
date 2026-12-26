@@ -6,6 +6,10 @@ import stat
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
+from app.models.dataset import Dataset, DatasetFile, DatasetType
+from app.models.governance_audit import GovernanceAuditEvent
+from app.schemas.dataset_variable import DatasetVariableUpdateItem
+from app.services.codebook_service import CodebookService
 from app.services.governance_audit_service import append_event
 from tests.test_c26_baseline_preview import make_table, syn_env  # noqa: F401
 from tests.test_f08_table1_results import syn_rows
@@ -174,3 +178,50 @@ def test_syn_audit_scan_rejects_free_text_or_negative_counts(syn_env):
         })
         assert response.status_code == 422
         assert "SYN-CANARY" not in response.text
+
+
+def test_syn_audit_unassigned_codebook_updates_do_not_append(test_db, tmp_path, monkeypatch):
+    import app.services.codebook_service as codebook_module
+
+    csv_path = tmp_path / "SYN_UNASSIGNED.csv"
+    csv_path.write_text("SUBJID,AGE\nSYN-001,30\nSYN-002,41\n")
+    dataset = Dataset(id=str(uuid.uuid4()), name="SYN_UNASSIGNED", project_id=None,
+                      type=DatasetType.DERIVED, folder_path=str(tmp_path), file_count=1)
+    ds_file = DatasetFile(id=str(uuid.uuid4()), dataset_id=dataset.id,
+                          file_name=csv_path.name, original_name=csv_path.name,
+                          file_path=str(csv_path), file_type="csv", file_size=csv_path.stat().st_size,
+                          row_count=2, column_count=2, parse_status="parsed")
+    test_db.add_all([dataset, ds_file])
+    test_db.commit()
+
+    assert append_event(test_db, project_id=None, event_type="codebook_updated",
+                        asset_id=dataset.id, asset_sha256="a" * 64) is None
+    monkeypatch.setattr(codebook_module, "append_event",
+                        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("unassigned append")))
+    profile = CodebookService.apply_batch_updates(
+        test_db, dataset, [DatasetVariableUpdateItem(column_name="AGE", label="SYN age")],
+        file_id=ds_file.id,
+    )
+    assert profile.project_id == ""
+    reset = CodebookService.reset_variables(test_db, dataset, column_names=["AGE"],
+                                            file_id=ds_file.id)
+    assert reset.project_id == ""
+    assert test_db.query(GovernanceAuditEvent).count() == 0
+
+
+def test_syn_audit_no_store_headers_and_strict_scan_controls(syn_env):
+    client, _, _ = syn_env
+    pid = client.post("/api/projects", json={"name": "SYN-GOV-HEADERS"}).json()["id"]
+    for path in (_path(pid), f"{_path(pid)}/verify", f"{_path(pid)}/export"):
+        response = client.get(path)
+        assert response.status_code == 200, response.text
+        assert response.headers["Cache-Control"] == "no-store"
+    response = client.post(f"{_path(pid)}/disclosure-scan", json={
+        "enabled": True, "k": 5, "cells": [[3, 8]],
+    })
+    assert response.status_code == 200, response.text
+    assert response.headers["Cache-Control"] == "no-store"
+    for changes in ({"enabled": "true"}, {"enabled": 1}, {"k": "5"}, {"k": 5.0}):
+        payload = {"enabled": True, "k": 5, "cells": [[3, 8]], **changes}
+        invalid = client.post(f"{_path(pid)}/disclosure-scan", json=payload)
+        assert invalid.status_code == 422, invalid.text

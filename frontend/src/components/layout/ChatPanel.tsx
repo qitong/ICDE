@@ -104,6 +104,14 @@ export function ChatPanel() {
     setHistoryError(null);
   }, [state.currentProjectId, state.historyDrawerOpen]);
 
+  useEffect(() => {
+    if (!state.currentProjectId || state.historyDrawerOpen ||
+        state.auditDrawerOpen || state.capabilitiesDrawerOpen) {
+      setGovernanceOpen(false);
+    }
+  }, [state.currentProjectId, state.historyDrawerOpen,
+      state.auditDrawerOpen, state.capabilitiesDrawerOpen]);
+
   const handleRestoreConversation = async (convId: string) => {
     if (busyConvId) return;
     setHistoryError(null);
@@ -189,13 +197,21 @@ export function ChatPanel() {
         </div>
         <div className="flex items-center gap-1">
           <button type="button" aria-label="打开课题级数据治理审计" title="课题级数据治理审计"
-            disabled={!state.currentProjectId} onClick={() => setGovernanceOpen(true)}
+            disabled={!state.currentProjectId} onClick={() => {
+              setHistoryDrawerOpen(false);
+              setAuditDrawerOpen(false);
+              setCapabilitiesDrawerOpen(false);
+              setGovernanceOpen(true);
+            }}
             className="p-2 rounded-lg text-muted hover:text-foreground hover:bg-surface disabled:opacity-40">
             <ShieldCheck size={16} />
           </button>
           <button
             type="button"
-            onClick={() => setHistoryDrawerOpen(!state.historyDrawerOpen)}
+            onClick={() => {
+              setGovernanceOpen(false);
+              setHistoryDrawerOpen(!state.historyDrawerOpen);
+            }}
             disabled={!state.currentProjectId}
             aria-label="Toggle conversation history drawer"
             title={
@@ -221,7 +237,10 @@ export function ChatPanel() {
             data-testid="toggle-audit-drawer-btn"
             aria-label="Toggle session audit drawer"
             disabled={!state.currentProjectId || !state.currentConversationId}
-            onClick={() => setAuditDrawerOpen(!state.auditDrawerOpen)}
+            onClick={() => {
+              setGovernanceOpen(false);
+              setAuditDrawerOpen(!state.auditDrawerOpen);
+            }}
             title={
               state.currentProjectId && state.currentConversationId
                 ? '审计日志 (Audit Log) · Token / 延迟与脱敏导出'
@@ -239,7 +258,10 @@ export function ChatPanel() {
             type="button"
             data-testid="toggle-capabilities-drawer-btn"
             aria-label="Toggle capabilities drawer"
-            onClick={() => setCapabilitiesDrawerOpen(!state.capabilitiesDrawerOpen)}
+            onClick={() => {
+              setGovernanceOpen(false);
+              setCapabilitiesDrawerOpen(!state.capabilitiesDrawerOpen);
+            }}
             title="Capabilities · 工具状态与合成演示 (SYN-*)"
             className={`p-2 rounded-lg transition-colors ${
               state.capabilitiesDrawerOpen

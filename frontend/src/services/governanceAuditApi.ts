@@ -31,13 +31,13 @@ export const governanceAuditApi = {
     if (filter.assetId) params.set('asset_id', filter.assetId);
     return (await checked(await authenticatedFetch(`${path(projectId)}?${params}`, { signal, cache: 'no-store' }))).json();
   },
-  verify: async (projectId: string): Promise<ChainVerification> =>
-    (await checked(await authenticatedFetch(`${path(projectId)}/verify`, { cache: 'no-store' }))).json(),
-  export: async (projectId: string): Promise<Blob> =>
-    (await checked(await authenticatedFetch(`${path(projectId)}/export`, { cache: 'no-store' }))).blob(),
-  scan: async (projectId: string, enabled: boolean, k: number, cells: number[][]): Promise<DisclosureScan> =>
+  verify: async (projectId: string, signal?: AbortSignal): Promise<ChainVerification> =>
+    (await checked(await authenticatedFetch(`${path(projectId)}/verify`, { signal, cache: 'no-store' }))).json(),
+  export: async (projectId: string, signal?: AbortSignal): Promise<Blob> =>
+    (await checked(await authenticatedFetch(`${path(projectId)}/export`, { signal, cache: 'no-store' }))).blob(),
+  scan: async (projectId: string, enabled: boolean, k: number, cells: number[][], signal?: AbortSignal): Promise<DisclosureScan> =>
     (await checked(await authenticatedFetch(`${path(projectId)}/disclosure-scan`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ enabled, k, cells }),
+      body: JSON.stringify({ enabled, k, cells }), signal,
     }))).json(),
 };
