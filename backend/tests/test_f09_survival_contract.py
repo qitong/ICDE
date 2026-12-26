@@ -1,7 +1,9 @@
 """Versioned F09-R1 request/result JSON Schema artifacts stay aligned with runtime models."""
 
 import json
+import math
 from pathlib import Path
+import re
 
 from pydantic import ValidationError
 import pytest
@@ -23,6 +25,85 @@ def _structural(value):
     if isinstance(value, list):
         return [_structural(item) for item in value]
     return value
+
+
+def _validate_json_schema(instance, schema: dict, root: dict) -> bool:
+    """Minimal Draft 2020-12 JSON Schema evaluator for bidirectional contract verification."""
+    if "$ref" in schema:
+        ref = schema["$ref"]
+        assert ref.startswith("#/$defs/")
+        target = root["$defs"][ref.split("/")[-1]]
+        return _validate_json_schema(instance, target, root)
+
+    if "anyOf" in schema:
+        if not any(_validate_json_schema(instance, sub, root) for sub in schema["anyOf"]):
+            return False
+
+    if "allOf" in schema:
+        for sub in schema["allOf"]:
+            if not _validate_json_schema(instance, sub, root):
+                return False
+
+    if "if" in schema:
+        if _validate_json_schema(instance, schema["if"], root):
+            if "then" in schema and not _validate_json_schema(instance, schema["then"], root):
+                return False
+        elif "else" in schema and not _validate_json_schema(instance, schema["else"], root):
+            return False
+
+    if "const" in schema and instance != schema["const"]:
+        return False
+    if "enum" in schema and instance not in schema["enum"]:
+        return False
+
+    expected_type = schema.get("type")
+    if expected_type == "null":
+        return instance is None
+    if expected_type == "boolean":
+        return isinstance(instance, bool)
+    if expected_type == "string":
+        if not isinstance(instance, str):
+            return False
+        if "minLength" in schema and len(instance) < schema["minLength"]:
+            return False
+        if "pattern" in schema and re.search(schema["pattern"], instance) is None:
+            return False
+    if expected_type == "number":
+        if isinstance(instance, bool) or not isinstance(instance, (int, float)):
+            return False
+        if not math.isfinite(float(instance)):
+            return False
+        if "minimum" in schema and float(instance) < schema["minimum"]:
+            return False
+    if expected_type == "integer":
+        if isinstance(instance, bool) or not isinstance(instance, int):
+            return False
+    if expected_type == "array":
+        if not isinstance(instance, list):
+            return False
+        if "minItems" in schema and len(instance) < schema["minItems"]:
+            return False
+        if "maxItems" in schema and len(instance) > schema["maxItems"]:
+            return False
+        if "items" in schema:
+            for item in instance:
+                if not _validate_json_schema(item, schema["items"], root):
+                    return False
+    if expected_type == "object" and not isinstance(instance, dict):
+        return False
+    if isinstance(instance, dict):
+        for req in schema.get("required", []):
+            if req not in instance:
+                return False
+        props = schema.get("properties", {})
+        if schema.get("additionalProperties") is False:
+            if any(k not in props for k in instance):
+                return False
+        for key, val in instance.items():
+            if key in props and not _validate_json_schema(val, props[key], root):
+                return False
+
+    return True
 
 
 @pytest.mark.parametrize(
@@ -55,8 +136,8 @@ def test_survival_result_version_and_closed_status_sets():
     assert schema["$defs"]["SurvivalPhTestResult"]["properties"]["rmst_auto_switch"]["const"] is False
 
 
-def test_survival_request_cross_field_validators():
-    base = {
+def _base_valid_request() -> dict:
+    return {
         "project_id": "SYN-P",
         "dataset_id": "SYN-D",
         "file_id": "SYN-F",
@@ -73,28 +154,72 @@ def test_survival_request_cross_field_validators():
         "status_column": "CNSR",
         "event_code": "0",
         "censor_code": "1",
+        "zero_time_valid": False,
+        "covariates": [],
     }
-    req = SurvivalRequestV1(**base)
-    assert req.zero_time_valid is False
 
-    # Same arms rejected
-    with pytest.raises(ValidationError):
-        SurvivalRequestV1(**{**base, "comparison_arm": "A"})
 
-    # Same event and censor codes rejected
-    with pytest.raises(ValidationError):
-        SurvivalRequestV1(**{**base, "censor_code": "0"})
+def test_survival_request_bidirectional_schema_and_runtime_consistency():
+    schema = json.loads((SCHEMA_DIR / "survival-request-v1.schema.json").read_text(encoding="utf-8"))
+    assert "x-runtime-invariants" in schema
 
-    # Categorical covariate requires explicit reference_level
-    with pytest.raises(ValidationError):
-        SurvivalRequestV1(**{**base, "covariates": [{"column_name": "X", "kind": "categorical"}]})
+    # Valid requests accepted by BOTH frozen JSON Schema and Pydantic runtime
+    valid_payloads = [
+        _base_valid_request(),
+        {
+            **_base_valid_request(),
+            "covariates": [
+                {"column_name": "AGE", "kind": "numeric"},
+                {"column_name": "STAGE", "kind": "categorical", "reference_level": "I"},
+            ],
+            "risk_table_times": [0, 2, 4.5, 8],
+        },
+        {
+            **_base_valid_request(),
+            "covariates": [{"column_name": "X", "kind": "numeric", "reference_level": None}],
+            "risk_table_times": None,
+        },
+    ]
+    for payload in valid_payloads:
+        assert _validate_json_schema(payload, schema, schema) is True, payload
+        model = SurvivalRequestV1.model_validate(payload)
+        assert model.endpoint_name == "OS"
 
-    # Numeric covariate forbids reference_level
-    with pytest.raises(ValidationError):
-        SurvivalRequestV1(**{**base, "covariates": [{"column_name": "X", "kind": "numeric", "reference_level": "0"}]})
+    # Invalid requests rejected by BOTH frozen JSON Schema and Pydantic runtime
+    invalid_both_payloads = [
+        {**_base_valid_request(), "endpoint_name": ""},
+        {**_base_valid_request(), "time_origin": "   "},
+        {**_base_valid_request(), "covariates": [{"column_name": "STAGE", "kind": "categorical"}]},
+        {**_base_valid_request(), "covariates": [{"column_name": "STAGE", "kind": "categorical", "reference_level": None}]},
+        {**_base_valid_request(), "covariates": [{"column_name": "STAGE", "kind": "categorical", "reference_level": "   "}]},
+        {**_base_valid_request(), "covariates": [{"column_name": "AGE", "kind": "numeric", "reference_level": "0"}]},
+        {**_base_valid_request(), "risk_table_times": ["1"]},  # Strict numeric: string coercion rejected by both!
+        {**_base_valid_request(), "risk_table_times": [True]},
+        {**_base_valid_request(), "risk_table_times": [-1.0]},
+        {**_base_valid_request(), "risk_table_times": []},
+        {**_base_valid_request(), "unexpected_extra": "forbid"},
+    ]
+    for payload in invalid_both_payloads:
+        assert _validate_json_schema(payload, schema, schema) is False, f"Schema unexpectedly accepted: {payload}"
+        with pytest.raises(ValidationError):
+            SurvivalRequestV1.model_validate(payload)
 
-    # Negative or empty risk_table_times rejected
+
+def test_survival_request_cross_field_runtime_invariants():
+    base = _base_valid_request()
     with pytest.raises(ValidationError):
-        SurvivalRequestV1(**{**base, "risk_table_times": [-1.0]})
+        SurvivalRequestV1.model_validate({**base, "comparison_arm": "A"})
     with pytest.raises(ValidationError):
-        SurvivalRequestV1(**{**base, "risk_table_times": []})
+        SurvivalRequestV1.model_validate({**base, "censor_code": "0"})
+    with pytest.raises(ValidationError):
+        SurvivalRequestV1.model_validate({**base, "time_column": "ARM"})
+    with pytest.raises(ValidationError):
+        SurvivalRequestV1.model_validate(
+            {
+                **base,
+                "covariates": [
+                    {"column_name": "X", "kind": "numeric"},
+                    {"column_name": "X", "kind": "numeric"},
+                ],
+            }
+        )

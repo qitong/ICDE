@@ -770,3 +770,238 @@ def test_syn_f08_f09_same_and_drift_and_f10_serial_isolation(syn_env):
     verify = client.post(f"/api/projects/{pid}/reports/{f10_body['id']}/verify")
     assert verify.status_code == 200, verify.text
     assert verify.json()["status"] == "verified"
+
+
+def test_p1_1_tail_half_plateau_blackbox_matches_r_quantile_survfit(syn_env):
+    client, _, _ = syn_env
+    rows_tail = [
+        {"USUBJID": "SYN-A-1", "ARM": "A", "AVAL": "1", "CNSR": "0"},
+        {"USUBJID": "SYN-A-2", "ARM": "A", "AVAL": "1", "CNSR": "0"},
+        {"USUBJID": "SYN-A-3", "ARM": "A", "AVAL": "3", "CNSR": "1"},
+        {"USUBJID": "SYN-A-4", "ARM": "A", "AVAL": "4", "CNSR": "1"},
+        {"USUBJID": "SYN-B-1", "ARM": "B", "AVAL": "2", "CNSR": "0"},
+        {"USUBJID": "SYN-B-2", "ARM": "B", "AVAL": "5", "CNSR": "1"},
+    ]
+    pid, ds, fid, _, _ = _upload_survival_table(client, rows_tail, name="SYN_TAIL_HALF")
+    resp = client.post(
+        f"/api/datasets/{ds}/survival-results",
+        json=_sap_payload(pid, ds, fid, covariates=[]),
+    )
+    assert resp.status_code == 200, resp.text
+    med_a = resp.json()["arms"][0]["median"]
+    # Official R survival 3.8-12 survfit(conf.type="log-log") + quantile(0.5): 2.5, CI [1, NA]
+    assert med_a["status"] == "reached"
+    assert med_a["value"] == 2.5
+    assert med_a["ci_lower"] == 1.0 and med_a["ci_lower_status"] == "reached"
+    assert med_a["ci_upper"] is None and med_a["ci_upper_status"] == "not_reached"
+
+
+def test_p1_2_numeric_equivalent_codes_blocked_across_parquet_xpt_csv_and_literal_csv_preserved(syn_env, tmp_path):
+    import pyreadstat
+
+    client, _, _ = syn_env
+
+    def upload_binary(filename: str, content: bytes, content_type: str, codebook_patch: list[dict] | None = None):
+        pid = client.post("/api/projects", json={"name": f"SYN-{filename}"}).json()["id"]
+        ds = client.post(
+            "/api/datasets",
+            json={"name": filename, "project_id": pid, "patient_id_column": "USUBJID"},
+        ).json()["id"]
+        up = client.post(
+            f"/api/datasets/{ds}/files?project_id={pid}",
+            files=[("files", (filename, io.BytesIO(content), content_type))],
+        )
+        assert up.status_code == 200, up.text
+        fid = up.json()[0]["id"]
+        if codebook_patch:
+            patch = client.patch(
+                f"/api/datasets/{ds}/variables?project_id={pid}&file_id={fid}",
+                json={"variables": codebook_patch},
+            )
+            assert patch.status_code == 200, patch.text
+        return pid, ds, fid
+
+    # 1. Parquet numeric CNSR=[0.0, 0.0, 0.0, 0.0] with event_code="0", censor_code="0.0" -> 422!
+    df_pq = pd.DataFrame({
+        "USUBJID": ["SYN-1", "SYN-2", "SYN-3", "SYN-4"],
+        "ARM": ["A", "A", "B", "B"],
+        "AVAL": [1.0, 2.0, 1.0, 2.0],
+        "CNSR": [0.0, 0.0, 0.0, 0.0],
+    })
+    pq_path = tmp_path / "syn_ambig.parquet"
+    df_pq.to_parquet(pq_path, index=False)
+    pid_pq, ds_pq, fid_pq = upload_binary(
+        "syn_ambig.parquet",
+        pq_path.read_bytes(),
+        "application/octet-stream",
+        codebook_patch=[
+            {"column_name": "USUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+            {"column_name": "ARM", "effective_data_type": "categorical"},
+            {"column_name": "AVAL", "effective_data_type": "numeric"},
+            # Even if user overrides CNSR to categorical in #17, physical Parquet column is double!
+            {"column_name": "CNSR", "effective_data_type": "categorical"},
+        ],
+    )
+    r_pq_ambig = client.post(
+        f"/api/datasets/{ds_pq}/survival-results",
+        json=_sap_payload(pid_pq, ds_pq, fid_pq, event_code="0", censor_code="0.0", covariates=[]),
+    )
+    assert r_pq_ambig.status_code == 422, r_pq_ambig.text
+    assert r_pq_ambig.json()["code"] == "AMBIGUOUS_EQUIVALENT_STATUS_CODES"
+
+    # 2. Parquet valid distinct numeric codes (0 vs 1.0) -> 200 with exact 2 events / 2 censored
+    df_pq_ok = pd.DataFrame({
+        "USUBJID": ["SYN-1", "SYN-2", "SYN-3", "SYN-4"],
+        "ARM": [1.0, 1.0, 2.0, 2.0],
+        "AVAL": [1.0, 2.0, 1.0, 2.0],
+        "CNSR": [0.0, 1.0, 0.0, 1.0],
+    })
+    pq_ok_path = tmp_path / "syn_ok.parquet"
+    df_pq_ok.to_parquet(pq_ok_path, index=False)
+    pid_ok, ds_ok, fid_ok = upload_binary(
+        "syn_ok.parquet",
+        pq_ok_path.read_bytes(),
+        "application/octet-stream",
+        codebook_patch=[
+            {"column_name": "USUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+            {"column_name": "ARM", "effective_data_type": "categorical"},
+            {"column_name": "AVAL", "effective_data_type": "numeric"},
+            {"column_name": "CNSR", "effective_data_type": "categorical"},
+        ],
+    )
+    # Numerically equivalent arm codes "1" vs "1.0" on Parquet numeric ARM -> 422!
+    r_arm_ambig = client.post(
+        f"/api/datasets/{ds_ok}/survival-results",
+        json=_sap_payload(
+            pid_ok, ds_ok, fid_ok,
+            reference_arm="1", comparison_arm="1.0",
+            event_code="0", censor_code="1.0", covariates=[],
+        ),
+    )
+    assert r_arm_ambig.status_code == 422, r_arm_ambig.text
+    assert r_arm_ambig.json()["code"] == "AMBIGUOUS_EQUIVALENT_ARM_CODES"
+
+    r_pq_ok = client.post(
+        f"/api/datasets/{ds_ok}/survival-results",
+        json=_sap_payload(
+            pid_ok, ds_ok, fid_ok,
+            reference_arm="1", comparison_arm="2.0",
+            event_code="0", censor_code="1.0", covariates=[],
+        ),
+    )
+    assert r_pq_ok.status_code == 200, r_pq_ok.text
+    assert r_pq_ok.json()["total_events"] == 2 and r_pq_ok.json()["total_censored"] == 2
+
+    # 3. XPT numeric CNSR with event_code="0", censor_code="0.0" -> 422; distinct 0/1 -> 200
+    xpt_path = tmp_path / "syn_ambig.xpt"
+    pyreadstat.write_xport(df_pq, str(xpt_path))
+    pid_xpt, ds_xpt, fid_xpt = upload_binary(
+        "syn_ambig.xpt",
+        xpt_path.read_bytes(),
+        "application/octet-stream",
+        codebook_patch=[
+            {"column_name": "USUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+            {"column_name": "ARM", "effective_data_type": "categorical"},
+            {"column_name": "AVAL", "effective_data_type": "numeric"},
+            {"column_name": "CNSR", "effective_data_type": "categorical"},
+        ],
+    )
+    r_xpt_ambig = client.post(
+        f"/api/datasets/{ds_xpt}/survival-results",
+        json=_sap_payload(pid_xpt, ds_xpt, fid_xpt, event_code="0", censor_code="0.0", covariates=[]),
+    )
+    assert r_xpt_ambig.status_code == 422, r_xpt_ambig.text
+    assert r_xpt_ambig.json()["code"] == "AMBIGUOUS_EQUIVALENT_STATUS_CODES"
+
+    xpt_ok_path = tmp_path / "syn_ok.xpt"
+    pyreadstat.write_xport(
+        pd.DataFrame({
+            "USUBJID": ["SYN-1", "SYN-2", "SYN-3", "SYN-4"],
+            "ARM": ["A", "A", "B", "B"],
+            "AVAL": [1.0, 2.0, 1.0, 2.0],
+            "CNSR": [0.0, 1.0, 0.0, 1.0],
+        }),
+        str(xpt_ok_path),
+    )
+    pid_xo, ds_xo, fid_xo = upload_binary(
+        "syn_ok.xpt",
+        xpt_ok_path.read_bytes(),
+        "application/octet-stream",
+        codebook_patch=[
+            {"column_name": "USUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+            {"column_name": "ARM", "effective_data_type": "categorical"},
+            {"column_name": "AVAL", "effective_data_type": "numeric"},
+            {"column_name": "CNSR", "effective_data_type": "numeric"},
+        ],
+    )
+    r_xpt_ok = client.post(
+        f"/api/datasets/{ds_xo}/survival-results",
+        json=_sap_payload(pid_xo, ds_xo, fid_xo, event_code="0", censor_code="1", covariates=[]),
+    )
+    assert r_xpt_ok.status_code == 200, r_xpt_ok.text
+    assert r_xpt_ok.json()["total_events"] == 2 and r_xpt_ok.json()["total_censored"] == 2
+
+    # 4. CSV numeric column blocks "0" vs "0.0", while CSV categorical preserves literal strings!
+    csv_rows = [
+        {"USUBJID": "SYN-1", "ARM": "A", "AVAL": "1", "CNSR": "0"},
+        {"USUBJID": "SYN-2", "ARM": "A", "AVAL": "2", "CNSR": "0.0"},
+        {"USUBJID": "SYN-3", "ARM": "B", "AVAL": "1", "CNSR": "0"},
+        {"USUBJID": "SYN-4", "ARM": "B", "AVAL": "2", "CNSR": "0.0"},
+    ]
+    pid_cn, ds_cn, fid_cn, _, _ = _upload_survival_table(
+        client,
+        csv_rows,
+        name="SYN_CSV_NUM",
+        codebook_patch=[
+            {"column_name": "USUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+            {"column_name": "ARM", "effective_data_type": "categorical"},
+            {"column_name": "AVAL", "effective_data_type": "numeric"},
+            {"column_name": "CNSR", "effective_data_type": "numeric"},
+        ],
+    )
+    r_csv_num = client.post(
+        f"/api/datasets/{ds_cn}/survival-results",
+        json=_sap_payload(pid_cn, ds_cn, fid_cn, event_code="0", censor_code="0.0", covariates=[]),
+    )
+    assert r_csv_num.status_code == 422
+    assert r_csv_num.json()["code"] == "AMBIGUOUS_EQUIVALENT_STATUS_CODES"
+
+    pid_cc, ds_cc, fid_cc, _, _ = _upload_survival_table(
+        client,
+        csv_rows,
+        name="SYN_CSV_CAT",
+        codebook_patch=[
+            {"column_name": "USUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+            {"column_name": "ARM", "effective_data_type": "categorical"},
+            {"column_name": "AVAL", "effective_data_type": "numeric"},
+            {"column_name": "CNSR", "effective_data_type": "categorical"},
+        ],
+    )
+    r_csv_cat = client.post(
+        f"/api/datasets/{ds_cc}/survival-results",
+        json=_sap_payload(pid_cc, ds_cc, fid_cc, event_code="0", censor_code="0.0", covariates=[]),
+    )
+    assert r_csv_cat.status_code == 200, r_csv_cat.text
+    assert r_csv_cat.json()["total_events"] == 2 and r_csv_cat.json()["total_censored"] == 2
+
+
+def test_p2_1_tiny_and_subnormal_positive_times_return_200_with_valid_grid(syn_env):
+    client, _, _ = syn_env
+    for name, t_val in [("SYN_SUBNORMAL", repr(5e-324)), ("SYN_TINY_1E11", "1e-11")]:
+        rows = [
+            {"USUBJID": "SYN-1", "ARM": "A", "AVAL": t_val, "CNSR": "0"},
+            {"USUBJID": "SYN-2", "ARM": "A", "AVAL": t_val, "CNSR": "1"},
+            {"USUBJID": "SYN-3", "ARM": "B", "AVAL": t_val, "CNSR": "0"},
+            {"USUBJID": "SYN-4", "ARM": "B", "AVAL": t_val, "CNSR": "1"},
+        ]
+        pid, ds, fid, _, _ = _upload_survival_table(client, rows, name=name)
+        resp = client.post(
+            f"/api/datasets/{ds}/survival-results",
+            json=_sap_payload(pid, ds, fid, covariates=[]),
+        )
+        assert resp.status_code == 200, resp.text
+        grid = resp.json()["risk_table"]["times"]
+        assert len(grid) >= 2
+        assert grid[0] == 0.0
+        assert all(grid[i] < grid[i + 1] for i in range(len(grid) - 1))
+        assert grid[-1] >= float(t_val) * (1.0 - 1e-9)

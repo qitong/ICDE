@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Literal, Optional
+from typing import Annotated, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -12,13 +12,47 @@ SurvivalStatus = Literal["ok", "not_estimable"]
 MedianStatus = Literal["reached", "not_reached"]
 CovariateKind = Literal["numeric", "categorical"]
 
+NonBlankStr = Annotated[str, Field(min_length=1, pattern=r".*\S.*")]
+StrictNonNegNumber = Annotated[float, Field(strict=True, ge=0.0, allow_inf_nan=False)]
+
 
 class SurvivalCovariateSpec(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "allOf": [
+                {
+                    "if": {
+                        "properties": {"kind": {"const": "categorical"}},
+                        "required": ["kind"],
+                    },
+                    "then": {
+                        "properties": {
+                            "reference_level": {
+                                "type": "string",
+                                "minLength": 1,
+                                "pattern": r".*\S.*",
+                            }
+                        },
+                        "required": ["reference_level"],
+                    },
+                },
+                {
+                    "if": {
+                        "properties": {"kind": {"const": "numeric"}},
+                        "required": ["kind"],
+                    },
+                    "then": {
+                        "properties": {"reference_level": {"type": "null"}},
+                    },
+                },
+            ]
+        },
+    )
 
-    column_name: str
+    column_name: NonBlankStr
     kind: CovariateKind
-    reference_level: Optional[str] = None
+    reference_level: Optional[NonBlankStr] = None
 
     @model_validator(mode="after")
     def validate_covariate_spec(self) -> "SurvivalCovariateSpec":
@@ -36,31 +70,40 @@ class SurvivalCovariateSpec(BaseModel):
 
 
 class SurvivalRequestV1(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "x-runtime-invariants": [
+                "reference_arm != comparison_arm (after trimming; and not numerically equivalent on numeric/Parquet/XPT columns)",
+                "event_code != censor_code (after trimming; and not numerically equivalent on numeric/Parquet/XPT columns)",
+                "subject_id_column, arm_column, time_column, status_column, and all covariates[].column_name must be pairwise distinct",
+            ]
+        },
+    )
 
-    project_id: str
-    dataset_id: str
-    file_id: str
+    project_id: NonBlankStr
+    dataset_id: NonBlankStr
+    file_id: NonBlankStr
     cohort_draft_id: Optional[str] = None
 
-    analysis_population: str
-    endpoint_name: str
-    time_origin: str
-    time_unit: str
-    observation_cutoff: str
+    analysis_population: NonBlankStr
+    endpoint_name: NonBlankStr
+    time_origin: NonBlankStr
+    time_unit: NonBlankStr
+    observation_cutoff: NonBlankStr
 
-    subject_id_column: str
-    arm_column: str
-    reference_arm: str
-    comparison_arm: str
-    time_column: str
-    status_column: str
-    event_code: str
-    censor_code: str
+    subject_id_column: NonBlankStr
+    arm_column: NonBlankStr
+    reference_arm: NonBlankStr
+    comparison_arm: NonBlankStr
+    time_column: NonBlankStr
+    status_column: NonBlankStr
+    event_code: NonBlankStr
+    censor_code: NonBlankStr
     zero_time_valid: bool = False
 
     covariates: List[SurvivalCovariateSpec] = Field(default_factory=list, max_length=20)
-    risk_table_times: Optional[List[float]] = Field(default=None, max_length=50)
+    risk_table_times: Optional[List[StrictNonNegNumber]] = Field(default=None, min_length=1, max_length=50)
 
     @model_validator(mode="after")
     def validate_sap_contract(self) -> "SurvivalRequestV1":

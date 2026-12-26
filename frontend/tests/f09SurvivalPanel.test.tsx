@@ -377,13 +377,20 @@ describe('F09-R1 SurvivalPanel UI, zero-recompute styling, exports, and race pro
       calls.requests[0].resolve(makeResult({ phWarning: true }));
     });
 
-    // KM SVG, NR median bound, risk table, Cox forest SVG, and PH warning rendered
+    // KM SVG, NR median bound, auditable risk table (P2-2: SYN-16 Arm A t=2 -> N(t-)=7, N(t+)=5, 1 event, 1 censor), Cox forest SVG, and PH warning rendered
     expect(host.querySelector('[data-testid="km-svg-container"] svg')?.getAttribute('data-result-id')).toBe(
       'sha256:syn-f09-result-001',
     );
     expect(host.querySelector('[data-testid="forest-svg-container"] svg')?.getAttribute('data-result-id')).toBe(
       'sha256:syn-f09-result-001',
     );
+    const riskTable = host.querySelector('table[aria-label="在险人数表"]')!;
+    expect(riskTable.getAttribute('data-result-id')).toBe('sha256:syn-f09-result-001');
+    const armAT2Cell = riskTable.querySelector('tr[data-risk-arm="A"] td[data-risk-time="2"]')!;
+    expect(armAT2Cell.textContent).toContain('N(t-)=7');
+    expect(armAT2Cell.textContent).toContain('N(t+)=5');
+    expect(armAT2Cell.textContent).toContain('事件 1 / 删失 1');
+    expect(armAT2Cell.textContent).toContain('累计 [2/1]');
     expect(host.textContent).toContain('NR');
     expect(host.textContent).toContain('比例风险 (PH) 假设违背警示');
     expect(host.textContent).toContain('不自动切换 RMST');

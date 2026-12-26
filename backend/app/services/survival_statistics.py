@@ -100,8 +100,17 @@ def _clean_float(val: float) -> float:
 
 
 def _invert_step_half(points: Sequence[Tuple[float, float]]) -> Tuple[Optional[float], str]:
-    """Invert a non-increasing step function at 0.5 using exact plateau midpoint rule."""
-    tol = 1e-12
+    """
+    Invert a non-increasing right-continuous step function at 0.5 following R `survival:::findq`:
+    - Strict jump below 0.5 at `t_first` -> `t_first`.
+    - Mid-curve 0.5 plateau `[t_first, t_next]` -> `(t_first + t_next) / 2`.
+    - Tail 0.5 plateau persisting through last observed time `t_max` -> `(t_first + t_max) / 2`.
+    - Never reaching <= 0.5 -> `(None, "not_reached")`.
+    """
+    if not points:
+        return None, "not_reached"
+    tol = math.sqrt(float(np.finfo(float).eps))
+    t_max = points[-1][0]
     first_le: Optional[Tuple[float, float]] = None
     first_lt: Optional[Tuple[float, float]] = None
     for t_val, y_val in points:
@@ -113,9 +122,8 @@ def _invert_step_half(points: Sequence[Tuple[float, float]]) -> Tuple[Optional[f
     if first_le is None:
         return None, "not_reached"
     if abs(first_le[1] - 0.5) <= tol:
-        if first_lt is None:
-            return None, "not_reached"
-        return _clean_float(0.5 * (first_le[0] + first_lt[0])), "reached"
+        right_end = first_lt[0] if first_lt is not None else t_max
+        return _clean_float(0.5 * (first_le[0] + right_end)), "reached"
     return _clean_float(first_le[0]), "reached"
 
 
@@ -216,11 +224,23 @@ def compute_km_arm(
 
 
 def default_risk_table_times(max_time: float) -> List[float]:
-    """Generate deterministic, clean non-negative risk-table display times."""
+    """
+    Generate deterministic, magnitude-aware, strictly increasing non-negative risk-table display
+    times covering `max_time` without fixed-decimal rounding underflow on tiny/subnormal positive times.
+    """
     if not math.isfinite(max_time) or max_time <= 0.0:
         return [0.0]
-    raw_step = max_time / 5.0
-    magnitude = 10.0 ** math.floor(math.log10(raw_step))
+    max_clean = _clean_float(max_time)
+    raw_step = max_clean / 5.0
+    if not math.isfinite(raw_step) or raw_step <= 0.0:
+        # Subnormal positive float (e.g. 5e-324): raw_step underflows to 0.0
+        return [0.0, max_clean]
+
+    exp10 = math.floor(math.log10(raw_step))
+    magnitude = 10.0 ** exp10
+    if not math.isfinite(magnitude) or magnitude <= 0.0:
+        return [0.0, max_clean]
+
     normalized = raw_step / magnitude
     if normalized <= 1.0:
         nice_step = 1.0 * magnitude
@@ -233,20 +253,23 @@ def default_risk_table_times(max_time: float) -> List[float]:
     else:
         nice_step = 10.0 * magnitude
 
-    ticks: List[float] = []
-    idx = 0
-    while True:
-        val = round(idx * nice_step, 10)
-        if val > max_time + 1e-9:
+    if not math.isfinite(nice_step) or nice_step <= 0.0:
+        return [0.0, max_clean]
+
+    ticks: List[float] = [0.0]
+    for idx in range(1, 21):
+        raw_val = idx * nice_step
+        if not math.isfinite(raw_val) or raw_val > max_clean * (1.0 + 1e-9):
             break
-        ticks.append(_clean_float(val))
-        idx += 1
-        if idx > 20:
-            break
-    if not ticks:
-        ticks = [0.0]
-    if ticks[-1] < max_time - 1e-9 and len(ticks) <= 8:
-        ticks.append(_clean_float(round(max_time, 10)))
+        val = _clean_float(float(f"{raw_val:.12g}"))
+        if val > ticks[-1]:
+            ticks.append(val)
+
+    if ticks[-1] < max_clean * (1.0 - 1e-9) or (len(ticks) == 1 and max_clean > 0.0):
+        if len(ticks) <= 8:
+            ticks.append(max_clean)
+        else:
+            ticks[-1] = max_clean
     return ticks
 
 
@@ -984,6 +1007,73 @@ def _validate_confirmed_cohort(
     return draft.id
 
 
+def _is_column_numerically_represented(file_path: Path, col_name: str, effective_data_type: str) -> bool:
+    """
+    Determine whether `col_name` is stored or governed as a numeric column (where e.g. "0" and "0.0"
+    are numerically equivalent and cannot safely distinguish two SAP codes).
+    CSV categorical/ordinal columns retain exact lexical string semantics.
+    """
+    if effective_data_type == "numeric":
+        return True
+    suffix = file_path.suffix.lower()
+    if suffix == ".parquet":
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        schema = pq.read_schema(file_path)
+        idx = schema.get_field_index(col_name)
+        if idx >= 0:
+            ftype = schema.field(idx).type
+            return bool(
+                pa.types.is_integer(ftype)
+                or pa.types.is_floating(ftype)
+                or pa.types.is_decimal(ftype)
+            )
+    elif suffix in (".xpt", ".sas7bdat"):
+        import pyreadstat
+
+        reader = pyreadstat.read_xport if suffix == ".xpt" else pyreadstat.read_sas7bdat
+        _, meta = reader(str(file_path), metadataonly=True)
+        return meta.readstat_variable_types.get(col_name) == "double"
+    return False
+
+
+def _canonicalize_sap_code(raw_code: str, *, numeric_representation: bool) -> str:
+    """Canonicalize a SAP code or cell string under the column's active representation."""
+    text = raw_code.strip()
+    if not numeric_representation or not text:
+        return text
+    if text.lower() in NON_NUMERIC_STRING_LITERALS:
+        return text
+    try:
+        fv = float(text)
+    except ValueError:
+        return text
+    if not math.isfinite(fv):
+        return text
+    if fv == 0.0:
+        return "0"
+    if fv.is_integer():
+        return str(int(fv))
+    return str(fv)
+
+
+def _resolve_disjoint_sap_codes(
+    code_a: str,
+    code_b: str,
+    *,
+    numeric_representation: bool,
+    collision_code: str,
+    collision_message: str,
+) -> Tuple[str, str]:
+    """Ensure two declared SAP codes cannot collide under the column's actual representation."""
+    canon_a = _canonicalize_sap_code(code_a, numeric_representation=numeric_representation)
+    canon_b = _canonicalize_sap_code(code_b, numeric_representation=numeric_representation)
+    if canon_a == canon_b:
+        _reject(collision_code, collision_message)
+    return canon_a, canon_b
+
+
 def build_survival_result(
     db: Session,
     dataset: Dataset,
@@ -1038,6 +1128,29 @@ def build_survival_result(
     time_spec = specs[request.time_column]
     status_spec = specs[request.status_column]
 
+    ds_file_path = Path(ctx.ds_file.file_path)
+    arm_is_numeric_rep = _is_column_numerically_represented(
+        ds_file_path, request.arm_column, arm_spec.effective_data_type
+    )
+    status_is_numeric_rep = _is_column_numerically_represented(
+        ds_file_path, request.status_column, status_spec.effective_data_type
+    )
+
+    canon_ref_arm, canon_comp_arm = _resolve_disjoint_sap_codes(
+        request.reference_arm,
+        request.comparison_arm,
+        numeric_representation=arm_is_numeric_rep,
+        collision_code="AMBIGUOUS_EQUIVALENT_ARM_CODES",
+        collision_message="参照臂与比较臂编码在当前列表示下等价冲突，已按合同阻断",
+    )
+    canon_event_code, canon_censor_code = _resolve_disjoint_sap_codes(
+        request.event_code,
+        request.censor_code,
+        numeric_representation=status_is_numeric_rep,
+        collision_code="AMBIGUOUS_EQUIVALENT_STATUS_CODES",
+        collision_message="事件码与删失码在当前列表示下数值/规范化等价冲突，已按合同阻断",
+    )
+
     raw_arms = ctx.df[request.arm_column].tolist()
     raw_times = ctx.df[request.time_column].tolist()
     raw_statuses = ctx.df[request.status_column].tolist()
@@ -1050,15 +1163,22 @@ def build_survival_result(
     n_comp = 0
 
     for idx in range(n_rows):
-        # Arm check (strictly two declared arms, zero silent drops)
+        # Arm check (strictly two declared arms, symmetric collision check, zero silent drops)
         raw_a = raw_arms[idx]
         if is_column_missing_cell(raw_a, arm_spec):
             _reject("MISSING_ARM_VALUE", "分组列存在缺失值或自定义缺失码")
-        norm_a = CodebookService.normalize_cell_key(raw_a).strip()
-        if norm_a == request.reference_arm:
+        norm_a = _canonicalize_sap_code(
+            CodebookService.normalize_cell_key(raw_a).strip(),
+            numeric_representation=arm_is_numeric_rep,
+        )
+        matches_ref = norm_a == canon_ref_arm
+        matches_comp = norm_a == canon_comp_arm
+        if matches_ref and matches_comp:
+            _reject("AMBIGUOUS_EQUIVALENT_ARM_CODES", "分组列取值同时匹配参照臂与比较臂编码")
+        elif matches_ref:
             arm_is_comp[idx] = 0
             n_ref += 1
-        elif norm_a == request.comparison_arm:
+        elif matches_comp:
             arm_is_comp[idx] = 1
             n_comp += 1
         else:
@@ -1075,14 +1195,21 @@ def build_survival_result(
             _reject("ZERO_TIME_NOT_ALLOWED", "存在零时长且 SAP 未显式声明 zero_time_valid=true，已阻断")
         times_arr[idx] = t_val
 
-        # Status check (strict binary event_code vs censor_code; competing events blocked)
+        # Status check (strict binary event_code vs censor_code; symmetric collision check; competing events blocked)
         raw_s = raw_statuses[idx]
         if is_column_missing_cell(raw_s, status_spec):
             _reject("MISSING_STATUS_VALUE", "事件/删失状态列存在缺失值或自定义缺失码")
-        norm_s = CodebookService.normalize_cell_key(raw_s).strip()
-        if norm_s == request.event_code:
+        norm_s = _canonicalize_sap_code(
+            CodebookService.normalize_cell_key(raw_s).strip(),
+            numeric_representation=status_is_numeric_rep,
+        )
+        matches_event = norm_s == canon_event_code
+        matches_censor = norm_s == canon_censor_code
+        if matches_event and matches_censor:
+            _reject("AMBIGUOUS_EQUIVALENT_STATUS_CODES", "状态列取值同时匹配事件码与删失码")
+        elif matches_event:
             events_arr[idx] = 1
-        elif norm_s == request.censor_code:
+        elif matches_censor:
             events_arr[idx] = 0
         else:
             _reject("UNDECLARED_STATUS_CODE", "状态列存在未声明编码或竞争事件码，严禁静默转为删失")

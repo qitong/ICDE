@@ -26,11 +26,17 @@
 
 ## 三、本地验证与共享入口回归记录
 
-- **后端全量测试**（隔离 Python 3.11.11 / SciPy 1.15.3 / NumPy 2.4.6 / pandas 3.1.2）：`489 passed`（含新增 F09 测试 30 项：Schema 契约 4、统计白盒 5、API 黑盒与联合验收 21；原有 F08 18 项与 F10 47 项全部通过）。
+- **后端全量测试**（隔离 Python 3.11.11 / SciPy 1.15.3 / NumPy 2.4.6 / pandas 3.1.2）：`494 passed`（含 F09 测试 35 项：Schema 双向实例契约 5、统计白盒与 R `survival 3.8-12` `cox.zph`/`quantile.survfit` oracle 及极小正时长网格 6、API 黑盒/跨格式 Parquet+XPT+CSV 等价码拦截/边界/漂移/F08+F09+F10 串行隔离与 RAW `0o444`/SQLite 只读不变性 24；原有 F08 18 项与 F10 47 项全部通过）。
 - **前端检查、测试与构建**：
   - `npm run lint`（ESLint）：通过（0 errors / 0 warnings）。
-  - `npm test`：**88 node tests + 105 Vitest tests（23 files）= 193 passed**（含新增 `frontend/tests/f09SurvivalPanel.test.tsx` 6 项：SAP 表单校验与自由文本屏蔽、KM/风险表/森林图/PH 警示渲染、免重算样式切换 0 次额外 API 调用、SVG 与高分辨率 2× PNG 导出、Cox `not_estimable` 保留 KM、项目/文件切换 `AbortController` 竞态丢弃；以及 `f37CodebookCompare.test.tsx` 共享入口 `Table 1 / Survival / 分组基线预览 / Compare` 互斥回归与 `f08Table1Panel` / `f10ReportWorkspace` 全绿）。
+  - `npm test`：**88 node tests + 105 Vitest tests（23 files）= 193 passed**（含 `frontend/tests/f09SurvivalPanel.test.tsx` 6 项：SAP 表单校验与自由文本屏蔽、KM/含同刻事件+删失+`N(t+)` 的在险审计表/森林图/PH 警示渲染、免重算样式切换 0 次额外 API 调用、SVG 与高分辨率 2× PNG 导出、Cox `not_estimable` 保留 KM、项目/文件切换 `AbortController` 竞态丢弃；以及 `f37CodebookCompare.test.tsx` 共享入口 `Table 1 / Survival / 分组基线预览 / Compare` 互斥回归与 `f08Table1Panel` / `f10ReportWorkspace` 全绿）。
   - `npm run build`（`tsc -b && vite build`）：通过。
+- **独立复核 Round 1（2 P1 + 3 P2）收敛记录**：
+  - **P1-1（末端 0.5 平台中位数）**：按 R `survival:::findq` 修复 `_invert_step_half`，末端 0.5 平台取 `(t_first + t_max) / 2`，`[1,1,3,4]/[1,1,0,0]` 精确输出 `2.5`、CI `[1.0, NR]`，并补 7 组 R `quantile.survfit` 单元/黑盒回归。
+  - **P1-2（数值等价状态码/臂码碰撞）**：按列物理/字典数值表示对 `(event_code, censor_code)` 与 `(reference_arm, comparison_arm)` 做前置规范化等价检测，Parquet/XPT/CSV 数值列 `"0"` vs `"0.0"` 与 `"1"` vs `"1.0"` 均前置 422 阻断，同时保留 CSV 分类列字面语义。
+  - **P2-1（极小正时长下溢与舍零）**：`default_risk_table_times` 改为数量级感知且采用有效数字格式化，防 `5e-324` 下溢与 `1e-11` 舍零，网格严格递增并覆盖最大观测时间。
+  - **P2-2（前端在险表同刻事件/删失与 `N(t+)`）**：HTML 风险表清晰展示每时点 `N(t-)`、`N(t+)`、同刻事件/删失及累计计数，并与 KM SVG 共享刻度与 `result_id`，补 `SYN-SURV-16` A 臂 `t=2` 断言。
+  - **P2-3（JSON Schema 与 Pydantic 双向一致）**：补齐非空白 `minLength`/`pattern`、分类协变量 `if/then`、严格非负有限数值 `risk_table_times`（拒绝 `"1"`/`true`）及跨字段 `x-runtime-invariants`，并补实例级双向测试。
 - **共享文件触及清单**（零触及 `ReportWorkspace.tsx`、`Table1Panel.tsx`、`Canvas.tsx`、`TabBar.tsx`、`types/index.ts`、`reports.py`、`report_sources.py`、`requirements.txt`）：
   - `backend/app/routers/__init__.py`
   - `backend/app/main.py`

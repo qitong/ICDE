@@ -64,6 +64,15 @@ export function formatNum(value: number | null | undefined, digits = 3): string 
   return value.toFixed(digits);
 }
 
+export function formatAxisTime(value: number): string {
+  if (!Number.isFinite(value)) return '—';
+  if (value === 0) return '0';
+  const abs = Math.abs(value);
+  if (abs < 0.01 || abs >= 1e6) return value.toExponential(1);
+  if (Number.isInteger(value)) return String(value);
+  return Number(value.toPrecision(4)).toString();
+}
+
 export function formatPValue(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
   if (value < 0.0001) return value.toExponential(2);
@@ -287,7 +296,7 @@ export function buildKmRiskSvg(result: SurvivalResultV1, style: SurvivalChartSty
     lines.push(
       `<line x1="${x.toFixed(2)}" y1="${plotBottom}" x2="${x.toFixed(2)}" y2="${plotBottom + 5}" stroke="#0D0D0D" stroke-width="1.2" />`,
     );
-    const label = Number.isInteger(xt) ? String(xt) : xt.toFixed(1);
+    const label = formatAxisTime(xt);
     lines.push(
       `<text x="${x.toFixed(2)}" y="${plotBottom + 19}" text-anchor="middle" font-size="11" fill="#262626">${escapeXml(label)}</text>`,
     );

@@ -17,6 +17,7 @@ import {
   defaultSurvivalStyle,
   exportPngFromSvg,
   exportSvgMarkup,
+  formatAxisTime,
   formatMedianSummary,
   formatNum,
   formatPValue,
@@ -965,28 +966,47 @@ export function SurvivalPanel({ projectId, datasetId, fileId, variables }: Props
 
           {/* Synchronized Auditable Risk Table */}
           <div className="border border-border rounded-lg overflow-x-auto">
-            <table className="min-w-full text-xs border-collapse" aria-label="在险人数表">
+            <table
+              className="min-w-full text-xs border-collapse"
+              aria-label="在险人数表"
+              data-result-id={result.result_id}
+            >
+              <caption className="px-2.5 py-1.5 text-left text-[11px] text-muted bg-surface/60 border-b border-border">
+                在险人数与同刻事件/删失审计表（与 KM SVG 共享时点刻度 · {result.result_id}）
+              </caption>
               <thead className="bg-surface border-b border-border">
                 <tr>
-                  <th className="p-2 text-left">组别 / 指标 ({result.configuration.time_unit})</th>
+                  <th className="p-2 text-left">组别 / 审计项 ({result.configuration.time_unit})</th>
                   {result.risk_table.times.map((t) => (
                     <th key={t} className="p-2 text-center font-mono">
-                      t = {t}
+                      t = {formatAxisTime(t)}
                     </th>
                   ))}
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
                 {result.risk_table.arms.map((armRow) => (
-                  <tr key={armRow.arm}>
-                    <th scope="row" className="p-2 text-left font-medium">
-                      {armRow.label || armRow.arm} · N(t-) [累事/累删]
+                  <tr key={armRow.arm} data-risk-arm={armRow.arm}>
+                    <th scope="row" className="p-2 text-left font-medium align-top">
+                      <div>{armRow.label || armRow.arm}</div>
+                      <div className="text-[10px] text-muted font-normal">
+                        N(t-) → N(t+) · 同刻事件/删失 · 累计
+                      </div>
                     </th>
                     {armRow.entries.map((entry) => (
-                      <td key={entry.time} className="p-2 text-center font-mono">
-                        <div>{entry.n_at_risk}</div>
+                      <td
+                        key={entry.time}
+                        data-risk-time={String(entry.time)}
+                        className="p-2 text-center font-mono align-top space-y-0.5"
+                      >
+                        <div className="font-semibold text-foreground">
+                          N(t-)={entry.n_at_risk} → N(t+)={entry.n_at_risk_after}
+                        </div>
+                        <div className="text-[10px] text-foreground">
+                          事件 {entry.n_events_at_time} / 删失 {entry.n_censored_at_time}
+                        </div>
                         <div className="text-[10px] text-muted">
-                          [{entry.cumulative_events}/{entry.cumulative_censored}]
+                          累计 [{entry.cumulative_events}/{entry.cumulative_censored}]
                         </div>
                       </td>
                     ))}

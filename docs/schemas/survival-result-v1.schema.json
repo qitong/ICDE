@@ -245,8 +245,55 @@
     },
     "SurvivalCovariateSpec": {
       "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "categorical"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reference_level": {
+                "minLength": 1,
+                "pattern": ".*\\S.*",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reference_level"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "numeric"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reference_level": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ],
       "properties": {
         "column_name": {
+          "minLength": 1,
+          "pattern": ".*\\S.*",
           "title": "Column Name",
           "type": "string"
         },
@@ -261,6 +308,8 @@
         "reference_level": {
           "anyOf": [
             {
+              "minLength": 1,
+              "pattern": ".*\\S.*",
               "type": "string"
             },
             {

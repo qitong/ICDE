@@ -7,8 +7,10 @@ from scipy.stats import chi2
 from app.services.survival_statistics import (
     DesignColumnMeta,
     PH_ALPHA,
+    _invert_step_half,
     compute_km_arm,
     compute_logrank,
+    default_risk_table_times,
     fit_efron_cox_and_rank_ph,
 )
 
@@ -82,15 +84,66 @@ def _meta_arm_x(include_x: bool = True):
     return metas, terms
 
 
-def test_half_plateau_exact_midpoint_median():
-    times = np.array([1.0, 1.0, 3.0, 4.0])
-    events = np.array([1, 1, 1, 0])
-    arm = compute_km_arm("P", None, "reference", times, events)
-    assert arm.median.status == "reached"
-    assert arm.median.value == 2.0
-    assert arm.median.ci_lower == 1.0
-    assert arm.median.ci_upper is None
-    assert arm.median.ci_upper_status == "not_reached"
+def test_half_plateau_exact_midpoint_median_and_r_quantile_survfit_oracles():
+    # 1. Mid-curve 0.5 plateau: R survfit/quantile -> med=2, lo=1, hi=NA
+    arm_mid = compute_km_arm("P", None, "reference", np.array([1.0, 1.0, 3.0, 4.0]), np.array([1, 1, 1, 0]))
+    assert arm_mid.median.status == "reached" and arm_mid.median.value == 2.0
+    assert arm_mid.median.ci_lower == 1.0 and arm_mid.median.ci_lower_status == "reached"
+    assert arm_mid.median.ci_upper is None and arm_mid.median.ci_upper_status == "not_reached"
+
+    # 2. P1-1 Tail 0.5 plateau with trailing censoring: [1,1,3,4]/[1,1,0,0]
+    # Official R survival 3.8-12 survfit(conf.type="log-log") + quantile(0.5) -> med=2.5, lo=1, hi=NA
+    arm_tail = compute_km_arm("T", None, "reference", np.array([1.0, 1.0, 3.0, 4.0]), np.array([1, 1, 0, 0]))
+    assert arm_tail.median.status == "reached" and arm_tail.median.value == 2.5
+    assert arm_tail.median.ci_lower == 1.0 and arm_tail.median.ci_lower_status == "reached"
+    assert arm_tail.median.ci_upper is None and arm_tail.median.ci_upper_status == "not_reached"
+
+    # 3. Last observed point hits 0.5 with no later censoring: [1,1]/[1,0] -> R med=1, lo=1, hi=NA
+    arm_last = compute_km_arm("L", None, "reference", np.array([1.0, 1.0]), np.array([1, 0]))
+    assert arm_last.median.status == "reached" and arm_last.median.value == 1.0
+    assert arm_last.median.ci_lower == 1.0 and arm_last.median.ci_upper is None
+
+    # 4. Tied event + censor staying > 0.5: [1,1,2,2]/[1,0,0,0] -> R med=NA, lo=1, hi=NA
+    arm_above = compute_km_arm("A", None, "reference", np.array([1.0, 1.0, 2.0, 2.0]), np.array([1, 0, 0, 0]))
+    assert arm_above.median.status == "not_reached" and arm_above.median.value is None
+    assert arm_above.median.ci_lower == 1.0 and arm_above.median.ci_upper is None
+
+    # 5. PH-CROSS-120 Arm A: 30 events at 1..5 (S(5)=0.5) + 30 censored at 12 -> R med=8.5, lo=4, hi=NA
+    t_cross_a = np.array([1 + (i % 5) for i in range(30)] + [12] * 30, dtype=float)
+    e_cross_a = np.array([1] * 30 + [0] * 30, dtype=int)
+    arm_cross_a = compute_km_arm("A", None, "reference", t_cross_a, e_cross_a)
+    assert arm_cross_a.median.status == "reached" and arm_cross_a.median.value == 8.5
+    assert arm_cross_a.median.ci_lower == 4.0 and arm_cross_a.median.ci_upper is None
+
+    # 6. Zero-time 0.5 tail plateau: [0,0,2,3]/[1,1,0,0] -> R med=1.5, lo=0, hi=NA
+    arm_zero = compute_km_arm("Z", None, "reference", np.array([0.0, 0.0, 2.0, 3.0]), np.array([1, 1, 0, 0]))
+    assert arm_zero.median.status == "reached" and arm_zero.median.value == 1.5
+    assert arm_zero.median.ci_lower == 0.0 and arm_zero.median.ci_upper is None
+
+    # 7. Step-band boundary where a confidence band stops exactly at 0.5
+    assert _invert_step_half([(0.0, 1.0), (2.0, 0.5), (5.0, 0.5)]) == (3.5, "reached")
+    assert _invert_step_half([(0.0, 1.0), (2.0, 0.5)]) == (2.0, "reached")
+    assert _invert_step_half([(0.0, 1.0), (2.0, 0.5), (4.0, 0.3), (5.0, 0.3)]) == (3.0, "reached")
+    assert _invert_step_half([(0.0, 1.0), (2.0, 0.6), (5.0, 0.6)]) == (None, "not_reached")
+
+
+def test_default_risk_table_times_tiny_and_subnormal_positive():
+    # Subnormal positive float (5e-324): must NOT underflow / raise ValueError
+    sub = default_risk_table_times(5e-324)
+    assert sub == [0.0, 5e-324]
+
+    # Tiny positive float (1e-11): must NOT collapse to [0.0] under fixed 10-decimal rounding
+    tiny = default_risk_table_times(1e-11)
+    assert len(tiny) >= 2
+    assert tiny[0] == 0.0
+    assert tiny[-1] >= 1e-11 * (1.0 - 1e-9)
+    assert all(tiny[i] < tiny[i + 1] for i in range(len(tiny) - 1))
+
+    # Ultra-small normal/subnormal boundary (1e-320)
+    ultra = default_risk_table_times(1e-320)
+    assert ultra[0] == 0.0
+    assert ultra[-1] >= 1e-320 * (1.0 - 1e-9)
+    assert all(ultra[i] < ultra[i + 1] for i in range(len(ultra) - 1))
 
 
 def test_r_survival_3_8_12_rank_ph_all_four_oracles():
