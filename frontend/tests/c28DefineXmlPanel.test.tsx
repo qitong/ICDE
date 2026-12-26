@@ -254,7 +254,6 @@ describe('PIS-C28 DefineXmlPanel', () => {
       previous_codebook_revision: 'sha256:1111111111111111',
       codebook_revision: 'sha256:2222222222222222',
       codebook_revision_changed: true,
-      variables: [],
       governance_notice: 'SYN only',
     };
 

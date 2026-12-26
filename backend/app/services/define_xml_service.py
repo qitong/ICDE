@@ -24,15 +24,24 @@ from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import io
+import json
+import os
 from pathlib import Path
 import re
+import stat
 from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple
 import xml.etree.ElementTree as ET
 
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
-from app.harness.workspace_guard import WorkspaceGuard
+import app.config as app_config
+from app.harness.workspace_guard import (
+    RAW_DIR_READONLY_MODE,
+    RAW_FILE_READONLY_MODE,
+    ReadOnlyDatasetViolationError,
+    WorkspaceGuard,
+)
 from app.models.dataset import Dataset, DatasetFile, DatasetType
 from app.models.dataset_variable import DatasetVariable
 from app.schemas.define_xml import (
@@ -59,6 +68,11 @@ DEF_V20_NAMESPACE = "http://www.cdisc.org/ns/def/v2.0"
 
 MAX_DEFINE_XML_BYTES: int = 10 * 1024 * 1024  # 10 MB
 MAX_DEFINE_XML_ELEMENTS: int = 100_000
+MAX_ORDER_NUMBER_DIGITS: int = 18
+
+_DEFINE_SYNC_MARKER_RE = re.compile(
+    r"\s*\[define-sync:v1;l=([0-9a-f]{12}|-);v=([0-9a-f]{12}|-);d=([0-9a-f]{12}|-)\]\s*$"
+)
 
 _DTD_DECLARATION_RE = re.compile(
     r"<\s*!\s*(?:DOCTYPE|ENTITY|NOTATION|ELEMENT|ATTLIST)\b",
@@ -437,35 +451,39 @@ def parse_define_xml(raw_bytes: bytes, *, filename: Optional[str] = None) -> Par
             status_code=422,
         )
 
-    # Collect namespaces used on elements/attributes as well as xmlns declarations
-    used_ns: Set[str] = set(declared_ns)
+    # Distinguish declared xmlns bindings from namespaces actually used on elements/attributes
+    active_ns: Set[str] = set()
     for elem in root.iter():
         if elem.tag.startswith("{"):
-            used_ns.add(elem.tag[1:].split("}", 1)[0])
+            active_ns.add(elem.tag[1:].split("}", 1)[0])
         for attr_k in elem.attrib:
             if attr_k.startswith("{"):
-                used_ns.add(attr_k[1:].split("}", 1)[0])
+                active_ns.add(attr_k[1:].split("}", 1)[0])
 
-    has_v21 = DEF_V21_NAMESPACE in used_ns
-    has_v20 = DEF_V20_NAMESPACE in used_ns
-    if has_v21 and has_v20:
+    all_ns: Set[str] = declared_ns | active_ns
+    has_v21_any = DEF_V21_NAMESPACE in all_ns
+    has_v20_any = DEF_V20_NAMESPACE in all_ns
+    if has_v21_any and has_v20_any:
         raise DefineXmlValidationError(
             code="AMBIGUOUS_DEFINE_XML_NAMESPACE",
             message="AMBIGUOUS_DEFINE_XML_NAMESPACE: Document mixes Define-XML v2.0 and v2.1 namespaces.",
             status_code=422,
         )
-    if not has_v21 and not has_v20:
+
+    has_v21_active = DEF_V21_NAMESPACE in active_ns
+    has_v20_active = DEF_V20_NAMESPACE in active_ns
+    if not has_v21_active and not has_v20_active:
         raise DefineXmlValidationError(
             code="NOT_DEFINE_XML",
             message=(
-                "NOT_DEFINE_XML: Missing CDISC Define-XML v2.1 or v2.0 namespace "
-                "(expected 'http://www.cdisc.org/ns/def/v2.1' or 'http://www.cdisc.org/ns/def/v2.0')."
+                "NOT_DEFINE_XML: Document must actively use CDISC Define-XML v2.1 or v2.0 namespace "
+                "metadata (such as def:DefineVersion or def:Origin); plain ODM with unused xmlns:def is rejected."
             ),
             status_code=422,
         )
 
-    spec_version: Literal["v2.1", "v2.0"] = "v2.1" if has_v21 else "v2.0"
-    def_ns = DEF_V21_NAMESPACE if has_v21 else DEF_V20_NAMESPACE
+    spec_version: Literal["v2.1", "v2.0"] = "v2.1" if has_v21_active else "v2.0"
+    def_ns = DEF_V21_NAMESPACE if has_v21_active else DEF_V20_NAMESPACE
 
     study_el = root.find(f"{{{ODM_NAMESPACE}}}Study")
     if study_el is None:
@@ -596,7 +614,29 @@ def parse_define_xml(raw_bytes: bytes, *, filename: Optional[str] = None) -> Par
             if not item_oid:
                 continue
             raw_order = (ref_el.attrib.get("OrderNumber") or "").strip()
-            order_num = int(raw_order) if raw_order.isdigit() else (10_000 + doc_idx)
+            if not raw_order:
+                order_num = 10_000 + doc_idx
+            else:
+                if (
+                    len(raw_order) > MAX_ORDER_NUMBER_DIGITS
+                    or not (raw_order.isascii() and raw_order.isdigit())
+                ):
+                    raise DefineXmlValidationError(
+                        code="INVALID_DEFINE_XML_ORDER_NUMBER",
+                        message=(
+                            "INVALID_DEFINE_XML_ORDER_NUMBER: ItemRef OrderNumber must be a "
+                            f"non-negative integer with at most {MAX_ORDER_NUMBER_DIGITS} digits."
+                        ),
+                        status_code=422,
+                    )
+                try:
+                    order_num = int(raw_order)
+                except ValueError as exc:
+                    raise DefineXmlValidationError(
+                        code="INVALID_DEFINE_XML_ORDER_NUMBER",
+                        message="INVALID_DEFINE_XML_ORDER_NUMBER: Invalid numeric OrderNumber attribute.",
+                        status_code=422,
+                    ) from exc
             refs.append((order_num, doc_idx, item_oid))
         refs.sort(key=lambda t: (t[0], t[1]))
 
@@ -627,6 +667,17 @@ def parse_define_xml(raw_bytes: bytes, *, filename: Optional[str] = None) -> Par
             status_code=422,
         )
 
+    populated_item_groups = [ig for ig in item_groups if len(ig.variables) > 0]
+    if not populated_item_groups:
+        raise DefineXmlValidationError(
+            code="NO_DEFINED_VARIABLES_IN_DEFINE_XML",
+            message=(
+                "NO_DEFINED_VARIABLES_IN_DEFINE_XML: Define-XML contains no <ItemGroupDef> "
+                "with resolved <ItemRef>/<ItemDef> variable definitions."
+            ),
+            status_code=422,
+        )
+
     return ParsedDefineXml(
         safe_filename=safe_filename,
         sha256=sha256_hex,
@@ -634,7 +685,7 @@ def parse_define_xml(raw_bytes: bytes, *, filename: Optional[str] = None) -> Par
         define_version_attr=define_version_attr,
         odm_namespace=ODM_NAMESPACE,
         def_namespace=def_ns,
-        item_groups=item_groups,
+        item_groups=populated_item_groups,
     )
 
 
@@ -749,21 +800,109 @@ def _select_item_group(
     return best_ig
 
 
+def _hash_text_short(value: str) -> str:
+    return hashlib.sha256(value.strip().encode("utf-8")).hexdigest()[:12]
+
+
+def _hash_value_labels_short(value_labels: Dict[str, str]) -> str:
+    canonical = json.dumps(
+        dict(value_labels),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+
+
+def _parse_define_sync_marker(
+    description: Optional[str],
+) -> Tuple[str, Optional[Dict[str, Optional[str]]]]:
+    """
+    Split a `DatasetVariable.description` into `(clean_body, sync_hashes)` where `sync_hashes`
+    is present only when the description ends with a Define-XML provenance marker.
+    """
+    raw = (description or "").strip()
+    if not raw:
+        return "", None
+    match = _DEFINE_SYNC_MARKER_RE.search(raw)
+    if not match:
+        return raw, None
+    body = raw[: match.start()].strip()
+    lbl_h, vl_h, desc_h = match.groups()
+    return body, {
+        "label": None if lbl_h == "-" else lbl_h,
+        "value_labels": None if vl_h == "-" else vl_h,
+        "description": None if desc_h == "-" else desc_h,
+    }
+
+
+def _build_define_sync_description(
+    *,
+    origin_body: Optional[str],
+    define_owned_label: Optional[str],
+    define_owned_vlabels: Optional[Dict[str, str]],
+) -> str:
+    lbl_h = _hash_text_short(define_owned_label) if (define_owned_label and define_owned_label.strip()) else "-"
+    vl_h = (
+        _hash_value_labels_short(define_owned_vlabels)
+        if (isinstance(define_owned_vlabels, dict) and len(define_owned_vlabels) > 0)
+        else "-"
+    )
+    clean_body = (origin_body or "").strip()
+    desc_h = _hash_text_short(clean_body) if clean_body else "-"
+    marker = f"[define-sync:v1;l={lbl_h};v={vl_h};d={desc_h}]"
+    return f"{clean_body} {marker}" if clean_body else marker
+
+
 def _detect_manual_override_fields(
     overlay: Optional[DatasetVariable],
     intrinsic_label: Optional[str],
 ) -> List[str]:
-    """Identify which #17 codebook fields already carry researcher-authored manual overrides."""
+    """
+    Identify which #17 codebook fields carry researcher-authored manual overrides.
+    Fields whose current values still match a prior Define-XML provenance hash are recognized
+    as Define-XML managed (updatable by newer Define-XML specs) rather than manual edits;
+    any subsequent researcher modification breaks the hash and is strictly protected.
+    """
     if overlay is None:
         return []
+
+    desc_body, sync_hashes = _parse_define_sync_marker(overlay.description)
     fields: List[str] = []
     intrinsic_clean = (intrinsic_label or "").strip()
+
     if overlay.label and overlay.label.strip() and overlay.label.strip() != intrinsic_clean:
-        fields.append("label")
+        label_matches_sync = bool(
+            sync_hashes
+            and sync_hashes.get("label")
+            and _hash_text_short(overlay.label) == sync_hashes["label"]
+        )
+        if not label_matches_sync:
+            fields.append("label")
+
     if isinstance(overlay.value_labels, dict) and len(overlay.value_labels) > 0:
-        fields.append("value_labels")
+        vl_matches_sync = bool(
+            sync_hashes
+            and sync_hashes.get("value_labels")
+            and _hash_value_labels_short(overlay.value_labels) == sync_hashes["value_labels"]
+        )
+        if not vl_matches_sync:
+            fields.append("value_labels")
+
     if overlay.description and overlay.description.strip():
-        fields.append("description")
+        if sync_hashes is None:
+            fields.append("description")
+        else:
+            expected_desc_h = sync_hashes.get("description")
+            if expected_desc_h is None:
+                # Marker-only description: manual only if researcher added text before marker
+                if desc_body:
+                    fields.append("description")
+            else:
+                if not desc_body or _hash_text_short(desc_body) != expected_desc_h:
+                    fields.append("description")
+
     if overlay.is_type_overridden:
         fields.append("effective_data_type")
     if overlay.clinical_role and overlay.clinical_role != "general":
@@ -773,6 +912,165 @@ def _detect_manual_override_fields(
     if isinstance(overlay.missing_codes, list) and len(overlay.missing_codes) > 0:
         fields.append("missing_codes")
     return fields
+
+
+def _resolve_verified_dataset_file_path(
+    dataset: Dataset,
+    ds_file: DatasetFile,
+) -> Tuple[Path, Path]:
+    """
+    Fail-closed path confinement & permission verifier executed BEFORE reading any dataset file.
+    1. Resolves active `app.config.UPLOAD_DIR` (rejecting missing or symlinked upload roots).
+    2. Rejects `..`, symlinks at every path component via `os.lstat`, and `.deleting`/`.staging`.
+    3. Confines `ds_file.file_path` inside `UPLOAD_DIR` (and inside `dataset.folder_path` when set).
+    4. For `DatasetType.RAW`, strictly verifies regular file mode `0o444` and folder mode `0o555`.
+    """
+    raw_root = Path(app_config.UPLOAD_DIR).expanduser()
+    try:
+        root_st = os.lstat(raw_root)
+    except OSError as exc:
+        raise DefineXmlValidationError(
+            code="DATASET_PATH_OR_PERMISSION_VIOLATION",
+            message="DATASET_PATH_OR_PERMISSION_VIOLATION: Configured UPLOAD_DIR is unavailable.",
+            status_code=422,
+        ) from exc
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+        raise DefineXmlValidationError(
+            code="DATASET_PATH_OR_PERMISSION_VIOLATION",
+            message="DATASET_PATH_OR_PERMISSION_VIOLATION: Configured UPLOAD_DIR must be a real non-symlink directory.",
+            status_code=422,
+        )
+    try:
+        resolved_root = raw_root.resolve(strict=True)
+    except OSError as exc:
+        raise DefineXmlValidationError(
+            code="DATASET_PATH_OR_PERMISSION_VIOLATION",
+            message="DATASET_PATH_OR_PERMISSION_VIOLATION: Failed to resolve UPLOAD_DIR.",
+            status_code=422,
+        ) from exc
+
+    raw_file_str = (ds_file.file_path or "").strip()
+    if not raw_file_str:
+        raise DefineXmlValidationError(
+            code="DATASET_PATH_OR_PERMISSION_VIOLATION",
+            message="DATASET_PATH_OR_PERMISSION_VIOLATION: Dataset file path is missing.",
+            status_code=422,
+        )
+
+    candidate_file = Path(raw_file_str).expanduser()
+    if ".." in candidate_file.parts:
+        raise DefineXmlValidationError(
+            code="DATASET_PATH_OR_PERMISSION_VIOLATION",
+            message="DATASET_PATH_OR_PERMISSION_VIOLATION: Path traversal ('..') in dataset file path is forbidden.",
+            status_code=422,
+        )
+
+    resolved_file = WorkspaceGuard._verify_confined_nonsymlink_path(candidate_file, resolved_root)
+    if resolved_file is None:
+        raise DefineXmlValidationError(
+            code="DATASET_PATH_OR_PERMISSION_VIOLATION",
+            message=(
+                "DATASET_PATH_OR_PERMISSION_VIOLATION: Dataset file path is missing, contains a "
+                "symlink, or escapes UPLOAD_DIR."
+            ),
+            status_code=422,
+        )
+
+    rel_parts = resolved_file.relative_to(resolved_root).parts
+    if not rel_parts or rel_parts[0] in (".deleting", ".staging"):
+        raise DefineXmlValidationError(
+            code="DATASET_PATH_OR_PERMISSION_VIOLATION",
+            message="DATASET_PATH_OR_PERMISSION_VIOLATION: Dataset file resides in staging/deletion space.",
+            status_code=422,
+        )
+
+    try:
+        file_st = os.lstat(resolved_file)
+    except OSError as exc:
+        raise DefineXmlValidationError(
+            code="DATASET_PATH_OR_PERMISSION_VIOLATION",
+            message="DATASET_PATH_OR_PERMISSION_VIOLATION: Dataset file is not accessible on disk.",
+            status_code=422,
+        ) from exc
+    if stat.S_ISLNK(file_st.st_mode) or not stat.S_ISREG(file_st.st_mode):
+        raise DefineXmlValidationError(
+            code="DATASET_PATH_OR_PERMISSION_VIOLATION",
+            message="DATASET_PATH_OR_PERMISSION_VIOLATION: Dataset file must be a regular non-symlink file.",
+            status_code=422,
+        )
+
+    folder_raw = (dataset.folder_path or "").strip()
+    if folder_raw:
+        candidate_folder = Path(folder_raw).expanduser()
+        if ".." in candidate_folder.parts:
+            raise DefineXmlValidationError(
+                code="DATASET_PATH_OR_PERMISSION_VIOLATION",
+                message="DATASET_PATH_OR_PERMISSION_VIOLATION: Path traversal ('..') in dataset folder_path is forbidden.",
+                status_code=422,
+            )
+        resolved_folder = WorkspaceGuard._verify_confined_nonsymlink_path(candidate_folder, resolved_root)
+        if resolved_folder is None:
+            raise DefineXmlValidationError(
+                code="DATASET_PATH_OR_PERMISSION_VIOLATION",
+                message=(
+                    "DATASET_PATH_OR_PERMISSION_VIOLATION: Dataset folder_path is missing, "
+                    "symlinked, or escapes UPLOAD_DIR."
+                ),
+                status_code=422,
+            )
+        folder_rel = resolved_folder.relative_to(resolved_root).parts
+        if not folder_rel or folder_rel[0] in (".deleting", ".staging"):
+            raise DefineXmlValidationError(
+                code="DATASET_PATH_OR_PERMISSION_VIOLATION",
+                message="DATASET_PATH_OR_PERMISSION_VIOLATION: Dataset folder resides in staging/deletion space.",
+                status_code=422,
+            )
+        if not resolved_file.is_relative_to(resolved_folder):
+            raise DefineXmlValidationError(
+                code="DATASET_PATH_OR_PERMISSION_VIOLATION",
+                message="DATASET_PATH_OR_PERMISSION_VIOLATION: Dataset file escapes its registered dataset folder.",
+                status_code=422,
+            )
+        if dataset.type == DatasetType.RAW:
+            try:
+                dir_st = os.lstat(resolved_folder)
+            except OSError as exc:
+                raise DefineXmlValidationError(
+                    code="DATASET_PATH_OR_PERMISSION_VIOLATION",
+                    message="DATASET_PATH_OR_PERMISSION_VIOLATION: RAW dataset folder is inaccessible.",
+                    status_code=422,
+                ) from exc
+            if (
+                stat.S_ISLNK(dir_st.st_mode)
+                or not stat.S_ISDIR(dir_st.st_mode)
+                or stat.S_IMODE(dir_st.st_mode) != RAW_DIR_READONLY_MODE
+            ):
+                raise DefineXmlValidationError(
+                    code="DATASET_PATH_OR_PERMISSION_VIOLATION",
+                    message=(
+                        "DATASET_PATH_OR_PERMISSION_VIOLATION: RAW dataset directory must hold "
+                        f"read-only mode 0o555 (actual {oct(stat.S_IMODE(dir_st.st_mode))})."
+                    ),
+                    status_code=422,
+                )
+    elif dataset.type == DatasetType.RAW:
+        raise DefineXmlValidationError(
+            code="DATASET_PATH_OR_PERMISSION_VIOLATION",
+            message="DATASET_PATH_OR_PERMISSION_VIOLATION: RAW dataset is missing folder_path.",
+            status_code=422,
+        )
+
+    if dataset.type == DatasetType.RAW and stat.S_IMODE(file_st.st_mode) != RAW_FILE_READONLY_MODE:
+        raise DefineXmlValidationError(
+            code="DATASET_PATH_OR_PERMISSION_VIOLATION",
+            message=(
+                "DATASET_PATH_OR_PERMISSION_VIOLATION: RAW dataset file must hold read-only mode "
+                f"0o444 (actual {oct(stat.S_IMODE(file_st.st_mode))})."
+            ),
+            status_code=422,
+        )
+
+    return resolved_root, resolved_file
 
 
 def _format_origin_description(spec_version: str, origin: Optional[DefineXmlOriginInfo]) -> Optional[str]:
@@ -794,6 +1092,7 @@ class DefineXmlService:
         db: Session,
         dataset: Dataset,
         ds_file: DatasetFile,
+        verified_file_path: Path,
         parsed: ParsedDefineXml,
         item_group_oid: Optional[str] = None,
     ) -> Tuple[
@@ -806,7 +1105,7 @@ class DefineXmlService:
         Dict[str, Optional[str]],
         Dict[str, DatasetVariable],
     ]:
-        file_path = Path(ds_file.file_path)
+        file_path = verified_file_path
         df = CodebookService.read_tabular_for_profiling(file_path)
         actual_columns = [str(c) for c in df.columns]
         inferred_map = CodebookService.extract_inferred_types(file_path, ds_file, df)
@@ -863,7 +1162,7 @@ class DefineXmlService:
             current_label = (
                 ov.label if (ov is not None and ov.label is not None) else intrinsic_lbl
             )
-            current_vlabels = (
+            raw_current_vlabels = (
                 dict(ov.value_labels)
                 if (ov is not None and isinstance(ov.value_labels, dict) and ov.value_labels)
                 else None
@@ -878,7 +1177,8 @@ class DefineXmlService:
                         column_name=col_name,
                         alignment_status="dataset_only",
                         dataset_label=current_label,
-                        current_value_labels=current_vlabels,
+                        # Q2-strict: no spec-declared CodeList -> never echo arbitrary overlay keys
+                        current_value_labels=None,
                         has_manual_override=has_manual,
                         manual_override_fields=manual_fields,
                         can_apply=False,
@@ -894,8 +1194,15 @@ class DefineXmlService:
             codelist_differs = bool(
                 cl is not None
                 and cl.coded_values
-                and (current_vlabels or {}) != cl.coded_values
+                and (raw_current_vlabels or {}) != cl.coded_values
             )
+            # Q2-strict: retain ONLY keys already declared in Define-XML CodeList (zero raw/unmapped keys)
+            safe_current_vlabels: Optional[Dict[str, str]] = None
+            if cl is not None and cl.coded_values and raw_current_vlabels:
+                filtered_vl = {
+                    k: v for k, v in raw_current_vlabels.items() if k in cl.coded_values
+                }
+                safe_current_vlabels = filtered_vl or None
 
             # Q2-strict unmapped code counting (integer counts ONLY; zero raw value echo!)
             checked_non_missing = 0
@@ -934,7 +1241,7 @@ class DefineXmlService:
                     ),
                     origin=dvar.origin,
                     codelist=cl,
-                    current_value_labels=current_vlabels,
+                    current_value_labels=safe_current_vlabels,
                     codelist_differs=codelist_differs,
                     checked_non_missing_count=checked_non_missing,
                     unmapped_code_count=unmapped_count,
@@ -994,13 +1301,21 @@ class DefineXmlService:
         """Strictly read-only alignment inspection between uploaded Define-XML and dataset."""
         parsed = parse_define_xml(xml_bytes, filename=define_filename)
         ds_file, _ = CodebookService.resolve_target_file(db, dataset, file_id=file_id)
+        resolved_root, verified_file_path = _resolve_verified_dataset_file_path(dataset, ds_file)
 
-        guard = WorkspaceGuard(db)
-        raw_snapshot = (
-            guard.snapshot_raw_files([dataset.id])
-            if dataset.type == DatasetType.RAW
-            else None
-        )
+        guard = WorkspaceGuard(db, workspace_root=resolved_root)
+        try:
+            raw_snapshot = (
+                guard.snapshot_raw_files([dataset.id], enforce_readonly_modes=True)
+                if dataset.type == DatasetType.RAW
+                else None
+            )
+        except ReadOnlyDatasetViolationError as exc:
+            raise DefineXmlValidationError(
+                code="DATASET_PATH_OR_PERMISSION_VIOLATION",
+                message=f"DATASET_PATH_OR_PERMISSION_VIOLATION: {exc}",
+                status_code=422,
+            ) from exc
 
         (
             matched_group,
@@ -1015,12 +1330,20 @@ class DefineXmlService:
             db=db,
             dataset=dataset,
             ds_file=ds_file,
+            verified_file_path=verified_file_path,
             parsed=parsed,
             item_group_oid=item_group_oid,
         )
 
         if raw_snapshot is not None:
-            guard.verify_raw_files_unchanged(raw_snapshot)
+            try:
+                guard.verify_raw_files_unchanged(raw_snapshot)
+            except ReadOnlyDatasetViolationError as exc:
+                raise DefineXmlValidationError(
+                    code="DATASET_PATH_OR_PERMISSION_VIOLATION",
+                    message=f"DATASET_PATH_OR_PERMISSION_VIOLATION: {exc}",
+                    status_code=422,
+                ) from exc
 
         matched_items = [a for a in alignments if a.alignment_status == "matched"]
         ds_only_cols = [a.column_name for a in alignments if a.alignment_status == "dataset_only"]
@@ -1105,13 +1428,21 @@ class DefineXmlService:
 
         parsed = parse_define_xml(xml_bytes, filename=define_filename)
         ds_file, _ = CodebookService.resolve_target_file(db, dataset, file_id=file_id)
+        resolved_root, verified_file_path = _resolve_verified_dataset_file_path(dataset, ds_file)
 
-        guard = WorkspaceGuard(db)
-        raw_snapshot = (
-            guard.snapshot_raw_files([dataset.id])
-            if dataset.type == DatasetType.RAW
-            else None
-        )
+        guard = WorkspaceGuard(db, workspace_root=resolved_root)
+        try:
+            raw_snapshot = (
+                guard.snapshot_raw_files([dataset.id], enforce_readonly_modes=True)
+                if dataset.type == DatasetType.RAW
+                else None
+            )
+        except ReadOnlyDatasetViolationError as exc:
+            raise DefineXmlValidationError(
+                code="DATASET_PATH_OR_PERMISSION_VIOLATION",
+                message=f"DATASET_PATH_OR_PERMISSION_VIOLATION: {exc}",
+                status_code=422,
+            ) from exc
 
         (
             matched_group,
@@ -1126,6 +1457,7 @@ class DefineXmlService:
             db=db,
             dataset=dataset,
             ds_file=ds_file,
+            verified_file_path=verified_file_path,
             parsed=parsed,
             item_group_oid=item_group_oid,
         )
@@ -1158,12 +1490,18 @@ class DefineXmlService:
                 skipped_manual: List[str] = []
 
                 next_label = row.label if row is not None else None
+                define_owned_label: Optional[str] = None
+                if row is not None and row.label and "label" not in manual_fields:
+                    _, existing_sync = _parse_define_sync_marker(row.description)
+                    if existing_sync and existing_sync.get("label"):
+                        define_owned_label = row.label
                 if dvar.label and dvar.label.strip():
                     candidate_label = dvar.label.strip()[:255]
                     if preserve_manual_overrides and "label" in manual_fields:
                         skipped_manual.append("label")
                     elif (next_label or "").strip() != candidate_label:
                         next_label = candidate_label
+                        define_owned_label = candidate_label
                         updated_fields.append("label")
 
                 next_vlabels = (
@@ -1171,22 +1509,46 @@ class DefineXmlService:
                     if (row is not None and isinstance(row.value_labels, dict) and row.value_labels)
                     else None
                 )
+                define_owned_vlabels: Optional[Dict[str, str]] = None
+                if next_vlabels and "value_labels" not in manual_fields:
+                    _, existing_sync = _parse_define_sync_marker(row.description if row is not None else None)
+                    if existing_sync and existing_sync.get("value_labels"):
+                        define_owned_vlabels = next_vlabels
                 if dvar.codelist is not None and dvar.codelist.coded_values:
                     candidate_vl = dict(dvar.codelist.coded_values)
                     if preserve_manual_overrides and "value_labels" in manual_fields:
                         skipped_manual.append("value_labels")
                     elif (next_vlabels or {}) != candidate_vl:
                         next_vlabels = candidate_vl
+                        define_owned_vlabels = candidate_vl
                         updated_fields.append("value_labels")
 
+                current_desc_body, _ = _parse_define_sync_marker(row.description if row is not None else None)
                 next_desc = row.description if row is not None else None
                 origin_note = _format_origin_description(parsed.spec_version, dvar.origin)
+                desc_is_protected_manual = preserve_manual_overrides and "description" in manual_fields
                 if origin_note:
-                    if preserve_manual_overrides and "description" in manual_fields:
+                    if desc_is_protected_manual:
                         skipped_manual.append("description")
-                    elif (next_desc or "").strip() != origin_note:
-                        next_desc = origin_note
+                    elif current_desc_body != origin_note:
                         updated_fields.append("description")
+                        next_desc = _build_define_sync_description(
+                            origin_body=origin_note,
+                            define_owned_label=define_owned_label,
+                            define_owned_vlabels=define_owned_vlabels,
+                        )
+                if updated_fields and not desc_is_protected_manual:
+                    # Keep provenance hashes synchronized with Define-managed label/value_labels/origin
+                    effective_body = (
+                        origin_note
+                        if (origin_note and ("description" in updated_fields or current_desc_body == origin_note))
+                        else current_desc_body
+                    )
+                    next_desc = _build_define_sync_description(
+                        origin_body=effective_body or None,
+                        define_owned_label=define_owned_label,
+                        define_owned_vlabels=define_owned_vlabels,
+                    )
 
                 if skipped_manual:
                     preserved_count += 1
@@ -1230,7 +1592,14 @@ class DefineXmlService:
 
             db.flush()
             if raw_snapshot is not None:
-                guard.verify_raw_files_unchanged(raw_snapshot)
+                try:
+                    guard.verify_raw_files_unchanged(raw_snapshot)
+                except ReadOnlyDatasetViolationError as exc:
+                    raise DefineXmlValidationError(
+                        code="DATASET_PATH_OR_PERMISSION_VIOLATION",
+                        message=f"DATASET_PATH_OR_PERMISSION_VIOLATION: {exc}",
+                        status_code=422,
+                    ) from exc
             db.commit()
         except Exception:
             db.rollback()
@@ -1243,8 +1612,8 @@ class DefineXmlService:
             intrinsic_labels=intrinsic_labels,
             overlay_by_col=overlay_by_col,
         )
-        refreshed_profile = CodebookService.get_variables_profile(db, dataset, file_id=ds_file.id)
 
+        # Q2-strict: NEVER embed DatasetVariableProfileResponse (frequencies[].value would echo raw cells)
         return DefineXmlApplyResponse(
             project_id=dataset.project_id or "",
             dataset_id=dataset.id,
@@ -1262,6 +1631,5 @@ class DefineXmlService:
             previous_codebook_revision=prev_revision,
             codebook_revision=next_revision,
             codebook_revision_changed=next_revision != prev_revision,
-            variables=refreshed_profile.variables,
             governance_notice=DEFINE_XML_GOVERNANCE_NOTICE,
         )

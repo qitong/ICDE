@@ -15,11 +15,13 @@ Cases:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import stat
+import tempfile
 
 from fastapi.testclient import TestClient
 import pandas as pd
@@ -164,9 +166,29 @@ def _make_client(test_db, tmp_path):
     return TestClient(app)
 
 
+@contextmanager
+def _unlocked_for_cleanup(*dirs: Path):
+    """Ensure 0o555/0o444 synthetic RAW fixtures are unlocked at teardown so pytest tmp_path cleanup succeeds."""
+    try:
+        yield
+    finally:
+        for d in dirs:
+            if d.exists() and not d.is_symlink():
+                try:
+                    os.chmod(d, 0o755)
+                except OSError:
+                    pass
+                for child in d.rglob("*"):
+                    if not child.is_symlink():
+                        try:
+                            os.chmod(child, 0o755 if child.is_dir() else 0o644)
+                        except OSError:
+                            pass
+
+
 def _seed_project_and_adsl(
     test_db,
-    tmp_path: Path,
+    upload_dir: Path,
     *,
     use_xpt: bool = False,
     rows: list[dict] | None = None,
@@ -175,8 +197,10 @@ def _seed_project_and_adsl(
     project_b = Project(id="syn-proj-b", name="SYN Project B")
     test_db.add_all([project_a, project_b])
 
-    raw_dir = tmp_path / "raw_adsl"
+    raw_dir = upload_dir / "raw_adsl"
     raw_dir.mkdir(parents=True, exist_ok=True)
+    raw_b_dir = upload_dir / "raw_b"
+    raw_b_dir.mkdir(parents=True, exist_ok=True)
     df = pd.DataFrame(
         rows
         or [
@@ -220,6 +244,8 @@ def _seed_project_and_adsl(
         )
 
     os.chmod(file_path, 0o444)
+    os.chmod(raw_dir, 0o555)
+    os.chmod(raw_b_dir, 0o555)
     raw_sha = hashlib.sha256(file_path.read_bytes()).hexdigest()
 
     ds_a = Dataset(
@@ -251,18 +277,21 @@ def _seed_project_and_adsl(
         name="SYN_OTHER_B",
         project_id="syn-proj-b",
         type=DatasetType.RAW,
-        folder_path=str(tmp_path / "raw_b"),
+        folder_path=str(raw_b_dir),
     )
     test_db.add_all([ds_a, ds_file_a, ds_b])
     test_db.commit()
-    return file_path, raw_sha
+    return raw_dir, raw_b_dir, file_path, raw_sha
 
 
-def test_syn_defxml_01_v21_and_v20_alignment_and_selective_backfill(test_db, tmp_path):
-    """SYN-DEFXML-01: v2.1 & v2.0 read-only inspect, selective #17 apply, Table 1 revision sync, RAW 0o444 intact."""
-    raw_path, raw_sha = _seed_project_and_adsl(test_db, tmp_path, use_xpt=True)
+def test_syn_defxml_01_v21_and_v20_alignment_and_selective_backfill(
+    test_db, tmp_path, isolate_upload_and_secret_paths
+):
+    """SYN-DEFXML-01: v2.1 & v2.0 read-only inspect, selective #17 apply, Table 1 revision sync, RAW 0o444/0o555 intact."""
+    upload_dir: Path = isolate_upload_and_secret_paths["upload_dir"]
+    raw_dir, raw_b_dir, raw_path, raw_sha = _seed_project_and_adsl(test_db, upload_dir, use_xpt=True)
 
-    with _make_client(test_db, tmp_path) as client:
+    with _unlocked_for_cleanup(raw_dir, raw_b_dir), _make_client(test_db, tmp_path) as client:
         before_db = _snapshot_all_tables(test_db)
 
         # 1. Read-only inspect with Define-XML v2.1 (multi-domain, auto-matches ADSL)
@@ -350,6 +379,7 @@ def test_syn_defxml_01_v21_and_v20_alignment_and_selective_backfill(test_db, tmp
         )
         assert apply_resp.status_code == 200, apply_resp.text
         applied = apply_resp.json()
+        assert "variables" not in applied
         assert applied["applied_count"] == 2
         assert applied["preserved_manual_override_count"] == 0
         assert applied["previous_codebook_revision"] == data_v21["codebook_revision"]
@@ -374,16 +404,20 @@ def test_syn_defxml_01_v21_and_v20_alignment_and_selective_backfill(test_db, tmp
         assert t1_after.json()["source"]["codebook_revision"] == applied["codebook_revision"]
         assert t1_after.json()["source"]["codebook_revision"] != t1_before.json()["source"]["codebook_revision"]
 
-    # RAW file permissions (0o444) and SHA-256 must be strictly unchanged
-    assert stat.S_IMODE(raw_path.stat().st_mode) == 0o444
-    assert hashlib.sha256(raw_path.read_bytes()).hexdigest() == raw_sha
+        # RAW file permissions (0o444), dir mode (0o555), and SHA-256 must be strictly unchanged
+        assert stat.S_IMODE(raw_path.stat().st_mode) == 0o444
+        assert stat.S_IMODE(raw_dir.stat().st_mode) == 0o555
+        assert hashlib.sha256(raw_path.read_bytes()).hexdigest() == raw_sha
 
 
-def test_syn_defxml_02_unmapped_q2_zero_echo_and_manual_override_protection(test_db, tmp_path):
+def test_syn_defxml_02_unmapped_q2_zero_echo_and_manual_override_protection(
+    test_db, tmp_path, isolate_upload_and_secret_paths
+):
     """SYN-DEFXML-02: Unmapped CodeList values report count only (Q2 zero raw echo); manual overrides protected."""
-    raw_path, raw_sha = _seed_project_and_adsl(
+    upload_dir: Path = isolate_upload_and_secret_paths["upload_dir"]
+    raw_dir, raw_b_dir, raw_path, raw_sha = _seed_project_and_adsl(
         test_db,
-        tmp_path,
+        upload_dir,
         use_xpt=False,
         rows=[
             {"SUBJID": "SYN-001", "AGE": 52, "SEX": "M", "ARM": "SYN-A", "EXTRA_COL": "E1"},
@@ -425,7 +459,7 @@ def test_syn_defxml_02_unmapped_q2_zero_echo_and_manual_override_protection(test
     )
     test_db.commit()
 
-    with _make_client(test_db, tmp_path) as client:
+    with _unlocked_for_cleanup(raw_dir, raw_b_dir), _make_client(test_db, tmp_path) as client:
         inspect_resp = client.post(
             "/api/datasets/syn-ds-a/define-xml/inspect",
             params={"project_id": "syn-proj-a"},
@@ -458,7 +492,11 @@ def test_syn_defxml_02_unmapped_q2_zero_echo_and_manual_override_protection(test
             },
         )
         assert apply_protected.status_code == 200, apply_protected.text
+        # Q2 STRICT: /apply response body MUST NEVER echo any raw cell value!
+        assert "SYN_UNMAPPED_SECRET_A" not in apply_protected.text
+        assert "SYN_UNMAPPED_SECRET_B" not in apply_protected.text
         res_prot = apply_protected.json()
+        assert "variables" not in res_prot
         assert res_prot["preserved_manual_override_count"] == 1
         applied_map = {r["column_name"]: r for r in res_prot["applied_columns"]}
         assert applied_map["AGE"]["updated_fields"] == []
@@ -467,7 +505,10 @@ def test_syn_defxml_02_unmapped_q2_zero_echo_and_manual_override_protection(test
         assert "label" in applied_map["SEX"]["updated_fields"]
         assert "value_labels" in applied_map["SEX"]["updated_fields"]
 
-        vars_after_prot = {v["column_name"]: v for v in res_prot["variables"]}
+        vars_after_prot = {
+            v["column_name"]: v
+            for v in client.get("/api/datasets/syn-ds-a/variables", params={"project_id": "syn-proj-a"}).json()["variables"]
+        }
         assert vars_after_prot["AGE"]["label"] == "研究者手工年龄标签"
         assert vars_after_prot["AGE"]["description"] == "手工保留说明"
         assert vars_after_prot["SEX"]["label"] == "Sex of Subject"
@@ -487,20 +528,26 @@ def test_syn_defxml_02_unmapped_q2_zero_echo_and_manual_override_protection(test
             },
         )
         assert apply_override.status_code == 200, apply_override.text
-        vars_after_ov = {v["column_name"]: v for v in apply_override.json()["variables"]}
+        assert "SYN_UNMAPPED_SECRET_A" not in apply_override.text
+        assert "SYN_UNMAPPED_SECRET_B" not in apply_override.text
+        vars_after_ov = {
+            v["column_name"]: v
+            for v in client.get("/api/datasets/syn-ds-a/variables", params={"project_id": "syn-proj-a"}).json()["variables"]
+        }
         assert vars_after_ov["AGE"]["label"] == "Age at Screening (Years)"
         assert vars_after_ov["AGE"]["clinical_role"] == "baseline_covariate"
 
-    assert stat.S_IMODE(raw_path.stat().st_mode) == 0o444
-    assert hashlib.sha256(raw_path.read_bytes()).hexdigest() == raw_sha
+        assert stat.S_IMODE(raw_path.stat().st_mode) == 0o444
+        assert hashlib.sha256(raw_path.read_bytes()).hexdigest() == raw_sha
 
 
 def test_syn_defxml_03_fail_closed_xxe_corrupt_namespace_oversize_and_cross_project(
     test_db, tmp_path, isolate_upload_and_secret_paths
 ):
     """SYN-DEFXML-03: All adversarial, malformed, non-Define, oversized, and cross-project requests fail closed."""
-    raw_path, raw_sha = _seed_project_and_adsl(test_db, tmp_path, use_xpt=False)
     upload_dir: Path = isolate_upload_and_secret_paths["upload_dir"]
+    raw_dir, raw_b_dir, raw_path, raw_sha = _seed_project_and_adsl(test_db, upload_dir, use_xpt=False)
+    before_upload_entries = sorted(p.relative_to(upload_dir).as_posix() for p in upload_dir.rglob("*"))
 
     xxe_payload = (
         '<?xml version="1.0" encoding="UTF-8"?>'
@@ -538,7 +585,7 @@ def test_syn_defxml_03_fail_closed_xxe_corrupt_namespace_oversize_and_cross_proj
         '<Study OID="S1"><MetaDataVersion OID="M1" def:DefineVersion="1.0.0"/></Study></ODM>'
     )
 
-    with _make_client(test_db, tmp_path) as client:
+    with _unlocked_for_cleanup(raw_dir, raw_b_dir), _make_client(test_db, tmp_path) as client:
         before_db = _snapshot_all_tables(test_db)
 
         # 1. XXE UTF-8, UTF-16 BOM, PUBLIC DTD, custom entity
@@ -576,7 +623,7 @@ def test_syn_defxml_03_fail_closed_xxe_corrupt_namespace_oversize_and_cross_proj
             assert res.status_code == expected_status, (fname, res.status_code, res.text)
             assert res.json()["code"] == expected_code
 
-        # 3. Oversized (> 10 MB)
+        # 3. Oversized (> 10 MB XML part -> 422; > 10 MB + 256 KB envelope -> 413)
         oversized = b"<ODM>" + (b"A" * (10 * 1024 * 1024 + 64)) + b"</ODM>"
         res_big = client.post(
             "/api/datasets/syn-ds-a/define-xml/inspect",
@@ -626,7 +673,341 @@ def test_syn_defxml_03_fail_closed_xxe_corrupt_namespace_oversize_and_cross_proj
 
         # Zero DB mutations, zero upload disk residue, RAW file untouched
         assert _snapshot_all_tables(test_db) == before_db
-        assert list(upload_dir.iterdir()) == []
+        after_upload_entries = sorted(p.relative_to(upload_dir).as_posix() for p in upload_dir.rglob("*"))
+        assert after_upload_entries == before_upload_entries
+        assert stat.S_IMODE(raw_path.stat().st_mode) == 0o444
+        assert hashlib.sha256(raw_path.read_bytes()).hexdigest() == raw_sha
 
-    assert stat.S_IMODE(raw_path.stat().st_mode) == 0o444
-    assert hashlib.sha256(raw_path.read_bytes()).hexdigest() == raw_sha
+
+def test_r1_p1_1_q2_zero_raw_echo_with_preexisting_overlay_and_apply_summary(
+    test_db, tmp_path, isolate_upload_and_secret_paths
+):
+    """R1 P1-1: Pre-existing #17 overlay keys outside Define CodeList and /apply never leak raw cell values."""
+    upload_dir: Path = isolate_upload_and_secret_paths["upload_dir"]
+    raw_dir, raw_b_dir, _, _ = _seed_project_and_adsl(
+        test_db,
+        upload_dir,
+        use_xpt=False,
+        rows=[
+            {"SUBJID": "SYN-001", "AGE": 52, "SEX": "SYN_UNMAPPED_SECRET_A", "ARM": "SYN-A", "EXTRA_COL": "SYN_EXTRA_CELL"},
+            {"SUBJID": "SYN-002", "AGE": 61, "SEX": "M", "ARM": "SYN-B", "EXTRA_COL": "SYN_EXTRA_CELL"},
+        ],
+    )
+    # Seed #17 overlays containing undeclared secret keys on BOTH matched SEX and dataset_only EXTRA_COL
+    test_db.add_all(
+        [
+            DatasetVariable(
+                dataset_id="syn-ds-a",
+                file_id="syn-file-a",
+                column_name="SEX",
+                column_order=2,
+                inferred_data_type="categorical",
+                effective_data_type="categorical",
+                is_type_overridden=False,
+                value_labels={
+                    "SYN_UNMAPPED_SECRET_A": "SECRET_OVERLAY_DECODE",
+                    "M": "Male Overlay",
+                },
+                missing_codes=[],
+            ),
+            DatasetVariable(
+                dataset_id="syn-ds-a",
+                file_id="syn-file-a",
+                column_name="EXTRA_COL",
+                column_order=4,
+                inferred_data_type="categorical",
+                effective_data_type="categorical",
+                is_type_overridden=False,
+                value_labels={"SYN_EXTRA_CELL": "SECRET_EXTRA_DECODE"},
+                missing_codes=[],
+            ),
+        ]
+    )
+    test_db.commit()
+
+    with _unlocked_for_cleanup(raw_dir, raw_b_dir), _make_client(test_db, tmp_path) as client:
+        inspect_resp = client.post(
+            "/api/datasets/syn-ds-a/define-xml/inspect",
+            params={"project_id": "syn-proj-a"},
+            files={"file": ("SYN_DEFINE_V21.xml", DEFINE_XML_V21_MULTI.encode("utf-8"), "application/xml")},
+        )
+        assert inspect_resp.status_code == 200, inspect_resp.text
+        for forbidden in ("SYN_UNMAPPED_SECRET_A", "SECRET_OVERLAY_DECODE", "SYN_EXTRA_CELL", "SECRET_EXTRA_DECODE"):
+            assert forbidden not in inspect_resp.text
+
+        by_col = {v["column_name"]: v for v in inspect_resp.json()["variables"]}
+        assert by_col["SEX"]["current_value_labels"] == {"M": "Male Overlay"}
+        assert by_col["SEX"]["codelist_differs"] is True
+        assert by_col["SEX"]["unmapped_code_count"] == 1
+        assert by_col["EXTRA_COL"]["current_value_labels"] is None
+
+        # Apply ONLY AGE (SEX unchecked) AND apply SEX (checked): neither response may echo any raw cell value!
+        for selected, preserve in [(["AGE"], True), (["SEX"], False)]:
+            apply_resp = client.post(
+                "/api/datasets/syn-ds-a/define-xml/apply",
+                params={"project_id": "syn-proj-a"},
+                json={
+                    "define_xml": DEFINE_XML_V21_MULTI,
+                    "filename": "SYN_DEFINE_V21.xml",
+                    "selected_columns": selected,
+                    "preserve_manual_overrides": preserve,
+                },
+            )
+            assert apply_resp.status_code == 200, apply_resp.text
+            assert "variables" not in apply_resp.json()
+            for forbidden in ("SYN_UNMAPPED_SECRET_A", "SECRET_OVERLAY_DECODE", "SYN_EXTRA_CELL", "SECRET_EXTRA_DECODE"):
+                assert forbidden not in apply_resp.text
+
+
+def test_r1_p1_2_upload_dir_confinement_symlinks_and_raw_mode_enforcement(
+    test_db, tmp_path, isolate_upload_and_secret_paths
+):
+    """R1 P1-2: Path traversal (..), external symlinks, and tampered RAW 0o644/0o755 modes fail closed with 422."""
+    upload_dir: Path = isolate_upload_and_secret_paths["upload_dir"]
+    raw_dir, raw_b_dir, raw_path, _ = _seed_project_and_adsl(test_db, upload_dir, use_xpt=False)
+
+    # Create an external synthetic file strictly outside UPLOAD_DIR
+    external_csv = tmp_path / "SYN_EXTERNAL.csv"
+    external_csv.write_text("SUBJID,AGE,SEX,ARM,EXTRA_COL\nSYN-EXT,40,M,SYN-A,E1\n", encoding="utf-8")
+    os.chmod(external_csv, 0o444)
+
+    ds_file = test_db.query(DatasetFile).filter(DatasetFile.id == "syn-file-a").first()
+    assert ds_file is not None
+    original_path_str = ds_file.file_path
+
+    def _assert_both_endpoints_422(client: TestClient):
+        r_ins = client.post(
+            "/api/datasets/syn-ds-a/define-xml/inspect",
+            params={"project_id": "syn-proj-a"},
+            files={"file": ("SYN_DEFINE_V21.xml", DEFINE_XML_V21_MULTI.encode("utf-8"), "application/xml")},
+        )
+        assert r_ins.status_code == 422, r_ins.text
+        assert r_ins.json()["code"] == "DATASET_PATH_OR_PERMISSION_VIOLATION"
+
+        r_app = client.post(
+            "/api/datasets/syn-ds-a/define-xml/apply",
+            params={"project_id": "syn-proj-a"},
+            json={
+                "define_xml": DEFINE_XML_V21_MULTI,
+                "filename": "SYN_DEFINE_V21.xml",
+                "selected_columns": ["AGE"],
+            },
+        )
+        assert r_app.status_code == 422, r_app.text
+        assert r_app.json()["code"] == "DATASET_PATH_OR_PERMISSION_VIOLATION"
+
+    with _unlocked_for_cleanup(raw_dir, raw_b_dir), _make_client(test_db, tmp_path) as client:
+        # 1. Path traversal with '..' escaping UPLOAD_DIR
+        ds_file.file_path = str(raw_dir / ".." / ".." / "SYN_EXTERNAL.csv")
+        test_db.commit()
+        _assert_both_endpoints_422(client)
+
+        # 2. Symlink inside raw_dir pointing outside UPLOAD_DIR
+        os.chmod(raw_dir, 0o755)
+        symlink_path = raw_dir / "SYN_LINK.csv"
+        symlink_path.symlink_to(external_csv)
+        os.chmod(raw_dir, 0o555)
+        ds_file.file_path = str(symlink_path)
+        test_db.commit()
+        _assert_both_endpoints_422(client)
+
+        # Restore original file path and remove symlink
+        os.chmod(raw_dir, 0o755)
+        symlink_path.unlink()
+        ds_file.file_path = original_path_str
+        test_db.commit()
+
+        # 3. Tampered RAW directory mode (0o755 instead of 0o555)
+        _assert_both_endpoints_422(client)
+
+        # 4. Tampered RAW file mode (0o644 instead of 0o444) while dir is 0o555
+        os.chmod(raw_path, 0o644)
+        os.chmod(raw_dir, 0o555)
+        _assert_both_endpoints_422(client)
+
+
+def test_r1_p1_3_multipart_zero_disk_spool_and_envelope_size_limits(
+    test_db, tmp_path, isolate_upload_and_secret_paths, monkeypatch
+):
+    """R1 P1-3: 2 MB valid Define-XML multipart upload never triggers SpooledTemporaryFile disk spool; >10 MB + envelope rejected pre-spool."""
+    upload_dir: Path = isolate_upload_and_secret_paths["upload_dir"]
+    raw_dir, raw_b_dir, _, _ = _seed_project_and_adsl(test_db, upload_dir, use_xpt=False)
+
+    spool_calls: list[tuple] = []
+    orig_spooled = tempfile.SpooledTemporaryFile
+
+    def _forbid_spooled(*args, **kwargs):
+        spool_calls.append((args, kwargs))
+        return orig_spooled(*args, **kwargs)
+
+    monkeypatch.setattr(tempfile, "SpooledTemporaryFile", _forbid_spooled)
+
+    # Construct a 2 MB valid synthetic Define-XML (well above Starlette's 1 MB disk-spool threshold)
+    pad_comment = "<!-- " + ("S" * (2 * 1024 * 1024)) + " -->\n"
+    two_mb_xml = DEFINE_XML_V21_MULTI.replace("<Study ", pad_comment + "<Study ", 1).encode("utf-8")
+    assert len(two_mb_xml) > 2 * 1024 * 1024
+
+    with _unlocked_for_cleanup(raw_dir, raw_b_dir), _make_client(test_db, tmp_path) as client:
+        res_2mb = client.post(
+            "/api/datasets/syn-ds-a/define-xml/inspect",
+            params={"project_id": "syn-proj-a"},
+            files={"file": ("SYN_DEFINE_2MB.xml", two_mb_xml, "application/xml")},
+        )
+        assert res_2mb.status_code == 200, res_2mb.text
+        assert res_2mb.json()["matched_count"] == 4
+        assert spool_calls == [], f"Expected zero SpooledTemporaryFile usage, got {len(spool_calls)}"
+
+        # Oversized envelope (> 10 MB + 256 KB headroom) -> immediate 413 pre-parse with zero disk spooling
+        over_envelope = b"<ODM>" + (b"X" * (10 * 1024 * 1024 + 512 * 1024)) + b"</ODM>"
+        res_413 = client.post(
+            "/api/datasets/syn-ds-a/define-xml/inspect",
+            params={"project_id": "syn-proj-a"},
+            files={"file": ("SYN_HUGE.xml", over_envelope, "application/xml")},
+        )
+        assert res_413.status_code == 413, res_413.text
+        assert res_413.json()["code"] == "DEFINE_XML_TOO_LARGE"
+        assert spool_calls == []
+
+
+def test_r1_p1_4_overlong_order_number_returns_422_no_500(
+    test_db, tmp_path, isolate_upload_and_secret_paths
+):
+    """R1 P1-4: 5000-digit OrderNumber returns structured HTTP 422 without uncaught Python int() ValueError 500."""
+    upload_dir: Path = isolate_upload_and_secret_paths["upload_dir"]
+    raw_dir, raw_b_dir, _, _ = _seed_project_and_adsl(test_db, upload_dir, use_xpt=False)
+
+    huge_order_xml = DEFINE_XML_V21_MULTI.replace(
+        'OrderNumber="1"',
+        f'OrderNumber="{"9" * 5000}"',
+        1,
+    )
+
+    with _unlocked_for_cleanup(raw_dir, raw_b_dir), _make_client(test_db, tmp_path) as client:
+        res = client.post(
+            "/api/datasets/syn-ds-a/define-xml/inspect",
+            params={"project_id": "syn-proj-a"},
+            files={"file": ("SYN_BIG_ORDER.xml", huge_order_xml.encode("utf-8"), "application/xml")},
+        )
+        assert res.status_code == 422, res.text
+        assert res.json()["code"] == "INVALID_DEFINE_XML_ORDER_NUMBER"
+
+
+def test_r1_p2_1_reject_plain_odm_with_unused_def_namespace_and_empty_groups(
+    test_db, tmp_path, isolate_upload_and_secret_paths
+):
+    """R1 P2-1: Plain ODM declaring unused xmlns:def or lacking resolved ItemRef/ItemDef variables is rejected."""
+    upload_dir: Path = isolate_upload_and_secret_paths["upload_dir"]
+    raw_dir, raw_b_dir, _, _ = _seed_project_and_adsl(test_db, upload_dir, use_xpt=False)
+
+    unused_def_ns_odm = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3" xmlns:def="http://www.cdisc.org/ns/def/v2.1">'
+        '<Study OID="SYN.PLAIN"><MetaDataVersion OID="MDV.PLAIN">'
+        '<ItemGroupDef OID="IG.EMPTY" Name="EMPTY"/>'
+        "</MetaDataVersion></Study></ODM>"
+    )
+    empty_define_vars_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3" xmlns:def="http://www.cdisc.org/ns/def/v2.1">'
+        '<Study OID="SYN.EMPTY"><MetaDataVersion OID="MDV.EMPTY" def:DefineVersion="2.1.0">'
+        '<ItemGroupDef OID="IG.EMPTY" Name="EMPTY"/>'
+        "</MetaDataVersion></Study></ODM>"
+    )
+
+    with _unlocked_for_cleanup(raw_dir, raw_b_dir), _make_client(test_db, tmp_path) as client:
+        r_unused = client.post(
+            "/api/datasets/syn-ds-a/define-xml/inspect",
+            params={"project_id": "syn-proj-a"},
+            files={"file": ("PLAIN_UNUSED_DEF.xml", unused_def_ns_odm.encode("utf-8"), "application/xml")},
+        )
+        assert r_unused.status_code == 422, r_unused.text
+        assert r_unused.json()["code"] == "NOT_DEFINE_XML"
+
+        r_empty = client.post(
+            "/api/datasets/syn-ds-a/define-xml/inspect",
+            params={"project_id": "syn-proj-a"},
+            files={"file": ("EMPTY_GROUPS.xml", empty_define_vars_xml.encode("utf-8"), "application/xml")},
+        )
+        assert r_empty.status_code == 422, r_empty.text
+        assert r_empty.json()["code"] == "NO_DEFINED_VARIABLES_IN_DEFINE_XML"
+
+
+def test_r1_p2_2_reimport_updated_define_xml_while_protecting_true_manual_edits(
+    test_db, tmp_path, isolate_upload_and_secret_paths
+):
+    """R1 P2-2: Prior Define-XML backfill updates cleanly on newer Define-XML; true manual edits remain protected."""
+    upload_dir: Path = isolate_upload_and_secret_paths["upload_dir"]
+    raw_dir, raw_b_dir, _, _ = _seed_project_and_adsl(test_db, upload_dir, use_xpt=False)
+
+    define_v2_updated = DEFINE_XML_V21_MULTI.replace(
+        "Age at Screening (Years)",
+        "Age at Screening Updated",
+    )
+    define_v3_updated = DEFINE_XML_V21_MULTI.replace(
+        "Age at Screening (Years)",
+        "Age at Screening V3",
+    )
+
+    with _unlocked_for_cleanup(raw_dir, raw_b_dir), _make_client(test_db, tmp_path) as client:
+        # Round 1: initial Define-XML backfill of AGE
+        r1 = client.post(
+            "/api/datasets/syn-ds-a/define-xml/apply",
+            params={"project_id": "syn-proj-a"},
+            json={
+                "define_xml": DEFINE_XML_V21_MULTI,
+                "filename": "SYN_DEFINE_V21.xml",
+                "selected_columns": ["AGE"],
+                "preserve_manual_overrides": True,
+            },
+        )
+        assert r1.status_code == 200, r1.text
+        assert r1.json()["applied_count"] == 1
+
+        # Round 2: updated Define-XML with default preserve_manual_overrides=True SHOULD update AGE!
+        r2 = client.post(
+            "/api/datasets/syn-ds-a/define-xml/apply",
+            params={"project_id": "syn-proj-a"},
+            json={
+                "define_xml": define_v2_updated,
+                "filename": "SYN_DEFINE_V21_R2.xml",
+                "selected_columns": ["AGE"],
+                "preserve_manual_overrides": True,
+            },
+        )
+        assert r2.status_code == 200, r2.text
+        assert r2.json()["applied_count"] == 1
+        assert r2.json()["preserved_manual_override_count"] == 0
+        vars_r2 = {
+            v["column_name"]: v
+            for v in client.get("/api/datasets/syn-ds-a/variables", params={"project_id": "syn-proj-a"}).json()["variables"]
+        }
+        assert vars_r2["AGE"]["label"] == "Age at Screening Updated"
+
+        # Now researcher manually edits AGE label in #17 -> Round 3 MUST protect that manual edit!
+        age_row = (
+            test_db.query(DatasetVariable)
+            .filter(DatasetVariable.dataset_id == "syn-ds-a", DatasetVariable.column_name == "AGE")
+            .first()
+        )
+        assert age_row is not None
+        age_row.label = "研究者二次手工年龄标签"
+        test_db.commit()
+
+        r3 = client.post(
+            "/api/datasets/syn-ds-a/define-xml/apply",
+            params={"project_id": "syn-proj-a"},
+            json={
+                "define_xml": define_v3_updated,
+                "filename": "SYN_DEFINE_V21_R3.xml",
+                "selected_columns": ["AGE"],
+                "preserve_manual_overrides": True,
+            },
+        )
+        assert r3.status_code == 200, r3.text
+        assert r3.json()["preserved_manual_override_count"] == 1
+        assert "label" in r3.json()["applied_columns"][0]["skipped_manual_override_fields"]
+        vars_r3 = {
+            v["column_name"]: v
+            for v in client.get("/api/datasets/syn-ds-a/variables", params={"project_id": "syn-proj-a"}).json()["variables"]
+        }
+        assert vars_r3["AGE"]["label"] == "研究者二次手工年龄标签"

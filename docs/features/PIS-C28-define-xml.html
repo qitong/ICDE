@@ -158,9 +158,9 @@
 
       <h3>适用前提与安全红线</h3>
       <ul>
-        <li><strong>项目强隔离</strong>：所有接口强制携带 <code>project_id</code>，跨项目或未归属数据集统一返回 <code>HTTP 404</code>。</li>
-        <li><strong>XML 安全预扫描（复用 <code>#15</code> 防线）</strong>：解析前校验 <code>.xml</code> 扩展名、体积上限（<code>&le; 10 MB</code>）、可执行魔数与双扩展、UTF-8/UTF-16 BOM 抗绕过扫描，fail-closed 阻断 <code>&lt;!DOCTYPE</code>、<code>&lt;!ENTITY</code>、DTD <code>SYSTEM</code>/<code>PUBLIC</code> 外部子集与自定义实体引用，节点上限 <code>100,000</code>。</li>
-        <li><strong>零磁盘残留与零表结构侵入</strong>：核验接口零 SQLite 写入、零文件落盘；回填复用现有 <code>dataset_variables</code> 表（保持 18 张 SQLite 表不变）。</li>
+        <li><strong>项目强隔离与物理路径封控</strong>：所有接口强制携带 <code>project_id</code>（跨项目返 <code>404</code>）；读取任何数据集文件前，动态校验 <code>UPLOAD_DIR</code> 边界、逐级 <code>os.lstat</code> 拒绝 <code>..</code> 与符号链接，并对 <code>RAW</code> 强制校验文件 <code>0o444</code> 与目录 <code>0o555</code>（违规统一返 <code>422 DATASET_PATH_OR_PERMISSION_VIOLATION</code>）。</li>
+        <li><strong>XML 安全预扫描与纯内存零落盘（复用 <code>#15</code> 防线）</strong>：读取请求体前先校验 <code>Content-Length</code> 硬上限（超出 <code>10 MB + 256 KB</code> 立即 <code>413</code> 拒绝），采用纯内存有界流式解析 <code>multipart/form-data</code>（绝不触发 Starlette <code>SpooledTemporaryFile</code> 超过 1 MB 自动落盘）；解析前校验 <code>.xml</code> 扩展名、体积上限（<code>&le; 10 MB</code>）、可执行魔数与双扩展、UTF-8/UTF-16 BOM 抗绕过扫描，阻断 <code>&lt;!DOCTYPE</code>、<code>&lt;!ENTITY</code>、DTD <code>SYSTEM</code>/<code>PUBLIC</code> 与自定义实体，限制节点数（<code>100,000</code>）与 <code>OrderNumber</code> 位数（<code>&le; 18</code> 位），并拒绝仅声明未使用 <code>xmlns:def</code> 或无有效 <code>ItemRef</code>/<code>ItemDef</code> 的普通 ODM。</li>
+        <li><strong>Q2 零原值泄露与零表结构侵入</strong>：<code>/inspect</code> 的 <code>current_value_labels</code> 仅保留 Define <code>CodeList</code> 声明键交集；<code>/apply</code> 仅返回回填审计摘要与 <code>codebook_revision</code>（绝不嵌入含分类频数的 <code>DatasetVariableProfileResponse</code>），前端通过既有 <code>#17</code> 刷新流重载字典；复用现有 <code>dataset_variables</code> 表（保持 18 张 SQLite 表不变）。</li>
         <li><strong>范围外</strong>：不生成或导出递交级 Define-XML，不调用外部 CDISC CT 在线接口，不修改任何 RAW 源文件。</li>
       </ul>
     </section>
@@ -271,13 +271,13 @@
           <tr>
             <td><code>preserve_manual_overrides</code></td>
             <td><code>boolean</code>（默认 <code>true</code>）</td>
-            <td>为 <code>true</code> 时跳过已有人工纠偏的 <code>label</code>/<code>value_labels</code>/<code>description</code> 并在 <code>skipped_manual_override_fields</code> 显式报告。</td>
+            <td>为 <code>true</code> 时严格跳过研究者手工修改的 <code>label</code>/<code>value_labels</code>/<code>description</code> 并在 <code>skipped_manual_override_fields</code> 显式报告；既往由 Define-XML 自动回填且未被手工修改的字段（通过轻量哈希溯源标记 <code>[define-sync:v1;...]</code> 识别）可随新版规范直接更新；如需以新规范覆盖手工字段，请取消勾选并传入 <code>false</code>。</td>
           </tr>
         </tbody>
       </table>
 
       <div class="notice notice-ok">
-        <strong>下游指纹一致性</strong>：回填后响应返回 <code>previous_codebook_revision</code>、<code>codebook_revision</code> 与 <code>codebook_revision_changed</code>，与 F08 Table 1（<code>Table1ResultV1.source.codebook_revision</code>）及 F10 溯源报告采用同一套规范化 SHA-256 计算口径。
+        <strong>下游指纹一致性与 Q2 边界</strong>：回填响应仅返回审计摘要（<code>applied_columns</code>、<code>applied_count</code>、<code>preserved_manual_override_count</code>）与 <code>previous_codebook_revision</code> / <code>codebook_revision</code> / <code>codebook_revision_changed</code>（不嵌入含频数原值的 <code>variables</code>），与 F08 Table 1（<code>Table1ResultV1.source.codebook_revision</code>）及 F10 溯源报告采用同一套规范化 SHA-256 计算口径。
       </div>
     </section>
 
@@ -295,7 +295,9 @@
           <tr><td><code>400</code></td><td><code>XML_ENTITY_FORBIDDEN</code></td><td>检测到 <code>&lt;!DOCTYPE</code>、<code>&lt;!ENTITY</code>、DTD <code>SYSTEM</code>/<code>PUBLIC</code> 或自定义实体引用（含 UTF-16 BOM 变体）。</td></tr>
           <tr><td><code>400</code></td><td><code>INVALID_DEFINE_XML_SYNTAX</code> / <code>EMPTY_DEFINE_XML</code> / <code>INVALID_DEFINE_XML_FILENAME</code></td><td>损坏 XML、空文件、可执行魔数/双扩展名或路径穿越文件名。</td></tr>
           <tr><td><code>422</code></td><td><code>NOT_DEFINE_XML</code> / <code>AMBIGUOUS_DEFINE_XML_NAMESPACE</code> / <code>UNSUPPORTED_DEFINE_XML_VERSION</code></td><td>缺少 ODM v1.3 或 Define v2.0/v2.1 命名空间、混用双版本命名空间或 <code>def:DefineVersion</code> 不匹配。</td></tr>
-          <tr><td><code>422</code></td><td><code>DEFINE_XML_TOO_LARGE</code> / <code>DEFINE_XML_COMPLEXITY_EXCEEDED</code></td><td>上传体积超过 10 MB 或元素总数超过 100,000 安全上限。</td></tr>
+          <tr><td><code>413</code> / <code>422</code></td><td><code>DEFINE_XML_TOO_LARGE</code> / <code>DEFINE_XML_COMPLEXITY_EXCEEDED</code></td><td>请求封套超出 <code>10 MB + 256 KB</code> 在读取前返 <code>413</code>；XML 文件超 <code>10 MB</code> 或元素总数超 <code>100,000</code> 返 <code>422</code>（全程纯内存零落盘）。</td></tr>
+          <tr><td><code>422</code></td><td><code>INVALID_DEFINE_XML_ORDER_NUMBER</code> / <code>NO_DEFINED_VARIABLES_IN_DEFINE_XML</code></td><td><code>OrderNumber</code> 非法或超过 18 位数字，或所有 <code>ItemGroupDef</code> 均无有效 <code>ItemRef</code>/<code>ItemDef</code> 变量定义。</td></tr>
+          <tr><td><code>422</code></td><td><code>DATASET_PATH_OR_PERMISSION_VIOLATION</code></td><td>数据集文件越出 <code>UPLOAD_DIR</code>、含 <code>..</code> 或符号链接，或 <code>RAW</code> 文件/目录权限偏离 <code>0o444</code>/<code>0o555</code>。</td></tr>
           <tr><td><code>422</code></td><td><code>EMPTY_SELECTED_COLUMNS</code> / <code>INVALID_SELECTED_COLUMNS</code></td><td>回填未勾选任何列，或勾选了不存在/仅存在于规范中的列（原子回滚零写入）。</td></tr>
           <tr><td><code>404</code></td><td><code>CROSS_PROJECT_DATASET_ACCESS_DENIED</code></td><td>目标数据集不存在或不属于请求的 <code>project_id</code>。</td></tr>
         </tbody>

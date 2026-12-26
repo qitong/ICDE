@@ -434,6 +434,9 @@ export function DefineXmlPanel({
                 />
                 <span>保护既有 #17 人工纠偏（不静默覆盖）</span>
               </label>
+              <span className="text-[11px] text-muted">
+                既往 Define-XML 回填字段可随新版规范直接更新；如需覆盖研究者手工修改字段，请取消勾选。
+              </span>
 
               <button
                 type="button"

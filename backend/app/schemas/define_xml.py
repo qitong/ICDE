@@ -6,8 +6,6 @@ from typing import Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
-from .dataset_variable import DatasetVariableProfileResponse
-
 DEFINE_XML_GOVERNANCE_NOTICE = (
     "Define-XML 核验默认只读，RAW 源文件保持 0o444 与 SHA-256 不可变；"
     "受控码表核对严格遵循 Q2 隐私边界（仅返回码表外未定义值计数与规范已声明码表键，绝不回显个体行原始值）；"
@@ -61,6 +59,7 @@ class DefineXmlVariableAlignment(BaseModel):
 
     origin: Optional[DefineXmlOriginInfo] = None
     codelist: Optional[DefineXmlCodeListSummary] = None
+    # Q2-strict: ONLY contains keys already declared in Define-XML CodeList (never raw/unmapped keys)
     current_value_labels: Optional[Dict[str, str]] = None
     codelist_differs: bool = False
 
@@ -142,5 +141,4 @@ class DefineXmlApplyResponse(BaseModel):
     codebook_revision: str
     codebook_revision_changed: bool
 
-    variables: List[DatasetVariableProfileResponse] = Field(default_factory=list)
     governance_notice: str = DEFINE_XML_GOVERNANCE_NOTICE

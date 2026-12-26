@@ -6,10 +6,16 @@ explicit column-checked backfill into `#17` DatasetVariable codebook (`PIS-C28` 
 from __future__ import annotations
 
 import json
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import unquote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session
+
+try:
+    from python_multipart.multipart import MultipartParser, parse_options_header
+except ImportError:  # pragma: no cover - python-multipart < 0.0.13
+    from multipart.multipart import MultipartParser, parse_options_header
 
 from ..database import get_db
 from ..models.dataset import Dataset
@@ -27,6 +33,14 @@ from ..services.define_xml_service import (
 )
 
 router = APIRouter(prefix="/api/datasets", tags=["define-xml"])
+
+# Strict request envelope headroom above 10 MB XML limit (for multipart headers / JSON wrapper)
+MAX_MULTIPART_OVERHEAD_BYTES: int = 256 * 1024  # 256 KB
+MAX_REQUEST_BODY_BYTES: int = MAX_DEFINE_XML_BYTES + MAX_MULTIPART_OVERHEAD_BYTES
+MAX_MULTIPART_PARTS: int = 32
+MAX_MULTIPART_HEADER_BYTES: int = 16 * 1024
+MAX_MULTIPART_FIELD_BYTES: int = 128 * 1024
+MAX_CONTENT_LENGTH_DIGITS: int = 18
 
 
 def _require_project_scope(project_id: Optional[str]) -> str:
@@ -59,26 +73,250 @@ def _get_scoped_dataset(
     return dataset
 
 
-async def _read_uploaded_file_bounded(uploaded: Any) -> Tuple[bytes, str]:
-    filename = str(getattr(uploaded, "filename", None) or "define.xml")
-    chunks: List[bytes] = []
-    total = 0
-    while True:
-        chunk = await uploaded.read(65536)
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > MAX_DEFINE_XML_BYTES:
+def _assert_content_length_within_limit(request: Request) -> None:
+    """Reject oversized requests immediately via Content-Length BEFORE reading any body bytes."""
+    raw_cl = (request.headers.get("content-length") or "").strip()
+    if not raw_cl:
+        return
+    if len(raw_cl) > MAX_CONTENT_LENGTH_DIGITS or not (raw_cl.isascii() and raw_cl.isdigit()):
+        raise DefineXmlValidationError(
+            code="INVALID_CONTENT_LENGTH",
+            message="INVALID_CONTENT_LENGTH: Request Content-Length header must be a valid non-negative integer.",
+            status_code=400,
+        )
+    try:
+        declared_len = int(raw_cl)
+    except ValueError as exc:
+        raise DefineXmlValidationError(
+            code="INVALID_CONTENT_LENGTH",
+            message="INVALID_CONTENT_LENGTH: Request Content-Length header is invalid.",
+            status_code=400,
+        ) from exc
+    if declared_len > MAX_REQUEST_BODY_BYTES:
+        raise DefineXmlValidationError(
+            code="DEFINE_XML_TOO_LARGE",
+            message=(
+                f"DEFINE_XML_TOO_LARGE: Request payload ({declared_len} bytes) exceeds maximum "
+                f"allowed envelope size ({MAX_REQUEST_BODY_BYTES} bytes)."
+            ),
+            status_code=413,
+        )
+
+
+async def _read_request_body_bounded(
+    request: Request,
+    *,
+    max_bytes: int = MAX_REQUEST_BODY_BYTES,
+    too_large_status: int = 413,
+) -> bytes:
+    """Stream request body into pure RAM with hard byte cap and zero disk spooling."""
+    _assert_content_length_within_limit(request)
+    buf = bytearray()
+    try:
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            if len(buf) + len(chunk) > max_bytes:
+                raise DefineXmlValidationError(
+                    code="DEFINE_XML_TOO_LARGE",
+                    message=(
+                        f"DEFINE_XML_TOO_LARGE: Define-XML payload exceeds maximum allowed size "
+                        f"({MAX_DEFINE_XML_BYTES // (1024 * 1024)} MB)."
+                    ),
+                    status_code=too_large_status,
+                )
+            buf.extend(chunk)
+        return bytes(buf)
+    finally:
+        buf.clear()
+
+
+def _decode_disposition_filename(params: Dict[bytes, bytes]) -> str:
+    raw_ext = params.get(b"filename*")
+    if raw_ext:
+        try:
+            text = raw_ext.decode("latin-1")
+            if "''" in text:
+                charset, encoded = text.split("''", 1)
+                return unquote(encoded, encoding=charset or "utf-8", errors="replace")
+        except Exception:
+            pass
+    raw_name = params.get(b"filename")
+    if raw_name is not None:
+        return raw_name.decode("utf-8", errors="replace")
+    return "define.xml"
+
+
+async def _parse_multipart_in_memory(
+    request: Request,
+) -> Tuple[Optional[bytes], str, Dict[str, str]]:
+    """
+    Pure in-memory bounded streaming parser for `multipart/form-data`.
+    Never calls `request.form()` and never allocates `SpooledTemporaryFile`, guaranteeing
+    ZERO disk writes even for >1 MB uploads (up to 10 MB) and instant pre-spool rejection.
+    """
+    _assert_content_length_within_limit(request)
+
+    content_type_raw = request.headers.get("content-type") or ""
+    _, ct_params = parse_options_header(content_type_raw.encode("latin-1", errors="ignore"))
+    boundary = ct_params.get(b"boundary")
+    if not boundary:
+        raise DefineXmlValidationError(
+            code="INVALID_MULTIPART_PAYLOAD",
+            message="INVALID_MULTIPART_PAYLOAD: Multipart Content-Type is missing a boundary parameter.",
+            status_code=400,
+        )
+
+    part_count = 0
+    header_bytes = 0
+    cur_header_name = bytearray()
+    cur_header_val = bytearray()
+    cur_headers: Dict[str, str] = {}
+    cur_field_name: Optional[str] = None
+    cur_is_file = False
+    cur_filename = "define.xml"
+    cur_data = bytearray()
+
+    file_bytes_result: Optional[bytes] = None
+    file_name_result = "define.xml"
+    text_fields: Dict[str, str] = {}
+
+    def on_part_begin() -> None:
+        nonlocal part_count, header_bytes, cur_field_name, cur_is_file, cur_filename
+        part_count += 1
+        if part_count > MAX_MULTIPART_PARTS:
             raise DefineXmlValidationError(
-                code="DEFINE_XML_TOO_LARGE",
-                message=(
-                    f"DEFINE_XML_TOO_LARGE: Define-XML exceeds maximum allowed size of "
-                    f"{MAX_DEFINE_XML_BYTES // (1024 * 1024)} MB."
-                ),
-                status_code=422,
+                code="INVALID_MULTIPART_PAYLOAD",
+                message="INVALID_MULTIPART_PAYLOAD: Too many multipart form parts.",
+                status_code=400,
             )
-        chunks.append(chunk)
-    return b"".join(chunks), filename
+        header_bytes = 0
+        cur_header_name.clear()
+        cur_header_val.clear()
+        cur_headers.clear()
+        cur_field_name = None
+        cur_is_file = False
+        cur_filename = "define.xml"
+        cur_data.clear()
+
+    def on_header_field(data: bytes, start: int, end: int) -> None:
+        nonlocal header_bytes
+        header_bytes += end - start
+        if header_bytes > MAX_MULTIPART_HEADER_BYTES:
+            raise DefineXmlValidationError(
+                code="INVALID_MULTIPART_PAYLOAD",
+                message="INVALID_MULTIPART_PAYLOAD: Multipart part headers exceed size limit.",
+                status_code=400,
+            )
+        cur_header_name.extend(data[start:end])
+
+    def on_header_value(data: bytes, start: int, end: int) -> None:
+        nonlocal header_bytes
+        header_bytes += end - start
+        if header_bytes > MAX_MULTIPART_HEADER_BYTES:
+            raise DefineXmlValidationError(
+                code="INVALID_MULTIPART_PAYLOAD",
+                message="INVALID_MULTIPART_PAYLOAD: Multipart part headers exceed size limit.",
+                status_code=400,
+            )
+        cur_header_val.extend(data[start:end])
+
+    def on_header_end() -> None:
+        key = bytes(cur_header_name).decode("latin-1").strip().lower()
+        val = bytes(cur_header_val).decode("latin-1").strip()
+        if key:
+            cur_headers[key] = val
+        cur_header_name.clear()
+        cur_header_val.clear()
+
+    def on_headers_finished() -> None:
+        nonlocal cur_field_name, cur_is_file, cur_filename
+        disp_raw = cur_headers.get("content-disposition", "")
+        _, disp_params = parse_options_header(disp_raw.encode("latin-1", errors="ignore"))
+        raw_name = disp_params.get(b"name")
+        cur_field_name = raw_name.decode("utf-8", errors="replace") if raw_name else None
+        if cur_field_name == "file" and (b"filename" in disp_params or b"filename*" in disp_params):
+            cur_is_file = True
+            cur_filename = _decode_disposition_filename(disp_params)
+        elif cur_field_name == "file":
+            cur_is_file = True
+            cur_filename = "define.xml"
+
+    def on_part_data(data: bytes, start: int, end: int) -> None:
+        chunk_len = end - start
+        if cur_is_file:
+            if len(cur_data) + chunk_len > MAX_DEFINE_XML_BYTES:
+                raise DefineXmlValidationError(
+                    code="DEFINE_XML_TOO_LARGE",
+                    message=(
+                        f"DEFINE_XML_TOO_LARGE: Define-XML exceeds maximum allowed size of "
+                        f"{MAX_DEFINE_XML_BYTES // (1024 * 1024)} MB."
+                    ),
+                    status_code=422,
+                )
+            cur_data.extend(data[start:end])
+        elif cur_field_name is not None:
+            if len(cur_data) + chunk_len > MAX_MULTIPART_FIELD_BYTES:
+                raise DefineXmlValidationError(
+                    code="INVALID_MULTIPART_PAYLOAD",
+                    message=f"INVALID_MULTIPART_PAYLOAD: Form field '{cur_field_name}' exceeds size limit.",
+                    status_code=422,
+                )
+            cur_data.extend(data[start:end])
+
+    def on_part_end() -> None:
+        nonlocal file_bytes_result, file_name_result
+        if cur_is_file and file_bytes_result is None:
+            file_bytes_result = bytes(cur_data)
+            file_name_result = cur_filename
+        elif cur_field_name is not None and not cur_is_file:
+            text_fields[cur_field_name] = bytes(cur_data).decode("utf-8", errors="replace")
+        cur_data.clear()
+
+    parser = MultipartParser(
+        boundary,
+        {
+            "on_part_begin": on_part_begin,
+            "on_header_field": on_header_field,
+            "on_header_value": on_header_value,
+            "on_header_end": on_header_end,
+            "on_headers_finished": on_headers_finished,
+            "on_part_data": on_part_data,
+            "on_part_end": on_part_end,
+        },
+    )
+
+    total_streamed = 0
+    try:
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            total_streamed += len(chunk)
+            if total_streamed > MAX_REQUEST_BODY_BYTES:
+                raise DefineXmlValidationError(
+                    code="DEFINE_XML_TOO_LARGE",
+                    message=(
+                        f"DEFINE_XML_TOO_LARGE: Multipart request payload exceeds maximum "
+                        f"allowed size ({MAX_REQUEST_BODY_BYTES} bytes)."
+                    ),
+                    status_code=413,
+                )
+            parser.write(chunk)
+        parser.finalize()
+    except DefineXmlValidationError:
+        raise
+    except Exception as exc:
+        raise DefineXmlValidationError(
+            code="INVALID_MULTIPART_PAYLOAD",
+            message=f"INVALID_MULTIPART_PAYLOAD: Failed to parse multipart form upload ({exc}).",
+            status_code=400,
+        ) from exc
+    finally:
+        cur_header_name.clear()
+        cur_header_val.clear()
+        cur_data.clear()
+
+    return file_bytes_result, file_name_result, text_fields
 
 
 def _parse_bool_flag(raw: Any, default: bool = True) -> bool:
@@ -106,27 +344,19 @@ async def _extract_inspect_payload(
 ) -> Tuple[bytes, str, Optional[str]]:
     content_type = (request.headers.get("content-type") or "").lower()
     if "multipart/form-data" in content_type:
-        form = await request.form()
-        uploaded = form.get("file")
-        if uploaded is None or not hasattr(uploaded, "read"):
+        raw_bytes, filename, fields = await _parse_multipart_in_memory(request)
+        if raw_bytes is None:
             raise DefineXmlValidationError(
                 code="MISSING_DEFINE_XML_FILE",
                 message="MISSING_DEFINE_XML_FILE: Multipart upload requires a 'file' field.",
                 status_code=400,
             )
-        raw_bytes, filename = await _read_uploaded_file_bounded(uploaded)
-        form_ig = form.get("item_group_oid")
-        ig_oid = (str(form_ig).strip() if isinstance(form_ig, str) and form_ig.strip() else None) or query_item_group_oid
+        form_ig = fields.get("item_group_oid")
+        ig_oid = (form_ig.strip() if isinstance(form_ig, str) and form_ig.strip() else None) or query_item_group_oid
         return raw_bytes, filename, ig_oid
 
     if "application/json" in content_type:
-        raw_body = await request.body()
-        if len(raw_body) > MAX_DEFINE_XML_BYTES + 65536:
-            raise DefineXmlValidationError(
-                code="DEFINE_XML_TOO_LARGE",
-                message="DEFINE_XML_TOO_LARGE: Define-XML request payload exceeds 10 MB limit.",
-                status_code=422,
-            )
+        raw_body = await _read_request_body_bounded(request)
         try:
             body = json.loads(raw_body.decode("utf-8-sig"))
         except Exception as exc:
@@ -149,7 +379,11 @@ async def _extract_inspect_payload(
         )
         return body["define_xml"].encode("utf-8"), filename, ig_oid
 
-    raw_bytes = await request.body()
+    raw_bytes = await _read_request_body_bounded(
+        request,
+        max_bytes=MAX_DEFINE_XML_BYTES,
+        too_large_status=422,
+    )
     return raw_bytes, "define.xml", query_item_group_oid
 
 
@@ -160,16 +394,14 @@ async def _extract_apply_payload(
 ) -> Tuple[bytes, str, List[str], bool, Optional[str]]:
     content_type = (request.headers.get("content-type") or "").lower()
     if "multipart/form-data" in content_type:
-        form = await request.form()
-        uploaded = form.get("file")
-        if uploaded is None or not hasattr(uploaded, "read"):
+        raw_bytes, filename, fields = await _parse_multipart_in_memory(request)
+        if raw_bytes is None:
             raise DefineXmlValidationError(
                 code="MISSING_DEFINE_XML_FILE",
                 message="MISSING_DEFINE_XML_FILE: Multipart apply requires a 'file' field.",
                 status_code=400,
             )
-        raw_bytes, filename = await _read_uploaded_file_bounded(uploaded)
-        raw_sel = form.get("selected_columns")
+        raw_sel = fields.get("selected_columns")
         if isinstance(raw_sel, str):
             try:
                 parsed_sel = json.loads(raw_sel)
@@ -187,19 +419,13 @@ async def _extract_apply_payload(
                 message="INVALID_SELECTED_COLUMNS: 'selected_columns' must be a JSON array of column names.",
                 status_code=422,
             )
-        preserve = _parse_bool_flag(form.get("preserve_manual_overrides"), default=True)
-        form_ig = form.get("item_group_oid")
-        ig_oid = (str(form_ig).strip() if isinstance(form_ig, str) and form_ig.strip() else None) or query_item_group_oid
+        preserve = _parse_bool_flag(fields.get("preserve_manual_overrides"), default=True)
+        form_ig = fields.get("item_group_oid")
+        ig_oid = (form_ig.strip() if isinstance(form_ig, str) and form_ig.strip() else None) or query_item_group_oid
         return raw_bytes, filename, parsed_sel, preserve, ig_oid
 
     if "application/json" in content_type:
-        raw_body = await request.body()
-        if len(raw_body) > MAX_DEFINE_XML_BYTES + 65536:
-            raise DefineXmlValidationError(
-                code="DEFINE_XML_TOO_LARGE",
-                message="DEFINE_XML_TOO_LARGE: Define-XML request payload exceeds 10 MB limit.",
-                status_code=422,
-            )
+        raw_body = await _read_request_body_bounded(request)
         try:
             body = json.loads(raw_body.decode("utf-8-sig"))
         except Exception as exc:

@@ -1,5 +1,4 @@
 import { authenticatedFetch } from '../utils/clientAuth';
-import type { DatasetVariableProfile } from '../types';
 
 const API_BASE_URL = ((import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '').replace(/\/$/, '');
 
@@ -103,7 +102,6 @@ export interface DefineXmlApplyResponse {
   previous_codebook_revision: string;
   codebook_revision: string;
   codebook_revision_changed: boolean;
-  variables: DatasetVariableProfile[];
   governance_notice: string;
 }
 

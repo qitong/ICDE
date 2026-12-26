@@ -160,7 +160,7 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
     []
   );
 
-  const loadCodebook = useCallback(async () => {
+  const loadCodebook = useCallback(async (notice?: string) => {
     guardRef.current.syncTarget(effectiveScope);
     await runLoadVariablesCodebookFlow({
       scope: effectiveScope,
@@ -169,7 +169,7 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
       api,
       onLoading: setLoading,
       onError: setErrorBanner,
-      onResolved: (resp) => applyResolvedCodebook(resp),
+      onResolved: (resp) => applyResolvedCodebook(resp, notice),
     });
   }, [applyResolvedCodebook, effectiveScope, projectEpochCoordinator]);
 
@@ -843,11 +843,8 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
             fileId={codebookData.file_id}
             datasetName={codebookData.dataset_name}
             onCodebookApplied={(applied) => {
-              applyResolvedCodebook(
-                {
-                  ...codebookData,
-                  variables: applied.variables,
-                },
+              lastCanonicalLoadedKeyRef.current = '';
+              void loadCodebook(
                 `已从 Define-XML (${applied.spec_version}) 回填 ${applied.applied_count} 列至变量字典`
               );
               if (effectiveScope.projectId) {
