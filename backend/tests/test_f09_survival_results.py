@@ -1,0 +1,772 @@
+"""F09-R1 SYN-only black-box acceptance tests aligned with frozen contract and R survival 3.8-12 oracle."""
+
+import hashlib
+import io
+import json
+import math
+import stat
+
+import pandas as pd
+import pytest
+
+from tests.test_c26_baseline_preview import sqlite_state, syn_env  # noqa: F401
+
+
+def _csv_bytes_exact(rows: list[dict], columns: list[str]) -> bytes:
+    df = pd.DataFrame(rows, columns=columns)
+    return df.to_csv(index=False, lineterminator="\n").encode("utf-8")
+
+
+def _syn16_rows() -> list[dict]:
+    arms = {
+        "A": [(1, 1, 0), (2, 1, 1), (2, 0, 0), (3, 1, 1), (4, 0, 1), (5, 1, 0), (6, 0, 1), (8, 1, 0)],
+        "B": [(1, 0, 1), (2, 1, 0), (3, 0, 0), (4, 1, 1), (4, 0, 0), (6, 1, 1), (7, 1, 1), (8, 0, 0)],
+    }
+    rows = []
+    for arm, vals in arms.items():
+        for idx, (t, ev, x) in enumerate(vals, start=1):
+            rows.append(
+                {
+                    "USUBJID": f"SYN-{arm}-{idx:02d}",
+                    "ARM": arm,
+                    "AVAL": str(t),
+                    "CNSR": str(1 - ev),
+                    "X": str(x),
+                }
+            )
+    return rows
+
+
+def _syn120_rows() -> list[dict]:
+    rows = []
+    for arm in ("A", "B"):
+        for i in range(1, 61):
+            t = (1 if arm == "A" else 2) + (i - 1) % 20
+            ev = int(i % (5 if arm == "A" else 4) != 0)
+            rows.append(
+                {
+                    "USUBJID": f"SYN-{arm}-{i:03d}",
+                    "ARM": arm,
+                    "AVAL": str(t),
+                    "CNSR": str(1 - ev),
+                    "X": str(i % 2),
+                }
+            )
+    return rows
+
+
+def _syn_cross_rows() -> list[dict]:
+    rows = []
+    for i in range(60):
+        t = (1 + i % 5) if i < 30 else 12
+        ev = 1 if i < 30 else 0
+        rows.append({"USUBJID": f"SYN-A-{i+1:03d}", "ARM": "A", "AVAL": str(t), "CNSR": str(1 - ev), "X": str(i % 2)})
+    for i in range(60):
+        t = 12 if i < 20 else (7 + (i - 20) % 5)
+        ev = 0 if i < 20 else 1
+        rows.append({"USUBJID": f"SYN-B-{i+1:03d}", "ARM": "B", "AVAL": str(t), "CNSR": str(1 - ev), "X": str(i % 2)})
+    return rows
+
+
+def _upload_survival_table(
+    client,
+    rows: list[dict],
+    *,
+    name: str = "SYN_ADTTE",
+    columns: list[str] | None = None,
+    codebook_patch: list[dict] | None = None,
+    project_id: str | None = None,
+):
+    pid = project_id or client.post("/api/projects", json={"name": f"SYN-F09-{name}"}).json()["id"]
+    ds = client.post(
+        "/api/datasets",
+        json={"name": name, "project_id": pid, "patient_id_column": "USUBJID"},
+    ).json()
+    ds_id = ds["id"]
+    cols = columns or list(rows[0].keys())
+    raw_bytes = _csv_bytes_exact(rows, cols)
+    uploaded = client.post(
+        f"/api/datasets/{ds_id}/files?project_id={pid}",
+        files=[("files", (f"{name}.csv", io.BytesIO(raw_bytes), "text/csv"))],
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    file_info = uploaded.json()[0]
+    fid = file_info["id"]
+    if codebook_patch is None:
+        codebook_patch = [
+            {"column_name": col, "effective_data_type": "identifier", "clinical_role": "primary_key"}
+            if col == "USUBJID"
+            else {"column_name": col, "effective_data_type": "numeric"}
+            if col in ("AVAL", "X")
+            else {"column_name": col, "effective_data_type": "categorical"}
+            for col in cols
+        ]
+    resp = client.patch(
+        f"/api/datasets/{ds_id}/variables?project_id={pid}&file_id={fid}",
+        json={"variables": codebook_patch},
+    )
+    assert resp.status_code == 200, resp.text
+    return pid, ds_id, fid, file_info["file_name"], raw_bytes
+
+
+def _sap_payload(pid: str, ds_id: str, fid: str, **overrides) -> dict:
+    payload = {
+        "project_id": pid,
+        "dataset_id": ds_id,
+        "file_id": fid,
+        "analysis_population": "SYN Full Analysis Set",
+        "endpoint_name": "SYN-OS",
+        "time_origin": "Randomization Date",
+        "time_unit": "days",
+        "observation_cutoff": "2026-12-01",
+        "subject_id_column": "USUBJID",
+        "arm_column": "ARM",
+        "reference_arm": "A",
+        "comparison_arm": "B",
+        "time_column": "AVAL",
+        "status_column": "CNSR",
+        "event_code": "0",
+        "censor_code": "1",
+        "zero_time_valid": False,
+        "covariates": [{"column_name": "X", "kind": "numeric"}],
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _assert_close(actual: float, oracle: float, rtol: float = 1e-6, atol: float = 1e-8) -> None:
+    assert actual is not None
+    assert abs(actual - oracle) <= atol + rtol * abs(oracle), f"actual={actual}, oracle={oracle}"
+
+
+def _assert_ph_r_oracle(row: dict, r_chi2: float, r_p: float, expected_df: int, expected_warn: bool) -> None:
+    assert row["status"] == "ok"
+    assert row["df"] == expected_df
+    assert row["warning"] is expected_warn
+    assert abs(row["chi2"] - r_chi2) <= 1e-8 + 1e-6 * abs(r_chi2)
+    if r_p >= 1e-10:
+        assert abs(row["p_value"] - r_p) / max(abs(r_p), 1e-15) <= 1e-5
+    elif r_p > 0:
+        assert abs(math.log10(row["p_value"]) - math.log10(r_p)) <= 1e-4
+
+
+def test_syn_surv_16_and_120_exact_oracle_and_readonly_invariance(syn_env):
+    client, upload, db_path = syn_env
+
+    # --- SYN-SURV-16 ---
+    rows16 = _syn16_rows()
+    pid16, ds16, fid16, fname16, bytes16 = _upload_survival_table(
+        client,
+        rows16,
+        name="SYN_SURV_16",
+        columns=["USUBJID", "ARM", "AVAL", "CNSR", "X"],
+        codebook_patch=[
+            {"column_name": "USUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+            {"column_name": "ARM", "effective_data_type": "categorical"},
+            {"column_name": "AVAL", "effective_data_type": "numeric"},
+            {"column_name": "CNSR", "effective_data_type": "categorical"},
+            {"column_name": "X", "effective_data_type": "numeric"},
+        ],
+    )
+    raw16 = upload / ds16 / fname16
+    sha16 = hashlib.sha256(raw16.read_bytes()).hexdigest()
+    assert sha16 == "e7799efcfe2340da6229ee92652f2e7f97d5984e76442cfcba0c08bb3381c53a"
+    before_db = sqlite_state(db_path)
+
+    resp16 = client.post(
+        f"/api/datasets/{ds16}/survival-results",
+        json=_sap_payload(pid16, ds16, fid16, risk_table_times=[0, 2, 4, 8]),
+    )
+    assert resp16.status_code == 200, resp16.text
+    b16 = resp16.json()
+    assert b16["schema_version"] == "icde.analysis-result.v1"
+    assert b16["kind"] == "survival"
+    assert b16["method_spec_version"] == "f09-r1-frozen"
+    assert b16["source"]["raw_sha256"] == sha16
+    assert b16["source"]["analysis_set_digest"] == "sha256:d245b9ef504a9eefdfe42001909063a63abeb5f1836aeb68d1dfa475aaab9783"
+    assert b16["total_n"] == 16 and b16["total_events"] == 9 and b16["total_censored"] == 7
+
+    # Risk table N(t-) & N(t+) exact integers
+    rt_a = b16["risk_table"]["arms"][0]["entries"]
+    rt_b = b16["risk_table"]["arms"][1]["entries"]
+    assert [e["n_at_risk"] for e in rt_a] == [8, 7, 4, 1]
+    assert [e["n_at_risk_after"] for e in rt_a] == [8, 5, 3, 0]
+    assert [e["n_at_risk"] for e in rt_b] == [8, 7, 5, 1]
+    assert [e["n_at_risk_after"] for e in rt_b] == [8, 6, 3, 0]
+
+    # KM points, Greenwood log-log 95% CI, medians
+    arm_a, arm_b = b16["arms"]
+    assert (arm_a["events"], arm_b["events"]) == (5, 4)
+    pt_a2 = next(p for p in arm_a["curve"] if p["time"] == 2.0)
+    _assert_close(pt_a2["survival"], 0.75)
+    _assert_close(pt_a2["ci_lower"], 0.314807113705519)
+    _assert_close(pt_a2["ci_upper"], 0.930898317090628)
+    assert arm_a["median"]["value"] == 5.0
+    assert arm_a["median"]["ci_lower"] == 1.0 and arm_a["median"]["ci_upper"] == 8.0
+
+    pt_b4 = next(p for p in arm_b["curve"] if p["time"] == 4.0)
+    _assert_close(pt_b4["survival"], 24 / 35)
+    _assert_close(pt_b4["ci_lower"], 0.212797405429353)
+    _assert_close(pt_b4["ci_upper"], 0.912111761205414)
+    pt_b6 = next(p for p in arm_b["curve"] if p["time"] == 6.0)
+    _assert_close(pt_b6["survival"], 16 / 35)
+    assert arm_b["median"]["value"] == 6.0
+    assert arm_b["median"]["ci_lower"] == 2.0
+    assert arm_b["median"]["ci_upper"] is None and arm_b["median"]["ci_upper_status"] == "not_reached"
+
+    # Log-rank
+    lr16 = b16["logrank"]
+    assert lr16["status"] == "ok"
+    _assert_close(lr16["o_minus_e_comparison"], -0.867676767676768)
+    _assert_close(lr16["variance"], 2.168608148305118)
+    _assert_close(lr16["chi2"], 0.347164135555981)
+    _assert_close(lr16["p_value"], 0.555722850742269)
+
+    # Efron Cox + Wald 95% CI
+    cox_arm, cox_x = b16["cox"]["coefficients"]
+    _assert_close(cox_arm["hr"], 0.641816074002191)
+    _assert_close(cox_arm["ci_lower"], 0.168096757006985)
+    _assert_close(cox_arm["ci_upper"], 2.450540273245544)
+    _assert_close(cox_arm["p_value"], 0.516508528139266)
+    _assert_close(cox_x["hr"], 1.738583815187330)
+    _assert_close(cox_x["ci_lower"], 0.401972955012593)
+    _assert_close(cox_x["ci_upper"], 7.519594651179044)
+    _assert_close(cox_x["p_value"], 0.459170559878331)
+
+    # Exact R survival 3.8-12 rank PH
+    _assert_ph_r_oracle(b16["ph_test"]["coefficients"][0], 0.18156518572548452, 0.67003158092213411, 1, False)
+    _assert_ph_r_oracle(b16["ph_test"]["coefficients"][1], 2.1426253270701627, 0.14325654855154071, 1, False)
+    _assert_ph_r_oracle(b16["ph_test"]["global_test"], 2.1937174311143579, 0.33391837050645473, 2, False)
+    assert b16["ph_test"]["warning"] is False
+
+    # Canonical result_id independent verification + no raw subject IDs leaked
+    canonical = {
+        k: b16[k]
+        for k in (
+            "schema_version", "kind", "method_spec_version", "source", "configuration",
+            "subject_key", "total_n", "total_events", "total_censored",
+            "arms", "risk_table", "logrank", "cox", "ph_test", "engine",
+        )
+    }
+    expected_id = "sha256:" + hashlib.sha256(
+        json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
+    assert b16["result_id"] == expected_id
+    assert len({m["metric_id"] for m in b16["metrics"]}) == len(b16["metrics"])
+    assert "SYN-A-01" not in resp16.text
+
+    # Read-only invariance
+    assert hashlib.sha256(raw16.read_bytes()).hexdigest() == sha16
+    assert stat.S_IMODE(raw16.stat().st_mode) == 0o444
+    assert sqlite_state(db_path) == before_db
+
+    # --- SYN-SURV-120 ---
+    rows120 = _syn120_rows()
+    pid120, ds120, fid120, fname120, _ = _upload_survival_table(
+        client,
+        rows120,
+        name="SYN_SURV_120",
+        columns=["USUBJID", "ARM", "AVAL", "CNSR", "X"],
+        codebook_patch=[
+            {"column_name": "USUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+            {"column_name": "ARM", "effective_data_type": "categorical"},
+            {"column_name": "AVAL", "effective_data_type": "numeric"},
+            {"column_name": "CNSR", "effective_data_type": "categorical"},
+            {"column_name": "X", "effective_data_type": "numeric"},
+        ],
+    )
+    raw120 = upload / ds120 / fname120
+    sha120 = hashlib.sha256(raw120.read_bytes()).hexdigest()
+    assert sha120 == "1e3a78a6844fb6123f5dfce3adb10f856a660a24f0ee62b6efafec928e38259b"
+    resp120 = client.post(
+        f"/api/datasets/{ds120}/survival-results",
+        json=_sap_payload(pid120, ds120, fid120, risk_table_times=[0, 5, 10, 20]),
+    )
+    assert resp120.status_code == 200, resp120.text
+    b120 = resp120.json()
+    assert [e["n_at_risk"] for e in b120["risk_table"]["arms"][0]["entries"]] == [60, 48, 33, 3]
+    assert [e["n_at_risk"] for e in b120["risk_table"]["arms"][1]["entries"]] == [60, 51, 36, 6]
+    a120, b_120 = b120["arms"]
+    assert (a120["events"], b_120["events"]) == (48, 45)
+    assert a120["median"]["value"] == 12.0 and a120["median"]["ci_lower"] == 9.0 and a120["median"]["ci_upper"] == 14.0
+    assert b_120["median"]["value"] == 14.0 and b_120["median"]["ci_lower"] == 10.0 and b_120["median"]["ci_upper"] == 16.0
+    _assert_close(b120["logrank"]["o_minus_e_comparison"], -4.852606572711238)
+    _assert_close(b120["logrank"]["variance"], 20.669189273555197)
+    _assert_close(b120["logrank"]["chi2"], 1.139270158972712)
+    _assert_close(b120["logrank"]["p_value"], 0.285806599419673)
+    c120_arm, c120_x = b120["cox"]["coefficients"]
+    _assert_close(c120_arm["hr"], 0.795589334120569)
+    _assert_close(c120_arm["ci_lower"], 0.528883937083505)
+    _assert_close(c120_arm["ci_upper"], 1.196788830564301)
+    _assert_close(c120_arm["p_value"], 0.272353984669618)
+    _assert_close(c120_x["hr"], 1.663611064658985)
+    _assert_close(c120_x["ci_lower"], 1.098490877738516)
+    _assert_close(c120_x["ci_upper"], 2.519458131644677)
+    _assert_close(c120_x["p_value"], 0.016236541583967)
+    _assert_ph_r_oracle(b120["ph_test"]["coefficients"][0], 0.043583779766705244, 0.83462991046737345, 1, False)
+    _assert_ph_r_oracle(b120["ph_test"]["coefficients"][1], 0.83605454771278231, 0.36052761564305713, 1, False)
+    _assert_ph_r_oracle(b120["ph_test"]["global_test"], 0.86110701668939182, 0.65014913214142334, 2, False)
+
+
+def test_zero_sap_gate_and_half_plateau_midpoint(syn_env):
+    client, upload, db_path = syn_env
+    rows_zero = [
+        {"USUBJID": "SYN-A-1", "ARM": "A", "AVAL": "0", "CNSR": "0"},
+        {"USUBJID": "SYN-A-2", "ARM": "A", "AVAL": "1", "CNSR": "1"},
+        {"USUBJID": "SYN-A-3", "ARM": "A", "AVAL": "2", "CNSR": "0"},
+        {"USUBJID": "SYN-B-1", "ARM": "B", "AVAL": "0", "CNSR": "1"},
+        {"USUBJID": "SYN-B-2", "ARM": "B", "AVAL": "1", "CNSR": "0"},
+        {"USUBJID": "SYN-B-3", "ARM": "B", "AVAL": "2", "CNSR": "0"},
+    ]
+    pid, ds, fid, fname, _ = _upload_survival_table(client, rows_zero, name="SYN_ZERO")
+    raw = upload / ds / fname
+    before_sha = hashlib.sha256(raw.read_bytes()).hexdigest()
+    before_db = sqlite_state(db_path)
+
+    blocked = client.post(
+        f"/api/datasets/{ds}/survival-results",
+        json=_sap_payload(pid, ds, fid, covariates=[], zero_time_valid=False),
+    )
+    assert blocked.status_code == 422
+    assert blocked.json()["code"] == "ZERO_TIME_NOT_ALLOWED"
+
+    allowed = client.post(
+        f"/api/datasets/{ds}/survival-results",
+        json=_sap_payload(pid, ds, fid, covariates=[], zero_time_valid=True, risk_table_times=[0, 1, 2]),
+    )
+    assert allowed.status_code == 200, allowed.text
+    body = allowed.json()
+    pt_a0 = next(p for p in body["arms"][0]["curve"] if p["time"] == 0.0)
+    pt_b0 = next(p for p in body["arms"][1]["curve"] if p["time"] == 0.0)
+    assert pt_a0["n_at_risk"] == 3 and pt_a0["n_events"] == 1 and pt_a0["n_at_risk_after"] == 2
+    _assert_close(pt_a0["survival"], 2.0 / 3.0)
+    assert pt_b0["n_at_risk"] == 3 and pt_b0["n_censored"] == 1 and pt_b0["n_at_risk_after"] == 2
+    assert pt_b0["survival"] == 1.0
+    assert hashlib.sha256(raw.read_bytes()).hexdigest() == before_sha
+    assert sqlite_state(db_path) == before_db
+
+    # HALF-PLATEAU: Arm A has [(1,1),(1,1),(3,1),(4,0)] -> exact median 2.0
+    rows_half = [
+        {"USUBJID": "SYN-A-1", "ARM": "A", "AVAL": "1", "CNSR": "0"},
+        {"USUBJID": "SYN-A-2", "ARM": "A", "AVAL": "1", "CNSR": "0"},
+        {"USUBJID": "SYN-A-3", "ARM": "A", "AVAL": "3", "CNSR": "0"},
+        {"USUBJID": "SYN-A-4", "ARM": "A", "AVAL": "4", "CNSR": "1"},
+        {"USUBJID": "SYN-B-1", "ARM": "B", "AVAL": "2", "CNSR": "0"},
+        {"USUBJID": "SYN-B-2", "ARM": "B", "AVAL": "5", "CNSR": "1"},
+    ]
+    pid2, ds2, fid2, _, _ = _upload_survival_table(client, rows_half, name="SYN_HALF")
+    resp_half = client.post(
+        f"/api/datasets/{ds2}/survival-results",
+        json=_sap_payload(pid2, ds2, fid2, covariates=[]),
+    )
+    assert resp_half.status_code == 200, resp_half.text
+    assert resp_half.json()["arms"][0]["median"]["value"] == 2.0
+
+
+@pytest.mark.parametrize(
+    "mutation,expected_code",
+    [
+        (lambda rows: rows[0].update({"CNSR": "2"}), "UNDECLARED_STATUS_CODE"),
+        (lambda rows: rows[0].update({"CNSR": "COMPETING"}), "UNDECLARED_STATUS_CODE"),
+        (lambda rows: rows[0].update({"USUBJID": rows[1]["USUBJID"]}), "DUPLICATE_SUBJECT_KEY"),
+        (lambda rows: rows[0].update({"USUBJID": ""}), "MISSING_SUBJECT_KEY_VALUES"),
+        (lambda rows: rows[0].update({"ARM": ""}), "MISSING_ARM_VALUE"),
+        (lambda rows: rows[0].update({"ARM": "UNK"}), "MISSING_ARM_VALUE"),
+        (lambda rows: rows[0].update({"ARM": "C"}), "UNDECLARED_ARM_VALUE"),
+        (lambda rows: [r.update({"ARM": "A"}) for r in rows], "EMPTY_ARM"),
+        (lambda rows: rows[0].update({"AVAL": ""}), "MISSING_TIME_VALUE"),
+        (lambda rows: rows[0].update({"AVAL": "999"}), "MISSING_TIME_VALUE"),
+        (lambda rows: rows[0].update({"AVAL": "-1"}), "NEGATIVE_TIME_VALUE"),
+        (lambda rows: rows[0].update({"AVAL": "NaN"}), "MISSING_TIME_VALUE"),
+        (lambda rows: rows[0].update({"AVAL": "inf"}), "INVALID_TIME_VALUE"),
+        (lambda rows: rows[0].update({"AVAL": "-inf"}), "INVALID_TIME_VALUE"),
+        (lambda rows: rows[0].update({"CNSR": "UNK"}), "MISSING_STATUS_VALUE"),
+    ],
+)
+def test_input_neg_rejections_zero_echo_and_readonly(syn_env, mutation, expected_code):
+    client, upload, db_path = syn_env
+    rows = _syn16_rows()
+    mutation(rows)
+    pid, ds, fid, fname, _ = _upload_survival_table(
+        client,
+        rows,
+        name="SYN_NEG",
+        codebook_patch=[
+            {"column_name": "USUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+            {"column_name": "ARM", "effective_data_type": "categorical", "missing_codes": ["UNK"]},
+            {"column_name": "AVAL", "effective_data_type": "numeric", "missing_codes": ["999"]},
+            {"column_name": "CNSR", "effective_data_type": "categorical", "missing_codes": ["UNK"]},
+            {"column_name": "X", "effective_data_type": "numeric"},
+        ],
+    )
+    raw = upload / ds / fname
+    before_sha = hashlib.sha256(raw.read_bytes()).hexdigest()
+    before_db = sqlite_state(db_path)
+
+    resp = client.post(f"/api/datasets/{ds}/survival-results", json=_sap_payload(pid, ds, fid))
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["code"] == expected_code
+    assert "SYN-A-02" not in resp.text
+    assert hashlib.sha256(raw.read_bytes()).hexdigest() == before_sha
+    assert stat.S_IMODE(raw.stat().st_mode) == 0o444
+    assert sqlite_state(db_path) == before_db
+
+
+def test_input_neg_missing_sap_fields_cross_project_and_covariate_degradation(syn_env):
+    client, _, _ = syn_env
+    rows = _syn16_rows()
+    for r in rows:
+        r["NOTE"] = "SYN free text"
+    rows[0]["X"] = "999"  # #17 custom missing code on covariate ONLY
+    pid, ds, fid, _, _ = _upload_survival_table(
+        client,
+        rows,
+        name="SYN_COV_MISS",
+        codebook_patch=[
+            {"column_name": "USUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+            {"column_name": "ARM", "effective_data_type": "categorical"},
+            {"column_name": "AVAL", "effective_data_type": "numeric"},
+            {"column_name": "CNSR", "effective_data_type": "categorical"},
+            {"column_name": "X", "effective_data_type": "numeric", "missing_codes": ["999"]},
+            {"column_name": "NOTE", "effective_data_type": "text"},
+        ],
+    )
+
+    # Missing SAP required field -> 422
+    assert client.post(
+        f"/api/datasets/{ds}/survival-results",
+        json=_sap_payload(pid, ds, fid, time_origin="   "),
+    ).status_code == 422
+
+    # Free-text covariate -> 422
+    assert client.post(
+        f"/api/datasets/{ds}/survival-results",
+        json=_sap_payload(pid, ds, fid, covariates=[{"column_name": "NOTE", "kind": "categorical", "reference_level": "SYN free text"}]),
+    ).status_code == 422
+
+    # Cross-project -> 404
+    other_pid = client.post("/api/projects", json={"name": "SYN-OTHER"}).json()["id"]
+    assert client.post(
+        f"/api/datasets/{ds}/survival-results",
+        json=_sap_payload(other_pid, ds, fid),
+    ).status_code == 404
+
+    # Wrong file -> 404
+    assert client.post(
+        f"/api/datasets/{ds}/survival-results",
+        json=_sap_payload(pid, ds, "nonexistent-file-id"),
+    ).status_code == 404
+
+    # Covariate missing -> KM & Log-rank preserved on FULL N=16; Cox & PH not_estimable (no silent complete-case!)
+    resp = client.post(f"/api/datasets/{ds}/survival-results", json=_sap_payload(pid, ds, fid))
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["total_n"] == 16
+    assert body["arms"][0]["n"] == 8 and body["arms"][1]["n"] == 8
+    assert body["arms"][0]["median"]["value"] == 5.0
+    assert body["logrank"]["status"] == "ok"
+    _assert_close(body["logrank"]["chi2"], 0.347164135555981)
+    assert body["cox"]["status"] == "not_estimable"
+    assert body["cox"]["reason"] == "missing_covariate_values"
+    assert body["cox"]["analysis_set_n"] == 16
+    assert body["cox"]["model_set_n"] == 15
+    assert body["cox"]["missing_covariate_count"] == 1
+    assert body["cox"]["missing_covariate_columns"] == ["X"]
+    assert body["source"]["model_set_digest"] is None
+    assert all(c["hr"] is None and c["status"] == "not_estimable" for c in body["cox"]["coefficients"])
+    assert body["ph_test"]["status"] == "not_estimable"
+    assert body["ph_test"]["reason"] == "cox_not_estimable:missing_covariate_values"
+
+
+def test_nr_cox_zero_event_arm_all_censored_collinear_and_separation(syn_env):
+    client, _, _ = syn_env
+
+    # 1. One-arm zero events: KM + Log-rank still estimable; Cox & PH not_estimable
+    rows_one_zero = [
+        {"USUBJID": "SYN-A-1", "ARM": "A", "AVAL": "1", "CNSR": "1", "X": "0"},
+        {"USUBJID": "SYN-A-2", "ARM": "A", "AVAL": "2", "CNSR": "1", "X": "1"},
+        {"USUBJID": "SYN-A-3", "ARM": "A", "AVAL": "3", "CNSR": "1", "X": "0"},
+        {"USUBJID": "SYN-B-1", "ARM": "B", "AVAL": "1", "CNSR": "0", "X": "1"},
+        {"USUBJID": "SYN-B-2", "ARM": "B", "AVAL": "2", "CNSR": "0", "X": "0"},
+        {"USUBJID": "SYN-B-3", "ARM": "B", "AVAL": "3", "CNSR": "1", "X": "1"},
+    ]
+    pid1, ds1, fid1, _, _ = _upload_survival_table(client, rows_one_zero, name="SYN_ONE_ZERO")
+    r1 = client.post(f"/api/datasets/{ds1}/survival-results", json=_sap_payload(pid1, ds1, fid1, covariates=[]))
+    assert r1.status_code == 200, r1.text
+    b1 = r1.json()
+    assert b1["arms"][0]["events"] == 0 and b1["arms"][0]["median"]["status"] == "not_reached"
+    assert b1["arms"][0]["curve"][-1]["survival"] == 1.0
+    assert b1["logrank"]["status"] == "ok"
+    assert b1["cox"]["status"] == "not_estimable" and b1["cox"]["reason"] == "zero_events_in_arm"
+    assert b1["ph_test"]["status"] == "not_estimable"
+
+    # 2. Both arms all censored -> Log-rank, Cox, PH all not_estimable; KM S(t)=1
+    rows_all_cens = [{**r, "CNSR": "1"} for r in rows_one_zero]
+    pid2, ds2, fid2, _, _ = _upload_survival_table(client, rows_all_cens, name="SYN_ALL_CENS")
+    r2 = client.post(f"/api/datasets/{ds2}/survival-results", json=_sap_payload(pid2, ds2, fid2, covariates=[]))
+    assert r2.status_code == 200, r2.text
+    b2 = r2.json()
+    assert b2["logrank"]["status"] == "not_estimable" and b2["logrank"]["p_value"] is None
+    assert b2["cox"]["status"] == "not_estimable"
+    assert b2["ph_test"]["status"] == "not_estimable"
+
+    # 3. Collinear X == ARM -> rank_deficient_design_matrix
+    rows_col = _syn16_rows()
+    for r in rows_col:
+        r["X"] = "1" if r["ARM"] == "B" else "0"
+    pid3, ds3, fid3, _, _ = _upload_survival_table(
+        client,
+        rows_col,
+        name="SYN_COLLINEAR",
+        codebook_patch=[
+            {"column_name": "USUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+            {"column_name": "ARM", "effective_data_type": "categorical"},
+            {"column_name": "AVAL", "effective_data_type": "numeric"},
+            {"column_name": "CNSR", "effective_data_type": "categorical"},
+            {"column_name": "X", "effective_data_type": "numeric"},
+        ],
+    )
+    r3 = client.post(f"/api/datasets/{ds3}/survival-results", json=_sap_payload(pid3, ds3, fid3))
+    assert r3.status_code == 200, r3.text
+    b3 = r3.json()
+    assert b3["logrank"]["status"] == "ok"
+    assert b3["cox"]["status"] == "not_estimable" and b3["cox"]["reason"] == "rank_deficient_design_matrix"
+    assert b3["ph_test"]["status"] == "not_estimable"
+
+    # 4. Complete separation (all Arm A events strictly before all Arm B observations)
+    rows_sep = [
+        {"USUBJID": "SYN-A-1", "ARM": "A", "AVAL": "1", "CNSR": "0"},
+        {"USUBJID": "SYN-A-2", "ARM": "A", "AVAL": "2", "CNSR": "0"},
+        {"USUBJID": "SYN-A-3", "ARM": "A", "AVAL": "3", "CNSR": "0"},
+        {"USUBJID": "SYN-B-1", "ARM": "B", "AVAL": "10", "CNSR": "0"},
+        {"USUBJID": "SYN-B-2", "ARM": "B", "AVAL": "11", "CNSR": "0"},
+        {"USUBJID": "SYN-B-3", "ARM": "B", "AVAL": "12", "CNSR": "0"},
+    ]
+    pid4, ds4, fid4, _, _ = _upload_survival_table(client, rows_sep, name="SYN_SEP")
+    r4 = client.post(f"/api/datasets/{ds4}/survival-results", json=_sap_payload(pid4, ds4, fid4, covariates=[]))
+    assert r4.status_code == 200, r4.text
+    b4 = r4.json()
+    assert b4["logrank"]["status"] == "ok"
+    assert b4["cox"]["status"] == "not_estimable"
+    assert b4["cox"]["reason"] in ("complete_or_quasi_complete_separation", "singular_information_matrix")
+    assert b4["ph_test"]["status"] == "not_estimable"
+
+
+def test_ph_cross_120_and_multilevel_categorical_covariate(syn_env):
+    client, _, _ = syn_env
+    rows_cross = _syn_cross_rows()
+    pid, ds, fid, _, _ = _upload_survival_table(
+        client,
+        rows_cross,
+        name="SYN_PH_CROSS",
+        codebook_patch=[
+            {"column_name": "USUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+            {"column_name": "ARM", "effective_data_type": "categorical"},
+            {"column_name": "AVAL", "effective_data_type": "numeric"},
+            {"column_name": "CNSR", "effective_data_type": "categorical"},
+            {"column_name": "X", "effective_data_type": "numeric"},
+        ],
+    )
+    # Single-covariate ARM
+    r_arm = client.post(f"/api/datasets/{ds}/survival-results", json=_sap_payload(pid, ds, fid, covariates=[]))
+    assert r_arm.status_code == 200, r_arm.text
+    b_arm = r_arm.json()
+    _assert_ph_r_oracle(b_arm["ph_test"]["coefficients"][0], 56.248497678148546, 6.3866613874925372e-14, 1, True)
+    _assert_ph_r_oracle(b_arm["ph_test"]["global_test"], 56.248497678148546, 6.3866613874925372e-14, 1, True)
+    assert b_arm["ph_test"]["warning"] is True
+    assert b_arm["ph_test"]["rmst_auto_switch"] is False
+    assert "RMST" in b_arm["ph_test"]["warning_message"]
+
+    # Two-covariate ARM+X
+    r_ax = client.post(f"/api/datasets/{ds}/survival-results", json=_sap_payload(pid, ds, fid))
+    assert r_ax.status_code == 200, r_ax.text
+    b_ax = r_ax.json()
+    _assert_ph_r_oracle(b_ax["ph_test"]["coefficients"][0], 56.248497678148546, 6.3866613874925372e-14, 1, True)
+    assert b_ax["ph_test"]["coefficients"][1]["warning"] is False
+    assert abs(b_ax["ph_test"]["coefficients"][1]["p_value"] - 1.0) < 1e-12
+    _assert_ph_r_oracle(b_ax["ph_test"]["global_test"], 56.248497678148546, 6.1065219359266451e-13, 2, True)
+
+    # Multi-level categorical covariate STAGE (I, II, III) -> 2 coefficient rows + 2-df term row + 3-df GLOBAL
+    rows_ml = _syn120_rows()
+    for idx, r in enumerate(rows_ml):
+        r["STAGE"] = ["I", "II", "III"][idx % 3]
+    pid2, ds2, fid2, _, _ = _upload_survival_table(
+        client,
+        rows_ml,
+        name="SYN_MULTILEVEL",
+        codebook_patch=[
+            {"column_name": "USUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+            {"column_name": "ARM", "effective_data_type": "categorical"},
+            {"column_name": "AVAL", "effective_data_type": "numeric"},
+            {"column_name": "CNSR", "effective_data_type": "categorical"},
+            {"column_name": "STAGE", "effective_data_type": "categorical"},
+        ],
+    )
+    r_ml = client.post(
+        f"/api/datasets/{ds2}/survival-results",
+        json=_sap_payload(
+            pid2, ds2, fid2,
+            covariates=[{"column_name": "STAGE", "kind": "categorical", "reference_level": "I"}],
+        ),
+    )
+    assert r_ml.status_code == 200, r_ml.text
+    b_ml = r_ml.json()
+    assert b_ml["cox"]["status"] == "ok"
+    assert [c["coefficient"] for c in b_ml["cox"]["coefficients"]] == [
+        "ARM[B_vs_A]", "STAGE[II_vs_I]", "STAGE[III_vs_I]"
+    ]
+    assert [row["df"] for row in b_ml["ph_test"]["coefficients"]] == [1, 1, 1]
+    assert [(row["term"], row["df"]) for row in b_ml["ph_test"]["terms"]] == [("ARM", 1), ("STAGE", 2)]
+    assert b_ml["ph_test"]["global_test"]["df"] == 3
+
+
+def test_syn_f08_f09_same_and_drift_and_f10_serial_isolation(syn_env):
+    client, _, _ = syn_env
+    rows120 = _syn120_rows()
+    pid, ds, fid, _, _ = _upload_survival_table(
+        client,
+        rows120,
+        name="SYN_JOINT_120",
+        columns=["USUBJID", "ARM", "AVAL", "CNSR", "X"],
+        codebook_patch=[
+            {"column_name": "USUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+            {"column_name": "ARM", "effective_data_type": "categorical"},
+            {"column_name": "AVAL", "effective_data_type": "numeric"},
+            {"column_name": "CNSR", "effective_data_type": "categorical"},
+            {"column_name": "X", "effective_data_type": "categorical"},
+        ],
+    )
+    # F08 Table 1 on exact same source
+    t1_resp = client.post(
+        f"/api/datasets/{ds}/table1-results",
+        json={
+            "project_id": pid,
+            "dataset_id": ds,
+            "file_id": fid,
+            "study_design": "RWS",
+            "group_column": "ARM",
+            "variables": [{"column_name": "X", "show_smd": True, "positive_level": "1"}],
+        },
+    )
+    assert t1_resp.status_code == 200, t1_resp.text
+    t1 = t1_resp.json()
+    assert t1["total_n"] == 120
+    assert [(g["value"], g["n"]) for g in t1["groups"]] == [("A", 60), ("B", 60)]
+    assert t1["variables"][0]["smd"]["value"] == 0.0
+    assert t1["variables"][0]["p"]["status"] == "not_requested"
+
+    # F09 Survival on exact same source
+    f09_resp = client.post(
+        f"/api/datasets/{ds}/survival-results",
+        json=_sap_payload(
+            pid, ds, fid,
+            covariates=[{"column_name": "X", "kind": "categorical", "reference_level": "0"}],
+            risk_table_times=[0, 5, 10, 20],
+        ),
+    )
+    assert f09_resp.status_code == 200, f09_resp.text
+    f09 = f09_resp.json()
+    assert f09["total_n"] == t1["total_n"] == 120
+    assert f09["risk_table"]["arms"][0]["entries"][0]["n_at_risk"] == 60
+    assert f09["risk_table"]["arms"][1]["entries"][0]["n_at_risk"] == 60
+    assert f09["source"]["analysis_set_digest"] == t1["source"]["analysis_set_digest"]
+    assert f09["source"]["raw_sha256"] == t1["source"]["raw_sha256"]
+    assert f09["kind"] == "survival" and t1["kind"] == "table1"
+    assert f09["result_id"] != t1["result_id"]
+
+    # SYN-DRIFT: changing display risk_table_times preserves KM/Log-rank/Cox/PH identically, updates result_id only
+    f09_grid = client.post(
+        f"/api/datasets/{ds}/survival-results",
+        json=_sap_payload(
+            pid, ds, fid,
+            covariates=[{"column_name": "X", "kind": "categorical", "reference_level": "0"}],
+            risk_table_times=[0, 10, 20],
+        ),
+    ).json()
+    assert f09_grid["source"]["endpoint_config_digest"] == f09["source"]["endpoint_config_digest"]
+    assert f09_grid["logrank"] == f09["logrank"]
+    assert f09_grid["cox"] == f09["cox"]
+    assert f09_grid["ph_test"] == f09["ph_test"]
+    assert f09_grid["result_id"] != f09["result_id"]
+
+    # SYN-DRIFT: changing SAP origin changes endpoint_config_digest and result_id even with identical analysis_set_digest
+    f09_origin = client.post(
+        f"/api/datasets/{ds}/survival-results",
+        json=_sap_payload(
+            pid, ds, fid,
+            time_origin="First Dose Date",
+            covariates=[{"column_name": "X", "kind": "categorical", "reference_level": "0"}],
+            risk_table_times=[0, 5, 10, 20],
+        ),
+    ).json()
+    assert f09_origin["source"]["analysis_set_digest"] == f09["source"]["analysis_set_digest"]
+    assert f09_origin["source"]["endpoint_config_digest"] != f09["source"]["endpoint_config_digest"]
+    assert f09_origin["result_id"] != f09["result_id"]
+
+    # SYN-F08-F09-F10-SERIAL: confirmed F06 cohort -> F08 + F09 + F10-R1a regression & isolation
+    draft = client.post(
+        f"/api/datasets/{ds}/cohorts/drafts?project_id={pid}",
+        json={
+            "project_id": pid,
+            "file_id": fid,
+            "subject_key": "USUBJID",
+            "name": "SYN Confirmed Cohort",
+            "criteria": [
+                {"step_id": "inc_aval", "criterion_type": "inclusion", "column_name": "AVAL", "operator": "gte", "value": 1}
+            ],
+        },
+    )
+    assert draft.status_code == 201, draft.text
+    draft_id = draft.json()["id"]
+    confirmed = client.post(f"/api/cohorts/drafts/{draft_id}/confirm?project_id={pid}")
+    assert confirmed.status_code == 201, confirmed.text
+    derived = confirmed.json()["derived_dataset"]
+    d_ds = derived["id"]
+    d_fid = derived["files"][0]["id"]
+    client.patch(
+        f"/api/datasets/{d_ds}/variables?project_id={pid}&file_id={d_fid}",
+        json={
+            "variables": [
+                {"column_name": "USUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+                {"column_name": "ARM", "effective_data_type": "categorical"},
+                {"column_name": "AVAL", "effective_data_type": "numeric"},
+                {"column_name": "CNSR", "effective_data_type": "categorical"},
+                {"column_name": "X", "effective_data_type": "categorical"},
+            ]
+        },
+    )
+    # F09 bound to confirmed cohort succeeds and records cohort_id
+    f09_cohort = client.post(
+        f"/api/datasets/{d_ds}/survival-results",
+        json=_sap_payload(
+            pid, d_ds, d_fid,
+            cohort_draft_id=draft_id,
+            covariates=[{"column_name": "X", "kind": "categorical", "reference_level": "0"}],
+        ),
+    )
+    assert f09_cohort.status_code == 200, f09_cohort.text
+    assert f09_cohort.json()["source"]["cohort_id"] == draft_id
+
+    # F10-R1a report on same confirmed cohort stays strictly F06+F08 (ZERO F09 tokens injected)
+    f10 = client.post(
+        f"/api/projects/{pid}/reports",
+        json={
+            "cohort_draft_id": draft_id,
+            "table1_request": {
+                "project_id": pid,
+                "dataset_id": d_ds,
+                "file_id": d_fid,
+                "study_design": "RWS",
+                "group_column": "ARM",
+                "variables": [{"column_name": "AVAL", "p_enabled": True, "p_method": "welch_t", "method_confirmed": True}],
+            },
+            "locale": "zh",
+            "title": "SYN serial isolation report",
+        },
+    )
+    assert f10.status_code == 201, f10.text
+    f10_body = f10.json()
+    assert not any(item["source"].startswith("survival/") for item in f10_body["catalog"].values())
+    verify = client.post(f"/api/projects/{pid}/reports/{f10_body['id']}/verify")
+    assert verify.status_code == 200, verify.text
+    assert verify.json()["status"] == "verified"

@@ -1,0 +1,169 @@
+{
+  "$defs": {
+    "SurvivalCovariateSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "column_name": {
+          "title": "Column Name",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "numeric",
+            "categorical"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "reference_level": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reference Level"
+        }
+      },
+      "required": [
+        "column_name",
+        "kind"
+      ],
+      "title": "SurvivalCovariateSpec",
+      "type": "object"
+    }
+  },
+  "$id": "urn:icde:survival:request:v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "analysis_population": {
+      "title": "Analysis Population",
+      "type": "string"
+    },
+    "arm_column": {
+      "title": "Arm Column",
+      "type": "string"
+    },
+    "censor_code": {
+      "title": "Censor Code",
+      "type": "string"
+    },
+    "cohort_draft_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Cohort Draft Id"
+    },
+    "comparison_arm": {
+      "title": "Comparison Arm",
+      "type": "string"
+    },
+    "covariates": {
+      "items": {
+        "$ref": "#/$defs/SurvivalCovariateSpec"
+      },
+      "maxItems": 20,
+      "title": "Covariates",
+      "type": "array"
+    },
+    "dataset_id": {
+      "title": "Dataset Id",
+      "type": "string"
+    },
+    "endpoint_name": {
+      "title": "Endpoint Name",
+      "type": "string"
+    },
+    "event_code": {
+      "title": "Event Code",
+      "type": "string"
+    },
+    "file_id": {
+      "title": "File Id",
+      "type": "string"
+    },
+    "observation_cutoff": {
+      "title": "Observation Cutoff",
+      "type": "string"
+    },
+    "project_id": {
+      "title": "Project Id",
+      "type": "string"
+    },
+    "reference_arm": {
+      "title": "Reference Arm",
+      "type": "string"
+    },
+    "risk_table_times": {
+      "anyOf": [
+        {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 50,
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Risk Table Times"
+    },
+    "status_column": {
+      "title": "Status Column",
+      "type": "string"
+    },
+    "subject_id_column": {
+      "title": "Subject Id Column",
+      "type": "string"
+    },
+    "time_column": {
+      "title": "Time Column",
+      "type": "string"
+    },
+    "time_origin": {
+      "title": "Time Origin",
+      "type": "string"
+    },
+    "time_unit": {
+      "title": "Time Unit",
+      "type": "string"
+    },
+    "zero_time_valid": {
+      "default": false,
+      "title": "Zero Time Valid",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "project_id",
+    "dataset_id",
+    "file_id",
+    "analysis_population",
+    "endpoint_name",
+    "time_origin",
+    "time_unit",
+    "observation_cutoff",
+    "subject_id_column",
+    "arm_column",
+    "reference_arm",
+    "comparison_arm",
+    "time_column",
+    "status_column",
+    "event_code",
+    "censor_code"
+  ],
+  "title": "SurvivalRequestV1",
+  "type": "object"
+}
