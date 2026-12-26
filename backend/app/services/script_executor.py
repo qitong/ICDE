@@ -295,6 +295,14 @@ class ScriptExecutor:
                         f"SecurityPolicyError: Definition of private/dunder '{node.name}' is not allowed",
                     )
 
+            elif isinstance(node, ast.MatchClass):
+                for attribute in node.kwd_attrs:
+                    if attribute.startswith("_") or attribute in FORBIDDEN_ATTRIBUTES:
+                        return (
+                            False,
+                            f"SecurityPolicyError: Class pattern attribute '{attribute}' is not allowed",
+                        )
+
             elif isinstance(node, ast.Attribute):
                 if node.attr.startswith("_"):
                     return (

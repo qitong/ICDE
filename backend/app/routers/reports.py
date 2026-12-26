@@ -2,6 +2,7 @@
 
 from collections import Counter
 import hashlib
+import json
 
 from app.models.dataset import Dataset, DatasetFile
 from app.models.dataset_variable import DatasetVariable
@@ -115,12 +116,22 @@ def _read_only_fingerprint(report: Report, db: Session) -> dict | None:
                                    a.raw_date_value, a.decision] for a in adjudications)
     derived = db.query(Dataset).filter(Dataset.id == report.dataset_id,
                                         Dataset.project_id == report.project_id).first()
+    source_dataset = db.query(Dataset).filter(Dataset.id == draft.dataset_id,
+                                               Dataset.project_id == report.project_id).first()
+    project = db.query(Project).filter(Project.id == report.project_id).first()
+    if derived is None or source_dataset is None or project is None:
+        return None
+    criteria_digest = hashlib.sha256(json.dumps(
+        draft.criteria_json, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()
     return {
         "files": file_entries, "variables": variable_entries,
+        "project_name": project.name, "source_dataset_name": source_dataset.name,
+        "criteria_digest": criteria_digest,
         "draft": [draft.status, draft.confirmed_dataset_id, draft.confirmed_script_id,
                   draft.updated_at.isoformat() if draft.updated_at else None],
         "adjudications": adjudication_entries,
-        "derived": [derived.is_stale, derived.source_dataset_id, derived.script_id] if derived else None,
+        "derived": [derived.name, derived.is_stale, derived.source_dataset_id, derived.script_id],
     }
 
 

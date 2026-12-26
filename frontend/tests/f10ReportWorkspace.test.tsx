@@ -72,6 +72,33 @@ describe('F10 report workspace', () => {
     await act(async () => root.unmount());
   });
 
+  it('keeps a manual report selection when the initial detail returns late', async () => {
+    let finishInitial!: (value: ReportDetail) => void;
+    const rows = [
+      { ...summaries('SYN-P')[0], id: 'r1', title: 'First' },
+      { ...summaries('SYN-P')[0], id: 'r2', title: 'Second' },
+    ];
+    api.list.mockResolvedValue(rows);
+    api.get.mockImplementation((_projectId: string, id: string) => id === 'r1'
+      ? new Promise(resolve => { finishInitial = resolve; })
+      : Promise.resolve({ ...detail('SYN-P'), id: 'r2', body: 'Second report body' }));
+    const host = document.createElement('div'); document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(<ReportWorkspace projectId="SYN-P" />));
+    expect(api.get).toHaveBeenCalledWith('SYN-P', 'r1', expect.any(AbortSignal));
+    await act(async () => {
+      const select = host.querySelector('select')!;
+      select.value = 'r2';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(host.textContent).toContain('Second report body');
+    await act(async () => finishInitial({ ...detail('SYN-P'), id: 'r1', body: 'First report body' }));
+    expect(host.querySelector('select')?.value).toBe('r2');
+    expect(host.textContent).toContain('Second report body');
+    expect(host.textContent).not.toContain('First report body');
+    await act(async () => root.unmount());
+  });
+
   it('clears a previous report when the same component switches to an empty project', async () => {
     api.list.mockImplementation((projectId: string) => Promise.resolve(
       projectId === 'SYN-OLD' ? summaries('SYN-OLD') : []));

@@ -43,18 +43,22 @@ export function ReportWorkspace({ projectId }: { projectId: string }) {
   };
 
   useEffect(() => {
-    selectTicket.current += 1;
+    const ticket = ++selectTicket.current;
     setItems([]); setReport(null); setBody(''); setSelectedToken('');
     setCellInfo(''); setError(''); setNotice(''); setBusy(false);
     const controller = new AbortController();
     reportApi.list(projectId, controller.signal).then(async rows => {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || ticket !== selectTicket.current) return;
       setItems(rows);
       if (rows[0]) {
         const detail = await reportApi.get(projectId, rows[0].id, controller.signal);
-        if (!controller.signal.aborted) { commitDetail(detail); setBody(detail.body); }
+        if (!controller.signal.aborted && ticket === selectTicket.current) {
+          commitDetail(detail); setBody(detail.body);
+        }
       }
-    }).catch(cause => { if (!controller.signal.aborted) setError(String(cause)); });
+    }).catch(cause => {
+      if (!controller.signal.aborted && ticket === selectTicket.current) setError(String(cause));
+    });
     return () => { selectTicket.current += 1; controller.abort(); };
   }, [projectId]);
 

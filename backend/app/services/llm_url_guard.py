@@ -6,6 +6,31 @@ import socket
 from urllib.parse import urlsplit
 
 
+_NAT64_PREFIXES = (
+    ipaddress.ip_network("64:ff9b::/96"),
+    ipaddress.ip_network("64:ff9b:1::/48"),
+)
+
+
+def _require_public_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address,
+                            *, allow_loopback: bool) -> None:
+    if isinstance(address, ipaddress.IPv6Address):
+        if any(address in prefix for prefix in _NAT64_PREFIXES):
+            raise ValueError("Private LLM base URL address is not allowed")
+        embedded = [address.ipv4_mapped, address.sixtofour]
+        if address.teredo:
+            embedded.extend(address.teredo)
+        for ipv4 in embedded:
+            if ipv4 is not None:
+                _require_public_address(ipv4, allow_loopback=False)
+    if address.is_loopback and allow_loopback:
+        return
+    if (address.is_multicast or address.is_private or address.is_loopback
+            or address.is_link_local or address.is_reserved or address.is_unspecified
+            or not address.is_global):
+        raise ValueError("Private LLM base URL address is not allowed")
+
+
 def validate_llm_base_url(value: str) -> str:
     """Allow public HTTPS endpoints and explicitly opted-in local HTTP endpoints."""
     url = value.strip()
@@ -19,7 +44,7 @@ def validate_llm_base_url(value: str) -> str:
         port = parsed.port
     except ValueError as exc:
         raise ValueError("Invalid LLM base URL port") from exc
-    if not host or parsed.username or parsed.password or parsed.fragment or parsed.query:
+    if not host or "@" in parsed.netloc or parsed.fragment or parsed.query:
         raise ValueError("Invalid LLM base URL")
     local_opt_in = os.getenv("ICDE_ALLOW_LOCAL_LLM_BASE_URL") == "1"
     local_host = host in {"localhost", "127.0.0.1"}
@@ -44,8 +69,5 @@ def validate_llm_base_url(value: str) -> str:
     if not addresses:
         raise ValueError("LLM base URL host cannot be resolved safely")
     for address in addresses:
-        if address.is_loopback and local_opt_in and local_host:
-            continue
-        if not address.is_global:
-            raise ValueError("Private LLM base URL address is not allowed")
+        _require_public_address(address, allow_loopback=local_opt_in and local_host)
     return url

@@ -1,6 +1,7 @@
 """Synthetic P1 security and F10-R1a governance regressions."""
 
 import asyncio
+import json
 import sqlite3
 import threading
 import time
@@ -13,6 +14,8 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.harness.opencode_adapter import HttpOpenCodeTransport, OpenCodeHarnessAdapter
+from app.harness.opencode_config import OpenCodeConfigBuilder
+from app import config
 from app.models.dataset import Dataset, DatasetFile, DatasetType
 from app.schemas.subject_coverage import CoverageTableSelection
 from app.schemas.table1_result import Table1Request
@@ -41,6 +44,18 @@ from tests.test_f10_reports import _confirmed_chain, _create
 def test_ast_rejects_query_and_format_escape(source):
     safe, reason = ScriptExecutor().validate_safety(source)
     assert not safe and reason.startswith("SecurityPolicyError:")
+
+
+@pytest.mark.parametrize("attribute", ["__globals__", "__subclasses__", "format", "query"])
+def test_ast_rejects_class_pattern_attribute_escape(attribute):
+    source = ("def transform(df):\n"
+              "    match df:\n"
+              f"        case object({attribute}=captured):\n"
+              "            return df\n"
+              "    return df\n")
+    safe, reason = ScriptExecutor().validate_safety(source)
+    assert not safe and reason.startswith("SecurityPolicyError:")
+    assert attribute in reason
 
 
 def test_child_stdout_is_discarded_and_execution_succeeds(sample_csv_file):
@@ -91,6 +106,11 @@ async def test_async_script_wait_does_not_block_event_loop_or_move_db(monkeypatc
     "http://169.254.169.254/latest", "https://10.0.0.2/v1", "https://192.168.1.1/v1",
     "https://172.16.0.1/v1", "https://100.64.0.1/v1", "https://[fd00::1]/v1",
     "https://[::1]/v1", "http://2130706433/v1", "http://127.0.0.1/v1",
+    "https://[64:ff9b::169.254.169.254]/v1", "https://[64:ff9b::127.0.0.1]/v1",
+    "https://[64:ff9b:1::1]/v1", "https://224.0.0.1/v1", "https://[ff0e::1]/v1",
+    "https://[::ffff:10.0.0.1]/v1", "https://[2002:0a00:0001::]/v1",
+    "https://[2001:0:0808:0808:0000:0000:f5ff:fffe]/v1",
+    "https://@1.1.1.1/v1",
 ])
 def test_llm_base_url_rejects_non_public_targets(monkeypatch, url):
     monkeypatch.delenv("ICDE_ALLOW_LOCAL_LLM_BASE_URL", raising=False)
@@ -109,6 +129,36 @@ def test_llm_dns_and_explicit_loopback_policy(monkeypatch):
     assert validate_llm_base_url("http://127.0.0.1:1234/v1") == "http://127.0.0.1:1234/v1"
     with pytest.raises(ValueError):
         validate_llm_base_url("http://192.168.1.1/v1")
+    assert validate_llm_base_url("https://1.1.1.1/v1") == "https://1.1.1.1/v1"
+
+
+def test_opencode_config_revalidates_persisted_base_url(syn_env, monkeypatch):
+    client, upload, db_path = syn_env
+    project_id = client.post("/api/projects", json={"name": "SYN-CONFIG"}).json()["id"]
+    engine = create_engine(f"sqlite:///{db_path}")
+    Session = sessionmaker(bind=engine)
+    try:
+        for url, initially_local in (("http://127.0.0.1:1234/v1", True),
+                                     ("https://192.168.1.1/v1", False)):
+            with Session() as db:
+                from app.models.chat import LLMSetting
+                setting = db.query(LLMSetting).filter(LLMSetting.provider == "openai").first()
+                if setting is None:
+                    setting = LLMSetting(provider="openai", display_name="OpenAI", model="gpt-4o", enabled=True)
+                    db.add(setting)
+                setting.api_base_url = url
+                db.commit()
+                if initially_local:
+                    monkeypatch.setenv("ICDE_ALLOW_LOCAL_LLM_BASE_URL", "1")
+                    bundle = OpenCodeConfigBuilder(db, upload_dir=upload).build(
+                        provider_name="openai", project_id=project_id, require_api_key=False)
+                    bundle.cleanup()
+                monkeypatch.delenv("ICDE_ALLOW_LOCAL_LLM_BASE_URL", raising=False)
+                with pytest.raises(ValueError, match="LLM base URL"):
+                    OpenCodeConfigBuilder(db, upload_dir=upload).build(
+                        provider_name="openai", project_id=project_id, require_api_key=False)
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -131,6 +181,20 @@ def test_settings_provider_and_auth_preflight(syn_env, monkeypatch):
     })
     assert response.status_code == 200
     assert response.headers["access-control-allow-origin"] == "http://localhost:5173"
+    assert client.options("/api/settings/llm", headers={
+        "Access-Control-Request-Method": "PUT",
+    }).status_code == 401
+    unsupported = client.put("/api/settings/llm", json={
+        "default_provider": "unknown", "providers": {},
+    })
+    assert unsupported.status_code == 401  # Auth still applies to non-preflight requests.
+    monkeypatch.delenv("ICDE_AUTH_ENABLED")
+    monkeypatch.delenv("ICDE_AUTH_TOKEN")
+    unsupported = client.put("/api/settings/llm", json={
+        "default_provider": "unknown", "providers": {},
+    })
+    assert unsupported.status_code == 422
+    assert unsupported.json()["detail"] == "UNSUPPORTED_LLM_PROVIDER"
 
 
 def test_opencode_non_loopback_is_rejected():
@@ -142,6 +206,25 @@ def test_opencode_non_loopback_is_rejected():
     HttpOpenCodeTransport(base_url="http://localhost:4096")
     blocked = OpenCodeHarnessAdapter(server_url="http://192.168.1.7:4096")
     assert blocked._resolve_runtime_target() == ("unavailable", None, None, None)
+
+
+@pytest.mark.parametrize("url", [
+    "http://@127.0.0.1:4096", " http://127.0.0.1:4096",
+    "http://127.0.0.1:4096 ", "http://127.0.0.1\\@evil:4096",
+    "http://127.0.0.1:0",
+])
+def test_opencode_rejects_malformed_loopback_url(url):
+    with pytest.raises(ValueError):
+        HttpOpenCodeTransport(base_url=url)
+
+
+def test_opencode_http_client_rejects_redirects_and_environment_proxies(monkeypatch):
+    import app.harness.opencode_adapter as adapter
+    captured = {}
+    monkeypatch.setattr(adapter.httpx, "AsyncClient", lambda **kwargs: captured.update(kwargs))
+    HttpOpenCodeTransport()._make_client("http://127.0.0.1:4096")
+    assert captured["follow_redirects"] is False
+    assert captured["trust_env"] is False
 
 
 def test_harness_message_reference_cannot_cross_project(syn_env):
@@ -196,6 +279,18 @@ def test_five_analysis_services_reject_external_symlink(syn_env, tmp_path):
     engine.dispose()
 
 
+def test_storage_guard_fails_closed_for_missing_upload_root(monkeypatch, tmp_path):
+    source = tmp_path / "source.csv"
+    source.write_text("SUBJID\nSYN-001\n")
+    monkeypatch.setattr(config, "UPLOAD_DIR", str(tmp_path))
+    assert resolve_confined_dataset_file(source) == source
+    monkeypatch.setattr(config, "UPLOAD_DIR", str(tmp_path / "missing"))
+    with pytest.raises(HTTPException) as exc:
+        resolve_confined_dataset_file(source)
+    assert exc.value.status_code == 422
+    assert exc.value.detail == "DATASET_FILE_OUTSIDE_UPLOAD_DIR"
+
+
 def test_report_list_is_read_only_and_never_replays(syn_env, monkeypatch):
     import app.routers.reports as reports_router
 
@@ -208,6 +303,35 @@ def test_report_list_is_read_only_and_never_replays(syn_env, monkeypatch):
     listed = client.get(f"/api/projects/{pid}/reports")
     assert listed.status_code == 200 and listed.json()[0]["status"] == "draft"
     assert sqlite_state(db_path) == before
+
+
+def test_report_list_fingerprint_tracks_names_and_criteria_without_writes(syn_env):
+    client, _, db_path = syn_env
+    pid, draft_id, request = _confirmed_chain(client)
+    created = _create(client, pid, draft_id, request)
+    assert created.status_code == 201, created.text
+    with sqlite3.connect(db_path) as sql:
+        source_id = sql.execute("SELECT dataset_id FROM cohort_drafts WHERE id=?", (draft_id,)).fetchone()[0]
+    cases = (
+        ("projects", pid, "name", "REAL-RENAMED"),
+        ("datasets", source_id, "name", "REAL-SOURCE"),
+        ("datasets", request["dataset_id"], "name", "REAL-DERIVED"),
+        ("cohort_drafts", draft_id, "criteria_json", json.dumps([{"synthetic": True}])),
+    )
+    for table, row_id, column, changed in cases:
+        with sqlite3.connect(db_path) as sql:
+            original = sql.execute(f"SELECT {column} FROM {table} WHERE id=?", (row_id,)).fetchone()[0]
+            sql.execute(f"UPDATE {table} SET {column}=? WHERE id=?", (changed, row_id))
+            sql.commit()
+        before = sqlite_state(db_path)
+        listed = client.get(f"/api/projects/{pid}/reports")
+        assert listed.status_code == 200 and listed.json()[0]["status"] == "stale"
+        assert sqlite_state(db_path) == before
+        with sqlite3.connect(db_path) as sql:
+            sql.execute(f"UPDATE {table} SET {column}=? WHERE id=?", (original, row_id))
+            sql.commit()
+        listed = client.get(f"/api/projects/{pid}/reports")
+        assert listed.status_code == 200 and listed.json()[0]["status"] == "draft"
 
 
 def test_non_syn_report_rejected_and_project_scoped_delete(syn_env):

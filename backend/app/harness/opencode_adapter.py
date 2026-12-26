@@ -73,15 +73,19 @@ logger = logging.getLogger(__name__)
 
 def validate_opencode_server_url(value: str) -> str:
     """External OpenCode servers are out of scope until a controlled switch is approved."""
+    if value != value.strip() or "\\" in value:
+        raise ValueError("OPENCODE_SERVER_URL must be a loopback HTTP URL")
     parsed = urlsplit(value)
     host = (parsed.hostname or "").rstrip(".").lower()
-    if (parsed.scheme not in {"http", "https"} or parsed.username or parsed.password
+    if (parsed.scheme not in {"http", "https"} or "@" in parsed.netloc
             or parsed.fragment or parsed.query):
         raise ValueError("OPENCODE_SERVER_URL must be a loopback HTTP URL")
     try:
-        parsed.port
+        port = parsed.port
     except ValueError as exc:
         raise ValueError("OPENCODE_SERVER_URL has an invalid port") from exc
+    if port == 0:
+        raise ValueError("OPENCODE_SERVER_URL has an invalid port")
     if host == "localhost":
         try:
             addresses = socket.getaddrinfo(host, parsed.port or 80, type=socket.SOCK_STREAM)
@@ -354,6 +358,8 @@ class HttpOpenCodeTransport:
             headers=headers,
             transport=self._httpx_transport,
             timeout=httpx.Timeout(self._timeout),
+            follow_redirects=False,
+            trust_env=False,
         )
 
     async def _ensure_server(self, directory: str, env: Dict[str, str]) -> str:
