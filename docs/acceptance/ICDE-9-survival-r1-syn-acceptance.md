@@ -26,7 +26,7 @@
 
 ## 三、本地验证与共享入口回归记录
 
-- **后端全量测试**（隔离 Python 3.11.11 / SciPy 1.15.3 / NumPy 2.4.6 / pandas 3.1.2）：`501 passed`（含 F09 测试 42 项：Schema 双向实例契约 5、统计白盒与 R `survival 3.8-12` `cox.zph`/`quantile.survfit` oracle 及全数量级风险网格 6、API 黑盒/跨格式 Parquet+XPT+CSV 含 `int64 > 2^53`、`decimal128` 超 28 位无损高精度与 `float64` 精度守卫/严格布尔/有限 float64 上限/边界/漂移/F08+F09+F10 串行隔离与 RAW `0o444`/SQLite 只读不变性 31；原有 F08 18 项与 F10 47 项全部通过）。
+- **后端全量测试**（隔离 Python 3.11.11 / SciPy 1.15.3 / NumPy 2.4.6 / pandas 3.1.2）：`503 passed`（含 F09 测试 44 项：Schema 双向实例契约 5、统计白盒与 R `survival 3.8-12` `cox.zph`/`quantile.survfit` oracle 及全数量级风险网格 6、API 黑盒/跨格式 Parquet+XPT+CSV 含 `int64 > 2^53`、`decimal128` 超 28 位无损高精度与 `float64` 最短往返/下溢守卫/严格布尔/精确 `int(sys.float_info.max)` 上限/边界/漂移/F08+F09+F10 串行隔离与 RAW `0o444`/SQLite 只读不变性 33；原有 F08 18 项与 F10 47 项全部通过）。
 - **前端检查、测试与构建**：
   - `npm run lint`（ESLint）：通过（0 errors / 0 warnings）。
   - `npm test`：**88 node tests + 105 Vitest tests（23 files）= 193 passed**（含 `frontend/tests/f09SurvivalPanel.test.tsx` 6 项：SAP 表单校验与自由文本屏蔽、KM/含同刻事件+删失+`N(t+)` 的在险审计表/森林图/PH 警示渲染、免重算样式切换 0 次额外 API 调用、SVG 与高分辨率 2× PNG 导出、Cox `not_estimable` 保留 KM、项目/文件切换 `AbortController` 竞态丢弃；以及 `f37CodebookCompare.test.tsx` 共享入口 `Table 1 / Survival / 分组基线预览 / Compare` 互斥回归与 `f08Table1Panel` / `f10ReportWorkspace` 全绿）。
@@ -42,9 +42,12 @@
   - **R2 P1-2（`int64 > 2^53` 精度碰撞）**：区分物理列模式 `exact_numeric`（`Decimal` 精确十进制/整数规范化，保留全 64 位整数精度）、`float64`（校验 `2^53` 可表示性与浮点碰撞，不可表示返回 422 `UNREPRESENTABLE_NUMERIC_CODE`）与 `lexical`（保留 CSV 分类字面语义）；补 `9007199254740992/9007199254740993/9007199254740994` Parquet `int64`、CSV numeric 与 Parquet `float64` 回归。
   - **R2 P2-1（次正规末点覆盖）**：`default_risk_table_times` 改为严格 `ticks[-1] < max_clean` 补齐精确 `max_clean`，覆盖 `5e-324`、`1e-313`、`1e-311`、`1e-11` 至 `1e100` 全数量级扫描。
   - **R2 P2-3（全字段严格类型）**：`zero_time_valid` 改为 `StrictBool`，必填字符串改为 `strict=True` 且 `cohort_draft_id` 改为 `Optional[StrictStr]`，在 Schema、Pydantic 与 API 三层拒绝 `"false"`/`"true"`/`0`/`1` 及非字符串隐式转型。
-- **独立复核 Round 3（1 P1 + 1 P2）最终封口记录**：
+- **独立复核 Round 3（1 P1 + 1 P2）收敛记录**：
   - **R3 P1-1（超 28 位高精度 Decimal 无损规范化）**：移除所有 `Decimal.normalize()` 与 `to_integral_value()` 上下文精度受限调用，改为纯 `Decimal.as_tuple()` 去除前导/尾随零与整数指数调整的无损规范键；补齐 CSV `numeric` 与 Parquet `decimal128(38, 29)` 超 28 位相邻小数码（`...81` vs `...82` 未声明 422、双声明 200 精确分计、尾零等价 `...81` vs `...8100` 422）全量回归。
   - **R3 P2-1（`risk_table_times` 有限 float64 上界对齐）**：在 `StrictNonNegNumber` 与冻结 `survival-request-v1.schema.json` 增加 `maximum: 1.7976931348623157e+308`（`sys.float_info.max`），确保 `10^400` 在 JSON Schema、Pydantic 与 API 三层严格拒绝且 `1e308` 三层通过。
+- **独立复核 Round 4（1 P1 + 1 P2）最终封口记录**：
+  - **R4 P1-1（物理 `float64` 非零下溢归零与超精度舍入数学完备拦截）**：在物理 `float64`（Parquet `float64`、XPT `double`、pandas 浮点列）的 `strict_sap_declaration=True` 路径中，对状态码与臂码统一校验有限性、非零下溢归零（`fv == 0.0 and trimmed != "0"`）以及 IEEE-754 最短精确往返等价（`_canonicalize_decimal_exact(repr(fv)) == _canonicalize_decimal_exact(text)`），全部失败返回 `422 UNREPRESENTABLE_NUMERIC_CODE`，保留 `"0"` vs `"0.0"` 等价碰撞 `422` 与 `"0.1"`/`"0.100"`/`"0.0"`/`"1"`/`"2.5"` 等合法码 `200`；补齐 Parquet `float64` 与 XPT `double` 回归测试。
+  - **R4 P2-1（`int(sys.float_info.max) + 1` 转型前精确整数上界守卫）**：在 `StrictNonNegNumber` 通过 `BeforeValidator` 于 Pydantic `float()` 隐式转型前校验精确类型与整数范围 `0 <= v <= int(sys.float_info.max)`，保持冻结 JSON Schema `maximum: 1.7976931348623157e+308` 结构完全一致，补齐 `MAX_FINITE_FLOAT64_INT`（三层全过）、`MAX_FINITE_FLOAT64_INT + 1`（Schema + Pydantic `model_validate` + `model_validate_json` + FastAPI 原始 JSON POST 全拒）、`10**400`、`1e308` 与 `-1` 回归。
 - **共享文件触及清单**（零触及 `ReportWorkspace.tsx`、`Table1Panel.tsx`、`Canvas.tsx`、`TabBar.tsx`、`types/index.ts`、`reports.py`、`report_sources.py`、`requirements.txt`）：
   - `backend/app/routers/__init__.py`
   - `backend/app/main.py`

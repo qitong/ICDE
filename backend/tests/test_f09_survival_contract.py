@@ -4,11 +4,17 @@ import json
 import math
 from pathlib import Path
 import re
+import sys
 
 from pydantic import ValidationError
 import pytest
 
-from app.schemas.survival_result import SurvivalRequestV1, SurvivalResultV1
+from app.schemas.survival_result import (
+    MAX_FINITE_FLOAT64,
+    MAX_FINITE_FLOAT64_INT,
+    SurvivalRequestV1,
+    SurvivalResultV1,
+)
 
 
 SCHEMA_DIR = Path(__file__).resolve().parents[2] / "docs" / "schemas"
@@ -164,8 +170,11 @@ def _base_valid_request() -> dict:
 def test_survival_request_bidirectional_schema_and_runtime_consistency():
     schema = json.loads((SCHEMA_DIR / "survival-request-v1.schema.json").read_text(encoding="utf-8"))
     assert "x-runtime-invariants" in schema
+    assert schema["properties"]["risk_table_times"]["anyOf"][0]["items"]["maximum"] == MAX_FINITE_FLOAT64
+    assert MAX_FINITE_FLOAT64 == sys.float_info.max
+    assert MAX_FINITE_FLOAT64_INT == int(sys.float_info.max)
 
-    # Valid requests accepted by BOTH frozen JSON Schema and Pydantic runtime
+    # Valid requests accepted by frozen JSON Schema, Pydantic model_validate, AND model_validate_json
     valid_payloads = [
         _base_valid_request(),
         {
@@ -182,6 +191,10 @@ def test_survival_request_bidirectional_schema_and_runtime_consistency():
         },
         {
             **_base_valid_request(),
+            "risk_table_times": [0, MAX_FINITE_FLOAT64_INT],
+        },
+        {
+            **_base_valid_request(),
             "covariates": [{"column_name": "X", "kind": "numeric", "reference_level": None}],
             "risk_table_times": None,
         },
@@ -190,8 +203,10 @@ def test_survival_request_bidirectional_schema_and_runtime_consistency():
         assert _validate_json_schema(payload, schema, schema) is True, payload
         model = SurvivalRequestV1.model_validate(payload)
         assert model.endpoint_name == "OS"
+        model_json = SurvivalRequestV1.model_validate_json(json.dumps(payload))
+        assert model_json.endpoint_name == "OS"
 
-    # Invalid requests rejected by BOTH frozen JSON Schema and Pydantic runtime
+    # Invalid requests rejected by frozen JSON Schema, Pydantic model_validate, AND model_validate_json
     invalid_both_payloads = [
         {**_base_valid_request(), "endpoint_name": ""},
         {**_base_valid_request(), "time_origin": "   "},
@@ -206,10 +221,12 @@ def test_survival_request_bidirectional_schema_and_runtime_consistency():
         {**_base_valid_request(), "covariates": [{"column_name": "STAGE", "kind": "categorical", "reference_level": "   "}]},
         {**_base_valid_request(), "covariates": [{"column_name": "STAGE", "kind": "categorical", "reference_level": 1}]},
         {**_base_valid_request(), "covariates": [{"column_name": "AGE", "kind": "numeric", "reference_level": "0"}]},
-        {**_base_valid_request(), "risk_table_times": ["1"]},  # Strict numeric: string coercion rejected by both!
+        {**_base_valid_request(), "risk_table_times": ["1"]},  # Strict numeric: string coercion rejected by all layers!
         {**_base_valid_request(), "risk_table_times": [True]},
+        {**_base_valid_request(), "risk_table_times": [-1]},
         {**_base_valid_request(), "risk_table_times": [-1.0]},
-        {**_base_valid_request(), "risk_table_times": [10**400]},  # Overflow beyond finite float64 max rejected by both!
+        {**_base_valid_request(), "risk_table_times": [MAX_FINITE_FLOAT64_INT + 1]},  # Exact int(max)+1 rejected before float rounding!
+        {**_base_valid_request(), "risk_table_times": [10**400]},  # Overflow beyond finite float64 max rejected by all layers!
         {**_base_valid_request(), "risk_table_times": []},
         {**_base_valid_request(), "unexpected_extra": "forbid"},
     ]
@@ -217,6 +234,8 @@ def test_survival_request_bidirectional_schema_and_runtime_consistency():
         assert _validate_json_schema(payload, schema, schema) is False, f"Schema unexpectedly accepted: {payload}"
         with pytest.raises(ValidationError):
             SurvivalRequestV1.model_validate(payload)
+        with pytest.raises(ValidationError):
+            SurvivalRequestV1.model_validate_json(json.dumps(payload))
 
 
 def test_survival_request_cross_field_runtime_invariants():

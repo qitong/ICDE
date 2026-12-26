@@ -1307,3 +1307,183 @@ def test_r3_p2_1_api_risk_table_times_finite_float64_upper_bound(syn_env):
     )
     assert r_ok.status_code == 200, r_ok.text
     assert r_ok.json()["risk_table"]["times"] == [0.0, 1e308]
+
+
+def test_r4_p1_1_float64_underflow_and_non_integer_rounding_blocked_parquet_and_xpt(syn_env, tmp_path):
+    import pyreadstat
+
+    client, _, _ = syn_env
+    pid = client.post("/api/projects", json={"name": "SYN-R4-F64"}).json()["id"]
+
+    def upload_binary(name: str, filename: str, raw_bytes: bytes, arm_type: str = "categorical"):
+        ds = client.post(
+            "/api/datasets",
+            json={"name": name, "project_id": pid, "patient_id_column": "USUBJID"},
+        ).json()["id"]
+        up = client.post(
+            f"/api/datasets/{ds}/files?project_id={pid}",
+            files=[("files", (filename, io.BytesIO(raw_bytes), "application/octet-stream"))],
+        )
+        assert up.status_code == 200, up.text
+        fid = up.json()[0]["id"]
+        patch = client.patch(
+            f"/api/datasets/{ds}/variables?project_id={pid}&file_id={fid}",
+            json={"variables": [
+                {"column_name": "USUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+                {"column_name": "ARM", "effective_data_type": arm_type},
+                {"column_name": "AVAL", "effective_data_type": "numeric"},
+                {"column_name": "CNSR", "effective_data_type": "numeric"},
+            ]},
+        )
+        assert patch.status_code == 200, patch.text
+        return ds, fid
+
+    # A. Parquet float64 status [0.0, 0.0, 1.0, 1.0]
+    df_pq = pd.DataFrame({
+        "USUBJID": ["SYN-1", "SYN-2", "SYN-3", "SYN-4"],
+        "ARM": ["A", "A", "B", "B"],
+        "AVAL": [1.0, 2.0, 1.0, 2.0],
+        "CNSR": pd.array([0.0, 0.0, 1.0, 1.0], dtype="float64"),
+    })
+    pq_path = tmp_path / "syn_r4_f64_status.parquet"
+    df_pq.to_parquet(pq_path, index=False)
+    ds_pq, fid_pq = upload_binary("SYN_R4_PQ_F64", "syn_r4_f64_status.parquet", pq_path.read_bytes())
+
+    for bad_code in ("1e-400", "-1e-400", "9007199254740992.5", "0.10000000000000001", "1e400"):
+        r_bad = client.post(
+            f"/api/datasets/{ds_pq}/survival-results",
+            json=_sap_payload(pid, ds_pq, fid_pq, event_code=bad_code, censor_code="1", covariates=[]),
+        )
+        assert r_bad.status_code == 422, f"Expected 422 for {bad_code}: {r_bad.text}"
+        assert r_bad.json()["code"] == "UNREPRESENTABLE_NUMERIC_CODE"
+
+    # Equivalent valid codes ("0" vs "0.0") still blocked with AMBIGUOUS_EQUIVALENT_STATUS_CODES
+    r_eq = client.post(
+        f"/api/datasets/{ds_pq}/survival-results",
+        json=_sap_payload(pid, ds_pq, fid_pq, event_code="0", censor_code="0.0", covariates=[]),
+    )
+    assert r_eq.status_code == 422, r_eq.text
+    assert r_eq.json()["code"] == "AMBIGUOUS_EQUIVALENT_STATUS_CODES"
+
+    # Normal unambiguous float64 codes ("0.0", "1") -> 200 with exact counts
+    r_ok = client.post(
+        f"/api/datasets/{ds_pq}/survival-results",
+        json=_sap_payload(pid, ds_pq, fid_pq, event_code="0.0", censor_code="1", covariates=[]),
+    )
+    assert r_ok.status_code == 200, r_ok.text
+    assert r_ok.json()["total_events"] == 2 and r_ok.json()["total_censored"] == 2
+
+    # B. Parquet float64 fractional unambiguous codes [0.1, 0.1, 2.5, 2.5] -> 200
+    df_frac = pd.DataFrame({
+        "USUBJID": ["SYN-1", "SYN-2", "SYN-3", "SYN-4"],
+        "ARM": ["A", "A", "B", "B"],
+        "AVAL": [1.0, 2.0, 1.0, 2.0],
+        "CNSR": pd.array([0.1, 0.1, 2.5, 2.5], dtype="float64"),
+    })
+    pq_frac = tmp_path / "syn_r4_f64_frac.parquet"
+    df_frac.to_parquet(pq_frac, index=False)
+    ds_fr, fid_fr = upload_binary("SYN_R4_PQ_FRAC", "syn_r4_f64_frac.parquet", pq_frac.read_bytes())
+
+    r_frac_ok = client.post(
+        f"/api/datasets/{ds_fr}/survival-results",
+        json=_sap_payload(pid, ds_fr, fid_fr, event_code="0.1", censor_code="2.5", covariates=[]),
+    )
+    assert r_frac_ok.status_code == 200, r_frac_ok.text
+    assert r_frac_ok.json()["total_events"] == 2 and r_frac_ok.json()["total_censored"] == 2
+
+    r_frac_trail = client.post(
+        f"/api/datasets/{ds_fr}/survival-results",
+        json=_sap_payload(pid, ds_fr, fid_fr, event_code="0.100", censor_code="2.50", covariates=[]),
+    )
+    assert r_frac_trail.status_code == 200, r_frac_trail.text
+    assert r_frac_trail.json()["total_events"] == 2 and r_frac_trail.json()["total_censored"] == 2
+
+    # C. Parquet float64 arm column parity (same guard on reference_arm / comparison_arm)
+    df_arm = pd.DataFrame({
+        "USUBJID": ["SYN-1", "SYN-2", "SYN-3", "SYN-4"],
+        "ARM": pd.array([0.0, 0.0, 1.0, 1.0], dtype="float64"),
+        "AVAL": [1.0, 2.0, 1.0, 2.0],
+        "CNSR": pd.array([0.0, 1.0, 0.0, 1.0], dtype="float64"),
+    })
+    pq_arm = tmp_path / "syn_r4_f64_arm.parquet"
+    df_arm.to_parquet(pq_arm, index=False)
+    ds_arm, fid_arm = upload_binary("SYN_R4_PQ_ARM", "syn_r4_f64_arm.parquet", pq_arm.read_bytes(), arm_type="numeric")
+
+    for bad_arm in ("1e-400", "9007199254740992.5"):
+        r_arm_bad = client.post(
+            f"/api/datasets/{ds_arm}/survival-results",
+            json=_sap_payload(
+                pid, ds_arm, fid_arm, reference_arm=bad_arm, comparison_arm="1",
+                event_code="0", censor_code="1", covariates=[],
+            ),
+        )
+        assert r_arm_bad.status_code == 422, r_arm_bad.text
+        assert r_arm_bad.json()["code"] == "UNREPRESENTABLE_NUMERIC_CODE"
+
+    r_arm_ok = client.post(
+        f"/api/datasets/{ds_arm}/survival-results",
+        json=_sap_payload(
+            pid, ds_arm, fid_arm, reference_arm="0.0", comparison_arm="1",
+            event_code="0", censor_code="1", covariates=[],
+        ),
+    )
+    assert r_arm_ok.status_code == 200, r_arm_ok.text
+
+    # D. XPT double status [0.0, 0.0, 1.0, 1.0] & [0.1, 0.1, 2.5, 2.5]
+    xpt_path = tmp_path / "syn_r4_xpt_f64.xpt"
+    pyreadstat.write_xport(df_pq, str(xpt_path), table_name="SYNF64")
+    ds_xpt, fid_xpt = upload_binary("SYN_R4_XPT_F64", "syn_r4_xpt_f64.xpt", xpt_path.read_bytes())
+
+    for bad_code in ("1e-400", "9007199254740992.5"):
+        r_xpt_bad = client.post(
+            f"/api/datasets/{ds_xpt}/survival-results",
+            json=_sap_payload(pid, ds_xpt, fid_xpt, event_code=bad_code, censor_code="1", covariates=[]),
+        )
+        assert r_xpt_bad.status_code == 422, r_xpt_bad.text
+        assert r_xpt_bad.json()["code"] == "UNREPRESENTABLE_NUMERIC_CODE"
+
+    xpt_frac_path = tmp_path / "syn_r4_xpt_frac.xpt"
+    pyreadstat.write_xport(df_frac, str(xpt_frac_path), table_name="SYNFRAC")
+    ds_xf, fid_xf = upload_binary("SYN_R4_XPT_FRAC", "syn_r4_xpt_frac.xpt", xpt_frac_path.read_bytes())
+    r_xpt_ok = client.post(
+        f"/api/datasets/{ds_xf}/survival-results",
+        json=_sap_payload(pid, ds_xf, fid_xf, event_code="0.1", censor_code="2.5", covariates=[]),
+    )
+    assert r_xpt_ok.status_code == 200, r_xpt_ok.text
+    assert r_xpt_ok.json()["total_events"] == 2 and r_xpt_ok.json()["total_censored"] == 2
+
+
+def test_r4_p2_1_api_risk_table_times_exact_int_max_float64_boundary(syn_env):
+    import sys
+
+    client, _, _ = syn_env
+    pid, ds, fid, _, _ = _upload_survival_table(client, _syn16_rows(), name="SYN_RISK_INT_MAX")
+    max_int = int(sys.float_info.max)
+
+    # Exact int(sys.float_info.max) -> 200
+    raw_exact_max = json.dumps(_sap_payload(pid, ds, fid, risk_table_times=[0, max_int]))
+    r_max_ok = client.post(
+        f"/api/datasets/{ds}/survival-results",
+        content=raw_exact_max,
+        headers={"Content-Type": "application/json"},
+    )
+    assert r_max_ok.status_code == 200, r_max_ok.text
+    assert r_max_ok.json()["risk_table"]["times"] == [0.0, sys.float_info.max]
+
+    # int(sys.float_info.max) + 1 -> 422 (must NOT round down to sys.float_info.max)
+    raw_max_plus_1 = json.dumps(_sap_payload(pid, ds, fid, risk_table_times=[max_int + 1]))
+    r_max_reject = client.post(
+        f"/api/datasets/{ds}/survival-results",
+        content=raw_max_plus_1,
+        headers={"Content-Type": "application/json"},
+    )
+    assert r_max_reject.status_code == 422, r_max_reject.text
+
+    # Negative integer -> 422
+    raw_neg = json.dumps(_sap_payload(pid, ds, fid, risk_table_times=[-1]))
+    r_neg = client.post(
+        f"/api/datasets/{ds}/survival-results",
+        content=raw_neg,
+        headers={"Content-Type": "application/json"},
+    )
+    assert r_neg.status_code == 422, r_neg.text

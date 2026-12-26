@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import math
 import sys
-from typing import Annotated, Dict, List, Literal, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StrictBool, StrictStr, model_validator
 
 
 SurvivalStatus = Literal["ok", "not_estimable"]
@@ -14,10 +14,27 @@ MedianStatus = Literal["reached", "not_reached"]
 CovariateKind = Literal["numeric", "categorical"]
 
 MAX_FINITE_FLOAT64 = sys.float_info.max
+MAX_FINITE_FLOAT64_INT = int(sys.float_info.max)
+
+
+def _validate_strict_nonneg_finite_number(value: Any) -> float:
+    """Reject booleans, non-numeric types, non-finite values, and integers > int(sys.float_info.max) before float coercion."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("INVALID_RISK_TABLE_TIME")
+    if isinstance(value, int):
+        if value < 0 or value > MAX_FINITE_FLOAT64_INT:
+            raise ValueError("INVALID_RISK_TABLE_TIME")
+        return float(value)
+    if not math.isfinite(value) or value < 0.0 or value > MAX_FINITE_FLOAT64:
+        raise ValueError("INVALID_RISK_TABLE_TIME")
+    return value
+
+
 NonBlankStr = Annotated[str, Field(strict=True, min_length=1, pattern=r".*\S.*")]
 StrictNonNegNumber = Annotated[
     float,
     Field(strict=True, ge=0.0, le=MAX_FINITE_FLOAT64, allow_inf_nan=False),
+    BeforeValidator(_validate_strict_nonneg_finite_number),
 ]
 
 

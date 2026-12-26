@@ -1020,13 +1020,18 @@ def _validate_confirmed_cohort(
 ColumnNumericMode = Literal["lexical", "exact_numeric", "float64"]
 
 
-def _column_numeric_mode(file_path: Path, col_name: str, effective_data_type: str) -> ColumnNumericMode:
+def _column_numeric_mode(
+    file_path: Path,
+    col_name: str,
+    effective_data_type: str,
+    series_dtype: Any = None,
+) -> ColumnNumericMode:
     """
     Classify the physical/governed numeric representation of `col_name`:
     - `"exact_numeric"`: Parquet integer/decimal columns and CSV/Excel numeric columns -> exact
-      `Decimal` normalization preserving full 64-bit integer precision (no binary64 rounding!).
-    - `"float64"`: Parquet floating-point columns and SAS/XPT IEEE-754 double columns -> exact
-      representability and binary64 collision checks.
+      `Decimal` normalization preserving full arbitrary precision (no binary64 rounding!).
+    - `"float64"`: Parquet floating-point columns, SAS/XPT IEEE-754 double columns, and pandas
+      floating-point columns -> exact representability and binary64 collision checks.
     - `"lexical"`: CSV/Excel categorical/ordinal/string columns -> exact trimmed string literals.
     """
     suffix = file_path.suffix.lower()
@@ -1049,6 +1054,8 @@ def _column_numeric_mode(file_path: Path, col_name: str, effective_data_type: st
         _, meta = reader(str(file_path), metadataonly=True)
         if meta.readstat_variable_types.get(col_name) == "double":
             return "float64"
+    if series_dtype is not None and pd.api.types.is_float_dtype(series_dtype):
+        return "float64"
     if effective_data_type == "numeric":
         return "exact_numeric"
     return "lexical"
@@ -1132,7 +1139,7 @@ def _canonicalize_sap_code(
     parts = _decimal_lossless_parts(dec)
     if parts is None:
         return text
-    _, trimmed, adj_exp = parts
+    _, trimmed, _ = parts
     try:
         fv = float(dec)
     except OverflowError:
@@ -1143,12 +1150,18 @@ def _canonicalize_sap_code(
         if strict_sap_declaration:
             _reject("UNREPRESENTABLE_NUMERIC_CODE", "SAP 声明编码超出浮点列 float64 表示范围")
         return text
-    # On physical float64 columns, integers (adj_exp >= 0) outside exact 53-bit significand cannot be safely distinguished
-    if strict_sap_declaration and trimmed != "0" and adj_exp >= 0:
-        if Decimal.from_float(fv) != dec:
+    if strict_sap_declaration:
+        if fv == 0.0 and trimmed != "0":
             _reject(
                 "UNREPRESENTABLE_NUMERIC_CODE",
-                "SAP 声明整数编码超出物理 float64 列的精确表示精度（2^53），已按合同阻断",
+                "SAP 声明非零编码在物理 float64 列下溢为零，已按合同阻断",
+            )
+        orig_key = _canonicalize_decimal_exact(text)
+        roundtrip_key = _canonicalize_decimal_exact(repr(fv))
+        if orig_key is None or roundtrip_key is None or roundtrip_key != orig_key:
+            _reject(
+                "UNREPRESENTABLE_NUMERIC_CODE",
+                "SAP 声明编码在物理 float64 列无法无歧义精确往返表示，已按合同阻断",
             )
     if fv == 0.0:
         return "0"
@@ -1229,10 +1242,16 @@ def build_survival_result(
 
     ds_file_path = Path(ctx.ds_file.file_path)
     arm_numeric_mode = _column_numeric_mode(
-        ds_file_path, request.arm_column, arm_spec.effective_data_type
+        ds_file_path,
+        request.arm_column,
+        arm_spec.effective_data_type,
+        series_dtype=ctx.df[request.arm_column].dtype,
     )
     status_numeric_mode = _column_numeric_mode(
-        ds_file_path, request.status_column, status_spec.effective_data_type
+        ds_file_path,
+        request.status_column,
+        status_spec.effective_data_type,
+        series_dtype=ctx.df[request.status_column].dtype,
     )
 
     canon_ref_arm, canon_comp_arm = _resolve_disjoint_sap_codes(
