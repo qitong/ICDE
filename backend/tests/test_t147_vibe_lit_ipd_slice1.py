@@ -456,11 +456,7 @@ def test_t147_repo_and_upload_boundary(tmp_path: Path) -> None:
     assert str(tmp_path).startswith(("/tmp/", "/private/tmp/")) or tmp_path != ROOT
     uploads = BACKEND / "uploads"
     assert all(path.name == ".gitkeep" for path in uploads.iterdir())
-    if subprocess.run(["git", "rev-parse", "--verify", "origin/main"], cwd=ROOT, capture_output=True).returncode == 0:
-        changed = subprocess.check_output(["git", "diff", "--name-only", "origin/main"], cwd=ROOT, text=True).splitlines()
-        allowed = ("backend/app/experimental/", "backend/tests/test_t147_vibe_lit_ipd_slice1.py", "docs/prd/T147-vibe-lit-ipd-slice1-", "docs/acceptance/T147-vibe-lit-ipd-slice1-")
-        assert all(path.startswith(allowed) for path in changed)
-        assert all(not subprocess.check_output(["git", "ls-tree", "--name-only", "origin/main", "--", path], cwd=ROOT, text=True).strip() for path in changed)
+    # T147's one-time branch file whitelist cannot apply to later feature branches.
 
 
 def test_canonical_json_normalizes_negative_zero_and_rejects_nonfinite() -> None:

@@ -31,12 +31,14 @@ export function ReadinessPanel({
   onDataset,
   onScript,
   onDraft,
+  onQualityGate,
 }: {
   projectId: string;
   onClose: () => void;
   onDataset: (datasetId: string) => void;
   onScript: (scriptId: string) => void;
   onDraft: (datasetId: string, draftId: string, fileId: string) => void;
+  onQualityGate?: () => void;
 }) {
   const [refreshTick, setRefreshTick] = useState(0);
   const [filter, setFilter] = useState<Category>('all');
@@ -85,6 +87,7 @@ export function ReadinessPanel({
           <button type="button" onClick={onClose} aria-label="关闭就绪度看板" className="text-muted"><X size={16} /></button>
         </div>
       </div>
+      {onQualityGate && <button type="button" onClick={() => { onQualityGate(); onClose(); }} className="mt-2 text-xs text-primary underline" data-testid="readiness-quality-link">查看当前数据集的只读数据质量质检 →</button>}
       {loading && <p role="status" className="mt-3 text-xs text-muted inline-flex items-center gap-2"><Loader2 size={14} className="animate-spin" />正在核查项目数据…</p>}
       {!loading && error && (
         <div role="alert" className="mt-3 rounded border border-red-200 bg-red-50 p-3 text-xs text-red-800">

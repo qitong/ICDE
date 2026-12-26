@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PIS-C29 数据质量门控 · 功能与接口</title>
+<style>:root{font-family:system-ui,-apple-system,"PingFang SC",sans-serif;color:#173149;background:#f3f7fa}body{max-width:1000px;margin:0 auto;padding:28px}header{background:#123e58;color:white;border-radius:16px;padding:30px}h1{margin:0 0 8px}h2{color:#123e58;margin-top:30px}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px}.card,section{background:white;border:1px solid #d8e4eb;border-radius:12px;padding:18px}.card h3{margin-top:0}code,pre{background:#e9f2f7;border-radius:5px;padding:2px 5px}pre{padding:16px;overflow:auto}table{width:100%;border-collapse:collapse;background:white}th,td{text-align:left;border:1px solid #d8e4eb;padding:10px;vertical-align:top}th{background:#e9f2f7}.note{border-left:4px solid #2a7989;padding:10px 16px;background:#e9f2f7}</style></head><body>
+<header><h1>PIS-C29 · 数据质量门控</h1><p>纯本地确定性三维度质检 · 只读计数 · 显式临床规则</p></header>
+<h2>研究者会看到什么</h2><div class="cards"><div class="card"><h3>Conformance · 格式合规</h3><p>已声明码表外值、完整/部分/非法/缺失日期分布、数值不可解析计数。</p></div><div class="card"><h3>Completeness · 完整度</h3><p>关键列空值、#17 显式缺失码和缺失率；空值与缺失码互斥计数。</p></div><div class="card"><h3>User-Declared Plausibility · 显式合理性</h3><p>仅执行研究者提交的日期先后和数值闭区间规则；未声明显示 <code>not_configured</code>。</p></div></div>
+<h2>API</h2><section><p><strong>POST</strong> <code>/api/datasets/{dataset_id}/quality-gate?project_id={project_id}</code></p><p>JSON 请求体；所有字段可选。<code>file_id</code> 省略时选择该数据集的主表格文件。</p><pre>{
+  "file_id": "syn-file",
+  "key_columns": ["SUBJID"],
+  "date_order_rules": [{"start_col":"AESTDTC","end_col":"AEENDTC"}],
+  "numeric_range_rules": [{"column":"AGE","min":0,"max":120}]
+}</pre><p>响应包含 <code>dataset_id</code>、<code>project_id</code>、<code>file_id</code>、<code>row_count</code>、列名/声明类型、<code>checks[]</code> 和治理提示。每条检查含 <code>rule_id</code>、<code>dimension</code>、<code>status</code>、<code>checked_count</code>、<code>violation_count</code>，按规则附带日期分布、缺失来源、缺失率或 <code>skipped_count</code>。无个体行、单元格值和异常值样本。</p></section>
+<h2>计数语义与边界</h2><table><tr><th>情形</th><th>处理</th></tr><tr><td>日期</td><td>复用 #6 分类器识别部分日期与真实日历日；完整格式限 ISO <code>YYYY-MM-DD</code> 或 ISO 时间戳。斜杠日期/不补零日期属于非法格式。部分/非法/缺失日期不参加日期先后比较，计入跳过。</td></tr><tr><td>#17 缺失码</td><td>先判断空值，再匹配该列显式 <code>missing_codes</code>；例如声明的 <code>UNK</code> 属完整度，不算日期/数值非法格式。码表大小写精确匹配。</td></tr><tr><td>数值范围</td><td>有限数字闭区间 <code>[min,max]</code>；缺失和不可解析值不参加比较。零上下界不推断。</td></tr><tr><td>未配置</td><td>日期先后或数值范围未声明时各返回 <code>status="not_configured"</code>；不套用任何默认临床阈值。</td></tr><tr><td>错误</td><td>跨项目/不存在数据集或文件 404；缺列、错误列类型、无数值界限、<code>min &gt; max</code> 等 422。</td></tr></table>
+<h2>治理说明</h2><p class="note">质检读取本地文件与已保存码表，不写 RAW、SQLite 或质检报告。每次调用是当前文件与当前显式请求规则的即时快照；规则不持久化。<code>passed</code> 表示零违背；<code>warning</code> 对应部分日期或关键列缺失；<code>failed</code> 对应非法格式、码表外值或显式合理性违背。均不构成临床适用性或监管递交认证。真实患者数据的小单元格计数可能有重识别风险，沿用项目访问控制并禁止公开报告。</p>
+<h2>合成验收</h2><p><code>SYN-DQG-01</code>：60 行中日期倒挂 2、部分日期 3、非法日期 1、码表外值 1、超显式范围 1；<code>SYN-DQG-02</code>：未配置状态与 <code>UNK</code> 缺失优先级；<code>SYN-DQG-03</code>：404/422 与 RAW 模式/SHA、SQLite 全表零变化。前端切项目中止旧请求，C25 原四类计数不变。</p>
+</body></html>

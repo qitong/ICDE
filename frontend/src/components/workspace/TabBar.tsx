@@ -1,4 +1,4 @@
-import { BookMarked, BookOpen, FileText, GitBranch, ListFilter } from 'lucide-react';
+import { BookMarked, BookOpen, ClipboardCheck, FileText, GitBranch, ListFilter } from 'lucide-react';
 import type { TabType } from '../../types';
 import { useApp } from '../../contexts/AppContext';
 import { isCohortTabAvailable } from '../../utils/cohortConsort';
@@ -22,6 +22,9 @@ export function TabBar() {
             icon: BookOpen,
           },
         ]
+      : []),
+    ...(showVariablesTab
+      ? [{ type: 'quality' as const, label: 'Quality Gate', title: '只读数据质量门控', icon: ClipboardCheck }]
       : []),
     ...(showCohortTab
       ? [
