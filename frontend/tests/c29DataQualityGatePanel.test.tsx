@@ -4,8 +4,11 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DataQualityGatePanel } from '../src/components/workspace/DataQualityGatePanel';
 import { runDataQualityGate, type QualityGateResponse } from '../src/services/dataQualityApi';
+import { TabBar } from '../src/components/workspace/TabBar';
+import { useApp } from '../src/contexts/AppContext';
 
 vi.mock('../src/services/dataQualityApi', () => ({ runDataQualityGate: vi.fn() }));
+vi.mock('../src/contexts/AppContext', () => ({ useApp: vi.fn() }));
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
 const report = (projectId: string): QualityGateResponse => ({
@@ -35,6 +38,7 @@ describe('SYN-DQG frontend read-only panel', () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     container.remove();
+    vi.unstubAllGlobals();
   });
 
   it('renders three dimensions, date distribution and explicitly unconfigured plausibility', async () => {
@@ -81,5 +85,52 @@ describe('SYN-DQG frontend read-only panel', () => {
     await act(async () => resolveOld(report('SYN-A')));
     expect(container.textContent).toContain('只读合成质检');
     expect(vi.mocked(runDataQualityGate).mock.calls[1][1]).toBe('SYN-B');
+  });
+
+  it('rejects half-filled rules and trims submitted column names', async () => {
+    await act(async () => root.render(<DataQualityGatePanel projectId="SYN-A" datasetId="syn-dataset" />));
+    const inputs = Array.from(container.querySelectorAll('input'));
+    const fill = (index: number, value: string) => {
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set?.call(inputs[index], value);
+      inputs[index].dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    const submit = async () => act(async () => (container.querySelector('button[type="submit"]') as HTMLButtonElement).click());
+    await act(async () => fill(1, ' AESTDTC '));
+    await submit();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('同时填写');
+    expect(runDataQualityGate).toHaveBeenCalledTimes(1);
+    await act(async () => { fill(1, ''); fill(3, ' AGE '); });
+    await submit();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('至少一个上下界');
+    expect(runDataQualityGate).toHaveBeenCalledTimes(1);
+    await act(async () => { fill(0, ' SUBJID '); fill(1, ' AESTDTC '); fill(2, ' AEENDTC '); fill(5, '120'); });
+    await submit();
+    expect(vi.mocked(runDataQualityGate).mock.calls[1][2]).toMatchObject({
+      key_columns: ['SUBJID'],
+      date_order_rules: [{ start_col: 'AESTDTC', end_col: 'AEENDTC' }],
+      numeric_range_rules: [{ column: 'AGE', max: 120 }],
+    });
+  });
+
+  it('renders readable FastAPI 422 array errors', async () => {
+    const actual = await vi.importActual<typeof import('../src/services/dataQualityApi')>('../src/services/dataQualityApi');
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: false, status: 422,
+      json: async () => ({ detail: [{ loc: ['body', 'date_order_rules'], msg: '结束日期列不能为空' }, { msg: '列类型必须为日期' }] }),
+    }));
+    await expect(actual.runDataQualityGate('SYN-D', 'SYN-A', {})).rejects.toThrow('结束日期列不能为空；列类型必须为日期');
+  });
+
+  it('keeps an active Quality Gate tab visible and allows switching away', async () => {
+    const setActiveTab = vi.fn();
+    vi.mocked(useApp).mockReturnValue({
+      state: { activeTab: 'quality', currentProjectId: 'SYN-A', selectedDatasetId: null, selectedFilePreview: null },
+      setActiveTab,
+    } as unknown as ReturnType<typeof useApp>);
+    await act(async () => root.render(<TabBar />));
+    const quality = Array.from(container.querySelectorAll('button')).find((button) => button.textContent?.includes('Quality Gate'));
+    expect(quality).toBeTruthy();
+    await act(async () => (Array.from(container.querySelectorAll('button')).find((button) => button.textContent?.includes('Metadata')) as HTMLButtonElement).click());
+    expect(setActiveTab).toHaveBeenCalledWith('metadata');
   });
 });

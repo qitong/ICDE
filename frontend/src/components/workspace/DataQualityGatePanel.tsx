@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { runDataQualityGate, type QualityGateResponse, type QualityGateRequest } from '../../services/dataQualityApi';
 
 const labels = {
@@ -20,6 +20,7 @@ export function DataQualityGatePanel({ projectId, datasetId, fileId }: {
   const [rangeCol, setRangeCol] = useState('');
   const [min, setMin] = useState('');
   const [max, setMax] = useState('');
+  const [formError, setFormError] = useState('');
   const [run, setRun] = useState(0);
   const [view, setView] = useState<{ key: string; result?: QualityGateResponse; error?: string } | null>(null);
   const requestKey = `${projectId}::${datasetId}::${fileId ?? ''}::${run}`;
@@ -29,9 +30,9 @@ export function DataQualityGatePanel({ projectId, datasetId, fileId }: {
     const payload: QualityGateRequest = {
       ...(fileId ? { file_id: fileId } : {}),
       key_columns: keyColumns.split(',').map((item) => item.trim()).filter(Boolean),
-      date_order_rules: startCol && endCol ? [{ start_col: startCol, end_col: endCol }] : [],
-      numeric_range_rules: rangeCol && (min || max) ? [{
-        column: rangeCol,
+      date_order_rules: startCol.trim() && endCol.trim() ? [{ start_col: startCol.trim(), end_col: endCol.trim() }] : [],
+      numeric_range_rules: rangeCol.trim() && (min || max) ? [{
+        column: rangeCol.trim(),
         ...(min ? { min: Number(min) } : {}),
         ...(max ? { max: Number(max) } : {}),
       }] : [],
@@ -49,11 +50,24 @@ export function DataQualityGatePanel({ projectId, datasetId, fileId }: {
   }, [requestKey]);
 
   const current = view?.key === requestKey ? view : null;
+  const submit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (Boolean(startCol.trim()) !== Boolean(endCol.trim())) {
+      setFormError('日期先后规则必须同时填写开始日期列和结束日期列。');
+      return;
+    }
+    if (Boolean(rangeCol.trim()) !== Boolean(min || max)) {
+      setFormError('数值范围规则必须填写数值列和至少一个上下界。');
+      return;
+    }
+    setFormError('');
+    setRun((value) => value + 1);
+  };
   return <section className="flex-1 overflow-y-auto bg-surface p-5" data-testid="data-quality-gate">
     <div className="mx-auto max-w-5xl space-y-5">
       <header><h2 className="text-xl font-semibold text-foreground">数据质量门控</h2>
         <p className="text-sm text-muted">纯本地、只读、按数据集运行；合理性规则仅在显式声明后执行。</p></header>
-      <form className="rounded-lg border border-border bg-white p-4 space-y-3" onSubmit={(event) => { event.preventDefault(); setRun((value) => value + 1); }}>
+      <form className="rounded-lg border border-border bg-white p-4 space-y-3" onSubmit={submit}>
         <h3 className="font-medium">显式规则配置</h3>
         <label className="block text-sm">关键列（逗号分隔）<input className="mt-1 w-full rounded border border-border p-2" value={keyColumns} onChange={(event) => setKeyColumns(event.target.value)} placeholder="SUBJID, ARM" /></label>
         <div className="grid grid-cols-2 gap-3">
@@ -65,6 +79,7 @@ export function DataQualityGatePanel({ projectId, datasetId, fileId }: {
           <label className="text-sm">最小值（含）<input type="number" step="any" className="mt-1 w-full rounded border border-border p-2" value={min} onChange={(event) => setMin(event.target.value)} /></label>
           <label className="text-sm">最大值（含）<input type="number" step="any" className="mt-1 w-full rounded border border-border p-2" value={max} onChange={(event) => setMax(event.target.value)} /></label>
         </div>
+        {formError && <p role="alert" className="text-sm text-red-800">{formError}</p>}
         <button type="submit" className="rounded bg-primary px-4 py-2 text-sm text-white">运行只读质检</button>
       </form>
       {!current && <p role="status" className="text-sm text-muted">正在读取质检计数…</p>}

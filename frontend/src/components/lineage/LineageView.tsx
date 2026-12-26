@@ -769,6 +769,7 @@ export function MetadataView() {
         onScript={handleReadinessScript}
         onDraft={handleReadinessDraft}
         onQualityGate={() => setActiveTab('quality')}
+        qualityGateAvailable={Boolean(effectiveDatasetId)}
       />
     )}
     </>

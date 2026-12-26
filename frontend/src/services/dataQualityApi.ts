@@ -48,9 +48,12 @@ export async function runDataQualityGate(
     { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal },
   );
   if (!response.ok) {
-    const data = await response.json().catch(() => ({})) as { detail?: string | { message?: string } };
+    const data = await response.json().catch(() => ({})) as { detail?: string | { message?: string } | Array<{ msg?: string }> };
     const detail = data.detail;
-    throw new Error(typeof detail === 'string' ? detail : detail?.message ?? `HTTP ${response.status}`);
+    const message = Array.isArray(detail)
+      ? detail.map((item) => item.msg).filter(Boolean).join('；')
+      : typeof detail === 'string' ? detail : detail?.message;
+    throw new Error(message || `HTTP ${response.status}`);
   }
   return response.json() as Promise<QualityGateResponse>;
 }

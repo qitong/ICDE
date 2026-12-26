@@ -10,6 +10,12 @@ class DateOrderRule(BaseModel):
     start_col: str = Field(min_length=1)
     end_col: str = Field(min_length=1)
 
+    @model_validator(mode="after")
+    def validate_distinct_columns(self):
+        if self.start_col.strip() == self.end_col.strip():
+            raise ValueError("Date-order columns must be different")
+        return self
+
 
 class NumericRangeRule(BaseModel):
     model_config = ConfigDict(extra="forbid")

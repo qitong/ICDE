@@ -18,7 +18,10 @@ def quality_gate(
     project_id: str = Query(..., min_length=1),
     db: Session = Depends(get_db),
 ):
-    dataset = db.query(Dataset).filter(Dataset.id == dataset_id, Dataset.project_id == project_id).first()
+    scoped_project_id = project_id.strip()
+    if not scoped_project_id:
+        raise HTTPException(status_code=422, detail="PROJECT_SCOPE_REQUIRED: project_id must be nonblank")
+    dataset = db.query(Dataset).filter(Dataset.id == dataset_id, Dataset.project_id == scoped_project_id).first()
     if dataset is None:
         raise HTTPException(status_code=404, detail="Dataset not found")
     return build_data_quality_gate(db, dataset, payload)

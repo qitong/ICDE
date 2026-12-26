@@ -902,4 +902,23 @@ describe('SYN lock inventory comparison UI', () => {
     expect(container.textContent).toContain('主键列');
     expect(container.querySelector('[data-testid="meta-study-name"]')).toBeNull();
   });
+
+  it('keeps Quality Gate active while the sidebar switches datasets in one project', async () => {
+    installApi();
+    await renderWorkspace();
+    await act(async () => {
+      (container.querySelector('[data-testid="catalog-dataset-item-ia1-adsl"] button[title="ADSL_IA1"]') as HTMLButtonElement).click();
+    });
+    await waitFor(() => probe().getAttribute('data-selected-dataset') === 'ia1-adsl', 'initial dataset not selected');
+    await act(async () => {
+      (Array.from(container.querySelectorAll('button')).find((button) => button.textContent === 'Quality Gate') as HTMLButtonElement).click();
+    });
+    expect(probe().getAttribute('data-active-tab')).toBe('quality');
+    await act(async () => {
+      (container.querySelector('[data-testid="catalog-dataset-item-final-adsl"] button[title="ADSL_FINAL"]') as HTMLButtonElement).click();
+    });
+    await waitFor(() => probe().getAttribute('data-selected-dataset') === 'final-adsl', 'second dataset not selected');
+    expect(probe().getAttribute('data-active-tab')).toBe('quality');
+    expect(Array.from(container.querySelectorAll('button')).some((button) => button.textContent === 'Quality Gate')).toBe(true);
+  });
 });

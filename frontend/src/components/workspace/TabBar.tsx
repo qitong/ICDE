@@ -23,7 +23,7 @@ export function TabBar() {
           },
         ]
       : []),
-    ...(showVariablesTab
+    ...(showVariablesTab || state.activeTab === 'quality'
       ? [{ type: 'quality' as const, label: 'Quality Gate', title: '只读数据质量门控', icon: ClipboardCheck }]
       : []),
     ...(showCohortTab
