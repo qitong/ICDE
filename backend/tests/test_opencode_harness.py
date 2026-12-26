@@ -43,8 +43,18 @@ def _parse_sse_events(raw_body: str) -> List[Dict[str, Any]]:
 
 
 @pytest.fixture
-def harness_fixture(test_db, test_upload_dir, sample_csv_content):
+def harness_fixture(test_db, test_upload_dir, sample_csv_content, monkeypatch):
     """Set up synthetic project, RAW dataset, and configured multi-LLM providers."""
+    import socket
+
+    real_getaddrinfo = socket.getaddrinfo
+
+    def synthetic_dns(host, *args, **kwargs):
+        if host == "api.moonshot.cn":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 443))]
+        return real_getaddrinfo(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", synthetic_dns)
     llm_service = LLMService(test_db)
     llm_service.update_setting("openai", api_key="sk-test-openai", model="gpt-4o", enabled=True, is_default=True)
     llm_service.update_setting("claude", api_key="sk-test-claude", model="claude-sonnet-4-20250514", enabled=True)
@@ -344,7 +354,7 @@ def _build_mock_opencode_http_transport(
         return httpx.Response(404, json={"detail": f"Unhandled mock route {method} {path}"})
 
     return HttpOpenCodeTransport(
-        base_url="http://opencode.mock.local",
+        base_url="http://127.0.0.1",
         httpx_transport=httpx.MockTransport(handler),
         use_global_event_stream=False,
     )

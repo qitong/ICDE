@@ -2709,7 +2709,7 @@ async def derive_dataset(
             )
 
         executor = ScriptExecutor()
-        result = executor.execute_and_save(
+        result = await executor.execute_and_save_async(
             script=script,
             source_dataset=source,
             output_name=derive_request.output_name,

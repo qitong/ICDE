@@ -115,6 +115,11 @@ class TrialAuthMiddleware:
 
         path = scope.get("path", "")
         method = scope.get("method", "GET").upper()
+        if method == "OPTIONS" and any(
+            key.lower() == b"access-control-request-method" for key, _ in scope.get("headers", ())
+        ):
+            await self.app(scope, receive, send)
+            return
         if path == "/healthz" and method in ("GET", "HEAD"):
             await self.app(scope, receive, send)
             return

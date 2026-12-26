@@ -42,6 +42,7 @@ from app.services.llm_providers import (
     LLMResponse,
 )
 from app.services.llm_providers.base import LLMMessage
+from app.services.llm_url_guard import validate_llm_base_url
 
 logger = logging.getLogger(__name__)
 
@@ -192,6 +193,10 @@ class LLMService:
         api_base_url: Optional[str] = None,
     ) -> ProviderConfig:
         """Update settings for a specific provider."""
+        if provider not in self.PROVIDERS:
+            raise ValueError(f"Unknown provider: {provider}")
+        if api_base_url is not None:
+            api_base_url = validate_llm_base_url(api_base_url)
         setting = self.db.query(LLMSetting).filter(LLMSetting.provider == provider).first()
 
         if not setting:
@@ -266,6 +271,8 @@ class LLMService:
 
         api_key = self._decrypt_api_key(setting.api_key_encrypted)
 
+        if setting.api_base_url:
+            validate_llm_base_url(setting.api_base_url)
         return provider_class(
             api_key=api_key,
             model=setting.model,

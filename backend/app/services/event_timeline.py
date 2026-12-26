@@ -10,7 +10,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
-from pathlib import Path
 import re
 from typing import Dict, List, Optional, Tuple
 
@@ -135,6 +134,9 @@ def _scoped_dataset(db: Session, dataset_id: str, project_id: str) -> Dataset:
 def _load_table(db: Session, dataset: Dataset, file_id: Optional[str]) -> _LoadedTable:
     try:
         ds_file, _ = CodebookService.resolve_target_file(db, dataset, file_id=file_id)
+        from app.services.storage_guard import resolve_confined_dataset_file
+
+        file_path = resolve_confined_dataset_file(ds_file.file_path)
         profile = CodebookService.get_variables_profile(db, dataset, file_id=ds_file.id)
     except CodebookValidationError as exc:
         raise CohortValidationError(code=exc.code, message=exc.message, extra=exc.extra) from exc
@@ -143,7 +145,7 @@ def _load_table(db: Session, dataset: Dataset, file_id: Optional[str]) -> _Loade
     raw_snapshot = (
         guard.snapshot_raw_files([dataset.id]) if dataset.type == DatasetType.RAW else None
     )
-    frame = CohortEngine.read_tabular_lexical(Path(ds_file.file_path))
+    frame = CohortEngine.read_tabular_lexical(file_path)
     frame.columns = [str(column) for column in frame.columns]
     if raw_snapshot is not None:
         guard.verify_raw_files_unchanged(raw_snapshot)

@@ -687,7 +687,7 @@ async def run_script_on_dataset(
 
     ScriptRevisionService.ensure_initial_revision(db, script)
     executor = ScriptExecutor()
-    result = executor.execute_and_save(
+    result = await executor.execute_and_save_async(
         script=script,
         source_dataset=source,
         output_name=run_request.output_name,

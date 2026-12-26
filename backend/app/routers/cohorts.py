@@ -1101,7 +1101,7 @@ async def confirm_cohort_draft(
 
         derived_dataset_id = str(uuid.uuid4())
         executor = ScriptExecutor()
-        exec_res = executor.execute_and_save(
+        exec_res = await executor.execute_and_save_async(
             script=script,
             source_dataset=dataset,
             output_name=raw_out_name,

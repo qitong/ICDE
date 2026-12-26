@@ -79,6 +79,7 @@ async def stream_harness_turn(
         conversation_id=request.conversation_id,
         project_id=request.project_id,
         mentions=request.mentions,
+        message=request.message,
     )
 
     async def generate():
@@ -118,6 +119,7 @@ async def run_harness_turn(
         conversation_id=request.conversation_id,
         project_id=request.project_id,
         mentions=request.mentions,
+        message=request.message,
     )
     return await adapter.run_turn(request, db)
 

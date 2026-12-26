@@ -1,7 +1,6 @@
 """Read-only count-level subject key set comparison within one lock version."""
 
 from collections import Counter
-from pathlib import Path
 
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
@@ -53,12 +52,15 @@ def _load_keys(
 
     guard = WorkspaceGuard(db)
     try:
+        from app.services.storage_guard import resolve_confined_dataset_file
+
+        file_path = resolve_confined_dataset_file(ds_file.file_path)
         raw_snapshot = (
             guard.snapshot_raw_files([dataset.id])
             if dataset.type == DatasetType.RAW
             else None
         )
-        frame = CohortEngine.read_tabular_lexical(Path(ds_file.file_path))
+        frame = CohortEngine.read_tabular_lexical(file_path)
         if raw_snapshot is not None:
             guard.verify_raw_files_unchanged(raw_snapshot)
     except (CohortValidationError, HTTPException, OSError, ValueError):
