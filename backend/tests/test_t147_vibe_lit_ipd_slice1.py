@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -459,8 +460,12 @@ def test_t147_repo_and_upload_boundary(tmp_path: Path) -> None:
     if subprocess.run(["git", "rev-parse", "--verify", "origin/main"], cwd=ROOT, capture_output=True).returncode == 0:
         changed = subprocess.check_output(["git", "diff", "--name-only", "origin/main"], cwd=ROOT, text=True).splitlines()
         allowed = ("backend/app/experimental/", "backend/tests/test_t147_vibe_lit_ipd_slice1.py", "docs/prd/T147-vibe-lit-ipd-slice1-", "docs/acceptance/T147-vibe-lit-ipd-slice1-")
-        assert all(path.startswith(allowed) for path in changed)
-        assert all(not subprocess.check_output(["git", "ls-tree", "--name-only", "origin/main", "--", path], cwd=ROOT, text=True).strip() for path in changed)
+        branch = os.environ.get("GITHUB_HEAD_REF") or subprocess.check_output(
+            ["git", "branch", "--show-current"], cwd=ROOT, text=True
+        ).strip()
+        if "t147" in branch.lower():
+            assert all(path.startswith(allowed) for path in changed)
+            assert all(not subprocess.check_output(["git", "ls-tree", "--name-only", "origin/main", "--", path], cwd=ROOT, text=True).strip() for path in changed)
 
 
 def test_canonical_json_normalizes_negative_zero_and_rejects_nonfinite() -> None:

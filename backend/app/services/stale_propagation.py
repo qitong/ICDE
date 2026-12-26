@@ -1083,9 +1083,7 @@ def re_derive_dataset(
                 )
             )
 
-        latest_rev = ScriptRevisionService.ensure_initial_revision(db, script)
-        executed_rev_num = script.current_revision_number or latest_rev.revision_number
-        executed_code_sha = script.code_sha256 or latest_rev.code_sha256
+        ScriptRevisionService.ensure_initial_revision(db, script)
 
         # Replace superseded DERIVED_FROM lineage edges cleanly so old version ghost edges never linger
         prior_derived_edges = (
@@ -1100,8 +1098,6 @@ def re_derive_dataset(
         for edge in prior_derived_edges:
             if edge.parent_id == target_source.id and kept_target_edge is None:
                 edge.script_id = script.id
-                edge.script_revision_number = executed_rev_num
-                edge.script_code_sha256 = executed_code_sha
                 kept_target_edge = edge
             else:
                 db.delete(edge)
@@ -1114,10 +1110,18 @@ def re_derive_dataset(
                     child_id=target_dataset.id,
                     relationship="DERIVED_FROM",
                     script_id=script.id,
-                    script_revision_number=executed_rev_num,
-                    script_code_sha256=executed_code_sha,
                 )
             )
+
+        db.flush()
+        locked_edges = ScriptRevisionService.lock_dataset_lineage_to_script(
+            db,
+            child_dataset_id=target_dataset.id,
+            script=script,
+            commit=False,
+        )
+        if locked_edges != 1:
+            raise RuntimeError(f"Expected one re-derived lineage lock, got {locked_edges}")
 
         script.usage_count = (script.usage_count or 0) + 1
         script.last_used_at = now

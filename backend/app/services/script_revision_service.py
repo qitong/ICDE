@@ -8,12 +8,15 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import datetime
 import difflib
+from pathlib import Path
+import shutil
 from typing import Dict, List, Optional, Set, Tuple
 import uuid
 
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
+from ..harness.workspace_guard import WorkspaceGuard
 from ..models.dataset import Dataset
 from ..models.lineage import DatasetLineage
 from ..models.script import (
@@ -34,6 +37,7 @@ from ..schemas.script import (
     ScriptResponse,
     ScriptRollbackResponse,
 )
+from .script_executor import ExecutionResult, ScriptExecutor
 
 _MYERS_EXACT_LINE_THRESHOLD = 4000
 
@@ -638,7 +642,7 @@ class ScriptRevisionService:
         child_dataset_id: str,
         script: Script,
         commit: bool = True,
-    ) -> None:
+    ) -> int:
         """
         Explicitly freeze `(script.current_revision_number, script.code_sha256)` onto any
         `DERIVED_FROM` `DatasetLineage` edge pointing to `child_dataset_id` via `script.id`.
@@ -652,6 +656,7 @@ class ScriptRevisionService:
             .filter(
                 DatasetLineage.child_id == child_dataset_id,
                 DatasetLineage.script_id == script.id,
+                DatasetLineage.relationship == "DERIVED_FROM",
             )
             .all()
         )
@@ -666,3 +671,66 @@ class ScriptRevisionService:
                 updated = True
         if updated and commit:
             db.commit()
+        return len(edges)
+
+    @classmethod
+    def execute_and_save_locked(
+        cls,
+        db: Session,
+        *,
+        script: Script,
+        source_dataset: Dataset,
+        output_name: str,
+        output_dir: Path,
+        executor: ScriptExecutor,
+        dataset_id: Optional[str] = None,
+        input_path_override: Optional[Path] = None,
+        commit: bool = True,
+    ) -> ExecutionResult:
+        """Create the revision, derived dataset, and lineage lock in one DB transaction.
+
+        Cohort confirmation owns a larger transaction and passes ``commit=False``. On any
+        failure here, discard both the pending rows and the newly written output directory.
+        """
+        result: Optional[ExecutionResult] = None
+        try:
+            cls.ensure_initial_revision(db, script)
+            result = executor.execute_and_save(
+                script=script,
+                source_dataset=source_dataset,
+                output_name=output_name,
+                output_dir=output_dir,
+                db=db,
+                dataset_id=dataset_id,
+                input_path_override=input_path_override,
+                commit=False,
+            )
+            if not result.success or result.dataset is None:
+                db.rollback()
+                return result
+
+            locked_edges = cls.lock_dataset_lineage_to_script(
+                db,
+                child_dataset_id=result.dataset.id,
+                script=script,
+                commit=False,
+            )
+            if locked_edges != 1:
+                raise RuntimeError(
+                    f"Expected one locked DERIVED_FROM lineage edge, got {locked_edges}"
+                )
+            db.flush()
+            if commit:
+                db.commit()
+        except Exception:
+            db.rollback()
+            if result is not None and result.dataset is not None:
+                dataset_dir = Path(output_dir) / result.dataset.id
+                WorkspaceGuard.unlock_for_deletion(dataset_dir)
+                if dataset_dir.exists():
+                    shutil.rmtree(dataset_dir)
+            raise
+
+        if commit:
+            db.refresh(result.dataset)
+        return result
