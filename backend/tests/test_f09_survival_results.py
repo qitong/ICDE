@@ -987,7 +987,12 @@ def test_p1_2_numeric_equivalent_codes_blocked_across_parquet_xpt_csv_and_litera
 
 def test_p2_1_tiny_and_subnormal_positive_times_return_200_with_valid_grid(syn_env):
     client, _, _ = syn_env
-    for name, t_val in [("SYN_SUBNORMAL", repr(5e-324)), ("SYN_TINY_1E11", "1e-11")]:
+    for name, t_val in [
+        ("SYN_SUBNORMAL", repr(5e-324)),
+        ("SYN_SUB_313", "1e-313"),
+        ("SYN_SUB_311", "1e-311"),
+        ("SYN_TINY_1E11", "1e-11"),
+    ]:
         rows = [
             {"USUBJID": "SYN-1", "ARM": "A", "AVAL": t_val, "CNSR": "0"},
             {"USUBJID": "SYN-2", "ARM": "A", "AVAL": t_val, "CNSR": "1"},
@@ -1004,4 +1009,145 @@ def test_p2_1_tiny_and_subnormal_positive_times_return_200_with_valid_grid(syn_e
         assert len(grid) >= 2
         assert grid[0] == 0.0
         assert all(grid[i] < grid[i + 1] for i in range(len(grid) - 1))
-        assert grid[-1] >= float(t_val) * (1.0 - 1e-9)
+        assert grid[-1] >= float(t_val)
+
+
+def test_r2_p1_2_int64_above_2_53_precision_preserved_and_float64_unrepresentable_blocked(syn_env, tmp_path):
+    client, _, _ = syn_env
+
+    # 1. Parquet physical int64: [2^53, 2^53+1, 2^53+2, 2^53+2]; 2^53+1 is UNDECLARED -> MUST 422!
+    df_int64 = pd.DataFrame({
+        "USUBJID": ["SYN-1", "SYN-2", "SYN-3", "SYN-4"],
+        "ARM": ["A", "A", "B", "B"],
+        "AVAL": [1.0, 2.0, 1.0, 2.0],
+        "CNSR": pd.array(
+            [9007199254740992, 9007199254740993, 9007199254740994, 9007199254740994],
+            dtype="int64",
+        ),
+    })
+    pq_i64 = tmp_path / "syn_int64_undeclared.parquet"
+    df_int64.to_parquet(pq_i64, index=False)
+    pid = client.post("/api/projects", json={"name": "SYN-INT64"}).json()["id"]
+    ds = client.post("/api/datasets", json={"name": "SYN_I64", "project_id": pid, "patient_id_column": "USUBJID"}).json()["id"]
+    up = client.post(
+        f"/api/datasets/{ds}/files?project_id={pid}",
+        files=[("files", ("syn_int64_undeclared.parquet", io.BytesIO(pq_i64.read_bytes()), "application/octet-stream"))],
+    )
+    assert up.status_code == 200, up.text
+    fid = up.json()[0]["id"]
+    client.patch(
+        f"/api/datasets/{ds}/variables?project_id={pid}&file_id={fid}",
+        json={"variables": [
+            {"column_name": "USUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+            {"column_name": "ARM", "effective_data_type": "categorical"},
+            {"column_name": "AVAL", "effective_data_type": "numeric"},
+            {"column_name": "CNSR", "effective_data_type": "numeric"},
+        ]},
+    )
+    r_undecl = client.post(
+        f"/api/datasets/{ds}/survival-results",
+        json=_sap_payload(pid, ds, fid, event_code="9007199254740992", censor_code="9007199254740994", covariates=[]),
+    )
+    assert r_undecl.status_code == 422, r_undecl.text
+    assert r_undecl.json()["code"] == "UNDECLARED_STATUS_CODE"
+
+    # 2. Parquet physical int64 with adjacent 2^53 vs 2^53+1 BOTH declared -> 200 with exact 2 events / 2 censors
+    df_int64_adj = pd.DataFrame({
+        "USUBJID": ["SYN-1", "SYN-2", "SYN-3", "SYN-4"],
+        "ARM": ["A", "A", "B", "B"],
+        "AVAL": [1.0, 2.0, 1.0, 2.0],
+        "CNSR": pd.array(
+            [9007199254740992, 9007199254740993, 9007199254740992, 9007199254740993],
+            dtype="int64",
+        ),
+    })
+    pq_adj = tmp_path / "syn_int64_adj.parquet"
+    df_int64_adj.to_parquet(pq_adj, index=False)
+    ds2 = client.post("/api/datasets", json={"name": "SYN_I64_ADJ", "project_id": pid, "patient_id_column": "USUBJID"}).json()["id"]
+    up2 = client.post(
+        f"/api/datasets/{ds2}/files?project_id={pid}",
+        files=[("files", ("syn_int64_adj.parquet", io.BytesIO(pq_adj.read_bytes()), "application/octet-stream"))],
+    )
+    fid2 = up2.json()[0]["id"]
+    client.patch(
+        f"/api/datasets/{ds2}/variables?project_id={pid}&file_id={fid2}",
+        json={"variables": [
+            {"column_name": "USUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+            {"column_name": "ARM", "effective_data_type": "categorical"},
+            {"column_name": "AVAL", "effective_data_type": "numeric"},
+            {"column_name": "CNSR", "effective_data_type": "numeric"},
+        ]},
+    )
+    r_adj = client.post(
+        f"/api/datasets/{ds2}/survival-results",
+        json=_sap_payload(pid, ds2, fid2, event_code="9007199254740992", censor_code="9007199254740993", covariates=[]),
+    )
+    assert r_adj.status_code == 200, r_adj.text
+    assert r_adj.json()["total_events"] == 2 and r_adj.json()["total_censored"] == 2
+
+    # 3. CSV numeric column with undeclared 2^53+1 -> 422 UNDECLARED_STATUS_CODE
+    csv_rows = [
+        {"USUBJID": "SYN-1", "ARM": "A", "AVAL": "1", "CNSR": "9007199254740992"},
+        {"USUBJID": "SYN-2", "ARM": "A", "AVAL": "2", "CNSR": "9007199254740993"},
+        {"USUBJID": "SYN-3", "ARM": "B", "AVAL": "1", "CNSR": "9007199254740994"},
+        {"USUBJID": "SYN-4", "ARM": "B", "AVAL": "2", "CNSR": "9007199254740994"},
+    ]
+    pid_c, ds_c, fid_c, _, _ = _upload_survival_table(
+        client,
+        csv_rows,
+        name="SYN_CSV_INT64",
+        codebook_patch=[
+            {"column_name": "USUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+            {"column_name": "ARM", "effective_data_type": "categorical"},
+            {"column_name": "AVAL", "effective_data_type": "numeric"},
+            {"column_name": "CNSR", "effective_data_type": "numeric"},
+        ],
+    )
+    r_csv_undecl = client.post(
+        f"/api/datasets/{ds_c}/survival-results",
+        json=_sap_payload(pid_c, ds_c, fid_c, event_code="9007199254740992", censor_code="9007199254740994", covariates=[]),
+    )
+    assert r_csv_undecl.status_code == 422
+    assert r_csv_undecl.json()["code"] == "UNDECLARED_STATUS_CODE"
+
+    # 4. Physical float64 Parquet column declaring unrepresentable 2^53+1 -> 422 UNREPRESENTABLE_NUMERIC_CODE
+    df_f64 = pd.DataFrame({
+        "USUBJID": ["SYN-1", "SYN-2", "SYN-3", "SYN-4"],
+        "ARM": ["A", "A", "B", "B"],
+        "AVAL": [1.0, 2.0, 1.0, 2.0],
+        "CNSR": [0.0, 1.0, 0.0, 1.0],
+    })
+    pq_f64 = tmp_path / "syn_f64.parquet"
+    df_f64.to_parquet(pq_f64, index=False)
+    ds3 = client.post("/api/datasets", json={"name": "SYN_F64", "project_id": pid, "patient_id_column": "USUBJID"}).json()["id"]
+    up3 = client.post(
+        f"/api/datasets/{ds3}/files?project_id={pid}",
+        files=[("files", ("syn_f64.parquet", io.BytesIO(pq_f64.read_bytes()), "application/octet-stream"))],
+    )
+    fid3 = up3.json()[0]["id"]
+    client.patch(
+        f"/api/datasets/{ds3}/variables?project_id={pid}&file_id={fid3}",
+        json={"variables": [
+            {"column_name": "USUBJID", "effective_data_type": "identifier", "clinical_role": "primary_key"},
+            {"column_name": "ARM", "effective_data_type": "categorical"},
+            {"column_name": "AVAL", "effective_data_type": "numeric"},
+            {"column_name": "CNSR", "effective_data_type": "numeric"},
+        ]},
+    )
+    r_f64_unrep = client.post(
+        f"/api/datasets/{ds3}/survival-results",
+        json=_sap_payload(pid, ds3, fid3, event_code="9007199254740992", censor_code="9007199254740993", covariates=[]),
+    )
+    assert r_f64_unrep.status_code == 422, r_f64_unrep.text
+    assert r_f64_unrep.json()["code"] == "UNREPRESENTABLE_NUMERIC_CODE"
+
+
+@pytest.mark.parametrize("bad_zero_flag", ["false", "true", 0, 1])
+def test_r2_p2_3_api_rejects_non_boolean_zero_time_valid(syn_env, bad_zero_flag):
+    client, _, _ = syn_env
+    pid, ds, fid, _, _ = _upload_survival_table(client, _syn16_rows(), name="SYN_STRICT_BOOL")
+    resp = client.post(
+        f"/api/datasets/{ds}/survival-results",
+        json=_sap_payload(pid, ds, fid, zero_time_valid=bad_zero_flag),
+    )
+    assert resp.status_code == 422, resp.text

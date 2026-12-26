@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import math
 from pathlib import Path
 import platform
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -102,13 +103,19 @@ def _clean_float(val: float) -> float:
 def _invert_step_half(points: Sequence[Tuple[float, float]]) -> Tuple[Optional[float], str]:
     """
     Invert a non-increasing right-continuous step function at 0.5 following R `survival:::findq`:
-    - Strict jump below 0.5 at `t_first` -> `t_first`.
-    - Mid-curve 0.5 plateau `[t_first, t_next]` -> `(t_first + t_next) / 2`.
-    - Tail 0.5 plateau persisting through last observed time `t_max` -> `(t_first + t_max) / 2`.
-    - Never reaching <= 0.5 -> `(None, "not_reached")`.
+    1. Exact reach check FIRST: if `max(1 - S) < 0.5` (every finite value strictly > 0.5),
+       immediately return `(None, "not_reached")` so near-0.5 curves (e.g. 0.50000001) are never
+       promoted to a finite bound by tolerance.
+    2. Strict jump below 0.5 at `t_first` -> `t_first`.
+    3. Mid-curve 0.5 plateau `[t_first, t_next]` -> `(t_first + t_next) / 2`.
+    4. Tail 0.5 plateau persisting through last observed time `t_max` -> `(t_first + t_max) / 2`.
     """
     if not points:
         return None, "not_reached"
+    # Exact R survival:::findq first guard: if max(1 - S) < 0.5 -> NA (not_reached)
+    if max(1.0 - y_val for _, y_val in points) < 0.5:
+        return None, "not_reached"
+
     tol = math.sqrt(float(np.finfo(float).eps))
     t_max = points[-1][0]
     first_le: Optional[Tuple[float, float]] = None
@@ -259,13 +266,16 @@ def default_risk_table_times(max_time: float) -> List[float]:
     ticks: List[float] = [0.0]
     for idx in range(1, 21):
         raw_val = idx * nice_step
-        if not math.isfinite(raw_val) or raw_val > max_clean * (1.0 + 1e-9):
+        if not math.isfinite(raw_val):
             break
         val = _clean_float(float(f"{raw_val:.12g}"))
+        if val >= max_clean:
+            break
         if val > ticks[-1]:
             ticks.append(val)
 
-    if ticks[-1] < max_clean * (1.0 - 1e-9) or (len(ticks) == 1 and max_clean > 0.0):
+    # Strict coverage check: never rely on `max_clean * (1 - 1e-9)` which rounds down on subnormals
+    if ticks[-1] < max_clean:
         if len(ticks) <= 8:
             ticks.append(max_clean)
         else:
@@ -1007,14 +1017,18 @@ def _validate_confirmed_cohort(
     return draft.id
 
 
-def _is_column_numerically_represented(file_path: Path, col_name: str, effective_data_type: str) -> bool:
+ColumnNumericMode = Literal["lexical", "exact_numeric", "float64"]
+
+
+def _column_numeric_mode(file_path: Path, col_name: str, effective_data_type: str) -> ColumnNumericMode:
     """
-    Determine whether `col_name` is stored or governed as a numeric column (where e.g. "0" and "0.0"
-    are numerically equivalent and cannot safely distinguish two SAP codes).
-    CSV categorical/ordinal columns retain exact lexical string semantics.
+    Classify the physical/governed numeric representation of `col_name`:
+    - `"exact_numeric"`: Parquet integer/decimal columns and CSV/Excel numeric columns -> exact
+      `Decimal` normalization preserving full 64-bit integer precision (no binary64 rounding!).
+    - `"float64"`: Parquet floating-point columns and SAS/XPT IEEE-754 double columns -> exact
+      representability and binary64 collision checks.
+    - `"lexical"`: CSV/Excel categorical/ordinal/string columns -> exact trimmed string literals.
     """
-    if effective_data_type == "numeric":
-        return True
     suffix = file_path.suffix.lower()
     if suffix == ".parquet":
         import pyarrow as pa
@@ -1024,51 +1038,109 @@ def _is_column_numerically_represented(file_path: Path, col_name: str, effective
         idx = schema.get_field_index(col_name)
         if idx >= 0:
             ftype = schema.field(idx).type
-            return bool(
-                pa.types.is_integer(ftype)
-                or pa.types.is_floating(ftype)
-                or pa.types.is_decimal(ftype)
-            )
+            if pa.types.is_integer(ftype) or pa.types.is_decimal(ftype):
+                return "exact_numeric"
+            if pa.types.is_floating(ftype):
+                return "float64"
     elif suffix in (".xpt", ".sas7bdat"):
         import pyreadstat
 
         reader = pyreadstat.read_xport if suffix == ".xpt" else pyreadstat.read_sas7bdat
         _, meta = reader(str(file_path), metadataonly=True)
-        return meta.readstat_variable_types.get(col_name) == "double"
-    return False
+        if meta.readstat_variable_types.get(col_name) == "double":
+            return "float64"
+    if effective_data_type == "numeric":
+        return "exact_numeric"
+    return "lexical"
 
 
-def _canonicalize_sap_code(raw_code: str, *, numeric_representation: bool) -> str:
-    """Canonicalize a SAP code or cell string under the column's active representation."""
+def _canonicalize_decimal_exact(text: str) -> Optional[str]:
+    """Parse `text` as exact finite Decimal and return canonical string preserving full int64 precision."""
+    if not text or text.lower() in NON_NUMERIC_STRING_LITERALS:
+        return None
+    try:
+        dec = Decimal(text)
+    except InvalidOperation:
+        return None
+    if not dec.is_finite():
+        return None
+    if dec == 0:
+        return "0"
+    if abs(dec.adjusted()) > 308:
+        return format(dec.normalize(), "E")
+    if dec == dec.to_integral_value():
+        return str(int(dec))
+    rendered = format(dec.normalize(), "f")
+    if "." in rendered:
+        rendered = rendered.rstrip("0").rstrip(".")
+    return rendered
+
+
+def _canonicalize_sap_code(
+    raw_code: str,
+    *,
+    numeric_mode: ColumnNumericMode,
+    strict_sap_declaration: bool = False,
+) -> str:
+    """
+    Canonicalize a SAP code or cell string under the column's physical/governed mode.
+    - `"lexical"`: exact stripped string literal.
+    - `"exact_numeric"`: exact `Decimal` canonical string (zero binary64 precision loss!).
+    - `"float64"`: validates representability on declared SAP codes (rejecting e.g. >2^53 integers
+      that lose precision in IEEE-754 double) and canonicalizes to binary64 key matching pandas/pyarrow.
+    """
     text = raw_code.strip()
-    if not numeric_representation or not text:
+    if numeric_mode == "lexical" or not text:
         return text
+
+    if numeric_mode == "exact_numeric":
+        exact = _canonicalize_decimal_exact(text)
+        return exact if exact is not None else text
+
+    # numeric_mode == "float64"
     if text.lower() in NON_NUMERIC_STRING_LITERALS:
         return text
     try:
-        fv = float(text)
-    except ValueError:
+        dec = Decimal(text)
+    except InvalidOperation:
+        return text
+    if not dec.is_finite():
+        return text
+    try:
+        fv = float(dec)
+    except OverflowError:
+        if strict_sap_declaration:
+            _reject("UNREPRESENTABLE_NUMERIC_CODE", "SAP 声明编码超出浮点列 float64 表示范围")
         return text
     if not math.isfinite(fv):
+        if strict_sap_declaration:
+            _reject("UNREPRESENTABLE_NUMERIC_CODE", "SAP 声明编码超出浮点列 float64 表示范围")
         return text
+    # On physical float64 columns, integers outside exact 53-bit significand cannot be safely distinguished
+    if strict_sap_declaration and abs(dec.adjusted()) <= 308 and dec == dec.to_integral_value():
+        if Decimal.from_float(fv) != dec:
+            _reject(
+                "UNREPRESENTABLE_NUMERIC_CODE",
+                "SAP 声明整数编码超出物理 float64 列的精确表示精度（2^53），已按合同阻断",
+            )
     if fv == 0.0:
         return "0"
     if fv.is_integer():
         return str(int(fv))
-    return str(fv)
+    return repr(fv)
 
 
 def _resolve_disjoint_sap_codes(
     code_a: str,
     code_b: str,
     *,
-    numeric_representation: bool,
+    numeric_mode: ColumnNumericMode,
     collision_code: str,
     collision_message: str,
 ) -> Tuple[str, str]:
-    """Ensure two declared SAP codes cannot collide under the column's actual representation."""
-    canon_a = _canonicalize_sap_code(code_a, numeric_representation=numeric_representation)
-    canon_b = _canonicalize_sap_code(code_b, numeric_representation=numeric_representation)
+    """Ensure two declared SAP codes are safely representable and cannot collide under the column mode."""
+    canon_a = _canonicalize_sap_code(code_a, numeric_mode=numeric_mode, strict_sap_declaration=True)
+    canon_b = _canonicalize_sap_code(code_b, numeric_mode=numeric_mode, strict_sap_declaration=True)
     if canon_a == canon_b:
         _reject(collision_code, collision_message)
     return canon_a, canon_b
@@ -1129,24 +1201,24 @@ def build_survival_result(
     status_spec = specs[request.status_column]
 
     ds_file_path = Path(ctx.ds_file.file_path)
-    arm_is_numeric_rep = _is_column_numerically_represented(
+    arm_numeric_mode = _column_numeric_mode(
         ds_file_path, request.arm_column, arm_spec.effective_data_type
     )
-    status_is_numeric_rep = _is_column_numerically_represented(
+    status_numeric_mode = _column_numeric_mode(
         ds_file_path, request.status_column, status_spec.effective_data_type
     )
 
     canon_ref_arm, canon_comp_arm = _resolve_disjoint_sap_codes(
         request.reference_arm,
         request.comparison_arm,
-        numeric_representation=arm_is_numeric_rep,
+        numeric_mode=arm_numeric_mode,
         collision_code="AMBIGUOUS_EQUIVALENT_ARM_CODES",
         collision_message="参照臂与比较臂编码在当前列表示下等价冲突，已按合同阻断",
     )
     canon_event_code, canon_censor_code = _resolve_disjoint_sap_codes(
         request.event_code,
         request.censor_code,
-        numeric_representation=status_is_numeric_rep,
+        numeric_mode=status_numeric_mode,
         collision_code="AMBIGUOUS_EQUIVALENT_STATUS_CODES",
         collision_message="事件码与删失码在当前列表示下数值/规范化等价冲突，已按合同阻断",
     )
@@ -1169,7 +1241,7 @@ def build_survival_result(
             _reject("MISSING_ARM_VALUE", "分组列存在缺失值或自定义缺失码")
         norm_a = _canonicalize_sap_code(
             CodebookService.normalize_cell_key(raw_a).strip(),
-            numeric_representation=arm_is_numeric_rep,
+            numeric_mode=arm_numeric_mode,
         )
         matches_ref = norm_a == canon_ref_arm
         matches_comp = norm_a == canon_comp_arm
@@ -1201,7 +1273,7 @@ def build_survival_result(
             _reject("MISSING_STATUS_VALUE", "事件/删失状态列存在缺失值或自定义缺失码")
         norm_s = _canonicalize_sap_code(
             CodebookService.normalize_cell_key(raw_s).strip(),
-            numeric_representation=status_is_numeric_rep,
+            numeric_mode=status_numeric_mode,
         )
         matches_event = norm_s == canon_event_code
         matches_censor = norm_s == canon_censor_code

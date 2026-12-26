@@ -120,11 +120,25 @@ def test_half_plateau_exact_midpoint_median_and_r_quantile_survfit_oracles():
     assert arm_zero.median.status == "reached" and arm_zero.median.value == 1.5
     assert arm_zero.median.ci_lower == 0.0 and arm_zero.median.ci_upper is None
 
-    # 7. Step-band boundary where a confidence band stops exactly at 0.5
+    # 7. Step-band boundary where a confidence band stops exactly at 0.5 vs stays strictly > 0.5
     assert _invert_step_half([(0.0, 1.0), (2.0, 0.5), (5.0, 0.5)]) == (3.5, "reached")
     assert _invert_step_half([(0.0, 1.0), (2.0, 0.5)]) == (2.0, "reached")
     assert _invert_step_half([(0.0, 1.0), (2.0, 0.5), (4.0, 0.3), (5.0, 0.3)]) == (3.0, "reached")
     assert _invert_step_half([(0.0, 1.0), (2.0, 0.6), (5.0, 0.6)]) == (None, "not_reached")
+
+    # 8. R2 P1-1: Near-half curve strictly > 0.5 (within sqrt(eps)/4) MUST be not_reached (matches R survival:::findq)
+    near_half = 0.5 + math.sqrt(float(np.finfo(float).eps)) / 4.0
+    assert _invert_step_half([(0.0, 1.0), (1.0, near_half), (3.0, near_half)]) == (None, "not_reached")
+
+    # 9. R2 P1-1: Real Greenwood log-log CI counterexample (n=2456, 1179 events at t=1, 1277 censored at t=3)
+    # Lower CI = 0.5000000102063118 > 0.5 -> R survival 3.8-12 returns med=NA, lo=NA, hi=NA
+    t_2456 = np.array([1.0] * 1179 + [3.0] * 1277, dtype=float)
+    e_2456 = np.array([1] * 1179 + [0] * 1277, dtype=int)
+    arm_2456 = compute_km_arm("N2456", None, "reference", t_2456, e_2456)
+    assert arm_2456.curve[1].ci_lower > 0.5
+    assert arm_2456.median.value is None and arm_2456.median.status == "not_reached"
+    assert arm_2456.median.ci_lower is None and arm_2456.median.ci_lower_status == "not_reached"
+    assert arm_2456.median.ci_upper is None and arm_2456.median.ci_upper_status == "not_reached"
 
 
 def test_default_risk_table_times_tiny_and_subnormal_positive():
@@ -132,18 +146,15 @@ def test_default_risk_table_times_tiny_and_subnormal_positive():
     sub = default_risk_table_times(5e-324)
     assert sub == [0.0, 5e-324]
 
-    # Tiny positive float (1e-11): must NOT collapse to [0.0] under fixed 10-decimal rounding
-    tiny = default_risk_table_times(1e-11)
-    assert len(tiny) >= 2
-    assert tiny[0] == 0.0
-    assert tiny[-1] >= 1e-11 * (1.0 - 1e-9)
-    assert all(tiny[i] < tiny[i + 1] for i in range(len(tiny) - 1))
-
-    # Ultra-small normal/subnormal boundary (1e-320)
-    ultra = default_risk_table_times(1e-320)
-    assert ultra[0] == 0.0
-    assert ultra[-1] >= 1e-320 * (1.0 - 1e-9)
-    assert all(ultra[i] < ultra[i + 1] for i in range(len(ultra) - 1))
+    # Full-magnitude sweep across subnormal, tiny, normal, and huge positive powers of 10
+    # Explicitly includes R2 P2-1 counterexamples 1e-313, 1e-311, plus 5e-324 and 1e-11
+    test_maxima = [5e-324, 1e-323, 1e-320, 1e-313, 1e-311, 1e-308, 1e-100, 1e-11, 1e-5, 0.3, 8.0, 20.0, 1e6, 1e100]
+    for max_t in test_maxima:
+        grid = default_risk_table_times(max_t)
+        assert len(grid) >= 2, f"max_t={max_t}, grid={grid}"
+        assert grid[0] == 0.0
+        assert grid[-1] >= max_t, f"Endpoint not covered for max_t={max_t}: grid[-1]={grid[-1]}"
+        assert all(grid[i] < grid[i + 1] for i in range(len(grid) - 1)), f"Non-increasing grid for {max_t}: {grid}"
 
 
 def test_r_survival_3_8_12_rank_ph_all_four_oracles():

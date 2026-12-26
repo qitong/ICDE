@@ -189,9 +189,16 @@ def test_survival_request_bidirectional_schema_and_runtime_consistency():
     invalid_both_payloads = [
         {**_base_valid_request(), "endpoint_name": ""},
         {**_base_valid_request(), "time_origin": "   "},
+        {**_base_valid_request(), "endpoint_name": 123},
+        {**_base_valid_request(), "cohort_draft_id": 456},
+        {**_base_valid_request(), "zero_time_valid": "false"},
+        {**_base_valid_request(), "zero_time_valid": "true"},
+        {**_base_valid_request(), "zero_time_valid": 0},
+        {**_base_valid_request(), "zero_time_valid": 1},
         {**_base_valid_request(), "covariates": [{"column_name": "STAGE", "kind": "categorical"}]},
         {**_base_valid_request(), "covariates": [{"column_name": "STAGE", "kind": "categorical", "reference_level": None}]},
         {**_base_valid_request(), "covariates": [{"column_name": "STAGE", "kind": "categorical", "reference_level": "   "}]},
+        {**_base_valid_request(), "covariates": [{"column_name": "STAGE", "kind": "categorical", "reference_level": 1}]},
         {**_base_valid_request(), "covariates": [{"column_name": "AGE", "kind": "numeric", "reference_level": "0"}]},
         {**_base_valid_request(), "risk_table_times": ["1"]},  # Strict numeric: string coercion rejected by both!
         {**_base_valid_request(), "risk_table_times": [True]},

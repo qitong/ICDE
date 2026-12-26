@@ -26,7 +26,7 @@
 
 ## 三、本地验证与共享入口回归记录
 
-- **后端全量测试**（隔离 Python 3.11.11 / SciPy 1.15.3 / NumPy 2.4.6 / pandas 3.1.2）：`494 passed`（含 F09 测试 35 项：Schema 双向实例契约 5、统计白盒与 R `survival 3.8-12` `cox.zph`/`quantile.survfit` oracle 及极小正时长网格 6、API 黑盒/跨格式 Parquet+XPT+CSV 等价码拦截/边界/漂移/F08+F09+F10 串行隔离与 RAW `0o444`/SQLite 只读不变性 24；原有 F08 18 项与 F10 47 项全部通过）。
+- **后端全量测试**（隔离 Python 3.11.11 / SciPy 1.15.3 / NumPy 2.4.6 / pandas 3.1.2）：`499 passed`（含 F09 测试 40 项：Schema 双向实例契约 5、统计白盒与 R `survival 3.8-12` `cox.zph`/`quantile.survfit` oracle 及全数量级风险网格 6、API 黑盒/跨格式 Parquet+XPT+CSV 含 `int64 > 2^53` 与 `float64` 精度守卫/严格布尔/边界/漂移/F08+F09+F10 串行隔离与 RAW `0o444`/SQLite 只读不变性 29；原有 F08 18 项与 F10 47 项全部通过）。
 - **前端检查、测试与构建**：
   - `npm run lint`（ESLint）：通过（0 errors / 0 warnings）。
   - `npm test`：**88 node tests + 105 Vitest tests（23 files）= 193 passed**（含 `frontend/tests/f09SurvivalPanel.test.tsx` 6 项：SAP 表单校验与自由文本屏蔽、KM/含同刻事件+删失+`N(t+)` 的在险审计表/森林图/PH 警示渲染、免重算样式切换 0 次额外 API 调用、SVG 与高分辨率 2× PNG 导出、Cox `not_estimable` 保留 KM、项目/文件切换 `AbortController` 竞态丢弃；以及 `f37CodebookCompare.test.tsx` 共享入口 `Table 1 / Survival / 分组基线预览 / Compare` 互斥回归与 `f08Table1Panel` / `f10ReportWorkspace` 全绿）。
@@ -37,6 +37,11 @@
   - **P2-1（极小正时长下溢与舍零）**：`default_risk_table_times` 改为数量级感知且采用有效数字格式化，防 `5e-324` 下溢与 `1e-11` 舍零，网格严格递增并覆盖最大观测时间。
   - **P2-2（前端在险表同刻事件/删失与 `N(t+)`）**：HTML 风险表清晰展示每时点 `N(t-)`、`N(t+)`、同刻事件/删失及累计计数，并与 KM SVG 共享刻度与 `result_id`，补 `SYN-SURV-16` A 臂 `t=2` 断言。
   - **P2-3（JSON Schema 与 Pydantic 双向一致）**：补齐非空白 `minLength`/`pattern`、分类协变量 `if/then`、严格非负有限数值 `risk_table_times`（拒绝 `"1"`/`true`）及跨字段 `x-runtime-invariants`，并补实例级双向测试。
+- **独立复核 Round 2（2 P1 + 2 P2）彻底收口记录**：
+  - **R2 P1-1（未达 `0.5` 近半值置信带）**：`_invert_step_half` 严格按 R `survival:::findq` 先判精确 `max(1 - S) < 0.5` 直接返 `(None, "not_reached")`，再处理 `0.5` 平台中点；补入 `n=2456` 真实 Greenwood log-log 下界 `0.5000000102063118` 与 `0.5 + sqrt(eps)/4` 回归。
+  - **R2 P1-2（`int64 > 2^53` 精度碰撞）**：区分物理列模式 `exact_numeric`（`Decimal` 精确十进制/整数规范化，保留全 64 位整数精度）、`float64`（校验 `2^53` 可表示性与浮点碰撞，不可表示返回 422 `UNREPRESENTABLE_NUMERIC_CODE`）与 `lexical`（保留 CSV 分类字面语义）；补 `9007199254740992/9007199254740993/9007199254740994` Parquet `int64`、CSV numeric 与 Parquet `float64` 回归。
+  - **R2 P2-1（次正规末点覆盖）**：`default_risk_table_times` 改为严格 `ticks[-1] < max_clean` 补齐精确 `max_clean`，覆盖 `5e-324`、`1e-313`、`1e-311`、`1e-11` 至 `1e100` 全数量级扫描。
+  - **R2 P2-3（全字段严格类型）**：`zero_time_valid` 改为 `StrictBool`，必填字符串改为 `strict=True` 且 `cohort_draft_id` 改为 `Optional[StrictStr]`，在 Schema、Pydantic 与 API 三层拒绝 `"false"`/`"true"`/`0`/`1` 及非字符串隐式转型。
 - **共享文件触及清单**（零触及 `ReportWorkspace.tsx`、`Table1Panel.tsx`、`Canvas.tsx`、`TabBar.tsx`、`types/index.ts`、`reports.py`、`report_sources.py`、`requirements.txt`）：
   - `backend/app/routers/__init__.py`
   - `backend/app/main.py`

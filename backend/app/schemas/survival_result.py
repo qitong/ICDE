@@ -5,14 +5,14 @@ from __future__ import annotations
 import math
 from typing import Annotated, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, model_validator
 
 
 SurvivalStatus = Literal["ok", "not_estimable"]
 MedianStatus = Literal["reached", "not_reached"]
 CovariateKind = Literal["numeric", "categorical"]
 
-NonBlankStr = Annotated[str, Field(min_length=1, pattern=r".*\S.*")]
+NonBlankStr = Annotated[str, Field(strict=True, min_length=1, pattern=r".*\S.*")]
 StrictNonNegNumber = Annotated[float, Field(strict=True, ge=0.0, allow_inf_nan=False)]
 
 
@@ -84,7 +84,7 @@ class SurvivalRequestV1(BaseModel):
     project_id: NonBlankStr
     dataset_id: NonBlankStr
     file_id: NonBlankStr
-    cohort_draft_id: Optional[str] = None
+    cohort_draft_id: Optional[StrictStr] = None
 
     analysis_population: NonBlankStr
     endpoint_name: NonBlankStr
@@ -100,7 +100,7 @@ class SurvivalRequestV1(BaseModel):
     status_column: NonBlankStr
     event_code: NonBlankStr
     censor_code: NonBlankStr
-    zero_time_valid: bool = False
+    zero_time_valid: StrictBool = False
 
     covariates: List[SurvivalCovariateSpec] = Field(default_factory=list, max_length=20)
     risk_table_times: Optional[List[StrictNonNegNumber]] = Field(default=None, min_length=1, max_length=50)
