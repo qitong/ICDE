@@ -587,6 +587,139 @@ class TestSyntheticV2FixturesAndV1Immutability:
         assert colliding_csv.exists()
         assert (colliding_csv.stat().st_mode & stat.S_IWUSR) != 0
 
+    def test_r2_p1_empty_or_invalid_manifest_sha256_fails_closed_409_without_mutating_user_data(
+        self, gap03_env
+    ):
+        """
+        Codex R2 P1 regression #1: emptying or corrupting `manifest['sha256']` MUST fail closed
+        with HTTP 409 (`SYNTHETIC_V2_MANIFEST_INVALID`) both via direct service call and HTTP route,
+        leaving user assets 100% untouched.
+        """
+        client: TestClient = gap03_env["client"]
+        db = gap03_env["db"]
+        upload_dir = gap03_env["upload_dir"]
+
+        s1 = client.post("/api/projects/seed-synthetic-demo-v2")
+        assert s1.status_code == 200, s1.text
+        pid = s1.json()["project"]["id"]
+
+        user_sc = client.post(
+            "/api/scripts",
+            json={
+                "project_id": pid,
+                "name": "SYN_USER_KEEP_R2_SHA",
+                "display_name": "Keep Script R2",
+                "description": "Must stay untouched when manifest sha256 is corrupted",
+                "language": "python",
+                "code": "def transform(df):\n    return df.copy()\n",
+            },
+        )
+        assert user_sc.status_code == 201
+        user_sc_id = user_sc.json()["id"]
+
+        db.expire_all()
+        proj = db.query(Project).filter(Project.id == pid).first()
+        assert proj is not None and proj.synthetic_seed_manifest
+        orig_manifest = json.loads(proj.synthetic_seed_manifest)
+
+        # Case A: empty sha256 map; Case B: malformed non-64-hex sha256; Case C: tampered RAW sha256
+        for bad_sha_map in (
+            {},
+            {**orig_manifest["sha256"], "SYN_NOTES_V2": "not-a-valid-sha256"},
+            {**orig_manifest["sha256"], "SYN_NOTES_V2": "0" * 64},
+        ):
+            bad_manifest = dict(orig_manifest, sha256=bad_sha_map)
+            proj.synthetic_seed_manifest = json.dumps(bad_manifest)
+            db.commit()
+
+            http_resp = client.post("/api/projects/seed-synthetic-demo-v2")
+            assert http_resp.status_code == 409, http_resp.text
+            assert http_resp.json()["code"] == "SYNTHETIC_V2_MANIFEST_INVALID"
+
+            from app.services.synthetic_demo_seeder import SyntheticSeedConflictError
+
+            with pytest.raises(SyntheticSeedConflictError) as exc_info:
+                seed_synthetic_trial_v2_data(db=db, upload_dir=upload_dir, reset=False)
+            assert exc_info.value.code == "SYNTHETIC_V2_MANIFEST_INVALID"
+
+            db.expire_all()
+            assert db.query(Script).filter(Script.id == user_sc_id).first() is not None
+
+    def test_r2_p1_tampered_manifest_id_pointing_to_user_dataset_fails_closed_409_and_preserves_bytes(
+        self, gap03_env
+    ):
+        """
+        Codex R2 P1 regression #2 (exact PoC):
+        Seed v2 -> create user dataset `USER_RESEARCH_DATA` with `my_notes.csv` -> delete official
+        `SYN_NOTES_V2` -> retarget `manifest['raw']['SYN_NOTES_V2']` to `USER_RESEARCH_DATA.id` ->
+        BOTH `seed_synthetic_trial_v2_data(reset=False)` and HTTP route MUST fail closed with 409
+        (`SYNTHETIC_V2_ASSET_CONFLICT`), preserving `USER_RESEARCH_DATA` name and `my_notes.csv` bytes 100%.
+        """
+        client: TestClient = gap03_env["client"]
+        db = gap03_env["db"]
+        upload_dir = gap03_env["upload_dir"]
+
+        s1 = client.post("/api/projects/seed-synthetic-demo-v2")
+        assert s1.status_code == 200, s1.text
+        b1 = s1.json()
+        pid = b1["project"]["id"]
+        official_notes_id = b1["notes_dataset_id"]
+
+        # Create investigator's custom dataset USER_RESEARCH_DATA with my_notes.csv
+        user_ds_resp = client.post(
+            "/api/datasets",
+            json={"project_id": pid, "name": "USER_RESEARCH_DATA"},
+        )
+        assert user_ds_resp.status_code == 201, user_ds_resp.text
+        user_ds_id = user_ds_resp.json()["id"]
+
+        my_notes_bytes = b"SUBJID,NOTE_DT,MY_NOTE\nSYN-SUBJ-0001,2026-04-01,Investigator private research note\n"
+        up_resp = client.post(
+            f"/api/datasets/{user_ds_id}/files?project_id={pid}",
+            files={"files": ("my_notes.csv", io.BytesIO(my_notes_bytes), "text/csv")},
+        )
+        assert up_resp.status_code == 200, up_resp.text
+
+        db.expire_all()
+        user_ds_row = db.query(Dataset).filter(Dataset.id == user_ds_id).first()
+        assert user_ds_row is not None
+        my_notes_path = Path(user_ds_row.files[0].file_path)
+        assert my_notes_path.is_file()
+        assert my_notes_path.read_bytes() == my_notes_bytes
+
+        # Delete official SYN_NOTES_V2 and tamper manifest['raw']['SYN_NOTES_V2'] -> user_ds_id
+        del_resp = client.delete(f"/api/datasets/{official_notes_id}?project_id={pid}")
+        assert del_resp.status_code == 204
+
+        db.expire_all()
+        proj = db.query(Project).filter(Project.id == pid).first()
+        assert proj is not None and proj.synthetic_seed_manifest
+        tampered_manifest = json.loads(proj.synthetic_seed_manifest)
+        tampered_manifest["raw"]["SYN_NOTES_V2"] = user_ds_id
+        proj.synthetic_seed_manifest = json.dumps(tampered_manifest)
+        db.commit()
+
+        # HTTP route MUST fail closed with 409 Conflict
+        http_conflict = client.post("/api/projects/seed-synthetic-demo-v2")
+        assert http_conflict.status_code == 409, http_conflict.text
+        assert http_conflict.json()["code"] == "SYNTHETIC_V2_ASSET_CONFLICT"
+
+        # Direct service call with reset=False MUST also fail closed with SyntheticSeedConflictError
+        from app.services.synthetic_demo_seeder import SyntheticSeedConflictError
+
+        with pytest.raises(SyntheticSeedConflictError) as exc_info:
+            seed_synthetic_trial_v2_data(db=db, upload_dir=upload_dir, reset=False)
+        assert exc_info.value.code == "SYNTHETIC_V2_ASSET_CONFLICT"
+
+        # Verify USER_RESEARCH_DATA name, file metadata, and my_notes.csv bytes are 100% preserved
+        db.expire_all()
+        surviving = db.query(Dataset).filter(Dataset.id == user_ds_id).first()
+        assert surviving is not None
+        assert surviving.name == "USER_RESEARCH_DATA"
+        assert surviving.files[0].original_name == "my_notes.csv"
+        assert my_notes_path.is_file()
+        assert my_notes_path.read_bytes() == my_notes_bytes
+
 
 class TestScriptsRollbackSnapshotAndCIValidation:
     """Verify smoke_trial.sh local/offline mode, rollback_trial.sh snapshot safety, CLI, and CI config."""

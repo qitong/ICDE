@@ -678,11 +678,12 @@ def canonical_v2_raw_sha256_by_name() -> Dict[str, str]:
 
 def _parse_v2_manifest_strict(project: Project) -> Optional[Dict[str, Any]]:
     """
-    Parse `project.synthetic_seed_manifest` into validated official v2 ID mappings.
+    Parse `project.synthetic_seed_manifest` into validated official v2 ID mappings and SHA-256 map.
 
-    Returns `None` when the manifest is missing, malformed, has wrong version, or has invalid/
-    duplicate ID mappings so callers fail closed (`HTTP 409 SYNTHETIC_V2_MANIFEST_INVALID`)
-    instead of heuristically claiming or purging user data.
+    Returns `None` when the manifest is missing, malformed, has wrong version, has missing/extra/
+    duplicate ID mappings, or has any missing/invalid/non-canonical `sha256` entry so callers fail
+    closed (`HTTP 409 SYNTHETIC_V2_MANIFEST_INVALID`) instead of heuristically claiming or mutating
+    user data.
     """
     raw_str = (project.synthetic_seed_manifest or "").strip()
     if not raw_str:
@@ -710,6 +711,16 @@ def _parse_v2_manifest_strict(project: Project) -> Optional[Dict[str, Any]]:
     ):
         return None
 
+    expected_raw_keys = set(EXPECTED_V2_RAW_DATASETS)
+    expected_derived_keys = set(EXPECTED_V2_DERIVED_DATASETS)
+    expected_sha_keys = expected_raw_keys | expected_derived_keys
+    if (
+        set(raw_map.keys()) != expected_raw_keys
+        or set(derived_map.keys()) != expected_derived_keys
+        or set(sha_map.keys()) != expected_sha_keys
+    ):
+        return None
+
     clean_raw: Dict[str, str] = {}
     for name in EXPECTED_V2_RAW_DATASETS:
         val = raw_map.get(name)
@@ -728,10 +739,15 @@ def _parse_v2_manifest_strict(project: Project) -> Optional[Dict[str, Any]]:
     if len(set(all_ds_ids)) != len(all_ds_ids):
         return None
 
+    canonical_raw_shas = canonical_v2_raw_sha256_by_name()
     clean_shas: Dict[str, str] = {}
-    for k, v in sha_map.items():
-        if isinstance(k, str) and _is_valid_sha256_hex(v):
-            clean_shas[k] = v
+    for name in (*EXPECTED_V2_RAW_DATASETS, *EXPECTED_V2_DERIVED_DATASETS):
+        val = sha_map.get(name)
+        if not _is_valid_sha256_hex(val):
+            return None
+        if name in canonical_raw_shas and val != canonical_raw_shas[name]:
+            return None
+        clean_shas[name] = val
 
     return {
         "version": 2,
@@ -741,6 +757,115 @@ def _parse_v2_manifest_strict(project: Project) -> Optional[Dict[str, Any]]:
         "cohort_script_id": cohort_script_id.strip(),
         "sha256": clean_shas,
     }
+
+
+def _assert_manifest_asset_ownership_intact(
+    session: Session,
+    project_id: str,
+    manifest: Dict[str, Any],
+    upload_dir: Path,
+) -> None:
+    """
+    Fail closed (`HTTP 409 SYNTHETIC_V2_ASSET_CONFLICT`) if ANY ID referenced in `manifest`
+    resolves to an existing DB object (same-project or cross-project) whose project ownership,
+    official reserved name, dataset type, study metadata, lineage, or canonical path does not
+    strictly match the official v2 asset contract. Prevents a tampered/corrupted manifest from
+    claiming, renaming, overwriting, or deleting a user asset.
+    """
+    resolved_upload_dir = upload_dir.resolve(strict=False)
+
+    for raw_name, ds_id in manifest["raw"].items():
+        ds = session.query(Dataset).filter(Dataset.id == ds_id).first()
+        if ds is None:
+            continue
+        expected_folder = (resolved_upload_dir / ds_id).resolve(strict=False)
+        expected_csv = (expected_folder / f"{raw_name}.csv").resolve(strict=False)
+        folder_ok = bool(ds.folder_path) and Path(ds.folder_path).resolve(strict=False) == expected_folder
+        files_ok = (
+            len(ds.files) == 0
+            or (
+                len(ds.files) == 1
+                and ds.files[0].file_name == f"{raw_name}.csv"
+                and ds.files[0].original_name == f"{raw_name}.csv"
+                and Path(ds.files[0].file_path).resolve(strict=False) == expected_csv
+            )
+        )
+        if (
+            ds.project_id != project_id
+            or ds.name != raw_name
+            or ds.type != DatasetType.RAW
+            or ds.study_name != SYN_V2_STUDY_ID
+            or not folder_ok
+            or not files_ok
+        ):
+            raise SyntheticSeedConflictError(
+                f"SYNTHETIC_V2_ASSET_CONFLICT: Manifest RAW slot '{raw_name}' references existing "
+                f"dataset id={ds_id} (name='{ds.name}', project_id='{ds.project_id}') that does "
+                f"not match official v2 asset ownership. Refusing to claim or mutate user data.",
+                code="SYNTHETIC_V2_ASSET_CONFLICT",
+            )
+
+    expected_adsl_id = manifest["raw"]["SYN_ADSL_v2"]
+    expected_script_id = manifest["cohort_script_id"]
+    for derived_name, ds_id in manifest["derived"].items():
+        ds = session.query(Dataset).filter(Dataset.id == ds_id).first()
+        if ds is None:
+            continue
+        expected_folder = (resolved_upload_dir / ds_id).resolve(strict=False)
+        expected_csv = (expected_folder / f"{ds_id}.csv").resolve(strict=False)
+        folder_ok = bool(ds.folder_path) and Path(ds.folder_path).resolve(strict=False) == expected_folder
+        files_ok = (
+            len(ds.files) == 0
+            or (
+                len(ds.files) == 1
+                and ds.files[0].file_name == f"{ds_id}.csv"
+                and Path(ds.files[0].file_path).resolve(strict=False) == expected_csv
+            )
+        )
+        if (
+            ds.project_id != project_id
+            or ds.name != derived_name
+            or ds.type != DatasetType.DERIVED
+            or ds.study_name != SYN_V2_STUDY_ID
+            or ds.source_dataset_id != expected_adsl_id
+            or ds.script_id != expected_script_id
+            or not folder_ok
+            or not files_ok
+        ):
+            raise SyntheticSeedConflictError(
+                f"SYNTHETIC_V2_ASSET_CONFLICT: Manifest DERIVED slot '{derived_name}' references "
+                f"existing dataset id={ds_id} (name='{ds.name}', project_id='{ds.project_id}') "
+                f"that does not match official v2 asset ownership. Refusing to claim or mutate user data.",
+                code="SYNTHETIC_V2_ASSET_CONFLICT",
+            )
+
+    sc = session.query(Script).filter(Script.id == expected_script_id).first()
+    if sc is not None and (
+        sc.project_id != project_id
+        or sc.name != SYN_V2_COHORT_SCRIPT_NAME
+        or (sc.language or "").strip().lower() != "python"
+    ):
+        raise SyntheticSeedConflictError(
+            f"SYNTHETIC_V2_ASSET_CONFLICT: Manifest cohort_script_id={expected_script_id} "
+            f"references existing script (name='{sc.name}', project_id='{sc.project_id}') "
+            f"that does not match official v2 script ownership.",
+            code="SYNTHETIC_V2_ASSET_CONFLICT",
+        )
+
+    expected_draft_id = manifest["cohort_draft_id"]
+    draft = session.query(CohortDraft).filter(CohortDraft.id == expected_draft_id).first()
+    if draft is not None and (
+        draft.project_id != project_id
+        or draft.name != SYN_V2_COHORT_DRAFT_NAME
+        or draft.dataset_id != expected_adsl_id
+        or draft.subject_key != "SUBJID"
+    ):
+        raise SyntheticSeedConflictError(
+            f"SYNTHETIC_V2_ASSET_CONFLICT: Manifest cohort_draft_id={expected_draft_id} "
+            f"references existing cohort draft (name='{draft.name}', project_id='{draft.project_id}') "
+            f"that does not match official v2 cohort ownership.",
+            code="SYNTHETIC_V2_ASSET_CONFLICT",
+        )
 
 
 def _assert_no_unregistered_v2_asset_collisions(
@@ -923,6 +1048,7 @@ def _verify_complete_v2_seed(
             code="SYNTHETIC_V2_MANIFEST_INVALID",
         )
     _assert_no_unregistered_v2_asset_collisions(session, project.id, manifest)
+    _assert_manifest_asset_ownership_intact(session, project.id, manifest, upload_dir)
 
     canonical_shas = canonical_v2_raw_sha256_by_name()
     codebook_by_raw = {
@@ -1092,6 +1218,7 @@ def _seed_or_repair_v2_project_atomic(
                     code="SYNTHETIC_V2_MANIFEST_INVALID",
                 )
             _assert_no_unregistered_v2_asset_collisions(session, project.id, parsed_manifest)
+            _assert_manifest_asset_ownership_intact(session, project.id, parsed_manifest, upload_dir)
             manifest = parsed_manifest
             if SYN_DEMO_BADGE not in (project.description or ""):
                 project.description = SYN_V2_PROJECT_DESCRIPTION
