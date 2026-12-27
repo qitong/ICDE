@@ -10,7 +10,7 @@ from app.models.dataset import Dataset, DatasetFile, DatasetType
 from app.models.governance_audit import GovernanceAuditEvent
 from app.schemas.dataset_variable import DatasetVariableUpdateItem
 from app.services.codebook_service import CodebookService
-from app.services.governance_audit_service import append_event
+from app.services.governance_audit_service import append_event, digest_structured
 from tests.test_c26_baseline_preview import make_table, syn_env  # noqa: F401
 from tests.test_f08_table1_results import syn_rows
 
@@ -104,6 +104,42 @@ def test_syn_audit_02_empty_export_and_project_deletion(syn_env):
     assert client.delete(f"/api/projects/{pid}").status_code == 204
     with sqlite3.connect(db_path) as db:
         assert db.execute("SELECT COUNT(*) FROM governance_audit_events WHERE project_id = ?", (pid,)).fetchone()[0] == 0
+
+
+def test_syn_audit_rederive_commits_event_with_script_hash_and_valid_chain(syn_env):
+    client, _, db_path = syn_env
+    pid, source_id, _, _ = make_table(client, syn_rows(), "SYN_AUDIT_SOURCE")
+    script_response = client.post("/api/scripts", json={
+        "project_id": pid,
+        "name": "syn_audit_copy",
+        "display_name": "SYN audit copy",
+        "description": "Copy synthetic source rows",
+        "code": "import pandas as pd\ndef transform(df: pd.DataFrame) -> pd.DataFrame:\n    return df.copy()\n",
+    })
+    assert script_response.status_code == 201, script_response.text
+    script_id = script_response.json()["id"]
+    derived = client.post(f"/api/datasets/{source_id}/derive?project_id={pid}", json={
+        "project_id": pid, "script_id": script_id, "output_name": "SYN_AUDIT_DERIVED",
+    })
+    assert derived.status_code == 201, derived.text
+    derived_id = derived.json()["id"]
+
+    rederived = client.post(f"/api/datasets/{derived_id}/re-derive?project_id={pid}")
+    assert rederived.status_code == 200, rederived.text
+    assert rederived.json()["id"] == derived_id
+    with sqlite3.connect(db_path) as db:
+        script_sha = db.execute(
+            "SELECT code_sha256 FROM scripts WHERE id = ?", (script_id,)
+        ).fetchone()[0]
+        events = db.execute(
+            "SELECT asset_id, asset_sha256 FROM governance_audit_events "
+            "WHERE project_id = ? AND event_type = 'dataset_rederived'", (pid,)
+        ).fetchall()
+    assert len(script_sha) == 64
+    assert events == [(derived_id, digest_structured({
+        "dataset_id": derived_id, "source_id": source_id, "script_sha256": script_sha,
+    }))]
+    assert client.get(f"{_path(pid)}/verify").json()["chain_valid"] is True
 
 
 def test_syn_audit_03_tamper_precise_break_and_cross_project_404(syn_env):
