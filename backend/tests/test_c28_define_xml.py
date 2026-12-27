@@ -30,6 +30,7 @@ from sqlalchemy import inspect as sa_inspect, text
 
 from app.database import get_db
 from app.main import create_app
+from app.models.base import Base
 from app.models.dataset import Dataset, DatasetFile, DatasetType
 from app.models.dataset_variable import DatasetVariable
 from app.models.project import Project
@@ -149,7 +150,9 @@ DEFINE_XML_V20 = """<?xml version="1.0" encoding="UTF-8"?>
 
 def _snapshot_all_tables(db):
     names = sorted(sa_inspect(db.bind).get_table_names())
-    assert len(names) == 18
+    expected_tables = set(Base.metadata.tables.keys())
+    assert set(names) == expected_tables
+    assert not any("define_xml" in t.lower() or "definexml" in t.lower() for t in names)
     return {
         name: sorted(repr(row) for row in db.execute(text(f'SELECT * FROM "{name}"')).all())
         for name in names
