@@ -720,6 +720,118 @@ class TestSyntheticV2FixturesAndV1Immutability:
         assert my_notes_path.is_file()
         assert my_notes_path.read_bytes() == my_notes_bytes
 
+    def test_t149_p1_2_explicit_upload_dir_forwarded_to_cohort_engine_and_preserves_v1(
+        self, gap03_env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """
+        T149 P1-2 (`#63 x #64` `UPLOAD_DIR` compatibility regression):
+        When `seed_synthetic_trial_v2_data(db=..., upload_dir=custom_dir)` runs while global
+        `app_config.UPLOAD_DIR` points to a different empty directory AND `CohortEngine.load_context`
+        supports `upload_dir` (enforcing `#64` `storage_guard` confinement), the v2 seeder MUST
+        forward `upload_dir=custom_dir.resolve()`, seed successfully, leave global `UPLOAD_DIR`
+        untouched, and preserve v1 SHA-256 & `0o444` RAW locks 100% unchanged.
+        """
+        from app.services.cohort_engine import CohortEngine
+
+        db = gap03_env["db"]
+        v1_upload_dir = gap03_env["upload_dir"]
+
+        # 1. Seed v1 in its upload dir and snapshot bytes, SHA-256, and 0o444 RAW modes
+        v1_summary = seed_synthetic_trial_data(db=db, upload_dir=v1_upload_dir)
+        v1_proj_id = v1_summary["project_id"]
+        db.expire_all()
+        v1_datasets_before = db.query(Dataset).filter(Dataset.project_id == v1_proj_id).all()
+        assert len(v1_datasets_before) == 5
+        v1_snapshot = {
+            ds.name: (
+                Path(ds.files[0].file_path).read_bytes(),
+                _file_sha256(Path(ds.files[0].file_path)),
+                stat.S_IMODE(Path(ds.files[0].file_path).stat().st_mode),
+                ds.type,
+            )
+            for ds in v1_datasets_before
+        }
+        for _name, (_raw_bytes, _sha, mode, ds_type) in v1_snapshot.items():
+            if ds_type == DatasetType.RAW:
+                assert mode == 0o444
+
+        # 2. Point global config.UPLOAD_DIR at a separate empty directory, while passing custom_dir
+        other_empty_global_dir = tmp_path / "other_empty_global_upload_dir"
+        other_empty_global_dir.mkdir(parents=True, exist_ok=True)
+        custom_v2_dir = tmp_path / "custom_explicit_v2_uploads"
+
+        monkeypatch.setattr(app_config, "UPLOAD_DIR", other_empty_global_dir)
+        monkeypatch.setattr(datasets_router_mod, "UPLOAD_DIR", other_empty_global_dir)
+        monkeypatch.setenv("ICDE_UPLOAD_DIR", str(other_empty_global_dir))
+
+        # 3. Simulate #64 CohortEngine.load_context(..., upload_dir=...) confinement check
+        orig_load_context = CohortEngine.load_context
+        captured_upload_dirs: list[Path | None] = []
+
+        @classmethod
+        def load_context_with_upload_dir(
+            cls,
+            session,
+            dataset,
+            *,
+            file_id=None,
+            explicit_subject_key=None,
+            upload_dir=None,
+        ):
+            captured_upload_dirs.append(upload_dir)
+            effective_root = Path(
+                upload_dir if upload_dir is not None else app_config.UPLOAD_DIR
+            ).resolve()
+            ds_file = next(
+                (f for f in dataset.files if file_id is None or f.id == file_id),
+                None,
+            )
+            assert ds_file is not None
+            resolved_file = Path(ds_file.file_path).resolve()
+            if not resolved_file.is_relative_to(effective_root):
+                raise RuntimeError(
+                    f"422 DATASET_FILE_OUTSIDE_UPLOAD_DIR: {resolved_file} not under {effective_root}"
+                )
+            return orig_load_context(
+                session,
+                dataset,
+                file_id=file_id,
+                explicit_subject_key=explicit_subject_key,
+            )
+
+        monkeypatch.setattr(CohortEngine, "load_context", load_context_with_upload_dir)
+
+        # 4. Seed v2 with explicit custom_dir -> must forward upload_dir=custom_v2_dir.resolve()
+        v2_summary = seed_synthetic_trial_v2_data(db=db, upload_dir=custom_v2_dir)
+        assert v2_summary["status"] == "seeded"
+        assert v2_summary["project_name"] == SYN_V2_STUDY_ID
+        assert v2_summary["dataset_count"] == 4
+        assert captured_upload_dirs == [custom_v2_dir.resolve()]
+        assert list(other_empty_global_dir.iterdir()) == []
+
+        # Verify all v2 files reside under custom_v2_dir.resolve() with 0o444 RAW locks
+        db.expire_all()
+        v2_datasets = (
+            db.query(Dataset).filter(Dataset.project_id == v2_summary["project_id"]).all()
+        )
+        assert len(v2_datasets) == 4
+        for ds in v2_datasets:
+            csv_path = Path(ds.files[0].file_path).resolve()
+            assert csv_path.is_relative_to(custom_v2_dir.resolve())
+            if ds.type == DatasetType.RAW:
+                assert stat.S_IMODE(csv_path.stat().st_mode) == 0o444
+
+        # 5. Verify v1 files, bytes, SHA-256, and 0o444 RAW locks remain 100% unchanged
+        v1_datasets_after = db.query(Dataset).filter(Dataset.project_id == v1_proj_id).all()
+        assert len(v1_datasets_after) == 5
+        for ds in v1_datasets_after:
+            csv_path = Path(ds.files[0].file_path)
+            orig_bytes, orig_sha, orig_mode, _ds_type = v1_snapshot[ds.name]
+            assert csv_path.read_bytes() == orig_bytes
+            assert _file_sha256(csv_path) == orig_sha
+            assert stat.S_IMODE(csv_path.stat().st_mode) == orig_mode
+        assert v2_summary["v1_adsl_v2_sha256"] == v1_snapshot["SYN_ADSL_v2"][1]
+
 
 class TestScriptsRollbackSnapshotAndCIValidation:
     """Verify smoke_trial.sh local/offline mode, rollback_trial.sh snapshot safety, CLI, and CI config."""

@@ -35,6 +35,7 @@ from datetime import date, datetime, timedelta
 import fcntl
 import functools
 import hashlib
+import inspect
 import io
 import json
 import logging
@@ -1163,6 +1164,31 @@ def _verify_complete_v2_seed(
     )
 
 
+def _load_cohort_context_with_upload_dir(
+    db: Session,
+    dataset: Dataset,
+    *,
+    file_id: Optional[str] = None,
+    explicit_subject_key: Optional[str] = None,
+    effective_upload_dir: Path,
+) -> Any:
+    """
+    Invoke `CohortEngine.load_context(...)` while forwarding `upload_dir=effective_upload_dir.resolve()`
+    whenever the active `CohortEngine.load_context` accepts `upload_dir` (e.g. integrated with `#64`
+    `storage_guard` upload-root confinement), while staying 100% backward-compatible on `main@d4d38458`.
+    """
+    load_kwargs: Dict[str, Any] = {
+        "file_id": file_id,
+        "explicit_subject_key": explicit_subject_key,
+    }
+    params = inspect.signature(CohortEngine.load_context).parameters
+    if "upload_dir" in params or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    ):
+        load_kwargs["upload_dir"] = effective_upload_dir.resolve()
+    return CohortEngine.load_context(db, dataset, **load_kwargs)
+
+
 def _seed_or_repair_v2_project_atomic(
     session: Session,
     *,
@@ -1523,11 +1549,12 @@ def _seed_or_repair_v2_project_atomic(
                 )
         else:
             raw_snapshot = guard.snapshot_raw_files([adsl_v2_ds.id])
-            ctx = CohortEngine.load_context(
+            ctx = _load_cohort_context_with_upload_dir(
                 session,
                 adsl_v2_ds,
                 file_id=adsl_v2_file.id,
                 explicit_subject_key="SUBJID",
+                effective_upload_dir=upload_dir,
             )
             compiled_steps = CohortCompiler.compile_criteria(
                 SYN_V2_COHORT_RAW_CRITERIA,
@@ -1833,6 +1860,7 @@ def seed_synthetic_trial_v2_data(
             upload_dir if upload_dir is not None else app_config.UPLOAD_DIR
         )
         effective_upload_dir.mkdir(parents=True, exist_ok=True)
+        effective_upload_dir = effective_upload_dir.resolve()
 
         try:
             with _cross_process_v2_seed_lock(effective_upload_dir, session):
