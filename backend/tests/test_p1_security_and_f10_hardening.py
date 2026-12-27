@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -31,7 +32,7 @@ from app.services.script_executor import ExecutionResult, ScriptExecutor
 from app.services.storage_guard import resolve_confined_dataset_file
 from app.services.subject_coverage import _load_keys
 from app.services.table1_statistics import build_table1_result
-from tests.test_c26_baseline_preview import sqlite_state, syn_env  # noqa: F401
+from tests.test_c26_baseline_preview import make_table, rows60, sqlite_state, syn_env  # noqa: F401
 from tests.test_f10_reports import _confirmed_chain, _create
 
 
@@ -289,6 +290,87 @@ def test_storage_guard_fails_closed_for_missing_upload_root(monkeypatch, tmp_pat
         resolve_confined_dataset_file(source)
     assert exc.value.status_code == 422
     assert exc.value.detail == "DATASET_FILE_OUTSIDE_UPLOAD_DIR"
+
+
+def test_dynamic_datasets_upload_dir_keeps_draft_reads_confined(syn_env, monkeypatch, tmp_path):
+    import app.routers.datasets as datasets_router
+
+    client, upload, db_path = syn_env
+    pid, ds_id, file_id, filename = make_table(client, rows60()[:2], "SYN_P1_DYNAMIC")
+    draft = client.post(f"/api/datasets/{ds_id}/cohorts/drafts?project_id={pid}", json={
+        "project_id": pid, "file_id": file_id, "subject_key": "SUBJID",
+        "name": "SYN P1 dynamic root", "criteria": [],
+    })
+    assert draft.status_code == 201, draft.text
+    draft_url = f"/api/cohorts/drafts/{draft.json()['id']}?project_id={pid}"
+    source = upload / ds_id / filename
+
+    # Keep only datasets.UPLOAD_DIR overridden, matching the router's active-root rule.
+    monkeypatch.setattr(config, "UPLOAD_DIR", config.BASE_DIR / "uploads")
+    assert Path(datasets_router.UPLOAD_DIR) == upload
+    assert resolve_confined_dataset_file(source) == source.resolve()
+    valid = client.get(draft_url)
+    assert valid.status_code == 200, valid.text
+
+    outside = tmp_path / "outside.csv"
+    outside.write_bytes(source.read_bytes())
+    escape_link = upload / "escape.csv"
+    escape_link.symlink_to(outside)
+    traversal = Path(os.path.relpath(outside, Path.cwd()))
+    assert ".." in traversal.parts
+    for invalid in (outside, traversal, escape_link):
+        with pytest.raises(HTTPException) as exc:
+            resolve_confined_dataset_file(invalid)
+        assert exc.value.status_code == 422
+        assert exc.value.detail == "DATASET_FILE_OUTSIDE_UPLOAD_DIR"
+        with sqlite3.connect(db_path) as sql:
+            sql.execute("UPDATE dataset_files SET file_path=? WHERE id=?", (str(invalid), file_id))
+            sql.commit()
+        rejected = client.get(draft_url)
+        assert rejected.status_code == 422, rejected.text
+        assert rejected.json()["detail"] == "DATASET_FILE_OUTSIDE_UPLOAD_DIR"
+
+
+def test_explicit_cohort_upload_dir_keeps_custom_root_confined(syn_env, monkeypatch, tmp_path):
+    import app.routers.datasets as datasets_router
+
+    client, custom_dir, db_path = syn_env
+    _, ds_id, file_id, filename = make_table(client, rows60()[:2], "SYN_P1_EXPLICIT")
+    source = custom_dir / ds_id / filename
+    default_dir = config.BASE_DIR / "uploads"
+    monkeypatch.setattr(config, "UPLOAD_DIR", default_dir)
+    monkeypatch.setattr(datasets_router, "UPLOAD_DIR", default_dir)
+
+    engine = create_engine(f"sqlite:///{db_path}")
+    Session = sessionmaker(bind=engine)
+    try:
+        with Session() as db:
+            dataset = db.query(Dataset).filter(Dataset.id == ds_id).one()
+            assert resolve_confined_dataset_file(source, upload_dir=custom_dir) == source.resolve()
+            ctx = CohortEngine.load_context(db, dataset, file_id=file_id, upload_dir=custom_dir)
+            assert ctx.subject_ids == ["SYN-001", "SYN-002"]
+
+            outside = tmp_path / "outside.csv"
+            outside.write_bytes(source.read_bytes())
+            escape_link = custom_dir / "escape.csv"
+            escape_link.symlink_to(outside)
+            traversal = Path(os.path.relpath(outside, Path.cwd()))
+            assert ".." in traversal.parts
+            for invalid in (outside, traversal, escape_link):
+                with pytest.raises(HTTPException) as exc:
+                    resolve_confined_dataset_file(invalid, upload_dir=custom_dir)
+                assert exc.value.status_code == 422
+                assert exc.value.detail == "DATASET_FILE_OUTSIDE_UPLOAD_DIR"
+                db.query(DatasetFile).filter(DatasetFile.id == file_id).update(
+                    {DatasetFile.file_path: str(invalid)}, synchronize_session=False)
+                db.flush()
+                db.expire_all()
+                with pytest.raises(HTTPException) as exc:
+                    CohortEngine.load_context(db, dataset, file_id=file_id, upload_dir=custom_dir)
+                assert exc.value.status_code == 422
+                assert exc.value.detail == "DATASET_FILE_OUTSIDE_UPLOAD_DIR"
+    finally:
+        engine.dispose()
 
 
 def test_report_list_is_read_only_and_never_replays(syn_env, monkeypatch):
