@@ -13,6 +13,7 @@ T142-GAP-03 (`qitong/ICDE#54`) verification suite:
 from __future__ import annotations
 
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -792,12 +793,13 @@ class TestSyntheticV2FixturesAndV1Immutability:
                 raise RuntimeError(
                     f"422 DATASET_FILE_OUTSIDE_UPLOAD_DIR: {resolved_file} not under {effective_root}"
                 )
-            return orig_load_context(
-                session,
-                dataset,
-                file_id=file_id,
-                explicit_subject_key=explicit_subject_key,
-            )
+            call_kwargs = {
+                "file_id": file_id,
+                "explicit_subject_key": explicit_subject_key,
+            }
+            if "upload_dir" in inspect.signature(orig_load_context).parameters:
+                call_kwargs["upload_dir"] = upload_dir
+            return orig_load_context(session, dataset, **call_kwargs)
 
         monkeypatch.setattr(CohortEngine, "load_context", load_context_with_upload_dir)
 
