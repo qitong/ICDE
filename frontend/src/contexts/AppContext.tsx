@@ -823,7 +823,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       dispatch({ type: 'SET_FILE_PREVIEW_DATA', payload: null });
       dispatch({ type: 'SET_SELECTED_DATASET', payload: datasetId });
       dispatch({ type: 'SET_METADATA_LOADING', payload: true });
-      if (projectIdOverride !== undefined || state.activeTab !== 'variables') {
+      const retainQualityTab = state.activeTab === 'quality' && activeProjectId === state.currentProjectId;
+      if (!retainQualityTab && (projectIdOverride !== undefined || state.activeTab !== 'variables')) {
         dispatch({ type: 'SET_ACTIVE_TAB', payload: 'metadata' });
       }
 

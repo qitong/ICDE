@@ -199,6 +199,7 @@ class CohortEngine:
         *,
         file_id: Optional[str] = None,
         explicit_subject_key: Optional[str] = None,
+        upload_dir: Optional[Path] = None,
     ) -> LoadedCohortDatasetContext:
         """
         Load dataset tabular file + `#17` variable overlays while enforcing `WorkspaceGuard`
@@ -206,6 +207,9 @@ class CohortEngine:
         """
         try:
             ds_file, _ = CodebookService.resolve_target_file(db, dataset, file_id=file_id)
+            from app.services.storage_guard import resolve_confined_dataset_file
+
+            file_path = resolve_confined_dataset_file(ds_file.file_path, upload_dir=upload_dir)
             profile_resp = CodebookService.get_variables_profile(db, dataset, file_id=ds_file.id)
         except CodebookValidationError as exc:
             raise CohortValidationError(
@@ -221,7 +225,6 @@ class CohortEngine:
             else None
         )
 
-        file_path = Path(ds_file.file_path)
         df = cls.read_tabular_lexical(file_path)
         df.columns = [str(c) for c in df.columns]
 

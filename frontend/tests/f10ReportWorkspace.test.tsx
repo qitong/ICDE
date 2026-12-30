@@ -72,6 +72,66 @@ describe('F10 report workspace', () => {
     await act(async () => root.unmount());
   });
 
+  it('keeps a manual report selection when the initial detail returns late', async () => {
+    let finishInitial!: (value: ReportDetail) => void;
+    const rows = [
+      { ...summaries('SYN-P')[0], id: 'r1', title: 'First' },
+      { ...summaries('SYN-P')[0], id: 'r2', title: 'Second' },
+    ];
+    api.list.mockResolvedValue(rows);
+    api.get.mockImplementation((_projectId: string, id: string) => id === 'r1'
+      ? new Promise(resolve => { finishInitial = resolve; })
+      : Promise.resolve({ ...detail('SYN-P'), id: 'r2', body: 'Second report body' }));
+    const host = document.createElement('div'); document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(<ReportWorkspace projectId="SYN-P" />));
+    expect(api.get).toHaveBeenCalledWith('SYN-P', 'r1', expect.any(AbortSignal));
+    await act(async () => {
+      const select = host.querySelector('select')!;
+      select.value = 'r2';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(host.textContent).toContain('Second report body');
+    await act(async () => finishInitial({ ...detail('SYN-P'), id: 'r1', body: 'First report body' }));
+    expect(host.querySelector('select')?.value).toBe('r2');
+    expect(host.textContent).toContain('Second report body');
+    expect(host.textContent).not.toContain('First report body');
+    await act(async () => root.unmount());
+  });
+
+  it('clears a previous report when the same component switches to an empty project', async () => {
+    api.list.mockImplementation((projectId: string) => Promise.resolve(
+      projectId === 'SYN-OLD' ? summaries('SYN-OLD') : []));
+    api.get.mockResolvedValue(detail('SYN-OLD'));
+    const host = document.createElement('div'); document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(<ReportWorkspace projectId="SYN-OLD" />));
+    expect(host.textContent).toContain('Methods: 8 enrolled.');
+    await act(async () => root.render(<ReportWorkspace projectId="SYN-EMPTY" />));
+    expect(host.textContent).not.toContain('Methods: 8 enrolled.');
+    expect(host.querySelector('select')?.value ?? '').not.toBe('SYN-OLD-report');
+    await act(async () => root.unmount());
+  });
+
+  it('ignores a late verification from the previous project without a key', async () => {
+    let finishVerify!: (value: ReportDetail) => void;
+    api.list.mockImplementation((projectId: string) => Promise.resolve(
+      projectId === 'SYN-OLD' ? summaries('SYN-OLD') : []));
+    api.get.mockResolvedValue(detail('SYN-OLD'));
+    api.verify.mockReturnValue(new Promise(resolve => { finishVerify = resolve; }));
+    const host = document.createElement('div'); document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(<ReportWorkspace projectId="SYN-OLD" />));
+    await act(async () => {
+      [...host.querySelectorAll('button')].find(button => button.textContent === '核验来源与数字')!.click();
+    });
+    await act(async () => root.render(<ReportWorkspace projectId="SYN-EMPTY" />));
+    await act(async () => finishVerify({ ...detail('SYN-OLD'), status: 'verified', verified_revision: 1 }));
+    expect(host.textContent).not.toContain('Methods: 8 enrolled.');
+    expect(host.textContent).not.toContain('核验通过');
+    await act(async () => root.unmount());
+  });
+
   it('shows stale source on reopen and keeps downloads disabled even when list was formerly verified', async () => {
     api.list.mockResolvedValue([{ ...summaries('SYN-P')[0], status: 'verified' }]);
     api.get.mockResolvedValue({ ...detail('SYN-P'), status: 'stale', verified_revision: null });

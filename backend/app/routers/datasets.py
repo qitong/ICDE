@@ -2717,7 +2717,7 @@ async def derive_dataset(
             )
 
         executor = ScriptExecutor()
-        result = ScriptRevisionService.execute_and_save_locked(
+        result = await ScriptRevisionService.execute_and_save_locked_async(
             db,
             script=script,
             source_dataset=source,

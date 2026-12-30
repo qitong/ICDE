@@ -18,6 +18,7 @@ from app.models.chat import LLMSetting
 from app.schemas.chat import MentionRef
 from app.services.codebook_service import CodebookService
 from app.services.llm_service import LLMService
+from app.services.llm_url_guard import validate_llm_base_url
 from .workspace_guard import WorkspaceGuard
 
 
@@ -193,7 +194,7 @@ class OpenCodeConfigBuilder:
             opencode_model_id = f"{spec.opencode_provider}/{bare_model_name}"
 
         base_url = (
-            setting.api_base_url.strip()
+            validate_llm_base_url(setting.api_base_url)
             if setting and setting.api_base_url
             else spec.default_base_url
         )

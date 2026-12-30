@@ -414,8 +414,15 @@ class TestF20ExecutionModeReplayAndZeroLeakSanitization:
             f"/api/chat/conversations/{dirty_conv.id}?project_id={proj['id']}"
         )
         assert conv_get.status_code == 200
+        # UUIDs are random hex and may coincidentally contain a short port number.
+        # Check the diagnostic fields that can actually disclose the legacy URL.
+        diagnostic_text = " ".join(
+            str(message.get(field) or "")
+            for message in conv_get.json()["messages"]
+            for field in ("content", "error_message", "degraded_reason")
+        )
         for tok in (*sensitive_tokens, "192.168.1.50", "7777"):
-            assert tok not in conv_get.text
+            assert tok not in diagnostic_text
 
 
 class TestF20SyntheticDemoHardeningAndGuards:

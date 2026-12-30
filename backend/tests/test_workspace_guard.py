@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 from pathlib import Path
 import pytest
 
@@ -20,6 +21,19 @@ from app.models.script import Script
 from app.schemas.chat import MentionRef
 from app.services.file_parser import FileParser
 from app.services.llm_service import LLMService
+
+
+@pytest.fixture(autouse=True)
+def synthetic_public_llm_dns(monkeypatch):
+    """Use a public synthetic answer for provider-config tests regardless of proxy DNS."""
+    real_getaddrinfo = socket.getaddrinfo
+
+    def resolve(host, *args, **kwargs):
+        if host == "api.moonshot.cn":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 443))]
+        return real_getaddrinfo(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
 
 
 @pytest.fixture

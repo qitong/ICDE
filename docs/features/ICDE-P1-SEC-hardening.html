@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ICDE P1 安全与 F10-R1a 加固</title>
+  <style>
+    :root{color-scheme:light;font-family:system-ui,-apple-system,"PingFang SC",sans-serif;color:#163044;background:#f4f7fa}
+    *{box-sizing:border-box}body{margin:0}header{background:#123149;color:white;padding:3rem max(1.5rem,calc((100vw - 1000px)/2))}header p{color:#c5e5ed}main{max-width:1000px;margin:2rem auto;padding:0 1.5rem 3rem}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:1rem}.card{background:#fff;border:1px solid #dce6ec;border-radius:14px;padding:1.25rem;box-shadow:0 4px 20px #1630440c}h1{margin:.25rem 0;font-size:2rem}h2{font-size:1.1rem;color:#126276;margin:0 0 .65rem}p,li{line-height:1.6}ul{padding-left:1.3rem}.tag{display:inline-block;background:#d7f0ea;color:#086152;padding:.25rem .6rem;border-radius:999px;font-size:.8rem;font-weight:700}footer{border-top:1px solid #dce6ec;margin-top:2rem;padding-top:1rem;color:#526b7b;font-size:.9rem}
+  </style>
+</head>
+<body>
+<header><span class="tag">ICDE-FIX-20261228-P1-SEC · #55</span><h1>P1 安全与 F10-R1a 治理加固</h1><p>隔离执行、受控网络、文件路径边界与合成报告生命周期。</p></header>
+<main><div class="grid">
+  <section class="card"><h2>脚本沙盒</h2><p>AST 拒绝 DataFrame.query、字符串 format/format_map；子进程施加内存与进程限制，标准输出丢弃，异步路由仅将子进程执行移出事件循环。</p></section>
+  <section class="card"><h2>网络与项目边界</h2><p>自定义 LLM 地址限制为公开 HTTPS，显式开关才允许本机 HTTP。OpenCode 只接回环地址；Harness 校验消息内的 @references/；认证状态允许 CORS 预检。</p></section>
+  <section class="card"><h2>文件隔离</h2><p>队列、事件时序、Table 1、覆盖率和报告来源使用共同只读解析器。解析符号链接后，文件必须仍位于当前 UPLOAD_DIR 下。</p></section>
+  <section class="card"><h2>F10-R1a 报告</h2><p>列表只读核查文件、变量字典、草稿和版本指纹；详情与导出保留完整重放。报告只接受 SYN 项目与数据集，支持项目内删除；切换项目即清空旧状态。</p></section>
+</div><footer>验收仅使用合成数据。实施说明与接口判据见 docs/prd/ICDE-P1-SEC-hardening-prd.md。</footer></main>
+</body></html>

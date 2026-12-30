@@ -1107,7 +1107,7 @@ async def confirm_cohort_draft(
 
         derived_dataset_id = str(uuid.uuid4())
         executor = ScriptExecutor()
-        exec_res = ScriptRevisionService.execute_and_save_locked(
+        exec_res = await ScriptRevisionService.execute_and_save_locked_async(
             db,
             script=script,
             source_dataset=dataset,

@@ -17,16 +17,19 @@ from .routers import (
     datasets_router,
     event_timelines_router,
     dataset_variables_router,
+    define_xml_router,
     table1_results_router,
     survival_results_router,
     reports_router,
     projects_router,
     references_router,
+    project_references_router,
     scripts_router,
     chat_router,
     settings_router,
     harness_router,
     governance_audit_router,
+    data_quality_router,
 )
 
 
@@ -89,6 +92,7 @@ def create_app(static_dir: Optional[Path] = None) -> FastAPI:
     # Include API routers
     application.include_router(datasets_router)
     application.include_router(dataset_variables_router)
+    application.include_router(define_xml_router)
     application.include_router(table1_results_router)
     application.include_router(survival_results_router)
     application.include_router(reports_router)
@@ -96,11 +100,13 @@ def create_app(static_dir: Optional[Path] = None) -> FastAPI:
     application.include_router(event_timelines_router)
     application.include_router(projects_router)
     application.include_router(references_router)
+    application.include_router(project_references_router)
     application.include_router(scripts_router)
     application.include_router(chat_router)
     application.include_router(settings_router)
     application.include_router(harness_router)
     application.include_router(governance_audit_router)
+    application.include_router(data_quality_router)
 
     @application.api_route("/healthz", methods=["GET", "HEAD"])
     async def healthz_check():

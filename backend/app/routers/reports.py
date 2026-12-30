@@ -1,6 +1,13 @@
 """Project-scoped, source-verified F10-R1a report drafts and downloads."""
 
 from collections import Counter
+import hashlib
+import json
+
+from app.models.dataset import Dataset, DatasetFile
+from app.models.dataset_variable import DatasetVariable
+from app.models.cohort import CohortDateAdjudication
+from app.services.storage_guard import resolve_confined_dataset_file
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
@@ -72,6 +79,63 @@ def _snapshot(bundle: SourceBundle) -> dict:
             "catalog": bundle.catalog, "table": bundle.table}
 
 
+def _read_only_fingerprint(report: Report, db: Session) -> dict | None:
+    """Cheap source identity check with no CONSORT/Table 1 replay or ORM mutations."""
+    draft = db.query(CohortDraft).filter(CohortDraft.id == report.cohort_draft_id,
+                                         CohortDraft.project_id == report.project_id).first()
+    if draft is None:
+        return None
+    files = db.query(DatasetFile).filter(DatasetFile.id.in_([draft.file_id, report.file_id])).all()
+    if len(files) != 2:
+        return None
+    file_entries = []
+    for ds_file in sorted(files, key=lambda item: item.id):
+        try:
+            path = resolve_confined_dataset_file(ds_file.file_path)
+            before = path.stat()
+            digest = hashlib.sha256()
+            with path.open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+            after = path.stat()
+            if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
+                return None
+        except (OSError, HTTPException):
+            return None
+        file_entries.append([ds_file.id, ds_file.dataset_id, str(path),
+                             before.st_size, before.st_mtime_ns, digest.hexdigest()])
+    variables = db.query(DatasetVariable).filter(DatasetVariable.file_id.in_([draft.file_id, report.file_id])).all()
+    variable_entries = sorted([v.file_id, v.column_name, v.effective_data_type, v.clinical_role,
+                               v.label, v.unit, v.value_labels, v.missing_codes,
+                               v.updated_at.isoformat() if v.updated_at else None]
+                              for v in variables)
+    adjudications = db.query(CohortDateAdjudication).filter(
+        CohortDateAdjudication.draft_id == draft.id,
+        CohortDateAdjudication.project_id == report.project_id,
+    ).all()
+    adjudication_entries = sorted([a.step_id, a.subject_id, a.step_signature_sha256,
+                                   a.raw_date_value, a.decision] for a in adjudications)
+    derived = db.query(Dataset).filter(Dataset.id == report.dataset_id,
+                                        Dataset.project_id == report.project_id).first()
+    source_dataset = db.query(Dataset).filter(Dataset.id == draft.dataset_id,
+                                               Dataset.project_id == report.project_id).first()
+    project = db.query(Project).filter(Project.id == report.project_id).first()
+    if derived is None or source_dataset is None or project is None:
+        return None
+    criteria_digest = hashlib.sha256(json.dumps(
+        draft.criteria_json, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()
+    return {
+        "files": file_entries, "variables": variable_entries,
+        "project_name": project.name, "source_dataset_name": source_dataset.name,
+        "criteria_digest": criteria_digest,
+        "draft": [draft.status, draft.confirmed_dataset_id, draft.confirmed_script_id,
+                  draft.updated_at.isoformat() if draft.updated_at else None],
+        "adjudications": adjudication_entries,
+        "derived": [derived.name, derived.is_stale, derived.source_dataset_id, derived.script_id],
+    }
+
+
 def _payload(report: Report) -> dict:
     snapshot = report.snapshot
     try:
@@ -90,7 +154,7 @@ def _payload(report: Report) -> dict:
         "source_digest": report.source_digest,
         "binding_allowances": report.binding_allowances,
         "binding_sequence": report.binding_sequence,
-        **snapshot,
+        **{key: snapshot[key] for key in ("cohort", "table1", "catalog", "table")},
     }
 
 
@@ -182,6 +246,7 @@ def create_report(project_id: str, payload: CreateReportRequest, db: Session = D
         format_version=CURRENT_FORMAT_VERSION, binding_allowances=_token_counts(bundle.default_body),
         binding_sequence=TOKEN_RE.findall(bundle.default_body),
     )
+    report.snapshot = {**report.snapshot, "_fingerprint": _read_only_fingerprint(report, db)}
     db.add(report)
     db.flush()
     append_event(db, project_id=project_id, event_type="table1_confirmed",
@@ -195,12 +260,23 @@ def create_report(project_id: str, payload: CreateReportRequest, db: Session = D
 def list_reports(project_id: str, response: Response, db: Session = Depends(get_db)):
     _project(db, project_id)
     rows = db.query(Report).filter(Report.project_id == project_id).order_by(Report.created_at.desc()).all()
-    for item in rows:
-        _refresh_reopen_status(item, db)
     response.headers["Cache-Control"] = "no-store"
-    return [{"id": item.id, "title": item.title, "locale": item.locale, "status": item.status,
+    return [{"id": item.id, "title": item.title, "locale": item.locale,
+             "status": ("stale" if item.template_version != CURRENT_TEMPLATE_VERSIONS.get(item.locale)
+                        or item.format_version != CURRENT_FORMAT_VERSION
+                        or not item.snapshot.get("_fingerprint")
+                        or item.snapshot["_fingerprint"] != _read_only_fingerprint(item, db)
+                        else item.status),
              "revision": item.revision, "dataset_id": item.dataset_id,
              "created_at": item.created_at} for item in rows]
+
+
+@router.delete("/{project_id}/reports/{report_id}", status_code=204)
+def delete_report(project_id: str, report_id: str, db: Session = Depends(get_db)):
+    report = _report(db, project_id, report_id)
+    db.delete(report)
+    db.commit()
+    return Response(status_code=204)
 
 
 @router.get("/{project_id}/reports/{report_id}")
