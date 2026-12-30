@@ -1,6 +1,7 @@
 """Anthropic Claude LLM provider implementation."""
 
 import logging
+import httpx
 from typing import AsyncIterator, List, Optional
 
 from .base import BaseLLMProvider, LLMMessage, LLMResponse
@@ -30,10 +31,13 @@ class ClaudeProvider(BaseLLMProvider):
     def _get_client(self):
         """Lazy initialization of Anthropic client."""
         if self._client is None:
+            import anthropic
             from anthropic import AsyncAnthropic
             kwargs = {"api_key": self.api_key}
             if self.api_base_url:
                 kwargs["base_url"] = self.api_base_url
+                client_class = getattr(anthropic, "DefaultAsyncHttpxClient", httpx.AsyncClient)
+                kwargs["http_client"] = client_class(follow_redirects=False, trust_env=False)
             self._client = AsyncAnthropic(**kwargs)
         return self._client
 

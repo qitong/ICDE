@@ -60,6 +60,8 @@ async def update_llm_settings(
     llm_service: LLMService = Depends(get_llm_service),
 ):
     """Update LLM settings for multiple providers."""
+    if settings.default_provider and settings.default_provider not in LLMService.PROVIDERS:
+        raise HTTPException(status_code=422, detail="UNSUPPORTED_LLM_PROVIDER")
     # Update each provider
     for provider_name, provider_settings in settings.providers.items():
         try:
@@ -102,6 +104,8 @@ async def update_provider_setting(
     llm_service: LLMService = Depends(get_llm_service),
 ):
     """Update settings for a specific LLM provider."""
+    if provider not in LLMService.PROVIDERS:
+        raise HTTPException(status_code=422, detail="UNSUPPORTED_LLM_PROVIDER")
     try:
         return llm_service.update_setting(
             provider=provider,

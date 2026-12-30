@@ -32,22 +32,33 @@ export function ReportWorkspace({ projectId }: { projectId: string }) {
     setItems(previous => previous.map(item => item.id === detail.id
       ? { ...item, status: detail.status, revision: detail.revision } : item));
   };
-  const refreshAfterFailure = async (reportId: string) => {
-    try { commitDetail(await reportApi.get(projectId, reportId)); }
-    catch { setReport(previous => previous ? { ...previous, status: 'invalid', verified_revision: null } : previous); }
+  const refreshAfterFailure = async (reportId: string, ticket: number) => {
+    try {
+      const detail = await reportApi.get(projectId, reportId);
+      if (ticket === selectTicket.current) commitDetail(detail);
+    } catch {
+      if (ticket === selectTicket.current) setReport(previous => previous
+        ? { ...previous, status: 'invalid', verified_revision: null } : previous);
+    }
   };
 
   useEffect(() => {
-    selectTicket.current += 1;
+    const ticket = ++selectTicket.current;
+    setItems([]); setReport(null); setBody(''); setSelectedToken('');
+    setCellInfo(''); setError(''); setNotice(''); setBusy(false);
     const controller = new AbortController();
     reportApi.list(projectId, controller.signal).then(async rows => {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || ticket !== selectTicket.current) return;
       setItems(rows);
       if (rows[0]) {
         const detail = await reportApi.get(projectId, rows[0].id, controller.signal);
-        if (!controller.signal.aborted) { commitDetail(detail); setBody(detail.body); }
+        if (!controller.signal.aborted && ticket === selectTicket.current) {
+          commitDetail(detail); setBody(detail.body);
+        }
       }
-    }).catch(cause => { if (!controller.signal.aborted) setError(String(cause)); });
+    }).catch(cause => {
+      if (!controller.signal.aborted && ticket === selectTicket.current) setError(String(cause));
+    });
     return () => { selectTicket.current += 1; controller.abort(); };
   }, [projectId]);
 
@@ -61,54 +72,67 @@ export function ReportWorkspace({ projectId }: { projectId: string }) {
   };
   const save = async () => {
     if (!report) return;
+    const ticket = selectTicket.current;
     setBusy(true); setError(''); setNotice('');
     try {
       const changed = await reportApi.save(projectId, report.id, report.revision, body);
-      commitDetail(changed); setNotice('已保存草稿；请核验数字与来源。');
-    } catch (cause) { setError(String(cause)); }
-    finally { setBusy(false); }
+      if (ticket === selectTicket.current) { commitDetail(changed); setNotice('已保存草稿；请核验数字与来源。'); }
+    } catch (cause) { if (ticket === selectTicket.current) setError(String(cause)); }
+    finally { if (ticket === selectTicket.current) setBusy(false); }
   };
   const insertToken = async () => {
     if (!report || !selectedToken) return;
+    const ticket = selectTicket.current;
     setBusy(true); setError(''); setNotice('');
     try {
       const inserted = `${body}\n{{${selectedToken}}}`;
       const changed = await reportApi.save(projectId, report.id, report.revision, inserted);
+      if (ticket !== selectTicket.current) return;
       const bound = await reportApi.bind(projectId, report.id, changed.revision, selectedToken);
-      setBody(inserted); commitDetail(bound); setNotice('已插入并绑定来源数字。');
-    } catch (cause) { setError(String(cause)); }
-    finally { setBusy(false); }
+      if (ticket === selectTicket.current) {
+        setBody(inserted); commitDetail(bound); setNotice('已插入并绑定来源数字。');
+      }
+    } catch (cause) { if (ticket === selectTicket.current) setError(String(cause)); }
+    finally { if (ticket === selectTicket.current) setBusy(false); }
   };
   const verify = async () => {
     if (!report) return;
+    const ticket = selectTicket.current;
     setBusy(true); setError(''); setNotice('');
     try {
       if (body !== report.body) throw new Error('请先保存正文再核验。');
       const verified = await reportApi.verify(projectId, report.id);
-      commitDetail(verified); setNotice('来源与数字核验通过，可下载当前修订。');
-    } catch (cause) { setError(String(cause)); await refreshAfterFailure(report.id); }
-    finally { setBusy(false); }
+      if (ticket === selectTicket.current) { commitDetail(verified); setNotice('来源与数字核验通过，可下载当前修订。'); }
+    } catch (cause) {
+      if (ticket === selectTicket.current) { setError(String(cause)); await refreshAfterFailure(report.id, ticket); }
+    } finally { if (ticket === selectTicket.current) setBusy(false); }
   };
   const inspect = async (id: string) => {
     if (!report) return;
+    const ticket = selectTicket.current;
     setSelectedToken(id); setCellInfo('加载参与单元格…');
     try {
       const detail = await reportApi.cells(projectId, report.id, id);
-      setCellInfo(`Numerator ${detail.source_cell_set_digest}\n${detail.cells.map(cell => `${cell.subject_id} / ${cell.column_name}`).join('\n')}` +
+      if (ticket === selectTicket.current) setCellInfo(`Numerator ${detail.source_cell_set_digest}\n${detail.cells.map(cell => `${cell.subject_id} / ${cell.column_name}`).join('\n')}` +
         (detail.denominator_cell_set_digest ? `\nDenominator ${detail.denominator_cell_set_digest}\n${detail.denominator_cells.map(cell => `${cell.subject_id} / ${cell.column_name}`).join('\n')}` : ''));
-    } catch (cause) { setCellInfo(String(cause)); await refreshAfterFailure(report.id); }
+    } catch (cause) {
+      if (ticket === selectTicket.current) { setCellInfo(String(cause)); await refreshAfterFailure(report.id, ticket); }
+    }
   };
   const download = async (format: 'docx' | 'pdf') => {
     if (!report) return;
+    const ticket = selectTicket.current;
     setBusy(true); setError('');
     try {
       const data = await reportApi.export(projectId, report.id, format);
+      if (ticket !== selectTicket.current) return;
       const url = URL.createObjectURL(data);
       const link = document.createElement('a');
       link.href = url; link.download = `icde-report-${report.id}.${format}`;
       document.body.appendChild(link); link.click(); link.remove(); URL.revokeObjectURL(url);
-    } catch (cause) { setError(String(cause)); await refreshAfterFailure(report.id); }
-    finally { setBusy(false); }
+    } catch (cause) {
+      if (ticket === selectTicket.current) { setError(String(cause)); await refreshAfterFailure(report.id, ticket); }
+    } finally { if (ticket === selectTicket.current) setBusy(false); }
   };
 
   return <section className="flex-1 overflow-auto p-5 space-y-4" aria-label="溯源报告工作区">
