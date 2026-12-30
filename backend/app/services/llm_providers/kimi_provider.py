@@ -5,6 +5,7 @@ with a custom base URL.
 """
 
 import logging
+import httpx
 from typing import AsyncIterator, List, Optional
 
 from .base import BaseLLMProvider, LLMMessage, LLMResponse
@@ -40,6 +41,7 @@ class KimiProvider(BaseLLMProvider):
             self._client = AsyncOpenAI(
                 api_key=self.api_key,
                 base_url=self.api_base_url,
+                http_client=httpx.AsyncClient(follow_redirects=False, trust_env=False),
             )
         return self._client
 

@@ -258,7 +258,6 @@ SAFE_BUILTIN_NAMES = (
     "enumerate",
     "filter",
     "float",
-    "format",
     "frozenset",
     "hash",
     "hex",
@@ -336,7 +335,7 @@ def _audit_guard(event: str, args: tuple) -> None:  # noqa: ARG001
 
 
 def _apply_initial_rlimits(cpu_seconds: int) -> Any:
-    """Apply CPU and file-size POSIX limits and return `resource` module for `RLIMIT_NOFILE` lock."""
+    """Apply child CPU, file, address-space and process limits before untrusted code."""
     try:
         import resource
     except ImportError:
@@ -364,6 +363,29 @@ def _apply_initial_rlimits(cpu_seconds: int) -> Any:
             resource.setrlimit(resource.RLIMIT_FSIZE, (clamped, clamped))
     except (ValueError, OSError):
         pass
+
+    for limit_name, env_name, default, unit in (
+        ("RLIMIT_AS", "ICDE_SCRIPT_MAX_MEMORY_MB", 1024, 1024 * 1024),
+        ("RLIMIT_NPROC", "ICDE_SCRIPT_MAX_PROCESSES", 256, 1),
+    ):
+        if not hasattr(resource, limit_name):
+            continue  # RLIMIT_NPROC is absent on some non-POSIX platforms.
+        try:
+            configured = int(_runner_os.environ.get(env_name, str(default)))
+            if configured <= 0:
+                raise ValueError("limit must be positive")
+            limit = getattr(resource, limit_name)
+            _, hard = resource.getrlimit(limit)
+            target = configured * unit
+            if hard != resource.RLIM_INFINITY:
+                target = min(target, hard)
+            resource.setrlimit(limit, (target, hard))
+        except (ValueError, OSError) as exc:
+            if sys.platform == "darwin" and limit_name == "RLIMIT_AS":
+                print(f"ResourceLimitWarning: macOS rejected RLIMIT_AS; kernel address-space cap unavailable ({exc})",
+                      file=sys.stderr)
+            else:
+                raise SecurityPolicyError(f"Cannot apply {limit_name}: {exc}") from exc
 
     return resource
 

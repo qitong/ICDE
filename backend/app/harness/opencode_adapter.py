@@ -24,6 +24,8 @@ import socket
 import time
 import traceback
 import uuid
+import ipaddress
+from urllib.parse import urlsplit
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Optional, Protocol, Set, Tuple, runtime_checkable
@@ -67,6 +69,34 @@ from .protocol import (
 from .workspace_guard import ReadOnlyDatasetViolationError, WorkspaceGuard
 
 logger = logging.getLogger(__name__)
+
+
+def validate_opencode_server_url(value: str) -> str:
+    """External OpenCode servers are out of scope until a controlled switch is approved."""
+    if value != value.strip() or "\\" in value:
+        raise ValueError("OPENCODE_SERVER_URL must be a loopback HTTP URL")
+    parsed = urlsplit(value)
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if (parsed.scheme not in {"http", "https"} or "@" in parsed.netloc
+            or parsed.fragment or parsed.query):
+        raise ValueError("OPENCODE_SERVER_URL must be a loopback HTTP URL")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("OPENCODE_SERVER_URL has an invalid port") from exc
+    if port == 0:
+        raise ValueError("OPENCODE_SERVER_URL has an invalid port")
+    if host == "localhost":
+        try:
+            addresses = socket.getaddrinfo(host, parsed.port or 80, type=socket.SOCK_STREAM)
+            if addresses and all(ipaddress.ip_address(entry[4][0]).is_loopback for entry in addresses):
+                return value
+        except (OSError, ValueError):
+            pass
+        raise ValueError("OPENCODE_SERVER_URL must resolve to loopback")
+    if host in {"127.0.0.1", "::1"}:
+        return value
+    raise ValueError("OPENCODE_SERVER_URL must use loopback")
 
 MCP_SERVER_NAME = "icde-mcp"
 MAX_ACTIVE_PERMISSION_LEASES = 16
@@ -311,7 +341,7 @@ class HttpOpenCodeTransport:
         timeout: float = 120.0,
         use_global_event_stream: bool = False,
     ) -> None:
-        self.base_url = base_url.rstrip("/") if base_url else None
+        self.base_url = validate_opencode_server_url(base_url).rstrip("/") if base_url else None
         self.binary_path = binary_path
         self._httpx_transport = httpx_transport
         self._timeout = timeout
@@ -328,6 +358,8 @@ class HttpOpenCodeTransport:
             headers=headers,
             transport=self._httpx_transport,
             timeout=httpx.Timeout(self._timeout),
+            follow_redirects=False,
+            trust_env=False,
         )
 
     async def _ensure_server(self, directory: str, env: Dict[str, str]) -> str:
@@ -601,6 +633,7 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
         self._upload_dir = upload_dir
         self._mcp_http_url = mcp_http_url
         self._active_leases: Dict[str, _ActiveSessionLease] = {}
+        self._blocked_server_url = False
 
     @staticmethod
     def _is_local_binary_blocked_by_trial_mode() -> bool:
@@ -615,8 +648,15 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
         if self._injected_transport is not None:
             return "mock_transport", self._explicit_server_url, self._explicit_binary_path, self._injected_transport
 
+        self._blocked_server_url = False
         server_url = self._explicit_server_url or os.environ.get("OPENCODE_SERVER_URL")
         if server_url:
+            try:
+                validate_opencode_server_url(server_url)
+            except ValueError:
+                self._blocked_server_url = True
+                return "unavailable", None, None, None
+            self._blocked_server_url = False
             transport = HttpOpenCodeTransport(
                 base_url=server_url,
                 use_global_event_stream=True,
@@ -701,6 +741,8 @@ class OpenCodeHarnessAdapter(ICDEHarnessAdapter):
             available = await transport.check_health()
             if not available and mode == "remote_server":
                 diagnostic = "Configured remote OpenCode server is unreachable."
+        elif self._blocked_server_url:
+            diagnostic = "Configured OpenCode server URL is blocked: loopback is required."
         elif self._is_local_binary_blocked_by_trial_mode():
             diagnostic = (
                 "Local OpenCode daemon auto-spawning is disabled in ICDE_TRIAL_MODE. "

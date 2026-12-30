@@ -9,6 +9,7 @@ Whitebox unit tests and blackbox FastAPI TestClient tests for R2 foundation fixe
 
 import io
 import os
+import socket
 import stat
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -23,6 +24,19 @@ from app.main import app
 from app.routers.settings import mask_api_key
 from app.services.llm_providers.kimi_provider import KIMI_API_BASE, KimiProvider
 from app.services.llm_service import LLMService
+
+
+@pytest.fixture(autouse=True)
+def synthetic_public_llm_dns(monkeypatch):
+    """Keep synthetic endpoint tests independent of local DNS/proxy mappings."""
+    real_getaddrinfo = socket.getaddrinfo
+
+    def resolve(host, *args, **kwargs):
+        if host in {"custom.moonshot.example", "api.moonshot.cn"}:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 443))]
+        return real_getaddrinfo(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
 
 
 @pytest.fixture

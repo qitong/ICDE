@@ -457,7 +457,12 @@ def test_t147_repo_and_upload_boundary(tmp_path: Path) -> None:
     assert str(tmp_path).startswith(("/tmp/", "/private/tmp/")) or tmp_path != ROOT
     uploads = BACKEND / "uploads"
     assert all(path.name == ".gitkeep" for path in uploads.iterdir())
-    if subprocess.run(["git", "rev-parse", "--verify", "origin/main"], cwd=ROOT, capture_output=True).returncode == 0:
+    branch = os.environ.get("GITHUB_HEAD_REF") or subprocess.check_output(
+        ["git", "branch", "--show-current"], cwd=ROOT, text=True).strip()
+    # This delivery-scope assertion applies to T147 branches, not unrelated feature PRs.
+    if ("t147" in branch.lower() or "vibe-lit-ipd" in branch.lower()) and subprocess.run(
+        ["git", "rev-parse", "--verify", "origin/main"], cwd=ROOT, capture_output=True
+    ).returncode == 0:
         changed = subprocess.check_output(["git", "diff", "--name-only", "origin/main"], cwd=ROOT, text=True).splitlines()
         allowed = ("backend/app/experimental/", "backend/tests/test_t147_vibe_lit_ipd_slice1.py", "docs/prd/T147-vibe-lit-ipd-slice1-", "docs/acceptance/T147-vibe-lit-ipd-slice1-")
         branch = os.environ.get("GITHUB_HEAD_REF") or subprocess.check_output(

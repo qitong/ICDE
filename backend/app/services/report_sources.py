@@ -7,12 +7,14 @@ from sqlalchemy.orm import Session
 
 from app.models.cohort import CohortDateAdjudication, CohortDraft
 from app.models.dataset import Dataset, DatasetType
+from app.models.project import Project
 from app.schemas.table1_result import Table1Request
 from app.services.codebook_service import CodebookService
 from app.services.cohort_compiler import format_atomic_condition_label, is_column_missing_cell
 from app.services.cohort_engine import CohortEngine
 from app.services.report_format import format_report_number
 from app.services.table1_statistics import _digest, _file_sha256, build_table1_result
+from app.services.storage_guard import resolve_confined_dataset_file
 
 METHOD_DISPLAY = {
     "welch_t": ("Welch 双侧 t 检验", "two-sided Welch t test"),
@@ -77,6 +79,11 @@ def build_report_sources(db: Session, project_id: str, draft_id: str,
                                        Dataset.project_id == project_id).first()
     if source_dataset is None or derived is None:
         raise ReportSourceError("DATASET_NOT_FOUND", 404)
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if (project is None or not project.name.upper().startswith("SYN")
+            or not source_dataset.name.upper().startswith("SYN")
+            or not derived.name.upper().startswith("SYN")):
+        raise ReportSourceError("SYN_ONLY_REPORT")
     if (derived.type != DatasetType.DERIVED or
             derived.source_dataset_id != source_dataset.id or
             derived.script_id != draft.confirmed_script_id or
@@ -84,6 +91,8 @@ def build_report_sources(db: Session, project_id: str, draft_id: str,
         raise ReportSourceError("COHORT_LINEAGE_MISMATCH")
     source_ctx = CohortEngine.load_context(db, source_dataset, file_id=draft.file_id,
                                            explicit_subject_key=draft.subject_key)
+    if any(not str(subject).upper().startswith("SYN") for subject in source_ctx.subject_ids):
+        raise ReportSourceError("SYN_ONLY_REPORT")
     adjs = db.query(CohortDateAdjudication).filter(
         CohortDateAdjudication.draft_id == draft.id,
         CohortDateAdjudication.project_id == project_id,
@@ -93,6 +102,8 @@ def build_report_sources(db: Session, project_id: str, draft_id: str,
         raise ReportSourceError("COHORT_NOT_READY")
     derived_ctx = CohortEngine.load_context(db, derived, file_id=request.file_id,
                                             explicit_subject_key=draft.subject_key)
+    if any(not str(subject).upper().startswith("SYN") for subject in derived_ctx.subject_ids):
+        raise ReportSourceError("SYN_ONLY_REPORT")
     if (len(derived_ctx.subject_ids) != consort.n_final or
             set(derived_ctx.subject_ids) != set(consort.final_subject_ids)):
         raise ReportSourceError("COHORT_MEMBERSHIP_MISMATCH")
@@ -111,7 +122,7 @@ def build_report_sources(db: Session, project_id: str, draft_id: str,
         "draft_id": draft.id,
         "source_dataset_id": source_dataset.id,
         "source_file_id": source_ctx.ds_file.id,
-        "source_sha256": _file_sha256(source_ctx.ds_file.file_path),
+        "source_sha256": _file_sha256(str(resolve_confined_dataset_file(source_ctx.ds_file.file_path))),
         "derived_dataset_id": derived.id,
         "derived_file_id": derived_ctx.ds_file.id,
         "derived_sha256": table1_model.source.raw_sha256,

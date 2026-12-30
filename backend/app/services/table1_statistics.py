@@ -22,6 +22,7 @@ from app.services.baseline_preview import _numeric
 from app.services.codebook_service import CodebookService
 from app.services.cohort_compiler import CohortValidationError, is_column_missing_cell
 from app.services.cohort_engine import CohortEngine
+from app.services.storage_guard import resolve_confined_dataset_file
 
 
 def _reject(code: str, message: str) -> None:
@@ -326,7 +327,7 @@ def build_table1_result(db: Session, dataset: Dataset, request: Table1Request) -
     ])
     source = Table1Source(
         project_id=request.project_id, dataset_id=dataset.id, file_id=ctx.ds_file.id,
-        raw_sha256=_file_sha256(ctx.ds_file.file_path), codebook_revision=f"sha256:{codebook_digest}",
+        raw_sha256=_file_sha256(str(resolve_confined_dataset_file(ctx.ds_file.file_path))), codebook_revision=f"sha256:{codebook_digest}",
         analysis_set_digest=f"sha256:{_digest(sorted(ctx.subject_ids))}",
     )
     configuration = Table1Configuration(

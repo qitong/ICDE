@@ -1,6 +1,7 @@
 """OpenAI LLM provider implementation."""
 
 import logging
+import httpx
 from typing import AsyncIterator, List, Optional
 
 from .base import BaseLLMProvider, LLMMessage, LLMResponse
@@ -35,6 +36,7 @@ class OpenAIProvider(BaseLLMProvider):
             kwargs = {"api_key": self.api_key}
             if self.api_base_url:
                 kwargs["base_url"] = self.api_base_url
+                kwargs["http_client"] = httpx.AsyncClient(follow_redirects=False, trust_env=False)
             self._client = AsyncOpenAI(**kwargs)
         return self._client
 

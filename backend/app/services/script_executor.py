@@ -8,7 +8,9 @@ arbitrary Python object deserialization (`__reduce__`) across the trust boundary
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
+import logging
 import os
 import re
 import shutil
@@ -51,6 +53,7 @@ ALLOWED_EXACT_MODULES = frozenset(
 FORBIDDEN_BUILTINS = frozenset(
     {
         "eval",
+        "format",
         "exec",
         "compile",
         "__import__",
@@ -93,6 +96,9 @@ FORBIDDEN_ATTRIBUTES = frozenset(
         "compat",
         "util",
         "eval",
+        "query",
+        "format",
+        "format_map",
         # Pandas / DataFrame / NumPy filesystem & external I/O methods
         "read_csv",
         "read_table",
@@ -146,6 +152,7 @@ FORBIDDEN_ATTRIBUTES = frozenset(
 
 _RUNNER_SCRIPT_PATH = Path(__file__).resolve().parent / "_script_runner.py"
 _BACKEND_ROOT_DIR = Path(__file__).resolve().parent.parent.parent
+logger = logging.getLogger(__name__)
 
 
 def _reconstruct_tabular_dataframe(tabular: Dict[str, Any]) -> pd.DataFrame:
@@ -225,6 +232,8 @@ class ScriptExecutor:
             "MKL_NUM_THREADS": "1",
             "NUMEXPR_NUM_THREADS": "1",
             "VECLIB_MAXIMUM_THREADS": "1",
+            "ICDE_SCRIPT_MAX_MEMORY_MB": os.environ.get("ICDE_SCRIPT_MAX_MEMORY_MB", "1024"),
+            "ICDE_SCRIPT_MAX_PROCESSES": os.environ.get("ICDE_SCRIPT_MAX_PROCESSES", "256"),
         }
 
     def validate_safety(self, code: str) -> Tuple[bool, Optional[str]]:
@@ -285,6 +294,14 @@ class ScriptExecutor:
                         False,
                         f"SecurityPolicyError: Definition of private/dunder '{node.name}' is not allowed",
                     )
+
+            elif isinstance(node, ast.MatchClass):
+                for attribute in node.kwd_attrs:
+                    if attribute.startswith("_") or attribute in FORBIDDEN_ATTRIBUTES:
+                        return (
+                            False,
+                            f"SecurityPolicyError: Class pattern attribute '{attribute}' is not allowed",
+                        )
 
             elif isinstance(node, ast.Attribute):
                 if node.attr.startswith("_"):
@@ -411,7 +428,7 @@ class ScriptExecutor:
                 cwd=str(tmp_dir),
                 env=sanitized_env,
                 stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 text=True,
                 start_new_session=True,
@@ -456,6 +473,9 @@ class ScriptExecutor:
                     error=f"RuntimeError: Invalid runner output ({exc})",
                 )
 
+            if "ResourceLimitWarning:" in (stderr_text or ""):
+                logger.warning("Script runner: macOS rejected RLIMIT_AS; kernel address-space cap unavailable")
+
             if not payload.get("success"):
                 return ExecutionResult(
                     success=False,
@@ -492,6 +512,31 @@ class ScriptExecutor:
                 pyarrow_loaded=bool(payload.get("pyarrow_loaded", False)),
             )
 
+    async def execute_and_save_async(
+        self,
+        script: Script,
+        source_dataset: Dataset,
+        output_name: str,
+        output_dir: Path,
+        db: Session,
+        **kwargs: Any,
+    ) -> ExecutionResult:
+        """Offload only the isolated child process; keep ORM and save work on the request thread."""
+        override = kwargs.get("input_path_override")
+        if override is None and not source_dataset.files:
+            return ExecutionResult(success=False, error="Source dataset has no files")
+        input_path = Path(override) if override is not None else Path(source_dataset.files[0].file_path)
+        if not input_path.exists():
+            return ExecutionResult(success=False, error=f"Source file not found: {input_path}")
+        expected_sha = (WorkspaceGuard.compute_sha256(input_path)
+                        if source_dataset.type == DatasetType.RAW else None)
+        code = script.code
+        result = await asyncio.to_thread(self.execute, code, input_path)
+        return self.execute_and_save(
+            script, source_dataset, output_name, output_dir, db,
+            _execution_result=result, _expected_raw_sha256=expected_sha, **kwargs,
+        )
+
     def execute_and_save(
         self,
         script: Script,
@@ -505,6 +550,8 @@ class ScriptExecutor:
         input_path_override: Optional[Path] = None,
         final_output_dir: Optional[Path] = None,
         commit: bool = True,
+        _execution_result: Optional[ExecutionResult] = None,
+        _expected_raw_sha256: Optional[str] = None,
     ) -> ExecutionResult:
         """
         Execute a script and save the result as a derived dataset with parsed `DatasetFile`
@@ -536,8 +583,10 @@ class ScriptExecutor:
             if source_dataset.type == DatasetType.RAW
             else None
         )
+        if _expected_raw_sha256 is not None and raw_input_sha256 != _expected_raw_sha256:
+            return ExecutionResult(success=False, error="SecurityPolicyError: Source RAW dataset file changed during execution")
 
-        result = self.execute(script.code, input_path)
+        result = _execution_result if _execution_result is not None else self.execute(script.code, input_path)
         if not result.success or result.output_df is None:
             return result
 
