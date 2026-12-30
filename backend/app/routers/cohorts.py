@@ -47,6 +47,7 @@ from ..schemas.script import ScriptResponse
 from ..services.cohort_compiler import CohortCompiler, CohortValidationError
 from ..services.cohort_engine import ActiveAdjudicationEntry, CohortEngine, LoadedCohortDatasetContext
 from ..services.script_executor import ScriptExecutor
+from ..services.script_revision_service import ScriptRevisionService
 
 router = APIRouter(prefix="/api", tags=["cohorts"])
 
@@ -1101,12 +1102,13 @@ async def confirm_cohort_draft(
 
         derived_dataset_id = str(uuid.uuid4())
         executor = ScriptExecutor()
-        exec_res = executor.execute_and_save(
+        exec_res = ScriptRevisionService.execute_and_save_locked(
+            db,
             script=script,
             source_dataset=dataset,
             output_name=raw_out_name,
             output_dir=upload_dir,
-            db=db,
+            executor=executor,
             dataset_id=derived_dataset_id,
             input_path_override=Path(ctx.ds_file.file_path),
             commit=False,

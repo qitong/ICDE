@@ -36,6 +36,11 @@ from app.services.synthetic_demo_seeder import (  # noqa: E402
     _upsert_syn_scripts,
     seed_synthetic_trial_data,
 )
+from app.services.synthetic_demo_v2_seeder import (  # noqa: E402
+    SYN_V2_SEED_KEY,
+    SYN_V2_STUDY_ID,
+    seed_synthetic_trial_v2_data,
+)
 
 __all__ = [
     "SYN_DEMO_BADGE",
@@ -43,6 +48,8 @@ __all__ = [
     "SYN_SEED",
     "SYN_SEED_KEY",
     "SYN_STUDY_ID",
+    "SYN_V2_SEED_KEY",
+    "SYN_V2_STUDY_ID",
     "SyntheticSeedConflictError",
     "_build_adae_dataframe",
     "_build_adlb_dataframe",
@@ -51,23 +58,43 @@ __all__ = [
     "_purge_existing_syn_project",
     "_upsert_syn_scripts",
     "seed_synthetic_trial_data",
+    "seed_synthetic_trial_v2_data",
     "main",
 ]
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Seed deterministic 100% synthetic SYN-ONCO-2026 trial data."
+        description="Seed deterministic 100% synthetic SYN-ONCO-2026 (v1) and optional v2 extended trial data."
     )
     parser.add_argument(
         "--reset",
         action="store_true",
-        help="Unlock and recreate SYN-ONCO-2026 datasets if already present.",
+        help="Unlock and recreate selected synthetic demo datasets if already present.",
+    )
+    parser.add_argument(
+        "--include-v2",
+        action="store_true",
+        help="Also seed SYN-ONCO-2026-V2 extended fixtures (SYN_EVENTS_V2, SYN_NOTES_V2, legal F06 cohort).",
+    )
+    parser.add_argument(
+        "--v2-only",
+        action="store_true",
+        help="Seed only SYN-ONCO-2026-V2 extended fixtures without modifying SYN-ONCO-2026 (v1).",
     )
     args = parser.parse_args(argv)
 
-    summary = seed_synthetic_trial_data(reset=args.reset)
-    print(json.dumps(summary, indent=2))
+    if args.v2_only:
+        summary = seed_synthetic_trial_v2_data(reset=args.reset)
+        print(json.dumps(summary, indent=2))
+        return 0
+
+    v1_summary = seed_synthetic_trial_data(reset=args.reset)
+    if args.include_v2:
+        v2_summary = seed_synthetic_trial_v2_data(reset=args.reset)
+        print(json.dumps({"v1": v1_summary, "v2": v2_summary}, indent=2))
+    else:
+        print(json.dumps(v1_summary, indent=2))
     return 0
 
 

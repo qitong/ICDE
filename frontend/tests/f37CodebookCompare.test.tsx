@@ -245,15 +245,19 @@ describe('PIS-F37 Codebook Compare UI', () => {
     return found;
   }
 
-  it('keeps Table 1, C26 preview and Compare mutually exclusive at the shared entry', async () => {
+  it('keeps Table 1, Survival, C26 preview and Compare mutually exclusive at the shared entry', async () => {
     await renderView();
     const button = (label: string) => Array.from(container!.querySelectorAll('button')).find(
       candidate => candidate.textContent?.trim() === label) as HTMLButtonElement;
     expect(button('Table 1')).toBeTruthy();
+    expect(button('Survival')).toBeTruthy();
     await act(async () => { button('Table 1').click(); });
     expect(container?.querySelector('section[aria-label="Table 1 分组基线表"]')).toBeTruthy();
-    await act(async () => { button('分组基线预览').click(); });
+    await act(async () => { button('Survival').click(); });
     expect(container?.querySelector('section[aria-label="Table 1 分组基线表"]')).toBeFalsy();
+    expect(container?.querySelector('section[aria-label="F09 生存分析工作区"]')).toBeTruthy();
+    await act(async () => { button('分组基线预览').click(); });
+    expect(container?.querySelector('section[aria-label="F09 生存分析工作区"]')).toBeFalsy();
     expect(container?.querySelector('section[aria-label="分组描述性基线预览"]')).toBeTruthy();
     await act(async () => { compareButton().click(); });
     expect(container?.querySelector('section[aria-label="分组描述性基线预览"]')).toBeFalsy();

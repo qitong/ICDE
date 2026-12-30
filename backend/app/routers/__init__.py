@@ -4,6 +4,7 @@ from .event_timeline import router as event_timelines_router
 from .dataset_variables import router as dataset_variables_router
 from .define_xml import router as define_xml_router
 from .table1_results import router as table1_results_router
+from .survival_results import router as survival_results_router
 from .reports import router as reports_router
 from .projects import router as projects_router
 from .references import router as references_router
@@ -19,6 +20,7 @@ __all__ = [
     "dataset_variables_router",
     "define_xml_router",
     "table1_results_router",
+    "survival_results_router",
     "reports_router",
     "projects_router",
     "references_router",

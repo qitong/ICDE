@@ -27,6 +27,13 @@ const variable = (name: string, type: string, unique = 8): DatasetVariableProfil
 });
 const variables = [variable('SUBJID', 'identifier'), variable('ARM', 'categorical', 2), variable('AGE', 'numeric')];
 const binaryVariables = [...variables, variable('ECOG', 'categorical', 2)];
+const multiVariables = [
+  variable('SUBJID', 'identifier'),
+  variable('ARM', 'categorical', 2),
+  variable('STRATA', 'categorical', 2),
+  variable('AGE', 'numeric'),
+  variable('SEX', 'categorical', 2),
+];
 
 function result(marker = 'SYN-RESULT'): Table1ResultV1 {
   const stat = (group_value: string | null, n: number, mean: number) => ({ group_value, n, valid_n: n,
@@ -96,6 +103,56 @@ function binaryResult(selected = false): Table1ResultV1 {
   };
   body.metrics = [body.variables[0].smd, body.variables[0].p];
   return body;
+}
+
+function multiVarResult(
+  studyDesign: 'RCT' | 'RWS' = 'RCT',
+  groupColumn = 'ARM',
+): Table1ResultV1 {
+  const base = studyDesign === 'RWS' ? result('SYN-MULTI-RWS') : rctResult(false);
+  const category = (value: string, n: number, percent: number) => ({ value, label: null, n, percent });
+  const sexSmd = {
+    metric_id: 'table1/SEX/smd/SYN-A_vs_SYN-B', value: null,
+    status: 'not_requested' as const, reason: 'display_off',
+    method: 'positive_level_avg_bernoulli_variance_v1', valid_n: { 'SYN-A': 4, 'SYN-B': 4 }, positive_level: null,
+  };
+  const sexP = {
+    metric_id: 'table1/SEX/p/SYN-A_vs_SYN-B', value: null,
+    status: 'not_requested' as const, reason: 'method_unconfirmed',
+    method: null, valid_n: { 'SYN-A': 4, 'SYN-B': 4 }, positive_level: null,
+  };
+  const sexVariable = {
+    column_name: 'SEX', label: null, unit: null, data_type: 'categorical',
+    statistics: [
+      { group_value: null, n: 8, valid_n: 8, missing_n: 0, missing_percent: 0,
+        mean: null, sd: null, median: null, q1: null, q3: null,
+        categories: [category('F', 4, 50), category('M', 4, 50)] },
+      { group_value: 'SYN-A', n: 4, valid_n: 4, missing_n: 0, missing_percent: 0,
+        mean: null, sd: null, median: null, q1: null, q3: null,
+        categories: [category('F', 2, 50), category('M', 2, 50)] },
+      { group_value: 'SYN-B', n: 4, valid_n: 4, missing_n: 0, missing_percent: 0,
+        mean: null, sd: null, median: null, q1: null, q3: null,
+        categories: [category('F', 2, 50), category('M', 2, 50)] },
+    ],
+    available_p_methods: ['fisher_2x2', 'pearson_chi2'] as Table1ResultV1['variables'][number]['available_p_methods'],
+    expected_counts: [[2, 2], [2, 2]],
+    smd: sexSmd,
+    p: sexP,
+  };
+  return {
+    ...base,
+    configuration: {
+      ...base.configuration,
+      study_design: studyDesign,
+      group_column: groupColumn,
+      variable_options: [
+        { column_name: 'AGE', show_smd: studyDesign === 'RWS', p_enabled: false, p_method: null, method_confirmed: false },
+        { column_name: 'SEX', show_smd: studyDesign === 'RWS', p_enabled: false, p_method: null, method_confirmed: false },
+      ],
+    },
+    variables: [base.variables[0], sexVariable],
+    metrics: [base.variables[0].smd, base.variables[0].p, sexSmd, sexP],
+  };
 }
 
 afterEach(() => { document.body.innerHTML = ''; calls.requests.length = 0; reportCalls.sources.mockReset(); reportCalls.create.mockReset(); });
@@ -241,6 +298,183 @@ describe('F08-R1 SYN panel and copy', () => {
     await act(async () => { [...host.querySelectorAll('button')].find(x => x.textContent === '生成报告草稿')!.click(); });
     expect(reportCalls.create).toHaveBeenCalledWith('SYN-P', 'SYN-F06', request, 'zh', 'Cohort and baseline table');
     expect(onReportCreated).toHaveBeenCalledOnce();
+    await act(async () => root.unmount());
+  });
+
+  it('SYN-P0-2-MULTI-CONFIRM: preserves independent method_confirmed across multiple variables and submits both', async () => {
+    const host = document.createElement('div'); document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(
+      <Table1Panel projectId="SYN-P" datasetId="SYN-D" fileId="SYN-F" variables={multiVariables} />,
+    ));
+    const select = async (label: string, value: string) => act(async () => {
+      const element = host.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`)!;
+      element.value = value; element.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const varCard = (name: string) =>
+      [...host.querySelectorAll('fieldset > div')].find(div => div.textContent?.includes(`${name} (`))!;
+    const clickCheckboxIn = async (container: Element, text: string) => act(async () => {
+      const label = [...container.querySelectorAll('label')].find(x => x.textContent?.includes(text))!;
+      label.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
+    });
+    const checkboxIn = (container: Element, text: string) =>
+      [...container.querySelectorAll('label')].find(x => x.textContent?.includes(text))
+        ?.querySelector<HTMLInputElement>('input[type="checkbox"]') ?? null;
+
+    await select('Table 1 分组列', 'ARM');
+    await clickCheckboxIn(varCard('AGE'), 'AGE (numeric)');
+    await clickCheckboxIn(varCard('SEX'), 'SEX (categorical)');
+    await act(async () => { [...host.querySelectorAll('button')].find(x => x.textContent === '生成 Table 1')!.click(); });
+    await act(async () => { calls.requests[0].resolve(multiVarResult('RCT', 'ARM')); });
+
+    await clickCheckboxIn(varCard('AGE'), '开启 P');
+    await select('AGE P 方法', 'welch_t');
+    await clickCheckboxIn(varCard('AGE'), '我确认本变量使用');
+    expect(checkboxIn(varCard('AGE'), '我确认本变量使用')?.checked).toBe(true);
+
+    await clickCheckboxIn(varCard('SEX'), '开启 P');
+    await select('SEX P 方法', 'fisher_2x2');
+    await clickCheckboxIn(varCard('SEX'), '我确认本变量使用');
+
+    expect(checkboxIn(varCard('AGE'), '我确认本变量使用')?.checked).toBe(true);
+    expect(checkboxIn(varCard('SEX'), '我确认本变量使用')?.checked).toBe(true);
+
+    // Unchecking SEX confirmation must not clear AGE confirmation
+    await clickCheckboxIn(varCard('SEX'), '我确认本变量使用');
+    expect(checkboxIn(varCard('AGE'), '我确认本变量使用')?.checked).toBe(true);
+    expect(checkboxIn(varCard('SEX'), '我确认本变量使用')?.checked).toBe(false);
+    await clickCheckboxIn(varCard('SEX'), '我确认本变量使用');
+    expect(checkboxIn(varCard('AGE'), '我确认本变量使用')?.checked).toBe(true);
+    expect(checkboxIn(varCard('SEX'), '我确认本变量使用')?.checked).toBe(true);
+
+    await act(async () => { [...host.querySelectorAll('button')].find(x => x.textContent === '生成 Table 1')!.click(); });
+    const submitted = calls.requests[1].payload as Table1Request;
+    expect(submitted.variables).toEqual([
+      expect.objectContaining({ column_name: 'AGE', p_enabled: true, p_method: 'welch_t', method_confirmed: true }),
+      expect.objectContaining({ column_name: 'SEX', p_enabled: true, p_method: 'fisher_2x2', method_confirmed: true }),
+    ]);
+    await act(async () => root.unmount());
+  });
+
+  it('SYN-P0-2-ISOLATED-EDIT: editing one variable resets only its own method_confirmed', async () => {
+    const host = document.createElement('div'); document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(
+      <Table1Panel projectId="SYN-P" datasetId="SYN-D" fileId="SYN-F" variables={multiVariables} />,
+    ));
+    const select = async (label: string, value: string) => act(async () => {
+      const element = host.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`)!;
+      element.value = value; element.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const varCard = (name: string) =>
+      [...host.querySelectorAll('fieldset > div')].find(div => div.textContent?.includes(`${name} (`))!;
+    const clickCheckboxIn = async (container: Element, text: string) => act(async () => {
+      const label = [...container.querySelectorAll('label')].find(x => x.textContent?.includes(text))!;
+      label.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
+    });
+    const checkboxIn = (container: Element, text: string) =>
+      [...container.querySelectorAll('label')].find(x => x.textContent?.includes(text))
+        ?.querySelector<HTMLInputElement>('input[type="checkbox"]') ?? null;
+
+    await select('Table 1 分组列', 'ARM');
+    await clickCheckboxIn(varCard('AGE'), 'AGE (numeric)');
+    await clickCheckboxIn(varCard('SEX'), 'SEX (categorical)');
+    await act(async () => { [...host.querySelectorAll('button')].find(x => x.textContent === '生成 Table 1')!.click(); });
+    await act(async () => { calls.requests[0].resolve(multiVarResult('RCT', 'ARM')); });
+
+    await clickCheckboxIn(varCard('AGE'), '开启 P');
+    await select('AGE P 方法', 'welch_t');
+    await clickCheckboxIn(varCard('AGE'), '我确认本变量使用');
+    await clickCheckboxIn(varCard('SEX'), '开启 P');
+    await select('SEX P 方法', 'fisher_2x2');
+    await clickCheckboxIn(varCard('SEX'), '我确认本变量使用');
+    expect(checkboxIn(varCard('AGE'), '我确认本变量使用')?.checked).toBe(true);
+    expect(checkboxIn(varCard('SEX'), '我确认本变量使用')?.checked).toBe(true);
+
+    // Change SEX method: only SEX method_confirmed resets; AGE stays confirmed
+    await select('SEX P 方法', 'pearson_chi2');
+    expect(checkboxIn(varCard('SEX'), '我确认本变量使用')?.checked).toBe(false);
+    expect(checkboxIn(varCard('AGE'), '我确认本变量使用')?.checked).toBe(true);
+
+    await act(async () => { [...host.querySelectorAll('button')].find(x => x.textContent === '生成 Table 1')!.click(); });
+    const submitted = calls.requests[1].payload as Table1Request;
+    expect(submitted.variables).toEqual([
+      expect.objectContaining({ column_name: 'AGE', p_enabled: true, p_method: 'welch_t', method_confirmed: true }),
+      expect.objectContaining({ column_name: 'SEX', p_enabled: true, p_method: 'pearson_chi2', method_confirmed: false }),
+    ]);
+    await act(async () => root.unmount());
+  });
+
+  it('SYN-P0-2-GLOBAL-RESET: switching studyDesign or groupColumn clears stale confirmations and results', async () => {
+    const host = document.createElement('div'); document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(
+      <Table1Panel projectId="SYN-P" datasetId="SYN-D" fileId="SYN-F" variables={multiVariables} />,
+    ));
+    const select = async (label: string, value: string) => act(async () => {
+      const element = host.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`)!;
+      element.value = value; element.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const varCard = (name: string) =>
+      [...host.querySelectorAll('fieldset > div')].find(div => div.textContent?.includes(`${name} (`))!;
+    const clickCheckboxIn = async (container: Element, text: string) => act(async () => {
+      const label = [...container.querySelectorAll('label')].find(x => x.textContent?.includes(text))!;
+      label.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
+    });
+    const checkboxIn = (container: Element, text: string) =>
+      [...container.querySelectorAll('label')].find(x => x.textContent?.includes(text))
+        ?.querySelector<HTMLInputElement>('input[type="checkbox"]') ?? null;
+
+    await select('Table 1 分组列', 'ARM');
+    await clickCheckboxIn(varCard('AGE'), 'AGE (numeric)');
+    await clickCheckboxIn(varCard('SEX'), 'SEX (categorical)');
+    await act(async () => { [...host.querySelectorAll('button')].find(x => x.textContent === '生成 Table 1')!.click(); });
+    await act(async () => { calls.requests[0].resolve(multiVarResult('RCT', 'ARM')); });
+
+    await clickCheckboxIn(varCard('AGE'), '开启 P');
+    await select('AGE P 方法', 'welch_t');
+    await clickCheckboxIn(varCard('AGE'), '我确认本变量使用');
+    await clickCheckboxIn(varCard('SEX'), '开启 P');
+    await select('SEX P 方法', 'fisher_2x2');
+    await clickCheckboxIn(varCard('SEX'), '我确认本变量使用');
+    await act(async () => { [...host.querySelectorAll('button')].find(x => x.textContent === '生成 Table 1')!.click(); });
+    await act(async () => { calls.requests[1].resolve(multiVarResult('RCT', 'ARM')); });
+    expect(host.querySelector('table')).not.toBeNull();
+
+    // Global reset 1: switching studyDesign clears result and all confirmations
+    await select('研究设计', 'RWS');
+    expect(host.querySelector('table')).toBeNull();
+    expect(host.textContent).not.toContain('我确认本变量使用');
+    await act(async () => { [...host.querySelectorAll('button')].find(x => x.textContent === '生成 Table 1')!.click(); });
+    const afterDesignSwitch = calls.requests[2].payload as Table1Request;
+    expect(afterDesignSwitch.study_design).toBe('RWS');
+    expect(afterDesignSwitch.variables.every(v => !v.method_confirmed && !v.p_enabled && v.p_method === null)).toBe(true);
+    await act(async () => { calls.requests[2].resolve(multiVarResult('RWS', 'ARM')); });
+
+    // Re-confirm both variables under RWS + ARM
+    await clickCheckboxIn(varCard('AGE'), '开启 P');
+    await select('AGE P 方法', 'welch_t');
+    await clickCheckboxIn(varCard('AGE'), '我确认本变量使用');
+    await clickCheckboxIn(varCard('SEX'), '开启 P');
+    await select('SEX P 方法', 'fisher_2x2');
+    await clickCheckboxIn(varCard('SEX'), '我确认本变量使用');
+    expect(checkboxIn(varCard('AGE'), '我确认本变量使用')?.checked).toBe(true);
+    expect(checkboxIn(varCard('SEX'), '我确认本变量使用')?.checked).toBe(true);
+
+    // Global reset 2: switching groupColumn clears diagnostics, result, p_method and all confirmations
+    await select('Table 1 分组列', 'STRATA');
+    expect(host.querySelector('table')).toBeNull();
+    expect(host.textContent).not.toContain('我确认本变量使用');
+    expect(host.querySelector<HTMLSelectElement>('select[aria-label="AGE P 方法"]')?.disabled).toBe(true);
+    expect(host.querySelector<HTMLSelectElement>('select[aria-label="SEX P 方法"]')?.disabled).toBe(true);
+
+    await act(async () => { [...host.querySelectorAll('button')].find(x => x.textContent === '生成 Table 1')!.click(); });
+    const afterGroupSwitch = calls.requests[3].payload as Table1Request;
+    expect(afterGroupSwitch.group_column).toBe('STRATA');
+    expect(afterGroupSwitch.variables).toEqual([
+      expect.objectContaining({ column_name: 'AGE', p_method: null, method_confirmed: false }),
+      expect.objectContaining({ column_name: 'SEX', p_method: null, method_confirmed: false }),
+    ]);
     await act(async () => root.unmount());
   });
 });

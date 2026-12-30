@@ -6,6 +6,7 @@ import { DatasetMetaPanel } from '../src/components/lineage/DatasetMetaPanel';
 import { ExportBar } from '../src/components/workspace/ExportBar';
 import { ScriptView } from '../src/components/workspace/ScriptView';
 import { AppProvider, useApp } from '../src/contexts/AppContext';
+import { api } from '../src/services/api';
 import type {
   Dataset,
   Script,
@@ -150,6 +151,80 @@ describe('PIS-F18 (ICDE#18) ScriptHistoryDrawer Diff/Rollback, Locked Badge & Ex
     }
     container.remove();
   });
+
+  it.each(['script', 'project'] as const)(
+    'SYN-P0-1: ignores a delayed Run result after switching %s',
+    async (switchKind) => {
+    const scriptA = buildSynScript({ id: 'syn-script-a', name: 'syn_script_a' });
+    const scriptB = buildSynScript({
+      id: 'syn-script-b',
+      name: 'syn_script_b',
+      project_id: switchKind === 'project' ? 'syn-proj-p0-1-b' : 'syn-proj-f18',
+    });
+    const raw = buildSynDataset({
+      id: 'syn-ds-raw',
+      name: 'SYN-P0-1-RAW',
+      type: 'RAW',
+      source_dataset_id: null,
+      script_id: null,
+    });
+    let resolveDerive: (dataset: Dataset) => void = () => {};
+    const derive = vi.spyOn(api, 'deriveDataset').mockImplementation(
+      () => new Promise<Dataset>((resolve) => { resolveDerive = resolve; })
+    );
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      const body = url.endsWith('/api/projects')
+        ? [{ id: 'syn-proj-f18', name: 'SYN-P0-1', created_at: '2026-12-14T09:00:00Z', updated_at: '2026-12-14T09:00:00Z' }]
+        : url.includes('/api/projects/unassigned')
+          ? { dataset_count: 0, script_count: 0, datasets: [], scripts: [] }
+          : url.includes('/tree')
+            ? { project_id: 'syn-proj-f18', project_name: 'SYN-P0-1', studies: [] }
+            : url.includes('/api/scripts?')
+              ? [scriptA, scriptB]
+              : url.includes('/api/datasets?')
+                ? [raw]
+                : [];
+      return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }));
+
+    function RunSwitcher() {
+      const { dispatch, projectEpochCoordinator } = useApp();
+      return <>
+        <button type="button" data-testid="syn-select-script-a" onClick={() => dispatch({ type: 'SET_SELECTED_SCRIPT', payload: scriptA.id })}>Select A</button>
+        <button type="button" data-testid="syn-switch-script" onClick={() => {
+          if (switchKind === 'project') {
+            projectEpochCoordinator.syncProjectId('syn-proj-p0-1-b');
+            dispatch({ type: 'SET_CURRENT_PROJECT', payload: 'syn-proj-p0-1-b' });
+            dispatch({ type: 'SET_SCRIPTS', payload: [scriptB] });
+            dispatch({ type: 'SET_DATASETS', payload: [raw] });
+          }
+          dispatch({ type: 'SET_SELECTED_SCRIPT', payload: scriptB.id });
+        }}>Switch</button>
+        <ScriptView />
+      </>;
+    }
+    await act(async () => {
+      root?.render(<AppProvider><WorkspaceInitializer projectId="syn-proj-f18" scripts={[scriptA, scriptB]} selectedScriptId={null} datasets={[raw]}><RunSwitcher /></WorkspaceInitializer></AppProvider>);
+    });
+    await flushAsyncUi();
+    await act(async () => {
+      (container.querySelector('[data-testid="syn-select-script-a"]') as HTMLButtonElement).click();
+    });
+    const runButton = container.querySelector('[title="Execute transformation in isolated subprocess and persist derived dataset"]') as HTMLButtonElement;
+    expect(runButton.disabled).toBe(false);
+    await act(async () => { runButton.click(); });
+    expect(derive).toHaveBeenCalledWith(raw.id, expect.objectContaining({ script_id: scriptA.id }), 'syn-proj-f18');
+    await act(async () => {
+      (container.querySelector('[data-testid="syn-switch-script"]') as HTMLButtonElement).click();
+    });
+    await act(async () => { resolveDerive(buildSynDataset({ id: 'syn-p0-1-result' })); });
+    await flushAsyncUi();
+    expect(container.textContent).toContain('syn_script_b');
+    expect(container.textContent).not.toContain('Created derived dataset');
+    expect(container.textContent).not.toContain('Open Derived Dataset');
+    }
+  );
 
   it('opens Version History drawer in ScriptView, renders v1 -> v2 highlighted Myers diff, and appends v3 on one-click Rollback', async () => {
     let revisionsState: ScriptRevisionSummary[] = [
