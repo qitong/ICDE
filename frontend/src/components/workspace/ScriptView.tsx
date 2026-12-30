@@ -324,6 +324,10 @@ export function ScriptView() {
   const handleRun = async () => {
     if (!selectedScript) return;
 
+    const targetScriptId = selectedScript.id;
+    const targetProjectId = state.currentProjectId;
+    const capturedEpoch = projectEpochCoordinator.currentEpoch;
+
     setShowOutput(true);
     setLastDerivedDataset(null);
 
@@ -337,6 +341,11 @@ export function ScriptView() {
       outputName.trim() || buildDefaultDerivedName(effectiveSourceDataset.name, selectedScript.name);
 
     const capturedRunGen = ++runOpGenRef.current;
+    const isActiveRun = () =>
+      runOpGenRef.current === capturedRunGen &&
+      activeScriptScopeRef.current.scriptId === targetScriptId &&
+      activeScriptScopeRef.current.projectId === targetProjectId &&
+      projectEpochCoordinator.currentEpoch === capturedEpoch;
     setIsRunning(true);
     setOutputIsError(false);
     dispatch({ type: 'SET_ANALYSIS_STATUS', payload: 'running' });
@@ -346,7 +355,8 @@ export function ScriptView() {
       if (hasChanges) {
         stepsLog.push(`Saving updated code for ${selectedScript.name}.py...`);
         setOutput(stepsLog.join('\n'));
-        await updateScript(selectedScript.id, { code });
+        await updateScript(targetScriptId, { code });
+        if (!isActiveRun()) return;
         setHasChanges(false);
       }
 
@@ -355,26 +365,28 @@ export function ScriptView() {
       );
       setOutput(stepsLog.join('\n'));
 
-      const activeProjectId = state.currentProjectId;
-      if (!activeProjectId) {
+      if (!targetProjectId) {
         throw new Error('Please select an active project workspace before executing scripts');
       }
 
       const derived = await api.deriveDataset(
         effectiveSourceDataset.id,
         {
-          script_id: selectedScript.id,
+          script_id: targetScriptId,
           output_name: targetOutputName,
         },
-        activeProjectId
+        targetProjectId
       );
+      if (!isActiveRun()) return;
 
       const hydratedDerived =
         derived.files && derived.files.length > 0
           ? derived
-          : await api.getDataset(derived.id, activeProjectId);
+          : await api.getDataset(derived.id, targetProjectId);
+      if (!isActiveRun()) return;
 
       await refreshDatasets();
+      if (!isActiveRun()) return;
       setRevisionRefreshToken((prev) => prev + 1);
       setLastDerivedDataset(hydratedDerived);
       setOutputName(buildDefaultDerivedName(effectiveSourceDataset.name, selectedScript.name));
@@ -395,12 +407,13 @@ export function ScriptView() {
       }
       setOutput(stepsLog.join('\n'));
     } catch (error) {
+      if (!isActiveRun()) return;
       const errMsg = error instanceof Error ? error.message : 'Script execution failed';
       setOutputIsError(true);
       setOutput(`Execution failed:\n${errMsg}`);
       dispatch({ type: 'SET_ANALYSIS_STATUS', payload: 'error' });
     } finally {
-      if (runOpGenRef.current === capturedRunGen) {
+      if (isActiveRun()) {
         setIsRunning(false);
       }
     }
