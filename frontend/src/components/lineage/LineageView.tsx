@@ -43,6 +43,7 @@ export function MetadataView() {
     state,
     dispatch,
     viewDatasetMetadata,
+    setActiveTab,
     viewScript,
     refreshDatasets,
     projectEpochCoordinator,
@@ -767,6 +768,8 @@ export function MetadataView() {
         onDataset={(datasetId) => void viewDatasetMetadata(datasetId, currentProjectId)}
         onScript={handleReadinessScript}
         onDraft={handleReadinessDraft}
+        onQualityGate={() => setActiveTab('quality')}
+        qualityGateAvailable={Boolean(effectiveDatasetId)}
       />
     )}
     </>

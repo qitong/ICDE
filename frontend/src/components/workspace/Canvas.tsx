@@ -10,12 +10,21 @@ import { FilePreviewView } from './FilePreviewView';
 import { ReferenceReaderView } from './ReferenceReaderView';
 import { VariablesCodebookView } from './VariablesCodebookView';
 import { ReportWorkspace } from './ReportWorkspace';
+import { DataQualityGatePanel } from './DataQualityGatePanel';
 
 export function Canvas() {
   const { state } = useApp();
   const { activeTab, selectedScriptId, selectedFilePreview, selectedDatasetId } = state;
   if (activeTab === 'reports' && state.currentProjectId) {
     return <ReportWorkspace key={state.currentProjectId} projectId={state.currentProjectId} />;
+  }
+  if (activeTab === 'quality') {
+    const datasetId = selectedFilePreview?.datasetId ?? selectedDatasetId;
+    if (state.currentProjectId && datasetId && isVariablesTabAvailable(state)) {
+      return <DataQualityGatePanel key={`${state.currentProjectId}::${datasetId}::${selectedFilePreview?.fileId ?? ''}`}
+        projectId={state.currentProjectId} datasetId={datasetId} fileId={selectedFilePreview?.fileId} />;
+    }
+    return <div className="flex-1 bg-surface p-6 text-sm text-muted">请选择项目中的表格数据集以运行只读质检。</div>;
   }
 
   // Variables (Clinical Codebook) tab

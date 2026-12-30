@@ -26,6 +26,7 @@ from .routers import (
     chat_router,
     settings_router,
     harness_router,
+    data_quality_router,
 )
 
 
@@ -99,6 +100,7 @@ def create_app(static_dir: Optional[Path] = None) -> FastAPI:
     application.include_router(chat_router)
     application.include_router(settings_router)
     application.include_router(harness_router)
+    application.include_router(data_quality_router)
 
     @application.api_route("/healthz", methods=["GET", "HEAD"])
     async def healthz_check():

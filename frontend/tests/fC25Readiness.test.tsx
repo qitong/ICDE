@@ -164,4 +164,20 @@ describe('SYN-READINESS-02 blackbox panel states and navigation', () => {
     expect(container.textContent).toContain('全部就绪');
     expect(container.textContent).not.toContain('SYN_CLEAN');
   });
+
+  it('disables the quality shortcut until a dataset is selected', async () => {
+    const onQualityGate = vi.fn();
+    const props = { projectId: 'SYN-A', onClose: vi.fn(), onDataset: vi.fn(), onScript: vi.fn(), onDraft: vi.fn(), onQualityGate };
+    await act(async () => root.render(<ReadinessPanel {...props} qualityGateAvailable={false} />));
+    const shortcut = container.querySelector('[data-testid="readiness-quality-link"]') as HTMLButtonElement;
+    expect(shortcut.disabled).toBe(true);
+    expect(shortcut.textContent).toContain('请先选择');
+    await act(async () => shortcut.click());
+    expect(onQualityGate).not.toHaveBeenCalled();
+    await act(async () => root.render(<ReadinessPanel {...props} qualityGateAvailable />));
+    const enabled = container.querySelector('[data-testid="readiness-quality-link"]') as HTMLButtonElement;
+    expect(enabled.disabled).toBe(false);
+    await act(async () => enabled.click());
+    expect(onQualityGate).toHaveBeenCalledTimes(1);
+  });
 });
