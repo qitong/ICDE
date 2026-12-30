@@ -5,7 +5,9 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import random
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -44,6 +46,8 @@ def _capture(fn) -> list[str]:
     except GateError as exc:
         return [exc.diagnostic["error_code"]] + ([exc.diagnostic["rule_id"]] if exc.diagnostic["rule_id"].startswith("RPL_") else [])
     if isinstance(result, dict) and result.get("verdict"):
+        if result["verdict"] == "REPLAY_WITHIN_TOLERANCE" and result.get("environment_status") == "ENV_DRIFT_WARN":
+            return ["ENV_DRIFT_WARN"]
         return [result["verdict"]]
     return ["PASS"]
 
@@ -129,7 +133,18 @@ def _run_case(case_id: str, scratch: Path) -> list[str]:
         bundle = scratch / "bundle"
         generate(bundle, FIXTURE_002)
         drift = _capture(lambda: replay(bundle, environment_override={"python_version": "synthetic-drift", "generator": "stdlib-random-v1"}))
-        excess = _capture(lambda: replay(bundle, result_delta=.01))
+        # Mutate a real frozen output count and its bound narrative slot, then
+        # reseal: numerical back-calculation must exceed its zero count tolerance.
+        deviated = scratch / "deviated"
+        generate(deviated, FIXTURE_002)
+        metric_path = deviated / "outputs/primary_metrics.json"
+        metrics = json.loads(metric_path.read_bytes())
+        metrics["arm_exp.events"] = str(int(metrics["arm_exp.events"]) + 1)
+        metric_path.write_bytes(json_file_bytes(metrics))
+        report_path = deviated / "outputs/report_rendered.md"
+        report_path.write_bytes(report_path.read_bytes().replace(b"arm_exp.events -->95", b"arm_exp.events -->96", 1))
+        _reseal(deviated)
+        excess = _capture(lambda: replay(deviated))
         data = bundle / "inputs/pseudo_literature.json"
         raw = data.read_bytes()
         data.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
@@ -211,6 +226,14 @@ def run(output: Path) -> dict:
         strict_object(entry, {"case_id", "seed", "category", "expected_codes", "observed_codes", "passed"}, set(), "redteam_scorecard.json.cases")
     if not summary["all_passed"]:
         gate("REPLAY_MISMATCH", "redteam_scorecard.json", "15/15 expected outcomes", summary)
-    target.mkdir(parents=True)
-    (target / "redteam_scorecard.json").write_bytes(json_file_bytes(payload))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=".t147-redteam-stage-", dir=target.parent))
+    try:
+        (stage / "redteam_scorecard.json").write_bytes(json_file_bytes(payload))
+        if target.is_symlink() or target.exists():
+            gate("CTR_SCHEMA_INVALID", str(target), "new scorecard directory", "target appeared during staging")
+        os.rename(stage, target)
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage)
     return {"passed": True, "scorecard": str(target / "redteam_scorecard.json"), "summary": summary}

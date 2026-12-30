@@ -13,9 +13,9 @@ from pathlib import Path
 import pytest
 
 from app.experimental.vibe_lit_ipd.common import GateError, canonical_json, content_hash, json_file_bytes, sha256_bytes
-from app.experimental.vibe_lit_ipd.contracts import ForkLedger, check_report, pre_audit, strict_object, temporal_audit, validate_schema, validate_semantics
+from app.experimental.vibe_lit_ipd.contracts import DEFAULT_DATA_CUTOFF_DATE, ForkLedger, _schema_check, check_report, pre_audit, strict_object, temporal_audit, validate_schema, validate_semantics
 from app.experimental.vibe_lit_ipd.redteam import EXPECTED, run
-from app.experimental.vibe_lit_ipd.slice2 import FIXTURE_002, FIXTURE_003, _matrix_gate, backcalc_002, backcalc_003, build_outputs, generate, load_fixture, replay
+from app.experimental.vibe_lit_ipd.slice2 import FIXTURE_002, FIXTURE_003, _matrix_gate, backcalc_002, backcalc_003, build_outputs, generate, load_fixture, read_input_bytes, replay
 
 ROOT = Path(__file__).parents[2]
 BACKEND = ROOT / "backend"
@@ -89,6 +89,19 @@ def test_s2_ac02_authoritative_schemas_are_closed_and_reject_unknown_fields() ->
         validate_schema({key: value for key, value in case.items() if key != "case_id"}, "vd.redteam/0.1")
 
 
+@pytest.mark.parametrize("value,schema", [
+    (1, {"const": True}), (0, {"const": False}), (True, {"enum": [1, 2]}), (False, {"enum": [0, 2]}),
+    ({"guard": 1}, {"type": "object", "properties": {"guard": {"const": True}}, "additionalProperties": False}),
+    ([True], {"type": "array", "items": {"enum": [1]}}),
+])
+def test_r1_p1_2_schema_bool_integer_distinction(value: object, schema: dict) -> None:
+    with pytest.raises(GateError) as caught:
+        _schema_check(value, schema, schema, "test")
+    assert caught.value.diagnostic["error_code"] == "CTR_SCHEMA_INVALID"
+    _schema_check(1, {"enum": [1.0]}, {}, "test")
+    _schema_check(True, {"const": True}, {}, "test")
+
+
 @pytest.mark.parametrize("changes,code", [
     ({"metric_ref": "metric.rws.missing@1.0.0"}, "SEM_UNREGISTERED_METRIC"),
     ({"metric_ref": "metric.rws.draft@0.1.0"}, "SEM_DRAFT_BLOCKED_IN_CONFIRMATORY"),
@@ -148,6 +161,91 @@ def test_s2_ac02_fork_ledger_chain_and_hidden_history(tmp_path: Path) -> None:
     assert caught.value.diagnostic["error_code"] == "CTR_INVISIBLE_FORK_DETECTED"
 
 
+@pytest.mark.parametrize("mutation", ["entry_array", "contract_array", "contract_null", "reason_blank", "first_previous_hash"])
+def test_r1_p1_1_corrupt_fork_ledger_fails_with_one_code(tmp_path: Path, mutation: str) -> None:
+    root = {"window": 0}
+    ledger = ForkLedger(tmp_path / "fork_ledger.jsonl", root)
+    ledger.append(root, {"window": 1}, "window exploration")
+    entry = json.loads(ledger.path.read_bytes())
+    if mutation == "entry_array":
+        ledger.path.write_bytes(b"[]\n")
+    else:
+        if mutation == "contract_array":
+            entry["contract"] = []
+        elif mutation == "contract_null":
+            entry["contract"] = None
+        elif mutation == "reason_blank":
+            entry["fork_reason"] = "  "
+        else:
+            entry["previous_entry_sha256"] = "sha256:" + "f" * 64
+        entry["entry_sha256"] = content_hash(entry, "entry_sha256")
+        ledger.path.write_bytes(json_file_bytes(entry))
+    with pytest.raises(GateError) as caught:
+        ledger.verify()
+    assert caught.value.diagnostic["error_code"] == "CTR_INVISIBLE_FORK_DETECTED"
+
+
+def test_r1_p1_1_fork_ledger_rejects_traversal_and_symlink_parent(tmp_path: Path) -> None:
+    with pytest.raises(GateError) as caught:
+        ForkLedger(tmp_path / "child" / ".." / "fork_ledger.jsonl", {"window": 0}).entries()
+    assert caught.value.diagnostic["error_code"] == "CTR_INVISIBLE_FORK_DETECTED"
+    real = tmp_path / "real"
+    real.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(real, target_is_directory=True)
+    with pytest.raises(GateError) as caught:
+        ForkLedger(alias / "fork_ledger.jsonl", {"window": 0}).entries()
+    assert caught.value.diagnostic["error_code"] == "CTR_INVISIBLE_FORK_DETECTED"
+
+
+def test_r1_p1_1_append_rejects_nonobject_child_and_reason(tmp_path: Path) -> None:
+    ledger = ForkLedger(tmp_path / "fork_ledger.jsonl", {"window": 0})
+    for child, reason in (([], "trial"), ({"window": 1}, 123)):
+        with pytest.raises(GateError) as caught:
+            ledger.append({"window": 0}, child, reason)
+        assert caught.value.diagnostic["error_code"] == "CTR_INVISIBLE_FORK_DETECTED"
+
+
+@pytest.mark.parametrize("calendars", [123, "fiscal_month", ["fiscal_month", 1], None])
+def test_r1_p1_4_calendar_systems_is_list_of_strings(calendars: object) -> None:
+    with pytest.raises(GateError) as caught:
+        validate_semantics(_registry(), _request(calendar_systems=calendars))
+    assert caught.value.diagnostic["error_code"] == "CTR_SCHEMA_INVALID"
+
+
+def test_r1_p1_4_learned_verified_and_draft_vqr_block() -> None:
+    registry = _registry()
+    registry["metrics"][1] = {"metric_id": "metric.rws.draft@0.1.0", "status": "verified", "knowledge_origin": "learned"}
+    with pytest.raises(GateError) as caught:
+        validate_semantics(registry, _request(rigor="exploratory"))
+    assert caught.value.diagnostic["error_code"] == "CTR_SCHEMA_INVALID"
+    registry = _registry()
+    registry["vqrs"]["draft_template"] = "metric.rws.draft@0.1.0"
+    with pytest.raises(GateError) as caught:
+        validate_semantics(registry, _request(vqr_id="draft_template"))
+    assert caught.value.diagnostic["error_code"] == "SEM_DRAFT_BLOCKED_IN_CONFIRMATORY"
+
+
+@pytest.mark.parametrize("cardinality,declared", [("MANY_TO_MANY", "yes"), ("1:1", "yes"), ("invalid", True)])
+def test_r1_p1_4_invalid_join_types_fail_closed(cardinality: object, declared: object) -> None:
+    join = {"cardinality": cardinality, "declared": declared, "source_calendar": "iso_gregorian", "target_calendar": "iso_gregorian"}
+    with pytest.raises(GateError) as caught:
+        validate_semantics(_registry(), _request(join=join))
+    assert caught.value.diagnostic["error_code"] == "CTR_SCHEMA_INVALID"
+
+
+def test_r1_p2_1_frozen_data_cutoff_is_deterministic() -> None:
+    assert DEFAULT_DATA_CUTOFF_DATE.isoformat() == "2026-12-30"
+    with pytest.raises(GateError) as caught:
+        validate_semantics(_registry(), _request(event_date="2026-12-31"))
+    assert caught.value.diagnostic["error_code"] == "SEM_MISSING_TIME_ZERO"
+    assert validate_semantics(_registry(), _request(event_date="2026-12-31", data_cutoff_date="2027-01-01"))["passed"]
+    with pytest.raises(GateError) as caught:
+        temporal_audit("2020-01-01", "2026-12-31")
+    assert caught.value.diagnostic["error_code"] == "CTR_TEMPORAL_INVERSION"
+    assert temporal_audit("2020-01-01", "2026-12-31", "2027-01-01")["passed"]
+
+
 def test_s2_ac02_report_backcheck_catches_manual_drift() -> None:
     metrics = {"arm_exp.events": "95", "arm_exp.event_pct": "63.3%", "arm_exp.median": "16.0"}
     report = "\n".join(f"<!-- metric:{key} -->{value}<!-- /metric -->" for key, value in metrics.items())
@@ -167,6 +265,89 @@ def test_s2_ac03_ac04_generate_backcalc_and_exact_replay(tmp_path: Path, fixture
     assert result.returncode == 0 and replayed["verdict"] == "REPLAY_EXACT"
     result, backcalculated = cli("backcalc", "--bundle", output)
     assert result.returncode == 0 and backcalculated["receipt"]["passed"]
+
+
+def test_r1_p1_3_relative_fixture_routes_002_csv_backcalc(tmp_path: Path) -> None:
+    bundle = tmp_path / "bundle"
+    generate(bundle, FIXTURE_002)
+    relative_fixture = Path("backend/app/experimental/vibe_lit_ipd/fixtures/syn_pseudo_lit_002.json")
+    result = subprocess.run([sys.executable, "-m", "backend.app.experimental.vibe_lit_ipd", "backcalc", "--csv", str(bundle / "outputs/syn_ipd.csv"), "--fixture", str(relative_fixture)], cwd=ROOT, capture_output=True, text=True, check=False)
+    assert result.returncode == 0 and json.loads(result.stdout)["receipt"]["passed"]
+
+
+@pytest.mark.parametrize("arguments,code", [
+    (["--metric-id", "metric.rws.syn_os_survival_draft@0.1.0"], "SEM_DRAFT_BLOCKED_IN_CONFIRMATORY"),
+    (["--metric-id", "metric.rws.unregistered@1.0.0"], "SEM_UNREGISTERED_METRIC"),
+    (["--seed", "-999"], "LIT_SEED_NOT_FIXED"),
+    (["--seed", "12345"], "LIT_SEED_NOT_FIXED"),
+])
+def test_r1_p1_3_slice2_cli_does_not_ignore_metric_or_seed(tmp_path: Path, arguments: list[str], code: str) -> None:
+    output = tmp_path / "rejected"
+    result, payload = cli("generate", "--literature-id", "SYN-PSEUDO-LIT-002", "--output", output, *arguments)
+    assert result.returncode == 2 and payload["diagnostic"]["error_code"] == code
+    assert not output.exists()
+
+
+def test_r1_p1_3_fixture_and_csv_symlink_rejected_before_read(tmp_path: Path) -> None:
+    link = tmp_path / "fixture_link.json"
+    link.symlink_to(FIXTURE_002)
+    result, payload = cli("generate", "--fixture", link, "--output", tmp_path / "rejected")
+    assert result.returncode == 2 and payload["diagnostic"]["error_code"] == "CTR_SCHEMA_INVALID"
+    bundle = tmp_path / "bundle"
+    generate(bundle, FIXTURE_002)
+    csv_link = tmp_path / "csv_link.csv"
+    csv_link.symlink_to(bundle / "outputs/syn_ipd.csv")
+    result, payload = cli("backcalc", "--csv", csv_link, "--fixture", FIXTURE_002)
+    assert result.returncode == 2 and payload["diagnostic"]["error_code"] == "CTR_SCHEMA_INVALID"
+
+
+def test_r1_p1_3_slice1_bad_json_preserves_boundary_code(tmp_path: Path) -> None:
+    fixture = tmp_path / "broken.json"
+    fixture.write_bytes(b"not json")
+    result, payload = cli("generate", "--fixture", fixture, "--output", tmp_path / "rejected")
+    assert result.returncode == 2 and payload["diagnostic"]["error_code"] == "CTR_SYNTHETIC_BOUNDARY_VIOLATION"
+
+
+def test_r1_p2_3_input_parent_traversal_and_redteam_atomic_output(tmp_path: Path) -> None:
+    copied = tmp_path / "fixture.json"
+    copied.write_bytes(FIXTURE_002.read_bytes())
+    with pytest.raises(GateError) as caught:
+        read_input_bytes(tmp_path / "child" / ".." / "fixture.json")
+    assert caught.value.diagnostic["error_code"] == "CTR_SCHEMA_INVALID"
+    target = tmp_path / "suite"
+    assert run(target)["summary"]["all_passed"]
+    assert (target / "redteam_scorecard.json").is_file()
+    assert not list(tmp_path.glob(".t147-redteam-stage-*"))
+    with pytest.raises(GateError) as caught:
+        run(target)
+    assert caught.value.diagnostic["error_code"] == "CTR_SCHEMA_INVALID"
+
+
+def test_r1_p2_2_replay_uses_static_file_list_and_drift_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.experimental.vibe_lit_ipd import slice2
+    bundle = tmp_path / "bundle"
+    generate(bundle, FIXTURE_002)
+    monkeypatch.setattr(slice2, "_bundle_files", lambda _fixture: (_ for _ in ()).throw(AssertionError("regenerated before hash")))
+    assert replay(bundle)["verdict"] == "REPLAY_EXACT"
+    drift = replay(bundle, environment_override={"python_version": "synthetic-drift", "generator": "stdlib-random-v1"})
+    assert drift["verdict"] == "REPLAY_WITHIN_TOLERANCE" and drift["environment_status"] == "ENV_DRIFT_WARN"
+
+
+def test_r1_p2_2_resealed_real_numeric_deviation_exceeds_tolerance(tmp_path: Path) -> None:
+    bundle = tmp_path / "bundle"
+    generate(bundle, FIXTURE_002)
+    metrics_path = bundle / "outputs/primary_metrics.json"
+    metrics = json.loads(metrics_path.read_bytes())
+    metrics["arm_exp.events"] = "96"
+    metrics_path.write_bytes(json_file_bytes(metrics))
+    report_path = bundle / "outputs/report_rendered.md"
+    report_path.write_bytes(report_path.read_bytes().replace(b"arm_exp.events -->95", b"arm_exp.events -->96", 1))
+    _reseal(bundle)
+    with pytest.raises(GateError) as caught:
+        replay(bundle)
+    assert caught.value.diagnostic["error_code"] == "REPLAY_MISMATCH"
+    assert caught.value.diagnostic["field_path"] == "outputs/primary_metrics.json.arm_exp.events"
+    assert caught.value.diagnostic["evidence"]["tolerance"] == 0
 
 
 def test_s2_ac03_declared_matrix_and_subgroup_correlation_gate(tmp_path: Path) -> None:

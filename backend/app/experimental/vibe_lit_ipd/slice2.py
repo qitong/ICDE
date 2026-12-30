@@ -14,6 +14,7 @@ import os
 import platform
 import random
 import re
+import stat
 import statistics
 import tempfile
 from datetime import date
@@ -21,8 +22,8 @@ from pathlib import Path
 
 from . import DISCLAIMER, WATERMARKS
 from .common import GateError, canonical_json, content_hash, json_file_bytes, sha256_bytes
-from .contracts import check_report, gate, strict_object
-from .pipeline import _arm_survival_records, _assert_safe_output_path, _bundle_root, _offline_guard, _read_bundle_file
+from .contracts import check_report, gate, strict_object, validate_semantics
+from .pipeline import VERIFIED_METRIC, _arm_survival_records, _assert_safe_output_path, _bundle_root, _offline_guard, _read_bundle_file
 
 ROOT = Path(__file__).parent
 FIXTURE_002 = ROOT / "fixtures" / "syn_pseudo_lit_002.json"
@@ -30,6 +31,12 @@ FIXTURE_003 = ROOT / "fixtures" / "syn_pseudo_lit_003.json"
 FIXTURES = {"SYN-PSEUDO-LIT-002": FIXTURE_002, "SYN-PSEUDO-LIT-003": FIXTURE_003}
 SCORE_COLUMNS = ["subject_id", "visit", "predicted_control"]
 LIT002_COLUMNS = ["subject_id", "arm", "time", "event", "index_date", "age_years", "risk_score", "subgroup_high"]
+INPUT_PATHS = {"inputs/pseudo_literature.json", "inputs/semantic_snapshot.json", "inputs/generation_contract.json"}
+COMMON_OUTPUT_PATHS = {"outputs/backcalc_receipt.json", "outputs/primary_metrics.json", "outputs/report_rendered.md", "outputs/.vd_dataset_manifest.json"}
+EXPECTED_PATHS = {
+    "SYN-PSEUDO-LIT-002": INPUT_PATHS | COMMON_OUTPUT_PATHS | {"outputs/syn_ipd.csv"},
+    "SYN-PSEUDO-LIT-003": INPUT_PATHS | COMMON_OUTPUT_PATHS | {"outputs/subjects.csv", "outputs/outcomes.csv", "outputs/scores.csv"},
+}
 
 
 def _check(rule: str, code: str, path: str, expected: float, actual: float, tolerance: float) -> dict:
@@ -152,13 +159,32 @@ def validate_fixture(fixture: object) -> dict:
     return data
 
 
-def load_fixture(path: Path) -> dict:
+def read_input_bytes(path: Path) -> bytes:
+    """Read only a regular local input after rejecting traversal and symlinks."""
+    if ".." in path.parts:
+        gate("CTR_SCHEMA_INVALID", str(path), "path without parent traversal", str(path))
     absolute = Path(os.path.abspath(path))
-    if path.is_symlink() or any(parent.is_symlink() and str(parent) not in ("/tmp", "/var") for parent in absolute.parents):
-        gate("CTR_SCHEMA_INVALID", "fixture", "non-symlink local fixture", str(path))
+    if absolute.is_symlink() or any(parent.is_symlink() and not (platform.system() == "Darwin" and str(parent) in ("/tmp", "/var") and str(parent.resolve()) == "/private" + str(parent)) for parent in absolute.parents):
+        gate("CTR_SCHEMA_INVALID", str(path), "non-symlink local input", "symlink path component")
     try:
-        data = json.loads(path.read_bytes())
-    except (OSError, ValueError) as exc:
+        fd = os.open(absolute, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                gate("CTR_SCHEMA_INVALID", str(path), "regular input file", "non-regular file")
+            with os.fdopen(fd, "rb") as file:
+                fd = -1
+                return file.read()
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    except OSError as exc:
+        gate("CTR_SCHEMA_INVALID", str(path), "readable regular input file", str(exc))
+
+
+def load_fixture(path: Path) -> dict:
+    try:
+        data = json.loads(read_input_bytes(path))
+    except ValueError as exc:
         gate("CTR_SCHEMA_INVALID", "fixture", "valid JSON object", str(exc))
     return validate_fixture(data)
 
@@ -193,6 +219,9 @@ def _subgroup_cox_hr(times: list[float], events: list[int], groups: list[int]) -
 def _make_002(fixture: dict) -> bytes:
     rng = random.Random(fixture["seed"])
     rows = []
+    # This signed v0.1 fixture binds the only nonzero off-diagonal pair to
+    # age_years/risk_score. Additional nonzero pairs require a new sampler;
+    # current BC-05a independently rejects them rather than inventing links.
     target_rho = fixture["dependence_spec"]["correlation_matrix"][0][1]
     # Gaussian copula: Pearson correlation 2 sin(pi*rho_S/6) yields the
     # declared rank correlation in the continuous bivariate normal case.
@@ -350,6 +379,8 @@ def backcalc_003(files: dict[str, bytes], fixture: dict) -> dict:
             gate("LIT_BACKCALC_TABLE1_EXCEEDED", f"outcomes.visit{visit}", "at least half observed", len(present))
         expected_mean = 100 + 2 * visit + fixture["arm_effect_per_visit"] * visit / 2
         checks.append(_check("BC-LONG-MEAN", "LIT_BACKCALC_TABLE1_EXCEEDED", f"outcomes.visit{visit}.mean", expected_mean, statistics.mean(present), 3.5))
+        # outcome_sd is the latent residual SD (10), while marginal SD also
+        # includes baseline-age and arm-shift variance (~10.6-10.9 here).
         checks.append(_check("BC-LONG-SD", "LIT_BACKCALC_TABLE1_EXCEEDED", f"outcomes.visit{visit}.sd", fixture["outcome_sd"], statistics.stdev(present), 3.5))
         if visit:
             missing = (len(ids) - len(present)) / len(ids)
@@ -357,6 +388,8 @@ def backcalc_003(files: dict[str, bytes], fixture: dict) -> dict:
     for left, right in zip(visits, visits[1:]):
         pairs = [(values[(subject_id, str(left))], values[(subject_id, str(right))]) for subject_id in ids if values[(subject_id, str(left))] is not None and values[(subject_id, str(right))] is not None]
         correlation = _corr([a for a, _ in pairs], [b for _, b in pairs])
+        # Shared age effect raises observed marginal r (~.69-.71) above the
+        # latent AR(1) parameter .65; the declared .15 gate covers this gap.
         checks.append(_check("BC-LONG-CORR", "LIT_HALLUCINATED_CORRELATION", f"outcomes.visit{left}__{right}", fixture["visit_autocorrelation"], correlation, .15))
     return {"schema_version": "vd.lit_ipd.backcalc/0.1", "SYNTHETIC_FIXTURE": True, "watermarks": WATERMARKS, "disclaimer": DISCLAIMER, "literature_id": fixture["literature_id"], "passed": True, "checks": checks, "score_manifest": fixture["score_manifest"]}
 
@@ -396,7 +429,11 @@ def _report(metrics: dict[str, str], literature_id: str) -> bytes:
 
 
 def _snapshot() -> dict:
-    snapshot = {"schema_version": "vd.semantic/0.1", "metrics": [{"metric_id": "metric.rws.synthetic_survival@1.0.0", "status": "verified", "knowledge_origin": "modeled"}], "aliases": {}, "vqrs": {}}
+    snapshot = {"schema_version": "vd.semantic/0.1", "metrics": [
+        {"metric_id": VERIFIED_METRIC, "status": "verified", "knowledge_origin": "modeled"},
+        {"metric_id": "metric.rws.synthetic_survival@1.0.0", "status": "verified", "knowledge_origin": "modeled"},
+        {"metric_id": "metric.rws.syn_os_survival_draft@0.1.0", "status": "draft", "knowledge_origin": "learned"},
+    ], "aliases": {}, "vqrs": {}}
     snapshot["snapshot_sha256"] = content_hash(snapshot, "snapshot_sha256")
     return snapshot
 
@@ -438,8 +475,12 @@ def _bundle_files(fixture: dict) -> dict[str, bytes]:
     return files
 
 
-def generate(output: Path, fixture_path: Path) -> dict:
+def generate(output: Path, fixture_path: Path, metric_id: str = VERIFIED_METRIC, seed: int | None = None) -> dict:
     fixture = load_fixture(fixture_path)
+    if seed is not None and (type(seed) is not int or seed < 0 or seed != fixture["seed"]):
+        gate("LIT_SEED_NOT_FIXED", "generation_contract.seed", fixture["seed"], seed)
+    snapshot = _snapshot()
+    validate_semantics({key: snapshot[key] for key in ("schema_version", "metrics", "aliases", "vqrs")}, {"metric_ref": metric_id, "mode": "generation", "rigor": "confirmatory", "index_date": "2020-01-01"})
     files = _bundle_files(fixture)
     target = _assert_safe_output_path(output)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -464,10 +505,10 @@ def is_slice2_bundle(bundle: Path) -> bool:
         manifest = json.loads(data)
     except (ValueError, TypeError):
         return False
-    return isinstance(manifest, dict) and manifest.get("fixture_id") in FIXTURES
+    return isinstance(manifest, dict) and isinstance(manifest.get("fixture_id"), str) and manifest["fixture_id"] in FIXTURES
 
 
-def replay(bundle: Path, *, environment_override: dict | None = None, result_delta: float = 0, strict_environment: bool = False) -> dict:
+def replay(bundle: Path, *, environment_override: dict | None = None, strict_environment: bool = False) -> dict:
     root = _bundle_root(bundle)
     manifest_data = _read_bundle_file(root, "bundle_manifest.json", "sealed manifest")
     seal = _read_bundle_file(root, "bundle_manifest.sha256", "detached seal")
@@ -481,10 +522,9 @@ def replay(bundle: Path, *, environment_override: dict | None = None, result_del
     if manifest["manifest_sha256"] != content_hash(manifest, "manifest_sha256"):
         gate("HASH_TAMPERED", "bundle_manifest.json", content_hash(manifest, "manifest_sha256"), manifest["manifest_sha256"], "RPL-R01")
     fixture_id = manifest["fixture_id"]
-    if fixture_id not in FIXTURES or manifest["schema_version"] != "vd.replay/0.1" or manifest["SYNTHETIC_FIXTURE"] is not True or manifest["watermarks"] != WATERMARKS:
+    if not isinstance(fixture_id, str) or fixture_id not in FIXTURES or manifest["schema_version"] != "vd.replay/0.1" or manifest["SYNTHETIC_FIXTURE"] is not True or manifest["watermarks"] != WATERMARKS:
         gate("REPLAY_MISMATCH", "bundle_manifest.json", "supported watermarked Slice 2 bundle", manifest, "RPL-R02")
-    expected_paths = set(_bundle_files(load_fixture(FIXTURES[fixture_id]))) - {"bundle_manifest.json", "bundle_manifest.sha256"}
-    files_manifest = strict_object(manifest["files"], expected_paths, set(), "bundle_manifest.json.files", "REPLAY_MISMATCH")
+    files_manifest = strict_object(manifest["files"], EXPECTED_PATHS[fixture_id], set(), "bundle_manifest.json.files", "REPLAY_MISMATCH")
     frozen = {}
     for name, expected in files_manifest.items():
         raw = _read_bundle_file(root, name, expected)
@@ -516,14 +556,26 @@ def replay(bundle: Path, *, environment_override: dict | None = None, result_del
         raise GateError("REPLAY_MISMATCH", "VD-MVP-04", "RPL_REPORT_BACKCALC_MISMATCH", exc.diagnostic["field_path"], exc.diagnostic["evidence"]["expected"], exc.diagnostic["evidence"]["actual"], "Restore the rendered report from the sealed primary metrics table.") from exc
     with _offline_guard():
         regenerated = build_outputs(fixture)
+    if frozen["outputs/primary_metrics.json"] != regenerated["outputs/primary_metrics.json"]:
+        original_metrics = json.loads(regenerated["outputs/primary_metrics.json"])
+        for name, original in original_metrics.items():
+            observed = metrics.get(name)
+            try:
+                expected_number = float(original.rstrip("%"))
+                observed_number = float(observed.rstrip("%"))
+            except (AttributeError, TypeError, ValueError):
+                continue
+            tolerance = 0 if name.endswith((".events", ".subjects", ".observed")) or name == "subjects" else 1e-8
+            if abs(observed_number - expected_number) > tolerance:
+                raise GateError("REPLAY_MISMATCH", "VD-MVP-04", "RPL-R04", "outputs/primary_metrics.json." + name, expected_number, observed_number, "Restore the frozen numerical output from reviewed inputs.", tolerance=tolerance)
     for name, data in regenerated.items():
         if frozen[name] != data:
             gate("REPLAY_MISMATCH", name, sha256_bytes(data), sha256_bytes(frozen[name]), "RPL-R04")
     current = environment_override if environment_override is not None else {"python_version": platform.python_version(), "generator": "stdlib-random-v1"}
     drift = current != manifest["environment_fingerprint"]
-    if result_delta and abs(result_delta) > 1e-8 or strict_environment and drift:
-        gate("REPLAY_MISMATCH", "environment_fingerprint", "frozen environment and exact outputs", {"environment": current, "result_delta": result_delta}, "RPL-R04")
-    return {"verdict": "REPLAY_EXACT" if not drift else "ENV_DRIFT_WARN", "environment_status": "MATCH" if not drift else "ENV_DRIFT_WARN", "files_verified": len(frozen), "outputs_byte_exact": True, "backcalc_passed": True, "bundle": str(root)}
+    if strict_environment and drift:
+        gate("REPLAY_MISMATCH", "environment_fingerprint", "frozen environment", current, "RPL-R04")
+    return {"verdict": "REPLAY_EXACT" if not drift else "REPLAY_WITHIN_TOLERANCE", "environment_status": "MATCH" if not drift else "ENV_DRIFT_WARN", "files_verified": len(frozen), "outputs_byte_exact": True, "backcalc_passed": True, "bundle": str(root)}
 
 
 def backcalc_bundle(bundle: Path) -> dict:

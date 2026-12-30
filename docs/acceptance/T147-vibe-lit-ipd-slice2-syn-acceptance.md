@@ -45,3 +45,20 @@ git diff --name-only origin/main
 ## 分支隔离的如实说明
 
 本片使用 `qitong/icde-vibe-data-slice2a`，以避免触发 Slice 1 遗留的分支名及文件白名单检查（`backend/tests/test_t147_vibe_lit_ipd_slice1.py:456-473`）。该检查最初面向首片纯新增交付，与本片必须新增测试/文档及修改实验模块的范围冲突。我们未修改 Slice 1 测试，而在 Slice 2 测试中增加本片更严格的 diff 和 uploads 边界断言；待 PR #65/#68 合入后可单独清理遗留检查。
+
+## R1 异构盲审修复记录
+
+盲审基线报告：`/Users/qitonghu/.orca/bots/pis/deliverables/icde-t147-slice2a-pr73-review-65de432.md`，SHA-256 `34ef7eda0cfcca361a89ae1e4598c9d0a880ef24115b35fccc09fee5ed1fee7d`。报告对旧 HEAD `65de432` 给出 0 P0 / 4 P1 / 4 P2；以下是本轮逐项修复，仍须以新 HEAD CI 和独立复核为准。
+
+R1 最终本地回归：Slice 1 **57/57**、Slice 2 **76/76**，合计 **133 passed**；全量后端 **704/704 passed**。`/tmp/t147-slice2a-r1-verify` 的 CLI 实跑覆盖 Slice 1 demo、002/003 generate、repo 相对路径 002 CSV backcalc、003 bundle backcalc、两套 replay 与 redteam；重放均为 `REPLAY_EXACT`，反算分别 42/14 检查，红队 **13/13** 命中且 **2/2** 干净对照通过；临时目录已清理。
+
+| 问题 | 修复与反回归证据 |
+| --- | --- |
+| P1-1 | `ForkLedger.verify` 拒绝非对象条目与契约、空白原因、首条伪造 `previous_entry_sha256`，统一 `CTR_INVISIBLE_FORK_DETECTED`；`entries` 拒绝 `..` 和祖先符号链接。新增对应参数化负例。 |
+| P1-2 | Schema `const` / `enum` 改为递归类型敏感 JSON 比较；新增布尔/整数、嵌套对象/数组绕过负例。 |
+| P1-3 | CLI 在读取 fixture/CSV 前检查路径、无符号链接与穿越；002 相对 fixture 路径正确路由；Slice 2 `--metric-id` 进入语义门，`--seed` 必须等于签名种子；旧 Slice 1 损坏 JSON 错误码保持。 |
+| P1-4 | 语义层拒绝非 `list[str]` 日历系统、`learned+verified`、非法 Join 基数及非布尔声明，并拦截指向 draft/learned 的 VQR 确认请求。 |
+| P2-1 | 时间零点校验使用冻结默认截止日 `2026-12-30`，允许显式 `data_cutoff_date`，无运行当天时钟漂移。 |
+| P2-2 | Replay 使用静态预期文件清单；环境漂移返回 `REPLAY_WITHIN_TOLERANCE` 与 `ENV_DRIFT_WARN`；08b 超容差由真实封存数值改动和独立重算触发，不使用 `result_delta` 钩子。 |
+| P2-3 | fixture 读取仅在 Darwin 豁免系统 `/tmp`/`/var` 链接，拒绝 `..`；红队 scorecard 经同目录临时目录与 `os.rename` 原子交付。 |
+| P2-4 | 002 当前签名矩阵仅将首对 `age_years` / `risk_score` 设为非零相关；新增其他非零对需升级采样器，当前 BC-05a 对不符关系失败关闭。003 的 `outcome_sd=10` 是潜在残差 SD；年龄基线和双臂访视效应使理论边际 SD 约 `10.6–10.9`，观测相邻访视相关约 `0.69–0.71` 高于潜在 AR(1) 参数 `0.65`；这些口径差异仅用于合成门控，不作临床结论。 |
