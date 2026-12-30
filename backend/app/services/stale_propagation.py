@@ -1083,7 +1083,8 @@ def re_derive_dataset(
                 )
             )
 
-        ScriptRevisionService.ensure_initial_revision(db, script)
+        latest_rev = ScriptRevisionService.ensure_initial_revision(db, script)
+        executed_rev_num = script.current_revision_number or latest_rev.revision_number
 
         # Replace superseded DERIVED_FROM lineage edges cleanly so old version ghost edges never linger
         prior_derived_edges = (
@@ -1098,6 +1099,8 @@ def re_derive_dataset(
         for edge in prior_derived_edges:
             if edge.parent_id == target_source.id and kept_target_edge is None:
                 edge.script_id = script.id
+                edge.script_revision_number = executed_rev_num
+                edge.script_code_sha256 = script.code_sha256 or latest_rev.code_sha256
                 kept_target_edge = edge
             else:
                 db.delete(edge)
@@ -1110,6 +1113,8 @@ def re_derive_dataset(
                     child_id=target_dataset.id,
                     relationship="DERIVED_FROM",
                     script_id=script.id,
+                    script_revision_number=executed_rev_num,
+                    script_code_sha256=script.code_sha256 or latest_rev.code_sha256,
                 )
             )
 
@@ -1137,6 +1142,15 @@ def re_derive_dataset(
         if raw_snapshot is not None:
             guard.verify_raw_files_unchanged(raw_snapshot)
 
+        from app.services.governance_audit_service import append_event, digest_structured
+        audit_code_sha = script.code_sha256 or ScriptRevisionService.ensure_initial_revision(
+            db, script
+        ).code_sha256
+        append_event(db, project_id=bound_project_id, event_type="dataset_rederived",
+                     asset_id=target_dataset.id, asset_sha256=digest_structured({
+                         "dataset_id": target_dataset.id, "source_id": target_source.id,
+                         "script_sha256": audit_code_sha,
+                     }))
         db.commit()
     except Exception as exc:
         db.rollback()

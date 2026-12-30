@@ -26,6 +26,7 @@ from app.services.report_renderer import (CURRENT_FORMAT_VERSION, CURRENT_TEMPLA
                                            ReportRenderError, build_docx, build_pdf,
                                            render_report_content, verify_exported_bytes)
 from app.services.report_sources import ReportSourceError, SourceBundle, build_report_sources
+from app.services.governance_audit_service import append_event, digest_bytes, digest_structured
 
 
 router = APIRouter(prefix="/api/projects", tags=["reports"])
@@ -247,6 +248,9 @@ def create_report(project_id: str, payload: CreateReportRequest, db: Session = D
     )
     report.snapshot = {**report.snapshot, "_fingerprint": _read_only_fingerprint(report, db)}
     db.add(report)
+    db.flush()
+    append_event(db, project_id=project_id, event_type="table1_confirmed",
+                 asset_id=report.id, asset_sha256=digest_structured(bundle.table1))
     db.commit()
     db.refresh(report)
     return _payload(report)
@@ -349,6 +353,10 @@ def verify_report(project_id: str, report_id: str, db: Session = Depends(get_db)
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     report.status = "verified"
     report.verified_revision = report.revision
+    append_event(db, project_id=project_id, event_type="report_verified_or_exported",
+                 asset_id=report.id, asset_sha256=digest_structured({
+                     "revision": report.revision, "source_digest": report.source_digest,
+                 }))
     db.commit()
     db.refresh(report)
     return _payload(report)
@@ -389,6 +397,9 @@ def export_report(project_id: str, report_id: str,
         raise HTTPException(status_code=409, detail=f"REPORT_EXPORT_INVALID:{exc}") from exc
     media_type = ("application/vnd.openxmlformats-officedocument.wordprocessingml.document"
                   if format == "docx" else "application/pdf")
+    append_event(db, project_id=project_id, event_type="report_verified_or_exported",
+                 asset_id=report.id, asset_sha256=digest_bytes(data))
+    db.commit()
     return Response(content=data, media_type=media_type,
                     headers={"Content-Disposition": f'attachment; filename="icde-report-{report.id}.{format}"',
                              "Cache-Control": "no-store"})

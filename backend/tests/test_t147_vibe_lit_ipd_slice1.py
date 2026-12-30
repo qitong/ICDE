@@ -471,6 +471,12 @@ def test_t147_repo_and_upload_boundary(tmp_path: Path) -> None:
         if "t147" in branch.lower():
             assert all(path.startswith(allowed) for path in changed)
             assert all(not subprocess.check_output(["git", "ls-tree", "--name-only", "origin/main", "--", path], cwd=ROOT, text=True).strip() for path in changed)
+        else:
+            # Later feature branches may change their own modules and this test file.
+            # Keep T147's no-overwrite check scoped to its feature paths.
+            t147_paths = ("backend/app/experimental/", "docs/prd/T147-vibe-lit-ipd-slice1-", "docs/acceptance/T147-vibe-lit-ipd-slice1-")
+            t147_changed = [path for path in changed if path.startswith(t147_paths)]
+            assert all(not subprocess.check_output(["git", "ls-tree", "--name-only", "origin/main", "--", path], cwd=ROOT, text=True).strip() for path in t147_changed)
 
 
 def test_canonical_json_normalizes_negative_zero_and_rejects_nonfinite() -> None:

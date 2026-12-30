@@ -517,6 +517,9 @@ describe('PIS-F14 (ICDE#14) Frontend Session Persistence Recovery & SessionAudit
           turns: [],
         });
       }
+      if (url.includes('/api/projects/syn-proj-refresh-e2e/governance-audit')) {
+        return jsonResp({ events: [], total: 0, offset: 0, limit: 50, disclaimer: 'SYN' });
+      }
       if (url.includes('/api/chat/conversations/conv-syn-e2e-01?')) {
         return jsonResp({
           id: 'conv-syn-e2e-01',
@@ -604,6 +607,24 @@ describe('PIS-F14 (ICDE#14) Frontend Session Persistence Recovery & SessionAudit
     expect(
       container.querySelector('[data-testid="audit-metric-total-tokens"]')?.textContent
     ).toBe('400');
+
+    await act(async () => {
+      (container.querySelector('[aria-label="打开课题级数据治理审计"]') as HTMLButtonElement).click();
+    });
+    expect(container.querySelector('[data-testid="session-audit-drawer"]')).toBeNull();
+    expect(container.querySelector('[aria-label="课题级数据治理审计轨迹"]')).not.toBeNull();
+
+    await act(async () => {
+      (container.querySelector('[data-testid="toggle-capabilities-drawer-btn"]') as HTMLButtonElement).click();
+    });
+    expect(container.querySelector('[aria-label="课题级数据治理审计轨迹"]')).toBeNull();
+    expect(container.querySelector('[data-testid="capabilities-drawer"]')).not.toBeNull();
+
+    await act(async () => {
+      (container.querySelector('[aria-label="打开课题级数据治理审计"]') as HTMLButtonElement).click();
+    });
+    expect(container.querySelector('[data-testid="capabilities-drawer"]')).toBeNull();
+    expect(container.querySelector('[aria-label="课题级数据治理审计轨迹"]')).not.toBeNull();
 
     localStorage.clear();
   });

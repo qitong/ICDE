@@ -1053,7 +1053,7 @@ def test_f15_5_isolation_17_table_cascade_delete_secret_scrubber_manifest_and_tr
                     )
                 ).fetchall()
             }
-            assert actual_tables == expected_17_tables | {"reports"}
+            assert actual_tables == expected_17_tables | {"reports", "governance_audit_events"}
             for populated_tbl in expected_17_tables - {"llm_settings"}:
                 cnt = conn.execute(text(f'SELECT COUNT(*) FROM "{populated_tbl}"')).scalar()
                 assert cnt and cnt >= 1, f"Expected populated table {populated_tbl} before delete"
@@ -1066,6 +1066,7 @@ def test_f15_5_isolation_17_table_cascade_delete_secret_scrubber_manifest_and_tr
             for tbl_name in sorted(expected_17_tables):
                 rem = conn.execute(text(f'SELECT COUNT(*) FROM "{tbl_name}"')).scalar()
                 assert rem == 0, f"Table {tbl_name} still has {rem} row(s) after project deletion"
+            assert conn.execute(text("SELECT COUNT(*) FROM governance_audit_events")).scalar() == 0
     finally:
         sa_event.remove(engine, "connect", _enable_sqlite_fk)
 
@@ -1785,7 +1786,7 @@ def test_f15_7_joint_f22_lineage_write_path_references_bm25_and_17_table_cascade
                     )
                 ).fetchall()
             }
-            assert actual_tables == expected_17_tables | {"reports"}
+            assert actual_tables == expected_17_tables | {"reports", "governance_audit_events"}
 
         del_joint = client.delete(f"/api/projects/{pid_joint}")
         assert del_joint.status_code == 204, del_joint.text
@@ -1859,6 +1860,9 @@ def test_f15_7_joint_f22_lineage_write_path_references_bm25_and_17_table_cascade
             for tbl_name, (sql_q, params) in sorted(project_scoped_queries.items()):
                 rem = conn.execute(text(sql_q), params).scalar()
                 assert rem == 0, f"Table {tbl_name} still has {rem} row(s) for SYN-JOINT-F22-F15"
+            assert conn.execute(text(
+                "SELECT COUNT(*) FROM governance_audit_events WHERE project_id = :pid"
+            ), {"pid": pid_joint}).scalar() == 0
 
         for p in joint_ds_dirs:
             assert not p.exists(), f"Disk path {p} still exists after deleting SYN-JOINT-F22-F15"
@@ -1891,6 +1895,7 @@ def test_f15_7_joint_f22_lineage_write_path_references_bm25_and_17_table_cascade
             for tbl_name in sorted(expected_17_tables):
                 total_rem = conn.execute(text(f'SELECT COUNT(*) FROM "{tbl_name}"')).scalar()
                 assert total_rem == 0, f"Table {tbl_name} still has {total_rem} row(s)"
+            assert conn.execute(text("SELECT COUNT(*) FROM governance_audit_events")).scalar() == 0
         assert [p for p in upload_dir.rglob("*") if p.is_file()] == []
     finally:
         sa_event.remove(engine, "connect", _enable_sqlite_fk)

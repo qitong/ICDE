@@ -49,6 +49,7 @@ from ..schemas.dataset import (
 from ..schemas.script import DeriveDatasetRequest
 from ..schemas.subject_coverage import SubjectCoverageRequest, SubjectCoverageResponse
 from ..services.codebook_service import CodebookService
+from ..services.governance_audit_service import append_event, digest_structured
 from ..services.dataset_concurrency import (
     _EPHEMERAL_UPLOAD_HMAC_KEY,
     _EPHEMERAL_UPLOAD_LOCK,
@@ -1207,6 +1208,13 @@ async def upload_files(
                         dataset_folder,
                         required_files=moved_final_paths,
                     )
+                    if dataset.project_id:
+                        append_event(
+                            db, project_id=dataset.project_id, event_type="raw_upload_locked",
+                            asset_id=dataset.id,
+                            asset_sha256=(staged_items[0].sha256 if len(staged_items) == 1 else
+                                          digest_structured(sorted(item.sha256 for item in staged_items))),
+                        )
 
                 try:
                     db.commit()
