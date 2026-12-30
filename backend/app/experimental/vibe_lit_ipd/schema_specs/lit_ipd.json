@@ -1,0 +1,759 @@
+{
+  "$id": "vd.lit_ipd/0.1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "back_calculation_gate": {
+      "properties": {
+        "checks": {
+          "description": "详见 3.3 节反算验收门控表",
+          "type": "object"
+        },
+        "halt_on_any_critical_fail": {
+          "const": true
+        },
+        "llm_free_verification": {
+          "const": true
+        },
+        "thresholds_note": {
+          "const": "拟议设计门槛，非实测",
+          "type": "string"
+        }
+      },
+      "required": [
+        "llm_free_verification",
+        "halt_on_any_critical_fail",
+        "thresholds_note",
+        "checks"
+      ],
+      "type": "object"
+    },
+    "baseline_table_spec": {
+      "additionalProperties": false,
+      "properties": {
+        "arms_marginals": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "arm_id": {
+                "type": "string"
+              },
+              "categorical_vars": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "levels": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "count": {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "label": {
+                            "type": "string"
+                          },
+                          "proportion": {
+                            "maximum": 1,
+                            "minimum": 0,
+                            "type": "number"
+                          }
+                        },
+                        "required": [
+                          "label",
+                          "count",
+                          "proportion"
+                        ],
+                        "type": "object"
+                      },
+                      "minItems": 2,
+                      "type": "array"
+                    },
+                    "semantic_attr_ref": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "var_name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "var_name",
+                    "levels"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "continuous_vars": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "distribution_family_assumption": {
+                      "enum": [
+                        "normal",
+                        "truncated_normal",
+                        "lognormal",
+                        "gamma",
+                        "beta_scaled"
+                      ],
+                      "type": "string"
+                    },
+                    "max_bound": {
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    },
+                    "mean": {
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    },
+                    "median": {
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    },
+                    "min_bound": {
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    },
+                    "missing_rate": {
+                      "default": 0.0,
+                      "maximum": 0.5,
+                      "minimum": 0,
+                      "type": "number"
+                    },
+                    "q1": {
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    },
+                    "q3": {
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    },
+                    "sd": {
+                      "exclusiveMinimum": 0,
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    },
+                    "semantic_attr_ref": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "summary_type": {
+                      "enum": [
+                        "mean_sd",
+                        "median_iqr",
+                        "median_range"
+                      ],
+                      "type": "string"
+                    },
+                    "unit": {
+                      "type": "string"
+                    },
+                    "var_name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "var_name",
+                    "unit",
+                    "summary_type",
+                    "distribution_family_assumption"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "arm_id",
+              "continuous_vars",
+              "categorical_vars"
+            ],
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "dependence_spec": {
+          "additionalProperties": false,
+          "description": "强制显式声明协变量间与协变量-结局间相关结构；缺失即触发 LIT_BASELINE_INCONSISTENT / CTR_UNDECLARED_CORRELATION",
+          "properties": {
+            "assumed_cox_betas": {
+              "additionalProperties": {
+                "type": "number"
+              },
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "correlation_matrix": {
+              "description": "当 mode=='declared_correlation_matrix' 时必填；须为对称、对角线为 1、半正定矩阵（PSD）",
+              "properties": {
+                "matrix_provenance": {
+                  "enum": [
+                    "literature_reported",
+                    "clinical_prior_assumed"
+                  ],
+                  "type": "string"
+                },
+                "spearman_rho_matrix": {
+                  "items": {
+                    "items": {
+                      "maximum": 1,
+                      "minimum": -1,
+                      "type": "number"
+                    },
+                    "type": "array"
+                  },
+                  "type": "array"
+                },
+                "var_order": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "minItems": 2,
+                  "type": "array"
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "covariate_correlation_mode": {
+              "enum": [
+                "explicit_independent",
+                "declared_correlation_matrix"
+              ],
+              "type": "string"
+            },
+            "covariate_outcome_link": {
+              "enum": [
+                "none_independent",
+                "published_subgroup_hr",
+                "assumed_cox_betas"
+              ],
+              "type": "string"
+            },
+            "subgroup_hr_targets": {
+              "items": {
+                "properties": {
+                  "level": {
+                    "type": "string"
+                  },
+                  "provenance": {
+                    "enum": [
+                      "literature_reported",
+                      "clinical_prior_assumed"
+                    ],
+                    "type": "string"
+                  },
+                  "target_hr": {
+                    "exclusiveMinimum": 0,
+                    "type": "number"
+                  },
+                  "target_hr_ci_95": {
+                    "items": {
+                      "type": "number"
+                    },
+                    "maxItems": 2,
+                    "minItems": 2,
+                    "type": [
+                      "array",
+                      "null"
+                    ]
+                  },
+                  "var_name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "var_name",
+                  "level",
+                  "target_hr",
+                  "provenance"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "covariate_correlation_mode",
+            "covariate_outcome_link"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "arms_marginals",
+        "dependence_spec"
+      ],
+      "type": "object"
+    },
+    "contract_ref": {
+      "description": "关联 VD-MVP-02 契约 ID@version（须为 mode: generation）",
+      "type": "string"
+    },
+    "generator_config": {
+      "additionalProperties": false,
+      "properties": {
+        "algorithm_version": {
+          "type": "string"
+        },
+        "baseline_algorithm_id": {
+          "enum": [
+            "independent_marginal_sampler",
+            "gaussian_copula_iman_conover",
+            "subgroup_calibrated_assignment"
+          ],
+          "type": "string"
+        },
+        "emit_synthetic_signature": {
+          "const": true
+        },
+        "output_schema_profile": {
+          "enum": [
+            "icde_table1_km_v1",
+            "omop_synth_lite_v1",
+            "cdisc_adtte_lite_v1"
+          ],
+          "type": "string"
+        },
+        "rng_algorithm": {
+          "enum": [
+            "numpy_pcg64",
+            "r_mersenne_twister"
+          ],
+          "type": "string"
+        },
+        "seed": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "survival_algorithm_id": {
+          "enum": [
+            "guyot2012_iterative_km",
+            "synthipd_svg_reconstruct"
+          ],
+          "type": "string"
+        },
+        "zero_llm_in_sampling": {
+          "const": true
+        }
+      },
+      "required": [
+        "survival_algorithm_id",
+        "baseline_algorithm_id",
+        "algorithm_version",
+        "seed",
+        "rng_algorithm",
+        "zero_llm_in_sampling",
+        "output_schema_profile",
+        "emit_synthetic_signature"
+      ],
+      "type": "object"
+    },
+    "icde_integration_binding": {
+      "properties": {
+        "handoff_artifacts": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "non_breaking_contract_version": {
+          "const": "icde-hook/0.1"
+        },
+        "preserve_modules": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "target_repo": {
+          "const": "qitong/ICDE"
+        }
+      },
+      "required": [
+        "target_repo",
+        "non_breaking_contract_version",
+        "preserve_modules",
+        "handoff_artifacts"
+      ],
+      "type": "object"
+    },
+    "km_input_spec": {
+      "additionalProperties": false,
+      "properties": {
+        "arms": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "arm_id": {
+                "type": "string"
+              },
+              "arm_label": {
+                "type": "string"
+              },
+              "censoring_notes": {
+                "type": "string"
+              },
+              "curve_points": {
+                "description": "首点必为 t=0, s=1.0；时间严格递增，生存率在数字化误差内单调不增",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "s": {
+                      "maximum": 1,
+                      "minimum": 0,
+                      "type": "number"
+                    },
+                    "t": {
+                      "minimum": 0,
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "t",
+                    "s"
+                  ],
+                  "type": "object"
+                },
+                "minItems": 2,
+                "type": "array"
+              },
+              "n_randomized": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "number_at_risk": {
+                "description": "首点 t=0 时 n_at_risk == n_randomized；随时间单调不增",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "n_at_risk": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "t": {
+                      "minimum": 0,
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "t",
+                    "n_at_risk"
+                  ],
+                  "type": "object"
+                },
+                "minItems": 2,
+                "type": "array"
+              },
+              "reported_arm_benchmarks": {
+                "properties": {
+                  "landmark_rates": {
+                    "items": {
+                      "properties": {
+                        "s_reported": {
+                          "maximum": 1,
+                          "minimum": 0,
+                          "type": "number"
+                        },
+                        "t": {
+                          "minimum": 0,
+                          "type": "number"
+                        }
+                      },
+                      "required": [
+                        "t",
+                        "s_reported"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "median_ci_95": {
+                    "items": {
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    },
+                    "maxItems": 2,
+                    "minItems": 2,
+                    "type": [
+                      "array",
+                      "null"
+                    ]
+                  },
+                  "median_survival": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "total_events_reported": {
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "arm_id",
+              "arm_label",
+              "n_randomized",
+              "curve_points",
+              "number_at_risk",
+              "reported_arm_benchmarks"
+            ],
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "between_arm_benchmarks": {
+          "properties": {
+            "experimental_arm_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "hr_model_note": {
+              "description": "如 unstratified Cox / stratified Cox（若原文献为分层 Cox 须注明）",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "published_hr": {
+              "exclusiveMinimum": 0,
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "published_hr_ci_95": {
+              "items": {
+                "exclusiveMinimum": 0,
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "published_logrank_p": {
+              "maximum": 1,
+              "minimum": 0,
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "reference_arm_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "censoring_assumption": {
+          "enum": [
+            "uniform_within_nar_interval",
+            "explicit_censor_ticks",
+            "administrative_right_tail"
+          ],
+          "type": "string"
+        },
+        "days_per_month": {
+          "default": 30.4375,
+          "type": "number"
+        },
+        "time_unit": {
+          "enum": [
+            "days",
+            "weeks",
+            "months",
+            "years"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "time_unit",
+        "censoring_assumption",
+        "arms",
+        "between_arm_benchmarks"
+      ],
+      "type": "object"
+    },
+    "literature_source_manifest": {
+      "additionalProperties": false,
+      "properties": {
+        "baseline_table_ref": {
+          "description": "如 Table 1",
+          "type": "string"
+        },
+        "citation_text": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "digitization_method": {
+          "enum": [
+            "svg_vector_extraction",
+            "raster_digitizer_manual",
+            "raster_digitizer_semi_auto",
+            "published_numeric_table",
+            "synthetic_ground_truth"
+          ],
+          "type": "string"
+        },
+        "digitization_precision": {
+          "additionalProperties": false,
+          "properties": {
+            "coordinate_source_format": {
+              "enum": [
+                "svg_path",
+                "png_300dpi_plus",
+                "pdf_vector",
+                "tabular_numeric"
+              ],
+              "type": "string"
+            },
+            "survival_axis_max_abs_err": {
+              "maximum": 0.05,
+              "minimum": 0,
+              "type": "number"
+            },
+            "time_axis_max_abs_err": {
+              "minimum": 0,
+              "type": "number"
+            }
+          },
+          "required": [
+            "time_axis_max_abs_err",
+            "survival_axis_max_abs_err",
+            "coordinate_source_format"
+          ],
+          "type": "object"
+        },
+        "digitization_tool_version": {
+          "type": "string"
+        },
+        "doi": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "endpoint_name": {
+          "description": "如 OS / PFS / DFS",
+          "type": "string"
+        },
+        "extracted_at_utc": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "extracted_by": {
+          "type": "string"
+        },
+        "km_figure_ref": {
+          "description": "如 Figure 2A",
+          "type": "string"
+        },
+        "pmid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_id": {
+          "type": "string"
+        },
+        "source_type": {
+          "enum": [
+            "published_peer_reviewed",
+            "published_preprint",
+            "synthetic_benchmark_fixture"
+          ],
+          "type": "string"
+        },
+        "trial_registry_id": {
+          "description": "如 NCT 编号；合成基准填 null",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "zero_phi_attestation": {
+          "const": true
+        }
+      },
+      "required": [
+        "source_id",
+        "source_type",
+        "citation_text",
+        "endpoint_name",
+        "km_figure_ref",
+        "baseline_table_ref",
+        "digitization_method",
+        "digitization_precision",
+        "zero_phi_attestation",
+        "extracted_by",
+        "extracted_at_utc"
+      ],
+      "type": "object"
+    },
+    "package_id": {
+      "pattern": "^litpkg\\.[a-z0-9_]+$",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "vd.lit_ipd/0.1"
+    }
+  },
+  "required": [
+    "schema_version",
+    "package_id",
+    "contract_ref",
+    "literature_source_manifest",
+    "km_input_spec",
+    "baseline_table_spec",
+    "generator_config",
+    "back_calculation_gate",
+    "icde_integration_binding"
+  ],
+  "title": "LiteratureSyntheticIPDPackage",
+  "type": "object"
+}

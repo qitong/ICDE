@@ -11,6 +11,8 @@ from . import DISCLAIMER
 from .backcalc import verify_csv
 from .common import GateError, output_envelope
 from .pipeline import FIXTURE_PATH, VERIFIED_METRIC, generate, load_fixture, replay
+from . import redteam as slice2_redteam
+from . import slice2
 
 
 class DiagnosticParser(argparse.ArgumentParser):
@@ -27,24 +29,42 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--fixture", type=Path, default=FIXTURE_PATH)
         command.add_argument("--metric-id", default=VERIFIED_METRIC)
         command.add_argument("--seed", type=int, default=2026122691)
+        command.add_argument("--literature-id", choices=sorted(slice2.FIXTURES))
     replay_command = sub.add_parser("replay")
     replay_command.add_argument("--bundle", type=Path, required=True)
     backcalc_command = sub.add_parser("backcalc")
-    backcalc_command.add_argument("--csv", type=Path, required=True)
+    backcalc_command.add_argument("--csv", type=Path)
+    backcalc_command.add_argument("--bundle", type=Path)
     backcalc_command.add_argument("--fixture", type=Path, default=FIXTURE_PATH)
+    redteam_command = sub.add_parser("redteam")
+    redteam_command.add_argument("--output", type=Path, required=True)
     try:
         args = parser.parse_args(argv)
         if args.command in ("generate", "demo"):
-            generated = generate(args.output, args.fixture, args.metric_id, args.seed)
+            fixture_path = slice2.FIXTURES[args.literature_id] if args.literature_id else args.fixture
+            if fixture_path in slice2.FIXTURES.values() or (fixture_path != FIXTURE_PATH and isinstance(probe := json.loads(fixture_path.read_bytes()), dict) and probe.get("literature_id") in slice2.FIXTURES):
+                generated = slice2.generate(args.output, fixture_path)
+            else:
+                generated = generate(args.output, fixture_path, args.metric_id, args.seed)
             result = {"status": "PASS", "command": args.command, **generated}
             if args.command == "demo":
-                result["replay"] = replay(args.output)["verdict"]
+                result["replay"] = (slice2.replay(args.output) if slice2.is_slice2_bundle(args.output) else replay(args.output))["verdict"]
         elif args.command == "replay":
-            result = {"status": "PASS", "command": "replay", **replay(args.bundle)}
-        else:
-            fixture = load_fixture(args.fixture)
-            receipt = verify_csv(args.csv.read_bytes(), fixture)
+            result = {"status": "PASS", "command": "replay", **(slice2.replay(args.bundle) if slice2.is_slice2_bundle(args.bundle) else replay(args.bundle))}
+        elif args.command == "backcalc":
+            if args.bundle:
+                receipt = slice2.backcalc_bundle(args.bundle)
+            elif args.csv:
+                if args.fixture in slice2.FIXTURES.values():
+                    receipt = slice2.backcalc_002(args.csv.read_bytes(), slice2.load_fixture(args.fixture))
+                else:
+                    fixture = load_fixture(args.fixture)
+                    receipt = verify_csv(args.csv.read_bytes(), fixture)
+            else:
+                raise GateError("CTR_SCHEMA_INVALID", "VD-MVP-02", "CTR-R01", "cli.backcalc", "--csv or --bundle", "neither supplied", "Supply a synthetic CSV or Slice 2 Replay Bundle.")
             result = {"status": "PASS", "command": "backcalc", "receipt": receipt}
+        else:
+            result = {"status": "PASS", "command": "redteam", **slice2_redteam.run(args.output)}
         print(json.dumps(output_envelope(disclaimer=DISCLAIMER, **result), ensure_ascii=False, sort_keys=True, allow_nan=False))
         return 0
     except GateError as exc:
@@ -53,7 +73,7 @@ def main(argv: list[str] | None = None) -> int:
         print(rendered, file=sys.stderr)
         print(rendered)
         return 2
-    except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError, AttributeError, IndexError) as exc:
         diagnostic = GateError("CTR_SCHEMA_INVALID", "VD-MVP-02", "CTR-R01", "cli.input", "valid signed fixture, CSV, and arguments", str(exc), "Inspect the supplied synthetic input shape and rerun with a fresh bundle path.").diagnostic
         payload = output_envelope(status="HALT", passed=False, disclaimer=DISCLAIMER, diagnostic=diagnostic)
         rendered = json.dumps(payload, ensure_ascii=False, sort_keys=True, allow_nan=False)

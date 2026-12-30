@@ -1,0 +1,975 @@
+{
+  "$defs": {
+    "LogicalEntity": {
+      "additionalProperties": false,
+      "properties": {
+        "attributes": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "allowed_values": {
+                "items": {
+                  "type": [
+                    "string",
+                    "integer",
+                    "number",
+                    "boolean"
+                  ]
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "canonical_unit": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "data_type": {
+                "enum": [
+                  "string",
+                  "integer",
+                  "float",
+                  "boolean",
+                  "date",
+                  "timestamp",
+                  "enum"
+                ],
+                "type": "string"
+              },
+              "name": {
+                "pattern": "^[a-z][a-z0-9_]*$",
+                "type": "string"
+              },
+              "nullable": {
+                "type": "boolean"
+              },
+              "role": {
+                "enum": [
+                  "primary_key",
+                  "foreign_key",
+                  "dimension",
+                  "measure_input",
+                  "time_anchor",
+                  "censor_flag"
+                ],
+                "type": "string"
+              },
+              "terminology_anchor_refs": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "name",
+              "data_type",
+              "role",
+              "nullable"
+            ],
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "description": {
+          "type": "string"
+        },
+        "entity_id": {
+          "pattern": "^entity\\.[a-z0-9_]+\\.[a-z0-9_]+$",
+          "type": "string"
+        },
+        "grain": {
+          "description": "规范粒度表达式，如 subject_id × index_date 或 project_id × fiscal_month",
+          "minLength": 1,
+          "type": "string"
+        },
+        "knowledge_origin": {
+          "enum": [
+            "modeled",
+            "learned"
+          ],
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        },
+        "primary_key": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "relationships": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "allow_cross_calendar": {
+                "default": false,
+                "type": "boolean"
+              },
+              "cardinality": {
+                "description": "硬性排除未声明 N:M；若源表存在多对多，必须先经显式去重/聚合 LogicalEntity 降阶后再声明关系",
+                "enum": [
+                  "1:1",
+                  "1:N",
+                  "N:1"
+                ],
+                "type": "string"
+              },
+              "dedup_key": {
+                "description": "1:N 方向聚合时的唯一实体去重键",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "join_keys": {
+                "items": {
+                  "properties": {
+                    "source_attr": {
+                      "type": "string"
+                    },
+                    "target_attr": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "source_attr",
+                    "target_attr"
+                  ],
+                  "type": "object"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              "rel_id": {
+                "pattern": "^rel\\.[a-z0-9_]+$",
+                "type": "string"
+              },
+              "target_entity_ref": {
+                "pattern": "^entity\\.[a-z0-9_]+\\.[a-z0-9_]+@[0-9]+\\.[0-9]+\\.[0-9]+$",
+                "type": "string"
+              },
+              "temporal_constraint": {
+                "description": "如 target.event_time >= source.index_date",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "rel_id",
+              "target_entity_ref",
+              "cardinality",
+              "join_keys",
+              "allow_cross_calendar"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "status": {
+          "enum": [
+            "draft",
+            "verified",
+            "deprecated"
+          ],
+          "type": "string"
+        },
+        "time_semantics": {
+          "additionalProperties": false,
+          "properties": {
+            "calendar_system": {
+              "enum": [
+                "iso_gregorian",
+                "calendar_month",
+                "fiscal_month",
+                "study_relative_day"
+              ],
+              "type": "string"
+            },
+            "censor_time_column": {
+              "description": "右删失/末次随访时间",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "days_per_month": {
+              "default": 30.4375,
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "event_time_column": {
+              "description": "真实临床/业务事件发生时间",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "recorded_time_column": {
+              "description": "系统录入/回款入账时间",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "time_unit": {
+              "enum": [
+                "day",
+                "month",
+                "year",
+                "timestamp_utc"
+              ],
+              "type": "string"
+            },
+            "time_zero_column": {
+              "description": "临床/纵向入组零点逻辑属性名，如 index_date",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "calendar_system",
+            "time_unit"
+          ],
+          "type": "object"
+        },
+        "verified_at": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "verified_by": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "entity_id",
+        "version",
+        "status",
+        "knowledge_origin",
+        "grain",
+        "primary_key",
+        "time_semantics",
+        "attributes",
+        "relationships"
+      ],
+      "type": "object"
+    },
+    "LogicalVQR": {
+      "additionalProperties": false,
+      "properties": {
+        "bound_entity_refs": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "bound_metric_refs": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "canonical_logical_query": {
+          "additionalProperties": false,
+          "properties": {
+            "filters": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "forbid_raw_sql_identifiers": {
+              "const": true
+            },
+            "group_by_dimensions": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "join_rel_ids": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "select_metrics": {
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            }
+          },
+          "required": [
+            "select_metrics",
+            "group_by_dimensions",
+            "filters"
+          ],
+          "type": "object"
+        },
+        "expected_invariants": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "knowledge_origin": {
+          "enum": [
+            "modeled",
+            "learned"
+          ],
+          "type": "string"
+        },
+        "offline_portable": {
+          "const": true
+        },
+        "question_patterns": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "status": {
+          "enum": [
+            "draft",
+            "verified",
+            "deprecated"
+          ],
+          "type": "string"
+        },
+        "verified_at": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "verified_by": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+          "type": "string"
+        },
+        "vqr_id": {
+          "pattern": "^vqr\\.[a-z0-9_]+\\.[a-z0-9_]+$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "vqr_id",
+        "version",
+        "status",
+        "knowledge_origin",
+        "question_patterns",
+        "bound_entity_refs",
+        "bound_metric_refs",
+        "canonical_logical_query",
+        "expected_invariants",
+        "offline_portable"
+      ],
+      "type": "object"
+    },
+    "MetricDefinition": {
+      "additionalProperties": false,
+      "properties": {
+        "aliases": {
+          "description": "用于检测口语冲突（如多个指标共享同一别名时触发 SEM_AMBIGUOUS_TERM）",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "allowed_dimensions": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "calendar_system_required": {
+          "enum": [
+            "iso_gregorian",
+            "calendar_month",
+            "fiscal_month",
+            "study_relative_day",
+            null
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "censor_rule": {
+          "properties": {
+            "administrative_censor_rule": {
+              "type": "string"
+            },
+            "censor_code": {
+              "const": 0,
+              "type": "integer"
+            },
+            "competing_risk_handling": {
+              "enum": [
+                "right_censor",
+                "fine_gray_subdist",
+                "cause_specific",
+                "not_applicable"
+              ],
+              "type": "string"
+            },
+            "event_code": {
+              "const": 1,
+              "type": "integer"
+            },
+            "event_indicator_attr": {
+              "type": "string"
+            }
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "default_aggregation": {
+          "enum": [
+            "sum",
+            "count_distinct",
+            "ratio",
+            "kaplan_meier",
+            "cox_hr",
+            "incidence_rate",
+            "mean",
+            "median"
+          ],
+          "type": "string"
+        },
+        "denominator_rule": {
+          "description": "仅引用 LogicalEntity 属性名的声明式表达式（含显式去重键）",
+          "minLength": 1,
+          "type": "string"
+        },
+        "disallowed_joins": {
+          "items": {
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "target_entity_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "target_entity_id",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "entity_ref": {
+          "pattern": "^entity\\.[a-z0-9_]+\\.[a-z0-9_]+@[0-9]+\\.[0-9]+\\.[0-9]+$",
+          "type": "string"
+        },
+        "exclusion_policy": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "knowledge_origin": {
+          "description": "硬约束：若 knowledge_origin=='learned'，则 status 仅允许为 'draft'；升级为 'verified' 必须经人工签核转为 'modeled'",
+          "enum": [
+            "modeled",
+            "learned"
+          ],
+          "type": "string"
+        },
+        "metric_id": {
+          "pattern": "^metric\\.[a-z0-9_]+\\.[a-z0-9_]+$",
+          "type": "string"
+        },
+        "numerator_rule": {
+          "description": "仅引用 LogicalEntity 属性名的声明式表达式",
+          "minLength": 1,
+          "type": "string"
+        },
+        "owner": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "replaced_by": {
+          "description": "当 status=='deprecated' 时强烈要求填写迁移目标 metric_id@version",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "enum": [
+            "draft",
+            "verified",
+            "deprecated"
+          ],
+          "type": "string"
+        },
+        "supersedes": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "terminology_anchor_refs": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "time_zero_required": {
+          "type": "boolean"
+        },
+        "verified_at": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "verified_by": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+          "type": "string"
+        },
+        "washout_window": {
+          "properties": {
+            "exclude_prior_event": {
+              "type": "boolean"
+            },
+            "exclude_prior_exposure": {
+              "type": "boolean"
+            },
+            "lookback_days": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "metric_id",
+        "version",
+        "status",
+        "knowledge_origin",
+        "entity_ref",
+        "time_zero_required",
+        "numerator_rule",
+        "denominator_rule",
+        "exclusion_policy",
+        "default_aggregation",
+        "allowed_dimensions",
+        "disallowed_joins",
+        "owner"
+      ],
+      "type": "object"
+    },
+    "PhysicalBinding": {
+      "additionalProperties": false,
+      "properties": {
+        "allow_direct_physical_query": {
+          "const": false,
+          "description": "恒为 false，确保无法绕过语义层直查物理列"
+        },
+        "binding_id": {
+          "pattern": "^bind\\.[a-z0-9_]+\\.[a-z0-9_]+$",
+          "type": "string"
+        },
+        "column_mapping": {
+          "additionalProperties": {
+            "additionalProperties": false,
+            "properties": {
+              "physical_column": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "raw_unit_column": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "terminology_anchor_ref": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "unit_normalization": {
+                "properties": {
+                  "conversion_map": {
+                    "additionalProperties": {
+                      "type": "number"
+                    },
+                    "type": "object"
+                  },
+                  "reject_unknown_unit": {
+                    "const": true
+                  },
+                  "target_unit": {
+                    "type": "string"
+                  }
+                },
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "value_map": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "physical_column"
+            ],
+            "type": "object"
+          },
+          "minProperties": 1,
+          "type": "object"
+        },
+        "dataset_sha256": {
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "dataset_uri": {
+          "description": "相对或本地离线路径，禁止指向未授权外部云端库",
+          "type": "string"
+        },
+        "encoding_version": {
+          "description": "底层码表/科目表版本，如 CDISC-CT-2025-09-26 / BIZ-COA-2026Q1",
+          "type": "string"
+        },
+        "entity_ref": {
+          "pattern": "^entity\\.[a-z0-9_]+\\.[a-z0-9_]+@[0-9]+\\.[0-9]+\\.[0-9]+$",
+          "type": "string"
+        },
+        "source_format": {
+          "enum": [
+            "csv",
+            "parquet",
+            "duckdb_table",
+            "sqlite_table"
+          ],
+          "type": "string"
+        },
+        "source_id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "synthetic_fixture_attestation": {
+          "additionalProperties": false,
+          "properties": {
+            "SYNTHETIC_FIXTURE": {
+              "type": "boolean"
+            },
+            "fixture_signature": {
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "generator_seed": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "provenance_note": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "SYNTHETIC_FIXTURE",
+            "fixture_signature",
+            "generator_seed"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "binding_id",
+        "entity_ref",
+        "source_id",
+        "source_format",
+        "dataset_uri",
+        "dataset_sha256",
+        "synthetic_fixture_attestation",
+        "encoding_version",
+        "allow_direct_physical_query",
+        "column_mapping"
+      ],
+      "type": "object"
+    },
+    "TerminologyAnchor": {
+      "additionalProperties": false,
+      "properties": {
+        "anchor_id": {
+          "pattern": "^term\\.[a-z0-9_]+\\.[a-z0-9_]+$",
+          "type": "string"
+        },
+        "code_or_concept_id": {
+          "description": "OMOP concept_id、CDISC NCIt code、USDM 类/属性标识或企业科目编码",
+          "minLength": 1,
+          "type": "string"
+        },
+        "mapping_equivalence": {
+          "enum": [
+            "exact",
+            "narrower",
+            "broader",
+            "related",
+            "unmapped"
+          ],
+          "type": "string"
+        },
+        "notes": {
+          "type": "string"
+        },
+        "preferred_label": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "rdf_iri": {
+          "description": "预留 RDF/OWL IRI 导出锚点，支持未来对齐 Unity Ontology/OKF",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "standard_family": {
+          "enum": [
+            "OMOP_CDM",
+            "OMOP_VOCAB",
+            "CDISC_CT",
+            "CDISC_USDM_V4",
+            "ICD10",
+            "ATC",
+            "LOINC",
+            "SNOMED_CT",
+            "BIZ_FIN_STANDARD"
+          ],
+          "type": "string"
+        },
+        "standard_version": {
+          "description": "如 OMOP-CDM-5.4 / CDISC-CT-2025-09-26 / USDM-4.0.0",
+          "minLength": 1,
+          "type": "string"
+        },
+        "usdm_entity_path": {
+          "description": "预留 CDISC USDM v4 路径，如 StudyDesign.estimands.outcomeMeasure",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "anchor_id",
+        "standard_family",
+        "standard_version",
+        "code_or_concept_id",
+        "preferred_label",
+        "mapping_equivalence"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "vd.semantic/0.1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "domain_profile": {
+      "enum": [
+        "clinical_rws",
+        "clinical_trial",
+        "internal_biz"
+      ],
+      "type": "string"
+    },
+    "governance_policy": {
+      "additionalProperties": false,
+      "properties": {
+        "block_draft_in_confirmatory": {
+          "const": true
+        },
+        "block_draft_in_generation": {
+          "const": true
+        },
+        "block_raw_physical_column_access": {
+          "const": true
+        },
+        "block_undeclared_nm_join": {
+          "const": true
+        },
+        "modeled_overrides_learned": {
+          "const": true
+        },
+        "rbac_approvers": {
+          "properties": {
+            "biz_metrics": {
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "clinical_metrics": {
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "physical_bindings": {
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            }
+          },
+          "required": [
+            "clinical_metrics",
+            "biz_metrics",
+            "physical_bindings"
+          ],
+          "type": "object"
+        },
+        "require_explicit_disambiguation_on_alias_collision": {
+          "const": true
+        }
+      },
+      "required": [
+        "modeled_overrides_learned",
+        "block_draft_in_confirmatory",
+        "block_draft_in_generation",
+        "block_raw_physical_column_access",
+        "block_undeclared_nm_join",
+        "require_explicit_disambiguation_on_alias_collision",
+        "rbac_approvers"
+      ],
+      "type": "object"
+    },
+    "logical_entities": {
+      "items": {
+        "$ref": "#/$defs/LogicalEntity"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "logical_vqrs": {
+      "items": {
+        "$ref": "#/$defs/LogicalVQR"
+      },
+      "type": "array"
+    },
+    "metrics": {
+      "items": {
+        "$ref": "#/$defs/MetricDefinition"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "offline_only": {
+      "const": true,
+      "type": "boolean"
+    },
+    "physical_bindings": {
+      "items": {
+        "$ref": "#/$defs/PhysicalBinding"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "registry_id": {
+      "pattern": "^reg\\.[a-z0-9_]+$",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "vd.semantic/0.1"
+    },
+    "snapshot_sha256": {
+      "description": "除本字段外其余规范化 JCS JSON 的 SHA-256，校验器加载时重算比对",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "snapshot_version": {
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "type": "string"
+    },
+    "terminology_anchors": {
+      "items": {
+        "$ref": "#/$defs/TerminologyAnchor"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "schema_version",
+    "registry_id",
+    "snapshot_version",
+    "domain_profile",
+    "offline_only",
+    "governance_policy",
+    "terminology_anchors",
+    "logical_entities",
+    "physical_bindings",
+    "metrics",
+    "logical_vqrs"
+  ],
+  "title": "SemanticRegistrySnapshot",
+  "type": "object"
+}
