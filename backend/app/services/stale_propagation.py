@@ -1118,6 +1118,16 @@ def re_derive_dataset(
                 )
             )
 
+        db.flush()
+        locked_edges = ScriptRevisionService.lock_dataset_lineage_to_script(
+            db,
+            child_dataset_id=target_dataset.id,
+            script=script,
+            commit=False,
+        )
+        if locked_edges != 1:
+            raise RuntimeError(f"Expected one re-derived lineage lock, got {locked_edges}")
+
         script.usage_count = (script.usage_count or 0) + 1
         script.last_used_at = now
 

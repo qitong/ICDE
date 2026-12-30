@@ -74,6 +74,30 @@ class SeedSyntheticDemoResponse(BaseModel):
     locked_paths_count: int = 0
 
 
+class SeedSyntheticDemoV2Response(BaseModel):
+    """Idempotent `POST /api/projects/seed-synthetic-demo-v2` extended fixture + legal F06 response."""
+
+    status: Literal["seeded", "already_seeded"]
+    synthetic_badge: str = "[SYNTHETIC DEMO]"
+    seed_key: str = "SYN-ONCO-2026-v2"
+    project: ProjectResponse
+    raw_datasets: List[str] = Field(default_factory=list)
+    derived_datasets: List[str] = Field(default_factory=list)
+    scripts: List[str] = Field(default_factory=list)
+    baseline_dataset_id: str
+    baseline_file_id: str
+    events_dataset_id: str
+    events_file_id: str
+    notes_dataset_id: str
+    notes_file_id: str
+    confirmed_cohort_draft_id: str
+    confirmed_cohort_script_id: str
+    confirmed_dataset_id: str
+    confirmed_file_id: str
+    locked_paths_count: int = 0
+    v1_adsl_v2_sha256: str
+
+
 class UnassignedAssetsResponse(BaseModel):
     """Legacy `project_id IS NULL` assets isolated from active project workspaces."""
 

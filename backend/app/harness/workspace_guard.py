@@ -244,14 +244,17 @@ class WorkspaceGuard:
 
         return verified
 
-    def get_protected_raw_roots(self) -> List[Tuple[str, Path]]:
+    def get_protected_raw_roots(self, project_id: Optional[str] = None) -> List[Tuple[str, Path]]:
         """
-        Return `(dataset_id, canonical_path)` pairs for every `RAW` dataset folder and file.
+        Return `(dataset_id, canonical_path)` pairs for RAW folders and files.
+
+        With no project_id, include every project and unowned dataset for write safety.
+        An explicit project_id limits results to that exact project.
         """
         protected: List[Tuple[str, Path]] = []
         seen: Set[Tuple[str, str]] = set()
 
-        for ds in self.list_raw_datasets():
+        for ds in self.list_raw_datasets(project_id=project_id):
             if ds.folder_path:
                 resolved_folder = Path(ds.folder_path).expanduser().resolve(strict=False)
                 key = (ds.id, str(resolved_folder))
