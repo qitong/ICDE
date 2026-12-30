@@ -1538,7 +1538,7 @@ export function FileTree() {
                       className="px-3 py-2 text-xs text-muted italic"
                       style={{ paddingLeft: 8 + INDENT_SIZE }}
                     >
-                      No references yet (.md, .txt, .pdf, .docx)
+                      No references yet (.md, .txt, .pdf, .docx, .json)
                     </div>
                   ) : (
                     filteredTree.visibleReferences.map((refDoc) => (

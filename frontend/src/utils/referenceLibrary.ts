@@ -8,8 +8,8 @@ import type {
   ReferenceTocItem,
 } from '../types';
 
-export const ALLOWED_REFERENCE_EXTENSIONS = ['.md', '.txt', '.pdf', '.docx'] as const;
-export const REFERENCE_FILE_ACCEPT_ATTR = '.md,.txt,.pdf,.docx';
+export const ALLOWED_REFERENCE_EXTENSIONS = ['.md', '.txt', '.pdf', '.docx', '.json'] as const;
+export const REFERENCE_FILE_ACCEPT_ATTR = '.md,.txt,.pdf,.docx,.json';
 
 export const FORBIDDEN_REFERENCE_EXECUTABLE_EXTENSIONS = new Set<string>([
   '.exe',
@@ -455,7 +455,7 @@ export function validateClientReferenceFilename(filename: string): {
     return {
       valid: false,
       extension: '',
-      errorMessage: `Unsupported file "${trimmed}". Allowed formats: .md, .txt, .pdf, .docx.`,
+      errorMessage: `Unsupported file "${trimmed}". Allowed formats: .md, .txt, .pdf, .docx, .json (CDISC USDM v4.0).`,
     };
   }
   const ext = trimmed.slice(dotIdx).toLowerCase();
@@ -463,7 +463,7 @@ export function validateClientReferenceFilename(filename: string): {
     return {
       valid: false,
       extension: ext,
-      errorMessage: `Unsupported format "${ext}". Only .md, .txt, .pdf, and .docx reference documents are permitted.`,
+      errorMessage: `Unsupported format "${ext}". Only .md, .txt, .pdf, .docx, and CDISC USDM v4.0 .json reference documents are permitted.`,
     };
   }
   const segments = trimmed.split('.');

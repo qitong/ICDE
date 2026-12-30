@@ -321,6 +321,8 @@ describe('referenceLibrary (PIS-F15): @references/ mentions, TOC navigation, tic
     assert.equal(validateClientReferenceFilename('SYNTH_PROTOCOL_5P.PDF').valid, true);
     assert.equal(validateClientReferenceFilename('SYNTH_AMENDMENT.docx').valid, true);
     assert.equal(validateClientReferenceFilename('SYNTH_NOTES.txt').valid, true);
+    assert.equal(validateClientReferenceFilename('SYN_PROTOCOL_USDM_v1.json').valid, true);
+    assert.equal(validateClientReferenceFilename('SYN_script.py.json').valid, false);
     assert.equal(validateClientReferenceFilename('payload.sh').valid, false);
     assert.equal(validateClientReferenceFilename('payload.exe').valid, false);
     assert.equal(validateClientReferenceFilename('SYN_script.py.md').valid, false);

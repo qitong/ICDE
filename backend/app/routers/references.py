@@ -5,6 +5,8 @@ and pure local deterministic Okapi BM25 clause retrieval (`PIS-F15` / `qitong/IC
 
 from __future__ import annotations
 
+from pathlib import Path
+import os
 from typing import List, Optional
 import uuid
 
@@ -20,6 +22,10 @@ from app.schemas.reference import (
     ReferenceDocumentSummary,
     ReferenceSearchRequest,
     ReferenceSearchResponse,
+)
+from app.schemas.usdm import (
+    UsdmProtocolDiffResponse,
+    UsdmProtocolStructureResponse,
 )
 from app.services.deletion_coordinator import DeletionCoordinator, DeletionError
 from app.services.reference_bm25 import DEFAULT_MAX_TOTAL_CHARS, DEFAULT_TOP_K
@@ -37,8 +43,17 @@ from app.services.reference_service import (
     resolve_active_upload_dir,
     search_project_references_bm25,
 )
+from app.services.usdm_parser import (
+    ParsedUsdmDocument,
+    UsdmValidationError,
+    build_usdm_structure_response,
+    compute_bytes_sha256,
+    diff_usdm_protocols,
+    parse_usdm_v4_bytes,
+)
 
 router = APIRouter(prefix="/api/references", tags=["references"])
+project_references_router = APIRouter(prefix="/api/projects", tags=["references"])
 
 
 def _require_project_scope(project_id: Optional[str]) -> str:
@@ -79,7 +94,8 @@ async def upload_reference_document(
 ):
     """
     Validate, parse, and persist a project-scoped clinical Protocol or SAP document
-    (`.md`, `.txt`, `.pdf`, `.docx`) with `0o444` file and `0o555` directory read-only locks.
+    (`.md`, `.txt`, `.pdf`, `.docx`, or CDISC USDM v4.0 `.json`) with `0o444` file
+    and `0o555` directory read-only locks.
     """
     form_pid = (project_id or "").strip() or None
     q_pid = (query_project_id or "").strip() or None
@@ -270,3 +286,130 @@ async def delete_reference_document(
     except DeletionError as exc:
         return exc.to_json_response()
     return Response(status_code=204)
+
+
+def _read_locked_usdm_document_readonly(doc: ReferenceDocument) -> ParsedUsdmDocument:
+    """
+    Strictly read-only loader for a persisted `0o444` CDISC USDM v4.0 `.json` reference.
+    Enforces file-type check, confined non-symlink path validation, size cap, and SHA-256
+    integrity check without mutating disk or database state.
+    """
+    if doc.file_type != "json":
+        raise HTTPException(
+            status_code=422,
+            detail="NOT_A_USDM_REFERENCE: Structured USDM view and diff are only available for validated CDISC USDM v4.0 .json references.",
+        )
+
+    upload_root = Path(os.path.realpath(os.path.abspath(os.path.expanduser(os.fspath(resolve_active_upload_dir())))))
+    expected_project_refs_root = (upload_root / "references" / doc.project_id).resolve()
+    raw_path = Path(doc.file_path)
+    if os.path.islink(str(raw_path)):
+        raise HTTPException(
+            status_code=422,
+            detail="UNSAFE_REFERENCE_PATH: Symlinked reference files are forbidden.",
+        )
+    resolved_path = Path(os.path.realpath(str(raw_path)))
+    if not resolved_path.is_relative_to(expected_project_refs_root) or not resolved_path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail="Reference document file not found on disk",
+        )
+
+    with open(resolved_path, "rb") as fh:
+        raw_bytes = fh.read(MAX_REFERENCE_UPLOAD_BYTES + 1)
+
+    if len(raw_bytes) > MAX_REFERENCE_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=400,
+            detail="REFERENCE_FILE_TOO_LARGE: Stored USDM file exceeds 20 MB safety budget.",
+        )
+
+    actual_sha256 = compute_bytes_sha256(raw_bytes)
+    if actual_sha256 != doc.sha256:
+        raise HTTPException(
+            status_code=422,
+            detail="REFERENCE_INTEGRITY_MISMATCH: Stored USDM file SHA-256 does not match locked digest.",
+        )
+
+    try:
+        return parse_usdm_v4_bytes(raw_bytes, fallback_title=doc.title)
+    except UsdmValidationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@project_references_router.get(
+    "/{project_id}/references/usdm-diff",
+    response_model=UsdmProtocolDiffResponse,
+)
+async def diff_usdm_reference_documents(
+    project_id: str,
+    base_id: str = Query(..., min_length=1),
+    target_id: str = Query(..., min_length=1),
+    db: Session = Depends(get_db),
+):
+    """
+    Read-only field-level structural diff between two CDISC USDM v4.0 `.json` reference
+    documents scoped to `project_id` (`PIS-C30` / `qitong/ICDE#58`).
+    """
+    required_project_id = _require_project_scope(project_id)
+    _require_existing_project(db, required_project_id)
+
+    norm_base = base_id.strip()
+    norm_target = target_id.strip()
+    if norm_base == norm_target:
+        raise HTTPException(
+            status_code=422,
+            detail="SAME_REFERENCE_COMPARISON_FORBIDDEN: Choose two different USDM references to compare.",
+        )
+
+    base_doc = _get_scoped_reference_or_404(
+        db, reference_id=norm_base, project_id=required_project_id
+    )
+    target_doc = _get_scoped_reference_or_404(
+        db, reference_id=norm_target, project_id=required_project_id
+    )
+
+    base_parsed = _read_locked_usdm_document_readonly(base_doc)
+    target_parsed = _read_locked_usdm_document_readonly(target_doc)
+
+    return diff_usdm_protocols(
+        project_id=required_project_id,
+        base_reference_id=base_doc.id,
+        base_filename=base_doc.filename,
+        base_sha256=base_doc.sha256,
+        base_parsed=base_parsed,
+        target_reference_id=target_doc.id,
+        target_filename=target_doc.filename,
+        target_sha256=target_doc.sha256,
+        target_parsed=target_parsed,
+    )
+
+
+@project_references_router.get(
+    "/{project_id}/references/{reference_id}/usdm",
+    response_model=UsdmProtocolStructureResponse,
+)
+async def get_usdm_reference_structure(
+    project_id: str,
+    reference_id: str,
+    db: Session = Depends(get_db),
+):
+    """
+    Read-only structured CDISC USDM v4.0 design view (Arms, Epochs/SoA, Eligibility Criteria,
+    Endpoints & Estimands) for a project-scoped `.json` reference (`PIS-C30` / `qitong/ICDE#58`).
+    """
+    required_project_id = _require_project_scope(project_id)
+    _require_existing_project(db, required_project_id)
+
+    doc = _get_scoped_reference_or_404(
+        db, reference_id=reference_id, project_id=required_project_id
+    )
+    parsed = _read_locked_usdm_document_readonly(doc)
+    return build_usdm_structure_response(
+        parsed,
+        reference_id=doc.id,
+        project_id=doc.project_id,
+        filename=doc.filename,
+        sha256=doc.sha256,
+        file_size=max(0, int(doc.file_size or 0)),
+    )

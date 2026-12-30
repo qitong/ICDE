@@ -7,7 +7,7 @@ from typing import List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
-ReferenceFileType = Literal["md", "txt", "pdf", "docx"]
+ReferenceFileType = Literal["md", "txt", "pdf", "docx", "json"]
 ReferenceParseStatus = Literal["parsed", "no_text_layer", "error"]
 
 
