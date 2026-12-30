@@ -2709,12 +2709,13 @@ async def derive_dataset(
             )
 
         executor = ScriptExecutor()
-        result = executor.execute_and_save(
+        result = ScriptRevisionService.execute_and_save_locked(
+            db,
             script=script,
             source_dataset=source,
             output_name=derive_request.output_name,
             output_dir=UPLOAD_DIR,
-            db=db,
+            executor=executor,
         )
 
         if not result.success:
