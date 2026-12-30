@@ -134,9 +134,9 @@ class OpenCodeConfigBuilder:
     ) -> None:
         self.db = db
         self.llm_service = LLMService(db)
-        self.guard = WorkspaceGuard(db)
         self.database_url = database_url or DATABASE_URL
         self.upload_dir = Path(upload_dir or UPLOAD_DIR).resolve()
+        self.guard = WorkspaceGuard(db, workspace_root=self.upload_dir)
         self.mcp_http_url = mcp_http_url
         self.allow_env_fallback = allow_env_fallback
 
@@ -207,16 +207,11 @@ class OpenCodeConfigBuilder:
         )
         workspace_dir.mkdir(parents=True, exist_ok=True)
 
-        # Collect RAW dataset paths for OpenCode permission rules (defense-in-depth across disk),
-        # while exposing ONLY active-project RAW paths in `AGENTS.md`.
-        protected_roots = self.guard.get_protected_raw_roots()
-        raw_paths = sorted({str(path) for _, path in protected_roots})
-        scoped_raw_paths = sorted(
-            {
-                str(path)
-                for ds_obj, path in protected_roots
-                if getattr(ds_obj, "project_id", None) == project_id
-            }
+        # Only active-project RAW paths may be serialized into either workspace artifact.
+        # The upload-root rule protects other projects and unowned datasets without
+        # enumerating their paths or identifiers in this project's configuration.
+        raw_paths = sorted(
+            {str(path) for _, path in self.guard.get_protected_raw_roots(project_id=project_id)}
         )
 
         edit_permissions: Dict[str, str] = {"*": "allow"}
@@ -226,11 +221,11 @@ class OpenCodeConfigBuilder:
             "mv *": "deny",
             "chmod *": "deny",
         }
-        for raw_path in raw_paths:
-            edit_permissions[raw_path] = "deny"
-            edit_permissions[f"{raw_path}/*"] = "deny"
-            edit_permissions[f"{raw_path}/**"] = "deny"
-            bash_permissions[f"*{raw_path}*"] = "deny"
+        for denied_path in {str(self.upload_dir), *raw_paths}:
+            edit_permissions[denied_path] = "deny"
+            edit_permissions[f"{denied_path}/*"] = "deny"
+            edit_permissions[f"{denied_path}/**"] = "deny"
+            bash_permissions[f"*{denied_path}*"] = "deny"
 
         provider_options: Dict[str, Any] = {
             "apiKey": f"{{env:{spec.env_var}}}",
@@ -291,7 +286,7 @@ class OpenCodeConfigBuilder:
         agents_md = self._build_agents_markdown(
             project_id=project_id,
             mentions=mentions or [],
-            raw_paths=scoped_raw_paths,
+            raw_paths=raw_paths,
         )
 
         config_json = json.dumps(config_dict, indent=2, ensure_ascii=False)

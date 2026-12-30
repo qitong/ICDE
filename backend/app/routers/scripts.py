@@ -469,6 +469,11 @@ def _collect_downstream_derived_datasets(
 
 
 @router.get(
+    "/{script_id}/contract",
+    response_model=ScriptContractInspectionResponse,
+    include_in_schema=False,
+)
+@router.get(
     "/{script_id}/contract-inspection",
     response_model=ScriptContractInspectionResponse,
 )
@@ -685,25 +690,18 @@ async def run_script_on_dataset(
             ),
         )
 
-    ScriptRevisionService.ensure_initial_revision(db, script)
     executor = ScriptExecutor()
-    result = await executor.execute_and_save_async(
+    result = await ScriptRevisionService.execute_and_save_locked_async(
+        db,
         script=script,
         source_dataset=source,
         output_name=run_request.output_name,
         output_dir=_resolve_active_upload_dir(),
-        db=db,
+        executor=executor,
     )
     if not result.success or result.dataset is None:
         raise HTTPException(status_code=400, detail=result.error)
 
-    ScriptRevisionService.lock_dataset_lineage_to_script(
-        db,
-        child_dataset_id=result.dataset.id,
-        script=script,
-        commit=True,
-    )
-    db.refresh(result.dataset)
     return result.dataset
 
 

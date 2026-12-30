@@ -82,18 +82,25 @@ export function Table1Panel({ projectId, datasetId, fileId, variables, onReportC
   }, [sourceKey]);
   useEffect(() => () => { ticketRef.current += 1; active.current?.controller.abort(); }, []);
 
+  const defaultOption = (name: string): Table1VariableOption => ({
+    column_name: name, show_smd: studyDesign === 'RWS', positive_level: null,
+    p_enabled: false, p_method: null, method_confirmed: false,
+  });
   const updateOption = (name: string, change: Partial<Table1VariableOption>) => {
-    invalidate();
+    invalidate(false);
     setOptions(previous => {
-      const before = previous[name] || { column_name: name, show_smd: studyDesign === 'RWS',
-        positive_level: null, p_enabled: false, p_method: null, method_confirmed: false };
+      const before = previous[name] || defaultOption(name);
       return { ...previous, [name]: { ...before, ...change, method_confirmed: false } };
     });
   };
-  const optionFor = (name: string): Table1VariableOption => options[name] || {
-    column_name: name, show_smd: studyDesign === 'RWS', positive_level: null,
-    p_enabled: false, p_method: null, method_confirmed: false,
+  const setMethodConfirmed = (name: string, confirmed: boolean) => {
+    invalidate(false);
+    setOptions(previous => {
+      const before = previous[name] || defaultOption(name);
+      return { ...previous, [name]: { ...before, method_confirmed: confirmed && Boolean(before.p_method) } };
+    });
   };
+  const optionFor = (name: string): Table1VariableOption => options[name] || defaultOption(name);
   const run = async () => {
     invalidate(false);
     if (!groupColumn || selected.length === 0) return;
@@ -180,7 +187,17 @@ export function Table1Panel({ projectId, datasetId, fileId, variables, onReportC
     </label>
     <label className="block text-sm">分组列
       <select aria-label="Table 1 分组列" className="block mt-1 border border-border rounded p-2 bg-background" value={groupColumn}
-        onChange={event => { invalidate(true, true); setGroupColumn(event.target.value); setSelected(previous => previous.filter(v => v !== event.target.value)); }}>
+        onChange={event => {
+          const nextGroup = event.target.value;
+          invalidate(true, true);
+          setGroupColumn(nextGroup);
+          setSelected(previous => previous.filter(v => v !== nextGroup));
+          setOptions(previous => Object.fromEntries(
+            Object.entries(previous)
+              .filter(([name]) => name !== nextGroup)
+              .map(([name, value]) => [name, { ...value, p_method: null, method_confirmed: false }]),
+          ));
+        }}>
         <option value="">选择分组列</option>{eligibleGroups.map(v =>
           <option key={v.column_name} value={v.column_name}>{v.label || v.column_name}</option>)}
       </select>
@@ -219,9 +236,8 @@ export function Table1Panel({ projectId, datasetId, fileId, variables, onReportC
                   disabled={!diagnostic?.available.includes(method)}>{methodLabels[method]}</option>)}
               </select></label>
               {!diagnostic && <p>请先生成描述表，查看有效 n 与期望频数后再选方法。</p>}
-              {option.p_method && <label className="block"><input type="checkbox" checked={option.method_confirmed}
-                onChange={event => { invalidate(); setOptions(previous => ({ ...previous,
-                  [name]: { ...optionFor(name), method_confirmed: event.target.checked } })); }} /> 我确认本变量使用 {methodLabels[option.p_method]}</label>}
+              {diagnostic && option.p_method && <label className="block"><input type="checkbox" checked={option.method_confirmed}
+                onChange={event => setMethodConfirmed(name, event.target.checked)} /> 我确认本变量使用 {methodLabels[option.p_method]}</label>}
             </>}
             {diagnostic && <p>各组有效 n：{diagnostic.validN}；2×K 期望数：{diagnostic.expected}；
               当前可用方法：{diagnostic.available.map(m => methodLabels[m]).join('、') || '无'}</p>}

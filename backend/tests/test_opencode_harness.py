@@ -21,8 +21,9 @@ from fastapi.testclient import TestClient
 
 from app.database import get_db
 from app.harness.opencode_adapter import HttpOpenCodeTransport, OpenCodeHarnessAdapter
+from app.harness.opencode_config import OpenCodeConfigBuilder
 from app.harness.protocol import ApprovalDecisionRequest, HarnessTurnRequest
-from app.harness.workspace_guard import WorkspaceGuard
+from app.harness.workspace_guard import ReadOnlyDatasetViolationError, WorkspaceGuard
 from app.main import app
 from app.mcp.icde_mcp_server import ICDEMCPServer
 from app.models.dataset import Dataset, DatasetFile, DatasetType
@@ -122,6 +123,111 @@ def harness_fixture(test_db, test_upload_dir, sample_csv_content, monkeypatch):
         }
     finally:
         WorkspaceGuard.unlock_for_deletion(raw_ds)
+
+
+@pytest.fixture
+def synthetic_raw_scope(test_db, test_upload_dir):
+    """Two owned RAW datasets and one orphan, all under the normal upload root."""
+    project_a = Project(id="SYN-PROJ-A", name="Synthetic Project A")
+    project_b = Project(id="SYN-PROJ-B", name="Synthetic Project B")
+    test_db.add_all([project_a, project_b])
+
+    datasets = {}
+    for name, dataset_id, project_id in (
+        ("SYN_RAW_A", "00000000-0000-4000-8000-00000000000a", project_a.id),
+        ("SYN_RAW_B", "00000000-0000-4000-8000-00000000000b", project_b.id),
+        ("SYN_RAW_ORPHAN", "00000000-0000-4000-8000-00000000000c", None),
+    ):
+        folder = test_upload_dir / f"{name}-{dataset_id}"
+        folder.mkdir()
+        raw_file = folder / "synthetic.csv"
+        raw_file.write_text("SYN_ID\nSYN001\n", encoding="utf-8")
+        dataset = Dataset(
+            id=dataset_id,
+            name=name,
+            type=DatasetType.RAW,
+            project_id=project_id,
+            folder_path=str(folder),
+            file_count=1,
+        )
+        dataset.files.append(
+            DatasetFile(
+                file_name="synthetic.csv",
+                original_name="synthetic.csv",
+                file_path=str(raw_file),
+                file_type="csv",
+                file_size=raw_file.stat().st_size,
+            )
+        )
+        test_db.add(dataset)
+        datasets[name] = (dataset, folder, raw_file)
+    test_db.commit()
+    return project_a, datasets
+
+
+def test_syn_p0_3_scoped_raw_agents_lists_exact_project_paths(
+    test_db, test_upload_dir, tmp_path, synthetic_raw_scope
+):
+    """SYN-P0-3-SCOPED-RAW: an owned RAW folder and file must appear in AGENTS.md."""
+    project_a, datasets = synthetic_raw_scope
+    builder = OpenCodeConfigBuilder(test_db, upload_dir=test_upload_dir)
+    bundle = builder.build(
+        provider_name="openai",
+        project_id=project_a.id,
+        target_dir=tmp_path / "opencode-a",
+        require_api_key=False,
+    )
+
+    agents = bundle.agents_md_path.read_text(encoding="utf-8")
+    protected_section = agents.split("## Protected Read-Only Paths (`DatasetType.RAW`)", 1)[1]
+    listed_paths = {
+        line.removeprefix("- `").removesuffix("`")
+        for line in protected_section.splitlines()
+        if line.startswith("- `")
+    }
+    own_dataset, own_folder, own_file = datasets["SYN_RAW_A"]
+    assert listed_paths == {str(own_folder.resolve()), str(own_file.resolve())}
+    assert bundle.raw_protected_paths == sorted(listed_paths)
+
+    scoped_roots = WorkspaceGuard(test_db).get_protected_raw_roots(project_id=project_a.id)
+    assert set(scoped_roots) == {
+        (own_dataset.id, own_folder.resolve()),
+        (own_dataset.id, own_file.resolve()),
+    }
+
+
+def test_syn_p0_3_zero_leak_keeps_foreign_raw_denied(
+    test_db, test_upload_dir, tmp_path, synthetic_raw_scope
+):
+    """SYN-P0-3-ZERO-LEAK: foreign and orphan RAW identifiers stay off both artifacts."""
+    project_a, datasets = synthetic_raw_scope
+    bundle = OpenCodeConfigBuilder(test_db, upload_dir=test_upload_dir).build(
+        provider_name="openai",
+        project_id=project_a.id,
+        target_dir=tmp_path / "opencode-a",
+        require_api_key=False,
+    )
+    agents = bundle.agents_md_path.read_text(encoding="utf-8")
+    config_raw = bundle.config_path.read_text(encoding="utf-8")
+    for name in ("SYN_RAW_B", "SYN_RAW_ORPHAN"):
+        dataset, folder, _ = datasets[name]
+        for artifact in (agents, config_raw):
+            assert dataset.id not in artifact
+            assert folder.name not in artifact
+            assert str(folder.resolve()) not in artifact
+
+    permissions = json.loads(config_raw)["permission"]
+    upload_root = str(test_upload_dir.resolve())
+    assert permissions["edit"][f"{upload_root}/**"] == "deny"
+    assert permissions["bash"][f"*{upload_root}*"] == "deny"
+    guard = WorkspaceGuard(test_db, workspace_root=test_upload_dir)
+    for name in ("SYN_RAW_B", "SYN_RAW_ORPHAN"):
+        dataset, folder, raw_file = datasets[name]
+        with pytest.raises(ReadOnlyDatasetViolationError) as denied:
+            guard.assert_writable(raw_file)
+        assert denied.value.dataset_id == dataset.id
+        with pytest.raises(ReadOnlyDatasetViolationError):
+            guard.assert_writable(folder / "new.csv")
 
 
 def _build_mock_opencode_http_transport(
