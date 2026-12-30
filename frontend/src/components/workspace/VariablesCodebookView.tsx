@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext';
 import { BaselinePreviewPanel } from './BaselinePreviewPanel';
+import { DefineXmlPanel } from './DefineXmlPanel';
 import { Table1Panel } from './Table1Panel';
 import { SurvivalPanel } from './SurvivalPanel';
 import { compareCodebooks, type DiffStatus, type CodebookDiffItem } from '../../utils/codebookCompare';
@@ -110,7 +111,8 @@ export function VariablesCodebookView() {
   const [baselineMode, setBaselineMode] = useState(false);
   const [table1Mode, setTable1Mode] = useState(false);
   const [survivalMode, setSurvivalMode] = useState(false);
-    const [compareMode, setCompareMode] = useState(false);
+  const [defineXmlMode, setDefineXmlMode] = useState(false);
+  const [compareMode, setCompareMode] = useState(false);
   const [compareTargetDatasetId, setCompareTargetDatasetId] = useState<string>('');
   const [compareTargetFileId, setCompareTargetFileId] = useState<string>('');
   const [compareAvailableFiles, setCompareAvailableFiles] = useState<TabularFileOption[]>([]);
@@ -160,7 +162,7 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
     []
   );
 
-  const loadCodebook = useCallback(async () => {
+  const loadCodebook = useCallback(async (notice?: string) => {
     guardRef.current.syncTarget(effectiveScope);
     await runLoadVariablesCodebookFlow({
       scope: effectiveScope,
@@ -169,7 +171,7 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
       api,
       onLoading: setLoading,
       onError: setErrorBanner,
-      onResolved: (resp) => applyResolvedCodebook(resp),
+      onResolved: (resp) => applyResolvedCodebook(resp, notice),
     });
   }, [applyResolvedCodebook, effectiveScope, projectEpochCoordinator]);
 
@@ -236,6 +238,7 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
       setBaselineMode(false);
       setTable1Mode(false);
       setSurvivalMode(false);
+      setDefineXmlMode(false);
       setSaving(false);
       setExporting(false);
       setErrorBanner(null);
@@ -278,6 +281,8 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
 
   useEffect(() => {
     handleExitCompare();
+    setSurvivalMode(false);
+    setDefineXmlMode(false);
   }, [effectiveScope.projectId, effectiveScope.datasetId, effectiveScope.fileId, handleExitCompare]);
 
   const handleRunCompare = async (datasetId: string, fileId?: string) => {
@@ -588,21 +593,29 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => { handleExitCompare(); setTable1Mode(false); setSurvivalMode(false); setBaselineMode(mode => !mode); }}
+              onClick={() => { handleExitCompare(); setTable1Mode(false); setSurvivalMode(false); setDefineXmlMode(false); setBaselineMode(mode => !mode); }}
               disabled={isScopeStaleOrLoading || dirtyUpdates.length > 0}
               className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border ${baselineMode ? 'bg-primary text-white border-primary' : 'border-border bg-background text-foreground'}`}
             >
               分组基线预览
             </button>
-            <button type="button" onClick={() => { handleExitCompare(); setBaselineMode(false); setSurvivalMode(false); setTable1Mode(mode => !mode); }}
+            <button type="button" onClick={() => { handleExitCompare(); setBaselineMode(false); setSurvivalMode(false); setDefineXmlMode(false); setTable1Mode(mode => !mode); }}
               disabled={isScopeStaleOrLoading || dirtyUpdates.length > 0}
               className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border ${table1Mode ? 'bg-primary text-white border-primary' : 'border-border bg-background text-foreground'}`}>
               Table 1
             </button>
-            <button type="button" onClick={() => { handleExitCompare(); setBaselineMode(false); setTable1Mode(false); setSurvivalMode(mode => !mode); }}
+            <button type="button" onClick={() => { handleExitCompare(); setBaselineMode(false); setTable1Mode(false); setDefineXmlMode(false); setSurvivalMode(mode => !mode); }}
               disabled={isScopeStaleOrLoading || dirtyUpdates.length > 0}
               className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border ${survivalMode ? 'bg-primary text-white border-primary' : 'border-border bg-background text-foreground'}`}>
               Survival
+            </button>
+            <button
+              type="button"
+              onClick={() => { handleExitCompare(); setBaselineMode(false); setTable1Mode(false); setSurvivalMode(false); setDefineXmlMode(mode => !mode); }}
+              disabled={isScopeStaleOrLoading || dirtyUpdates.length > 0}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border ${defineXmlMode ? 'bg-primary text-white border-primary' : 'border-border bg-background text-foreground hover:bg-gray-50'}`}
+            >
+              Define-XML
             </button>
             <button
               type="button"
@@ -610,6 +623,7 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
                 setBaselineMode(false);
                 setTable1Mode(false);
                 setSurvivalMode(false);
+                setDefineXmlMode(false);
                 if (compareMode) {
                   handleExitCompare();
                 } else {
@@ -838,6 +852,23 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
             fileId={codebookData.file_id}
             variables={codebookData.variables}
             onReportCreated={() => setActiveTab('reports')}
+          />
+        ) : defineXmlMode && codebookData ? (
+          <DefineXmlPanel
+            key={`${effectiveScope.projectId}:${effectiveScope.datasetId}:${codebookData.file_id}`}
+            projectId={effectiveScope.projectId}
+            datasetId={effectiveScope.datasetId}
+            fileId={codebookData.file_id}
+            datasetName={codebookData.dataset_name}
+            onCodebookApplied={(applied) => {
+              lastCanonicalLoadedKeyRef.current = '';
+              void loadCodebook(
+                `已从 Define-XML (${applied.spec_version}) 回填 ${applied.applied_count} 列至变量字典`
+              );
+              if (effectiveScope.projectId) {
+                void loadDatasets(effectiveScope.projectId);
+              }
+            }}
           />
         ) : baselineMode && codebookData ? (
           <BaselinePreviewPanel

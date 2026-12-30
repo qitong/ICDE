@@ -17,6 +17,7 @@ from .routers import (
     datasets_router,
     event_timelines_router,
     dataset_variables_router,
+    define_xml_router,
     table1_results_router,
     survival_results_router,
     reports_router,
@@ -89,6 +90,7 @@ def create_app(static_dir: Optional[Path] = None) -> FastAPI:
     # Include API routers
     application.include_router(datasets_router)
     application.include_router(dataset_variables_router)
+    application.include_router(define_xml_router)
     application.include_router(table1_results_router)
     application.include_router(survival_results_router)
     application.include_router(reports_router)

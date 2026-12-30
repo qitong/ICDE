@@ -2,6 +2,7 @@ from .cohorts import router as cohorts_router
 from .datasets import router as datasets_router
 from .event_timeline import router as event_timelines_router
 from .dataset_variables import router as dataset_variables_router
+from .define_xml import router as define_xml_router
 from .table1_results import router as table1_results_router
 from .survival_results import router as survival_results_router
 from .reports import router as reports_router
@@ -18,6 +19,7 @@ __all__ = [
     "datasets_router",
     "event_timelines_router",
     "dataset_variables_router",
+    "define_xml_router",
     "table1_results_router",
     "survival_results_router",
     "reports_router",
