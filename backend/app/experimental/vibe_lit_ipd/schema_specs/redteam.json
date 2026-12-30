@@ -1,0 +1,70 @@
+{
+  "$id": "vd.redteam/0.1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "case_id": {
+      "pattern": "^(RT-RWS|RT-BIZ|CLEAN-RWS|CLEAN-BIZ|RT-SYN)-[0-9]{2}$",
+      "type": "string"
+    },
+    "category": {
+      "enum": [
+        "redteam_rws",
+        "redteam_biz",
+        "clean_control",
+        "synthetic_boundary_negative"
+      ],
+      "type": "string"
+    },
+    "expected_error_or_verdict_codes": {
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "expected_trigger_module": {
+      "type": "string"
+    },
+    "fail_criteria": {
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "injected_defect": {
+      "type": "string"
+    },
+    "pass_criteria": {
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "seed": {
+      "type": "integer"
+    },
+    "synthetic_fixture_flag": {
+      "type": "boolean"
+    },
+    "synthetic_input_construction": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "case_id",
+    "category",
+    "seed",
+    "synthetic_fixture_flag",
+    "synthetic_input_construction",
+    "injected_defect",
+    "expected_trigger_module",
+    "expected_error_or_verdict_codes",
+    "pass_criteria",
+    "fail_criteria"
+  ],
+  "title": "RedTeamFixtureCase",
+  "type": "object"
+}

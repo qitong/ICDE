@@ -1,0 +1,755 @@
+{
+  "$id": "vd.contract/0.1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "contract_id": {
+      "pattern": "^ctr\\.[a-z0-9_]+\\.[a-z0-9_]+$",
+      "type": "string"
+    },
+    "contract_sha256": {
+      "description": "进入 LOCKED 状态时冻结计算；LOCKED 后严禁原地修改",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "contract_version": {
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "type": "string"
+    },
+    "human_signoffs": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "LOCK_CONTRACT",
+              "APPROVE_FALLBACK",
+              "ACKNOWLEDGE_EXPLORATORY"
+            ],
+            "type": "string"
+          },
+          "actor_id_redacted": {
+            "type": "string"
+          },
+          "contract_sha256": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "role": {
+            "enum": [
+              "analyst",
+              "biostatistician",
+              "principal_investigator",
+              "metric_owner",
+              "finance_controller"
+            ],
+            "type": "string"
+          },
+          "signed_at_utc": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "actor_id_redacted",
+          "action",
+          "signed_at_utc",
+          "contract_sha256"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "method_data_contract": {
+      "additionalProperties": false,
+      "properties": {
+        "assumption_inventory": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "assumption_id": {
+                "pattern": "^ASM-[0-9]{2,3}$",
+                "type": "string"
+              },
+              "category": {
+                "enum": [
+                  "statistical",
+                  "causal",
+                  "censoring",
+                  "distributional",
+                  "correlation_input",
+                  "calendar_consistency"
+                ],
+                "type": "string"
+              },
+              "diagnostic_method": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "diagnostic_threshold": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "is_assumed_input": {
+                "description": "true 表示该结构属人为输入先验假设而非从数据实测获得",
+                "type": "boolean"
+              },
+              "on_violation": {
+                "enum": [
+                  "HALT",
+                  "DOWNGRADE_TO_EXPLORATORY",
+                  "MANDATORY_DISCLOSURE"
+                ],
+                "type": "string"
+              },
+              "statement": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "testable": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "assumption_id",
+              "category",
+              "statement",
+              "is_assumed_input",
+              "testable",
+              "on_violation"
+            ],
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "context_of_use": {
+          "additionalProperties": false,
+          "properties": {
+            "clinical_decision_prohibited": {
+              "const": true
+            },
+            "cou_id": {
+              "type": "string"
+            },
+            "decision_consequence": {
+              "enum": [
+                "internal_simulation_only",
+                "internal_method_eval",
+                "internal_biz_analysis"
+              ],
+              "type": "string"
+            },
+            "regulatory_anchor_placeholder": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cou_id",
+            "decision_consequence",
+            "clinical_decision_prohibited",
+            "regulatory_anchor_placeholder"
+          ],
+          "type": "object"
+        },
+        "declared_assumed_correlations": {
+          "additionalProperties": false,
+          "description": "强制显式声明哪些相关结构是假设输入（mode: generation 时必填且不得为空声明）",
+          "properties": {
+            "entries": {
+              "items": {
+                "properties": {
+                  "assumed_value": {
+                    "maximum": 1.0,
+                    "minimum": -1.0,
+                    "type": "number"
+                  },
+                  "provenance": {
+                    "enum": [
+                      "literature_reported",
+                      "clinical_prior_assumed",
+                      "independent_zero"
+                    ],
+                    "type": "string"
+                  },
+                  "var_a": {
+                    "type": "string"
+                  },
+                  "var_b": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "var_a",
+                  "var_b",
+                  "assumed_value",
+                  "provenance"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "mode": {
+              "enum": [
+                "not_applicable_analysis",
+                "explicit_independent",
+                "declared_correlation_matrix",
+                "declared_subgroup_conditionals"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "mode",
+            "entries"
+          ],
+          "type": "object"
+        },
+        "disallowed_methods": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "error_code": {
+                "type": "string"
+              },
+              "method_pattern": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "trigger_condition": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "method_pattern",
+              "trigger_condition",
+              "error_code",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "numeric_tolerance_policy": {
+          "additionalProperties": false,
+          "properties": {
+            "exact_match_fields": {
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "float_atol": {
+              "default": 1e-08,
+              "minimum": 0,
+              "type": "number"
+            },
+            "float_rtol": {
+              "default": 1e-06,
+              "minimum": 0,
+              "type": "number"
+            },
+            "tolerance_rationale": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "exact_match_fields",
+            "float_rtol",
+            "float_atol",
+            "tolerance_rationale"
+          ],
+          "type": "object"
+        },
+        "problem_statement": {
+          "description": "明确研究/生成目标，禁止模糊口号如“看看趋势”",
+          "minLength": 10,
+          "type": "string"
+        },
+        "selected_method": {
+          "additionalProperties": false,
+          "properties": {
+            "algorithm_family": {
+              "enum": [
+                "kaplan_meier_logrank",
+                "cox_ph",
+                "descriptive_table1",
+                "sql_semantic_agg",
+                "guyot2012_ipd_reconstruct",
+                "synthipd_svg_reconstruct",
+                "gaussian_copula_baseline"
+              ],
+              "type": "string"
+            },
+            "algorithm_version": {
+              "type": "string"
+            },
+            "method_id": {
+              "type": "string"
+            },
+            "parameters": {
+              "type": "object"
+            },
+            "requires_fixed_seed": {
+              "type": "boolean"
+            },
+            "seed": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "method_id",
+            "algorithm_family",
+            "algorithm_version",
+            "parameters",
+            "requires_fixed_seed"
+          ],
+          "type": "object"
+        },
+        "semantic_version_lock": {
+          "additionalProperties": false,
+          "properties": {
+            "pinned_entity_refs": {
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "pinned_metric_refs": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "pinned_vqr_refs": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "registry_id": {
+              "type": "string"
+            },
+            "registry_snapshot_sha256": {
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "snapshot_version": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "registry_id",
+            "snapshot_version",
+            "registry_snapshot_sha256",
+            "pinned_entity_refs",
+            "pinned_metric_refs"
+          ],
+          "type": "object"
+        },
+        "target_specification": {
+          "properties": {
+            "endpoint_or_metric_ref": {
+              "type": "string"
+            },
+            "explicit_non_targets": {
+              "description": "显式声明本契约不保证/不宣称的内容（如未匹配的高阶交互或非注册主证据）",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "intercurrent_event_strategy": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "enum": [
+                "estimand",
+                "kpi_query",
+                "synthetic_cohort_target"
+              ],
+              "type": "string"
+            },
+            "population_definition": {
+              "type": "string"
+            },
+            "summary_measure": {
+              "type": "string"
+            },
+            "treatment_or_exposure": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "problem_statement",
+        "context_of_use",
+        "target_specification",
+        "semantic_version_lock",
+        "selected_method",
+        "assumption_inventory",
+        "declared_assumed_correlations",
+        "disallowed_methods",
+        "numeric_tolerance_policy"
+      ],
+      "type": "object"
+    },
+    "mode": {
+      "enum": [
+        "generation",
+        "analysis"
+      ],
+      "type": "string"
+    },
+    "pre_commitment_and_forks": {
+      "additionalProperties": false,
+      "properties": {
+        "append_only_ledger_index": {
+          "description": "同一研究/任务线内单调递增账本序号，严禁覆盖或删除历史探索分叉",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "disconfirming_criteria": {
+          "description": "rigor=='confirmatory' 时 minItems>=1；在执行前明确何种结果构成对当前假设/生成保真度的证伪",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "action_if_triggered": {
+                "type": "string"
+              },
+              "criterion_id": {
+                "pattern": "^DISCONF-[0-9]{2}$",
+                "type": "string"
+              },
+              "falsification_condition": {
+                "type": "string"
+              },
+              "metric_or_gate": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "criterion_id",
+              "metric_or_gate",
+              "falsification_condition",
+              "action_if_triggered"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "fork_diff_json_patch": {
+          "description": "RFC 6902 JSON Patch 数组，记录相对父契约的精确字段变更；initial 为空数组 []",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "fork_rationale": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "fork_reason": {
+          "enum": [
+            "initial",
+            "cohort_filter_change",
+            "time_window_change",
+            "covariate_change",
+            "outlier_handling",
+            "method_fallback",
+            "assumption_or_seed_revision",
+            "semantic_version_upgrade"
+          ],
+          "type": "string"
+        },
+        "parent_contract_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "parent_contract_sha256": {
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "primary_vs_sensitivity_boundary": {
+          "additionalProperties": false,
+          "properties": {
+            "forbid_post_hoc_promotion": {
+              "const": true
+            },
+            "primary_spec_id": {
+              "type": "string"
+            },
+            "sensitivity_spec_ids": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "primary_spec_id",
+            "sensitivity_spec_ids",
+            "forbid_post_hoc_promotion"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "disconfirming_criteria",
+        "primary_vs_sensitivity_boundary",
+        "parent_contract_id",
+        "parent_contract_sha256",
+        "fork_reason",
+        "fork_rationale",
+        "fork_diff_json_patch",
+        "append_only_ledger_index"
+      ],
+      "type": "object"
+    },
+    "pre_execution_audit": {
+      "additionalProperties": false,
+      "properties": {
+        "audit_executed_at_utc": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "audit_rules": {
+          "additionalProperties": false,
+          "properties": {
+            "arm_sample_size_floor": {
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "critical_field_missing_rate_max": {
+              "additionalProperties": {
+                "maximum": 1.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              "type": "object"
+            },
+            "data_cutoff_date": {
+              "format": "date",
+              "type": "string"
+            },
+            "event_count_floor": {
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "fk_orphan_rate_max": {
+              "const": 0.0,
+              "type": "number"
+            },
+            "future_date_max": {
+              "const": 0,
+              "description": "禁止任何随访/事件日期晚于 data_cutoff_date",
+              "type": "integer"
+            },
+            "mixed_unit_max": {
+              "const": 0,
+              "type": "integer"
+            },
+            "pk_duplicate_max": {
+              "const": 0,
+              "type": "integer"
+            },
+            "sample_size_floor": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "temporal_inversion_max": {
+              "const": 0,
+              "description": "禁止 event_date < index_date（不朽时间偏倚诱因）",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "pk_duplicate_max",
+            "fk_orphan_rate_max",
+            "temporal_inversion_max",
+            "future_date_max",
+            "data_cutoff_date",
+            "critical_field_missing_rate_max",
+            "mixed_unit_max",
+            "sample_size_floor",
+            "event_count_floor"
+          ],
+          "type": "object"
+        },
+        "audit_status": {
+          "enum": [
+            "PENDING",
+            "PASS",
+            "HALT",
+            "DOWNGRADE_REQUIRED"
+          ],
+          "type": "string"
+        },
+        "failed_diagnostics": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "halt_on_failure": {
+          "const": true
+        },
+        "input_snapshots": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "SYNTHETIC_FIXTURE": {
+                "type": "boolean"
+              },
+              "dataset_uri": {
+                "type": "string"
+              },
+              "entity_count": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "fixture_signature": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "row_count": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "sha256": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "type": "string"
+              },
+              "source_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "source_id",
+              "dataset_uri",
+              "sha256",
+              "row_count",
+              "entity_count",
+              "SYNTHETIC_FIXTURE",
+              "fixture_signature"
+            ],
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "input_snapshots",
+        "audit_rules",
+        "halt_on_failure",
+        "audit_status"
+      ],
+      "type": "object"
+    },
+    "regulatory_anchors": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "rigor": {
+      "enum": [
+        "exploratory",
+        "confirmatory"
+      ],
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "vd.contract/0.1"
+    },
+    "state": {
+      "enum": [
+        "DRAFT",
+        "AUDITED",
+        "LOCKED",
+        "EXECUTED",
+        "REPLAY_VERIFIED",
+        "HALTED"
+      ],
+      "type": "string"
+    },
+    "synthetic_only_enforcement": {
+      "default": true,
+      "description": "首期强制为 true；开启时未携带合法 SYNTHETIC_FIXTURE=true 签名的输入 100% 触发 CTR_SYNTHETIC_BOUNDARY_VIOLATION",
+      "type": "boolean"
+    },
+    "watermarks": {
+      "items": {
+        "enum": [
+          "EXPLORATORY",
+          "SYNTHETIC_ONLY",
+          "NOT_FOR_CLINICAL_DECISION"
+        ],
+        "type": "string"
+      },
+      "minItems": 1,
+      "type": "array",
+      "uniqueItems": true
+    }
+  },
+  "required": [
+    "schema_version",
+    "contract_id",
+    "contract_version",
+    "mode",
+    "rigor",
+    "state",
+    "synthetic_only_enforcement",
+    "watermarks",
+    "method_data_contract",
+    "pre_execution_audit",
+    "pre_commitment_and_forks",
+    "human_signoffs"
+  ],
+  "title": "UniversalGenerationAndAnalysisContract",
+  "type": "object"
+}

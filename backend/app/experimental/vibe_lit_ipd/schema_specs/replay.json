@@ -1,0 +1,532 @@
+{
+  "$id": "vd.replay/0.1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "bundle_id": {
+      "pattern": "^rpl-[0-9]{8}-[a-z0-9]{6,16}$",
+      "type": "string"
+    },
+    "canonicalization_policy": {
+      "additionalProperties": false,
+      "properties": {
+        "csv_encoding": {
+          "const": "UTF-8"
+        },
+        "csv_line_ending": {
+          "const": "LF"
+        },
+        "csv_na_token": {
+          "const": ""
+        },
+        "excluded_volatile_json_pointers": {
+          "description": "仅允许排除明确的非语义运行期元数据，如 /meta/generated_at_utc、/meta/elapsed_ms",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "json_canonical_standard": {
+          "const": "RFC8785-JCS"
+        }
+      },
+      "required": [
+        "json_canonical_standard",
+        "excluded_volatile_json_pointers",
+        "csv_line_ending",
+        "csv_encoding",
+        "csv_na_token"
+      ],
+      "type": "object"
+    },
+    "contract_snapshot": {
+      "additionalProperties": false,
+      "properties": {
+        "contract_id": {
+          "type": "string"
+        },
+        "contract_version": {
+          "type": "string"
+        },
+        "fork_ledger_path": {
+          "pattern": "^contract/",
+          "type": "string"
+        },
+        "fork_ledger_sha256": {
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "lit_ipd_package_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lit_ipd_package_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "enum": [
+            "generation",
+            "analysis"
+          ],
+          "type": "string"
+        },
+        "parent_contract_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "relative_path": {
+          "pattern": "^contract/",
+          "type": "string"
+        },
+        "rigor": {
+          "enum": [
+            "exploratory",
+            "confirmatory"
+          ],
+          "type": "string"
+        },
+        "sha256": {
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "state_at_execution": {
+          "const": "LOCKED"
+        }
+      },
+      "required": [
+        "contract_id",
+        "contract_version",
+        "mode",
+        "rigor",
+        "state_at_execution",
+        "relative_path",
+        "sha256",
+        "fork_ledger_path",
+        "fork_ledger_sha256"
+      ],
+      "type": "object"
+    },
+    "created_at_utc": {
+      "format": "date-time",
+      "type": "string"
+    },
+    "environment_fingerprint": {
+      "additionalProperties": false,
+      "properties": {
+        "blas_threads": {
+          "const": 1,
+          "description": "单线程 BLAS 消除多线程浮点归约顺序漂移",
+          "type": "integer"
+        },
+        "cpu_arch": {
+          "type": "string"
+        },
+        "dependency_lock_path": {
+          "pattern": "^execution/",
+          "type": "string"
+        },
+        "dependency_lock_sha256": {
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "isolation_boundary_type": {
+          "enum": [
+            "oci_container_offline",
+            "local_venv_offline",
+            "subprocess_restricted_not_sandbox"
+          ],
+          "type": "string"
+        },
+        "key_packages": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "locale": {
+          "const": "C.UTF-8"
+        },
+        "os_platform": {
+          "type": "string"
+        },
+        "runtime_name": {
+          "enum": [
+            "python",
+            "r",
+            "duckdb"
+          ],
+          "type": "string"
+        },
+        "runtime_version": {
+          "type": "string"
+        },
+        "timezone": {
+          "const": "UTC"
+        }
+      },
+      "required": [
+        "os_platform",
+        "cpu_arch",
+        "runtime_name",
+        "runtime_version",
+        "dependency_lock_path",
+        "dependency_lock_sha256",
+        "key_packages",
+        "timezone",
+        "locale",
+        "blas_threads",
+        "isolation_boundary_type"
+      ],
+      "type": "object"
+    },
+    "execution_spec": {
+      "additionalProperties": false,
+      "properties": {
+        "command_template": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "entrypoint_path": {
+          "pattern": "^execution/",
+          "type": "string"
+        },
+        "frozen_params_path": {
+          "pattern": "^execution/",
+          "type": "string"
+        },
+        "frozen_params_sha256": {
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "llm_calls_allowed_in_replay": {
+          "const": false,
+          "description": "硬约束：回放期严禁任何 LLM 调用"
+        },
+        "network_egress_allowed": {
+          "const": false,
+          "description": "硬约束：回放期严禁任何外网访问"
+        },
+        "rng_algorithm": {
+          "type": "string"
+        },
+        "rng_seed": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "script_files": {
+          "items": {
+            "properties": {
+              "relative_path": {
+                "pattern": "^execution/",
+                "type": "string"
+              },
+              "sha256": {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "relative_path",
+              "sha256"
+            ],
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "timeout_seconds": {
+          "maximum": 3600,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "entrypoint_path",
+        "command_template",
+        "script_files",
+        "frozen_params_path",
+        "frozen_params_sha256",
+        "rng_seed",
+        "rng_algorithm",
+        "llm_calls_allowed_in_replay",
+        "network_egress_allowed",
+        "timeout_seconds"
+      ],
+      "type": "object"
+    },
+    "external_trace_refs": {
+      "description": "可选的非规范性外部过程日志指针（仅追溯，不参与回放裁定）",
+      "properties": {
+        "icde_pr31_trace_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "procova_w48_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "human_gate_log": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "actor_id_redacted": {
+            "description": "脱敏操作者标识，严禁落明文 PII 或密钥",
+            "type": "string"
+          },
+          "actor_role": {
+            "type": "string"
+          },
+          "decision": {
+            "enum": [
+              "APPROVED",
+              "REJECTED",
+              "DOWNGRADED"
+            ],
+            "type": "string"
+          },
+          "gate_id": {
+            "type": "string"
+          },
+          "gate_type": {
+            "enum": [
+              "contract_lock",
+              "fallback_approval",
+              "exception_waiver",
+              "metric_promotion"
+            ],
+            "type": "string"
+          },
+          "rationale": {
+            "type": "string"
+          },
+          "target_sha256": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "timestamp_utc": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "gate_id",
+          "gate_type",
+          "actor_role",
+          "actor_id_redacted",
+          "decision",
+          "rationale",
+          "timestamp_utc",
+          "target_sha256"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "inputs_manifest": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "SYNTHETIC_FIXTURE": {
+            "type": "boolean"
+          },
+          "byte_size": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "fixture_signature": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "relative_path": {
+            "pattern": "^inputs/",
+            "type": "string"
+          },
+          "row_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "schema_fingerprint": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "sha256": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "source_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source_id",
+          "relative_path",
+          "sha256",
+          "byte_size",
+          "row_count",
+          "schema_fingerprint",
+          "SYNTHETIC_FIXTURE",
+          "fixture_signature"
+        ],
+        "type": "object"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "offline_replay_compatible": {
+      "const": true
+    },
+    "outputs_manifest": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "artifact_type": {
+            "enum": [
+              "metrics_json",
+              "table_csv",
+              "table_parquet",
+              "chart_source_data",
+              "backcalc_receipt",
+              "narrative_report"
+            ],
+            "type": "string"
+          },
+          "canonical_sha256": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "comparison_mode": {
+            "enum": [
+              "exact_match",
+              "hybrid_exact_and_float_tol",
+              "narrative_backcheck"
+            ],
+            "type": "string"
+          },
+          "deterministic_gate_passed": {
+            "type": "boolean"
+          },
+          "output_id": {
+            "type": "string"
+          },
+          "raw_sha256": {
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "relative_path": {
+            "pattern": "^outputs/",
+            "type": "string"
+          },
+          "sort_keys": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "output_id",
+          "artifact_type",
+          "relative_path",
+          "raw_sha256",
+          "canonical_sha256",
+          "comparison_mode"
+        ],
+        "type": "object"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "schema_version": {
+      "const": "vd.replay/0.1"
+    },
+    "semantic_snapshot": {
+      "additionalProperties": false,
+      "properties": {
+        "pinned_refs": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "registry_id": {
+          "type": "string"
+        },
+        "relative_path": {
+          "pattern": "^semantic/",
+          "type": "string"
+        },
+        "sha256": {
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "snapshot_version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "registry_id",
+        "snapshot_version",
+        "relative_path",
+        "sha256",
+        "pinned_refs"
+      ],
+      "type": "object"
+    },
+    "synthetic_only": {
+      "type": "boolean"
+    },
+    "watermarks": {
+      "items": {
+        "enum": [
+          "EXPLORATORY",
+          "SYNTHETIC_ONLY",
+          "NOT_FOR_CLINICAL_DECISION"
+        ],
+        "type": "string"
+      },
+      "minItems": 1,
+      "type": "array"
+    }
+  },
+  "required": [
+    "schema_version",
+    "bundle_id",
+    "created_at_utc",
+    "offline_replay_compatible",
+    "synthetic_only",
+    "watermarks",
+    "inputs_manifest",
+    "semantic_snapshot",
+    "contract_snapshot",
+    "execution_spec",
+    "environment_fingerprint",
+    "outputs_manifest",
+    "canonicalization_policy",
+    "human_gate_log"
+  ],
+  "title": "ReplayBundleManifest",
+  "type": "object"
+}
