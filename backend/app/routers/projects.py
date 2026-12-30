@@ -25,6 +25,7 @@ from ..schemas.project import (
     ProjectUpdate,
     SeedSyntheticDemoRequest,
     SeedSyntheticDemoResponse,
+    SeedSyntheticDemoV2Response,
     Study,
     StudyVersion,
     UnassignedAssetsResponse,
@@ -41,9 +42,14 @@ from ..services.synthetic_demo_seeder import (
     SyntheticSeedConflictError,
     seed_synthetic_trial_data,
 )
+from ..services.synthetic_demo_v2_seeder import (
+    SYN_V2_SEED_KEY,
+    seed_synthetic_trial_v2_data,
+)
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 _ASYNC_SEED_LOCK = asyncio.Lock()
+_ASYNC_SEED_V2_LOCK = asyncio.Lock()
 
 
 def _resolve_active_upload_dir() -> Path:
@@ -208,6 +214,113 @@ async def seed_synthetic_demo_project(
             derived_datasets=list(summary.get("derived_datasets", [])),
             scripts=list(summary.get("scripts", [])),
             locked_paths_count=int(summary.get("locked_paths_count", 0)),
+        )
+
+
+@router.post("/seed-synthetic-demo-v2", response_model=SeedSyntheticDemoV2Response)
+async def seed_synthetic_demo_v2_project(
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """
+    Idempotently seed or return the 100% synthetic `SYN-ONCO-2026-V2` extended demo workspace
+    (`SYN_ADSL_v2` with v1-identical SHA-256 + `SYN_EVENTS_V2` + `SYN_NOTES_V2` + legal F06
+    confirmed demo cohort `SYN_ADSL_V2_FAS_CONFIRMED` ready for F07-R2, F08, and F10-R1a).
+
+    - Preserves `SYN-ONCO-2026-v1` bytes, SHA-256, and dataset counts 100% untouched.
+    - Strictly fails closed (`HTTP 422`) on any `reset` query parameter or unknown body fields.
+    - Fails closed (`HTTP 409`) without mutating user data if a non-synthetic project named
+      `SYN-ONCO-2026-V2` already exists.
+    """
+    if request.query_params:
+        if "reset" in request.query_params:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "DESTRUCTIVE_RESET_FORBIDDEN: Parameter 'reset' is forbidden on "
+                    "POST /api/projects/seed-synthetic-demo-v2"
+                ),
+            )
+        unexpected_params = ", ".join(sorted(request.query_params.keys()))
+        raise HTTPException(
+            status_code=422,
+            detail=f"UNEXPECTED_QUERY_PARAMS: Unsupported query parameters: {unexpected_params}",
+        )
+
+    raw_body = await request.body()
+    if raw_body and raw_body.strip():
+        try:
+            parsed_body = json.loads(raw_body)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail="INVALID_JSON_BODY: Request body must be empty or a valid JSON object",
+            ) from exc
+        if not isinstance(parsed_body, dict):
+            raise HTTPException(
+                status_code=422,
+                detail="INVALID_JSON_BODY: Request body must be a JSON object",
+            )
+        try:
+            SeedSyntheticDemoRequest.model_validate(parsed_body)
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "DESTRUCTIVE_RESET_FORBIDDEN: Unknown or forbidden fields in request body "
+                    "(e.g. 'reset' is not permitted)"
+                ),
+            ) from exc
+
+    async with _ASYNC_SEED_V2_LOCK:
+        upload_dir = _resolve_active_upload_dir()
+        try:
+            summary = seed_synthetic_trial_v2_data(
+                db=db,
+                upload_dir=upload_dir,
+                reset=False,
+            )
+        except SyntheticSeedConflictError as exc:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": str(exc),
+                    "code": exc.code,
+                },
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"SYNTHETIC_V2_SEED_FAILED: {exc}",
+            ) from exc
+
+        project = db.query(Project).filter(Project.id == summary["project_id"]).first()
+        if not project:
+            raise HTTPException(
+                status_code=500,
+                detail="SYNTHETIC_V2_SEED_FAILED: Seeded v2 project record could not be loaded",
+            )
+
+        return SeedSyntheticDemoV2Response(
+            status=summary["status"],
+            synthetic_badge=summary.get("synthetic_badge", SYN_DEMO_BADGE),
+            seed_key=summary.get("seed_key", SYN_V2_SEED_KEY),
+            project=_build_project_response(db, project),
+            raw_datasets=list(summary.get("raw_datasets", [])),
+            derived_datasets=list(summary.get("derived_datasets", [])),
+            scripts=list(summary.get("scripts", [])),
+            baseline_dataset_id=summary["baseline_dataset_id"],
+            baseline_file_id=summary["baseline_file_id"],
+            events_dataset_id=summary["events_dataset_id"],
+            events_file_id=summary["events_file_id"],
+            notes_dataset_id=summary["notes_dataset_id"],
+            notes_file_id=summary["notes_file_id"],
+            confirmed_cohort_draft_id=summary["confirmed_cohort_draft_id"],
+            confirmed_cohort_script_id=summary["confirmed_cohort_script_id"],
+            confirmed_dataset_id=summary["confirmed_dataset_id"],
+            confirmed_file_id=summary["confirmed_file_id"],
+            locked_paths_count=int(summary.get("locked_paths_count", 0)),
+            v1_adsl_v2_sha256=summary["v1_adsl_v2_sha256"],
         )
 
 
