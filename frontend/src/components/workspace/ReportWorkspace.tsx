@@ -2,6 +2,9 @@ import { useEffect, useRef, useState } from 'react';
 import { reportApi, type ReportChartStyle, type ReportChartTitles, type ReportDetail, type ReportSummary } from '../../services/reportApi';
 
 const tokenPattern = /(\{\{[a-z][a-z0-9_]*\}\})/g;
+const defaultChartTitles = (locale: 'zh' | 'en'): ReportChartTitles => locale === 'zh'
+  ? { km_risk: 'Kaplan–Meier 曲线与在险表', cox_coefficients: '调整 Cox 系数森林图' }
+  : { km_risk: 'Kaplan–Meier / N(t-), N(t+)', cox_coefficients: 'Adjusted Cox coefficients' };
 
 function BoundText({ text, report, onToken }: {
   text: string; report: ReportDetail; onToken: (id: string) => void;
@@ -22,9 +25,7 @@ export function ReportWorkspace({ projectId }: { projectId: string }) {
   const [report, setReport] = useState<ReportDetail | null>(null);
   const [body, setBody] = useState('');
   const [chartStyle, setChartStyle] = useState<ReportChartStyle>('standard');
-  const [chartTitles, setChartTitles] = useState<ReportChartTitles>({
-    km_risk: 'Kaplan–Meier / N(t-), N(t+)', cox_coefficients: 'Adjusted Cox coefficients',
-  });
+  const [chartTitles, setChartTitles] = useState<ReportChartTitles>(defaultChartTitles('zh'));
   const [chartUrls, setChartUrls] = useState<string[]>([]);
   const [selectedToken, setSelectedToken] = useState('');
   const [cellInfo, setCellInfo] = useState('');
@@ -35,9 +36,7 @@ export function ReportWorkspace({ projectId }: { projectId: string }) {
   const commitDetail = (detail: ReportDetail) => {
     setReport(detail);
     setChartStyle(detail.chart_style || 'standard');
-    setChartTitles(detail.chart_titles || {
-      km_risk: 'Kaplan–Meier / N(t-), N(t+)', cox_coefficients: 'Adjusted Cox coefficients',
-    });
+    setChartTitles(detail.chart_titles || defaultChartTitles(detail.locale));
     setItems(previous => previous.map(item => item.id === detail.id
       ? { ...item, status: detail.status, revision: detail.revision } : item));
   };
@@ -55,7 +54,7 @@ export function ReportWorkspace({ projectId }: { projectId: string }) {
     const ticket = ++selectTicket.current;
     setItems([]); setReport(null); setBody(''); setSelectedToken('');
     setChartUrls([]); setChartStyle('standard');
-    setChartTitles({ km_risk: 'Kaplan–Meier / N(t-), N(t+)', cox_coefficients: 'Adjusted Cox coefficients' });
+    setChartTitles(defaultChartTitles('zh'));
     setCellInfo(''); setError(''); setNotice(''); setBusy(false);
     const controller = new AbortController();
     reportApi.list(projectId, controller.signal).then(async rows => {
@@ -117,6 +116,7 @@ export function ReportWorkspace({ projectId }: { projectId: string }) {
   };
   const insertToken = async () => {
     if (!report || !selectedToken) return;
+    if (chartDraftChanged) { setError('请先保存图样式再插入绑定。'); return; }
     const ticket = selectTicket.current;
     setBusy(true); setError(''); setNotice('');
     try {
@@ -135,7 +135,7 @@ export function ReportWorkspace({ projectId }: { projectId: string }) {
     const ticket = selectTicket.current;
     setBusy(true); setError(''); setNotice('');
     try {
-      if (body !== report.body) throw new Error('请先保存正文再核验。');
+      if (body !== report.body || chartDraftChanged) throw new Error('请先保存正文与图样式再核验。');
       const verified = await reportApi.verify(projectId, report.id);
       if (ticket === selectTicket.current) { commitDetail(verified); setNotice('来源与数字核验通过，可下载当前修订。'); }
     } catch (cause) {
@@ -156,6 +156,7 @@ export function ReportWorkspace({ projectId }: { projectId: string }) {
   };
   const download = async (format: 'docx' | 'pdf') => {
     if (!report) return;
+    if (body !== report.body || chartDraftChanged) { setError('请先保存正文与图样式再下载。'); return; }
     const ticket = selectTicket.current;
     setBusy(true); setError('');
     try {
@@ -209,12 +210,13 @@ export function ReportWorkspace({ projectId }: { projectId: string }) {
         <label>Cox 图标题<input className="block border rounded p-1 w-full bg-background" value={chartTitles.cox_coefficients}
           onChange={event => setChartTitles(previous => ({ ...previous, cox_coefficients: event.target.value }))} /></label>
       </div>}
+      {chartDraftChanged && <p role="status" className="text-sm text-amber-700">图样式尚未保存；当前预览仍是已保存版本。</p>}
       <div className="flex gap-2 flex-wrap">
         <button type="button" className="border rounded px-3 py-1" disabled={busy || (body === report.body && !chartDraftChanged)} onClick={() => void save()}>保存修订</button>
         <select aria-label="插入来源数字" value={selectedToken} onChange={event => setSelectedToken(event.target.value)} className="border rounded p-1 bg-background">
           <option value="">选择来源数字</option>{Object.entries(report.catalog).filter(([, token]) => token.kind !== 'label').map(([id, token]) =>
             <option key={id} value={id}>{token.display} · {token.source}</option>)}</select>
-        <button type="button" className="border rounded px-3 py-1" disabled={busy || !selectedToken || body !== report.body} onClick={() => void insertToken()}>插入并绑定</button>
+        <button type="button" className="border rounded px-3 py-1" disabled={busy || !selectedToken || body !== report.body || chartDraftChanged} onClick={() => void insertToken()}>插入并绑定</button>
         <button type="button" className="border rounded px-3 py-1" disabled={busy || body !== report.body || chartDraftChanged} onClick={() => void verify()}>核验来源与数字</button>
         <button type="button" className="border rounded px-3 py-1" disabled={busy || report.status !== 'verified' || body !== report.body || chartDraftChanged} onClick={() => void download('docx')}>下载 DOCX</button>
         <button type="button" className="border rounded px-3 py-1" disabled={busy || report.status !== 'verified' || body !== report.body || chartDraftChanged} onClick={() => void download('pdf')}>下载 PDF</button>
@@ -231,8 +233,12 @@ export function ReportWorkspace({ projectId }: { projectId: string }) {
       </table></div>
       {report.report_type === 'survival' && <div className="space-y-3" aria-label="F09 生存图">
         {chartUrls.map((url, index) => <figure key={index} className="border rounded p-2">
-          <figcaption className="text-sm font-semibold">{index === 0 ? 'KM 曲线与 N(t-)/N(t+) 在险表' : '调整 Cox 系数森林图'}</figcaption>
-          <img src={url} alt={index === 0 ? 'KM 曲线、置信区间与两侧在险人数' : '调整 Cox 系数及 Wald 区间'} className="max-w-full" />
+          <figcaption className="text-sm font-semibold">{report.locale === 'zh'
+            ? (index === 0 ? 'KM 曲线与 N(t-)/N(t+) 在险表' : '调整 Cox 系数森林图')
+            : (index === 0 ? 'KM curve and N(t-)/N(t+) risk table' : 'Adjusted Cox coefficient forest plot')}</figcaption>
+          <img src={url} alt={report.locale === 'zh'
+            ? (index === 0 ? 'KM 曲线、置信区间与两侧在险人数' : '调整 Cox 系数及 Wald 区间')
+            : (index === 0 ? 'KM curve, confidence intervals, and risk counts' : 'Adjusted Cox coefficients and Wald intervals')} className="max-w-full" />
         </figure>)}
       </div>}
       {selectedToken && <aside className="border rounded p-3 text-xs whitespace-pre-wrap"><h3 className="font-semibold">{selectedToken} · {report.catalog[selectedToken]?.source}</h3>{cellInfo}</aside>}

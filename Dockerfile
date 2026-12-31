@@ -13,7 +13,10 @@ RUN npm run build
 # Stage 2: Hardened non-root Python 3.11 FastAPI + SPA single-port runtime (:8613)
 FROM python:3.11-slim-bookworm AS runtime
 
-RUN groupadd --gid 10001 icde \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends fonts-noto-cjk \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 icde \
     && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin icde
 
 WORKDIR /app

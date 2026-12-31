@@ -34,8 +34,8 @@ from app.services.report_renderer import (CURRENT_FORMAT_VERSION, CURRENT_TEMPLA
                                            render_report_content, verify_exported_bytes)
 from app.services.report_sources import ReportSourceError, SourceBundle, build_report_sources
 from app.services.report_survival import (
-    CHART_STYLES, DEFAULT_CHART_TITLES, SURVIVAL_CHART_VERSION, SURVIVAL_FORMAT_VERSION,
-    SURVIVAL_TEMPLATE_VERSIONS, build_survival_bundle,
+    CHART_STYLES, SURVIVAL_CHART_VERSION, SURVIVAL_FORMAT_VERSION,
+    SURVIVAL_TEMPLATE_VERSIONS, build_survival_bundle, default_chart_titles,
 )
 from app.services.report_survival_charts import build_chart_assets, SurvivalChartError
 from app.services.governance_audit_service import append_event, digest_bytes, digest_structured
@@ -197,7 +197,7 @@ def _read_only_fingerprint(report: Report, db: Session) -> dict | None:
     criteria_digest = hashlib.sha256(json.dumps(
         draft.criteria_json, sort_keys=True, separators=(",", ":"),
     ).encode("utf-8")).hexdigest()
-    return {
+    fingerprint = {
         "files": file_entries, "variables": variable_entries,
         "project_name": project.name, "source_dataset_name": source_dataset.name,
         "criteria_digest": criteria_digest,
@@ -205,14 +205,15 @@ def _read_only_fingerprint(report: Report, db: Session) -> dict | None:
                   draft.updated_at.isoformat() if draft.updated_at else None],
         "adjudications": adjudication_entries,
         "derived": [derived.name, derived.is_stale, derived.source_dataset_id, derived.script_id],
-        "survival": ([report.snapshot.get("survival_request"),
-                      report.snapshot.get("chart_spec", {}).get("digest"),
-                      report.snapshot.get("chart_style"),
-                      report.snapshot.get("chart_titles"),
-                      report.table1_request, report.source_digest,
-                      f"sha256:{_digest_snapshot(report.snapshot)}"]
-                     if _report_type(report) == "survival" else None),
     }
+    if _report_type(report) == "survival":
+        fingerprint["survival"] = [report.snapshot.get("survival_request"),
+                                   report.snapshot.get("chart_spec", {}).get("digest"),
+                                   report.snapshot.get("chart_style"),
+                                   report.snapshot.get("chart_titles"),
+                                   report.table1_request, report.source_digest,
+                                   f"sha256:{_digest_snapshot(report.snapshot)}"]
+    return fingerprint
 
 
 def _digest_snapshot(snapshot: dict) -> str:
@@ -270,12 +271,8 @@ def _token_counts(body: str) -> dict[str, int]:
 
 
 def _bindings_match(report: Report) -> bool:
-    if (_token_counts(report.body) != report.binding_allowances or
-            TOKEN_RE.findall(report.body) != report.binding_sequence):
-        return False
-    if _report_type(report) == "survival":
-        return report.body.splitlines()[-2:] == report.snapshot.get("survival_paragraphs")
-    return True
+    return (_token_counts(report.body) == report.binding_allowances and
+            TOKEN_RE.findall(report.body) == report.binding_sequence)
 
 
 def _is_subsequence(shorter: list[str], longer: list[str]) -> bool:
@@ -365,7 +362,7 @@ def create_report(project_id: str, payload: CreateReportRequest, db: Session = D
                            "survival_request": payload.survival_request.model_dump(mode="json"),
                            "chart_style": payload.chart_style,
                            "chart_titles": (payload.chart_titles.model_dump() if payload.chart_titles else
-                                            DEFAULT_CHART_TITLES)}
+                                            default_chart_titles(payload.locale))}
     report.snapshot = {**report.snapshot, "_fingerprint": _read_only_fingerprint(report, db)}
     db.add(report)
     db.flush()
@@ -438,6 +435,10 @@ def update_report(project_id: str, report_id: str, payload: UpdateReportRequest,
     if payload.chart_style is not None or payload.chart_titles is not None:
         if _report_type(report) != "survival":
             raise HTTPException(status_code=422, detail="CHART_STYLE_REQUIRES_SURVIVAL")
+        if report.status == "stale":
+            raise HTTPException(status_code=409, detail="STALE_SOURCE")
+        # A visual-only revision must not adopt changed clinical inputs as its new baseline.
+        _replay(report, db)
         new_style = payload.chart_style or report.snapshot["chart_style"]
         new_titles = payload.chart_titles.model_dump() if payload.chart_titles else report.snapshot["chart_titles"]
         if new_style != report.snapshot["chart_style"] or new_titles != report.snapshot["chart_titles"]:

@@ -2,14 +2,18 @@
 
 import hashlib
 import io
+import re
 import stat
 import zipfile
+import uuid
 from pathlib import Path
 import sqlite3
+import warnings
 
 import pytest
 from PIL import Image
-from pypdf import PdfReader
+from pypdf import PdfReader, PdfWriter
+from pypdf.generic import ContentStream, DecodedStreamObject, NameObject
 
 from app.services.report_renderer import ReportRenderError, build_docx, build_pdf, verify_exported_bytes
 from app.services.report_format import format_survival_number
@@ -90,11 +94,12 @@ def test_r1b_create_machine_schema_is_frozen():
     assert stored["additionalProperties"] is False
 
 
-def test_syn_f10_surv_01_replay_bound_values_and_export(syn_env):
+@pytest.mark.parametrize("locale", ["zh", "en"])
+def test_syn_f10_surv_01_replay_bound_values_and_export(syn_env, locale):
     client, _, db_path = syn_env
     pid, draft_id, table_request, survival_request, _ = _chain(client)
     source_before = _source_state(db_path)
-    created = _create(client, pid, draft_id, table_request, survival_request)
+    created = _create(client, pid, draft_id, table_request, survival_request, locale)
     assert created.status_code == 201, created.text
     report = created.json()
     assert report["report_type"] == "survival"
@@ -119,8 +124,8 @@ def test_syn_f10_surv_01_replay_bound_values_and_export(syn_env):
         "reference": "#1665ad", "comparison": "#dc7738"}
     assert report["chart_spec"]["axes"]["forest_reference_hr"] == 1
     assert report["chart_spec"]["legend"] == [
-        {"role": "reference", "path": "arms/0/arm"},
-        {"role": "comparison", "path": "arms/1/arm"}]
+        {"role": "reference", "path": "arms/0/label"},
+        {"role": "comparison", "path": "arms/1/label"}]
     with sqlite3.connect(db_path) as db:
         raw_path = Path(db.execute("SELECT file_path FROM dataset_files WHERE id=?", (
             report["cohort"]["source_file_id"],)).fetchone()[0])
@@ -130,6 +135,18 @@ def test_syn_f10_surv_01_replay_bound_values_and_export(syn_env):
                  if v["source"] == "survival/cox/coefficients/0/ci_lower")
     assert report["catalog"][token]["raw_value"] == pytest.approx(0.168096757006985)
     assert report["catalog"][token]["result_id"] == report["survival"]["result_id"]
+    point_index = next(i for i, point in enumerate(report["survival"]["arms"][0]["curve"])
+                       if point["n_events"] > 0)
+    event_token = next(value for value in report["catalog"].values()
+                       if value["source"] == f"survival/arms/0/curve/{point_index}/n_events")
+    se_token = next(value for value in report["catalog"].values()
+                    if value["source"] == f"survival/arms/0/curve/{point_index}/se")
+    assert event_token["source_cell_count"] == 4 * report["survival"]["arms"][0]["curve"][point_index]["n_events"]
+    assert se_token["kind"] == "statistic"
+    if locale == "zh":
+        ph_section = report["rendered_body"].split("PH 逐项检验：", 1)[1].split("联合 PH", 1)[0]
+        for term in report["survival"]["ph_test"]["terms"]:
+            assert ph_section.count(term["label"]) == 1
     cells = client.get(f"/api/projects/{pid}/reports/{report['id']}/tokens/{token}/cells")
     assert cells.status_code == 200, cells.text
     assert len(cells.json()["cells"]) == 16 * 5
@@ -169,25 +186,104 @@ def test_syn_f10_surv_05_unbound_number_and_wrong_cohort(syn_env):
     assert patched.status_code == 200
     assert client.post(f"/api/projects/{pid}/reports/{report['id']}/verify").status_code == 422
     assert client.get(f"/api/projects/{pid}/reports/{report['id']}/export?format=pdf").status_code == 409
-    repaired = client.patch(f"/api/projects/{pid}/reports/{report['id']}", json={
-        "expected_revision": 2, "body": report["body"].replace("HR 为", "P 为"),
-    })
-    assert repaired.status_code == 200
-    assert client.post(f"/api/projects/{pid}/reports/{report['id']}/verify").status_code == 422
-    assert "UNAUTHORIZED_BINDING_CHANGE" in client.post(
-        f"/api/projects/{pid}/reports/{report['id']}/verify").text
     hr_token = next(k for k, v in report["catalog"].items()
                     if v["source"] == "survival/cox/coefficients/0/hr")
     p_token = next(k for k, v in report["catalog"].items()
                    if v["source"] == "survival/cox/coefficients/0/p_value")
     swapped = client.patch(f"/api/projects/{pid}/reports/{report['id']}", json={
-        "expected_revision": 3, "body": report["body"].replace("{{" + hr_token + "}}", "{{" + p_token + "}}", 1),
+        "expected_revision": 2, "body": report["body"].replace("{{" + hr_token + "}}", "{{" + p_token + "}}", 1),
     })
     assert swapped.status_code == 200
     assert client.post(f"/api/projects/{pid}/reports/{report['id']}/verify").status_code == 422
 
 
-def test_syn_f10_surv_02_120_english_and_r1a_compat(syn_env):
+def test_syn_f10_surv_05_edit_delete_and_explicit_bind_keep_unique_sources(syn_env):
+    client, _, _ = syn_env
+    pid, draft, table, survival, _ = _chain(client)
+    report = _create(client, pid, draft, table, survival, "en").json()
+    rid = report["id"]
+    changed_body = report["body"].replace("Survival results:", "Survival analysis results:")
+    assert changed_body != report["body"]
+    edited = client.patch(f"/api/projects/{pid}/reports/{rid}", json={
+        "expected_revision": 1, "body": changed_body,
+    })
+    assert edited.status_code == 200
+    assert client.post(f"/api/projects/{pid}/reports/{rid}/verify").status_code == 200
+    assert client.get(f"/api/projects/{pid}/reports/{rid}/export?format=docx").status_code == 200
+    global_token = next(k for k, v in report["catalog"].items()
+                        if v["source"] == "survival/ph_test/global_test/chi2")
+    removed = changed_body.replace("{{" + global_token + "}}", "")
+    assert removed != changed_body
+    deleted = client.patch(f"/api/projects/{pid}/reports/{rid}", json={
+        "expected_revision": 2, "body": removed,
+    })
+    assert deleted.status_code == 200
+    assert client.post(f"/api/projects/{pid}/reports/{rid}/verify").status_code == 200
+    token = next(k for k, v in report["catalog"].items()
+                 if v["source"] == "survival/cox/coefficients/0/hr")
+    inserted_body = removed + "\nSYN sourced HR: {{" + token + "}}"
+    inserted = client.patch(f"/api/projects/{pid}/reports/{rid}", json={
+        "expected_revision": 3, "body": inserted_body,
+    })
+    assert inserted.status_code == 200
+    assert client.post(f"/api/projects/{pid}/reports/{rid}/verify").status_code == 422
+    bound = client.post(f"/api/projects/{pid}/reports/{rid}/bind", json={
+        "expected_revision": 4, "token_id": token,
+    })
+    assert bound.status_code == 200, bound.text
+    assert client.post(f"/api/projects/{pid}/reports/{rid}/verify").status_code == 200
+    assert client.get(f"/api/projects/{pid}/reports/{rid}/tokens/{token}/cells").status_code == 200
+    assert client.get(f"/api/projects/{pid}/reports/{rid}/export?format=pdf").status_code == 200
+
+
+def test_syn_f10_surv_01_codebook_arm_labels_remain_bound(syn_env):
+    client, _, _ = syn_env
+    pid, draft, table, survival, _ = _chain(client)
+    patch = client.patch(f"/api/datasets/{table['dataset_id']}/variables?project_id={pid}&file_id={table['file_id']}",
+                         json={"variables": [{"column_name": "ARM", "value_labels": {
+                             "A": "Control A", "B": "Treatment B"}}]})
+    assert patch.status_code == 200, patch.text
+    created = _create(client, pid, draft, table, survival, "en")
+    assert created.status_code == 201, created.text
+    report = created.json()
+    assert "Control A" in report["rendered_body"]
+    assert "Treatment B" in report["rendered_body"]
+    label = next(item for item in report["catalog"].values()
+                 if item["source"] == "survival/arms/0/label")
+    assert label["raw_value"] == "Control A"
+    assert label["result_id"] == report["survival"]["result_id"]
+    assert label["source_cell_count"] > 0
+    assert client.post(f"/api/projects/{pid}/reports/{report['id']}/verify").status_code == 200
+    assert client.get(f"/api/projects/{pid}/reports/{report['id']}/export?format=docx").status_code == 200
+    assert client.get(f"/api/projects/{pid}/reports/{report['id']}/export?format=pdf").status_code == 200
+
+
+def test_syn_f10_surv_01_chinese_titles_unit_and_labels_render_without_missing_glyphs(syn_env):
+    client, _, _ = syn_env
+    pid, draft, table, survival, _ = _chain(client)
+    survival["time_unit"] = "月"
+    patch = client.patch(f"/api/datasets/{table['dataset_id']}/variables?project_id={pid}&file_id={table['file_id']}",
+                         json={"variables": [{"column_name": "ARM", "value_labels": {
+                             "A": "对照组", "B": "治疗组"}}]})
+    assert patch.status_code == 200, patch.text
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        created = _create(client, pid, draft, table, survival, "zh")
+        assert created.status_code == 201, created.text
+        report = created.json()
+        assert report["chart_titles"] == {
+            "km_risk": "Kaplan–Meier 曲线与在险表",
+            "cox_coefficients": "调整 Cox 系数森林图"}
+        assert "对照组" in report["rendered_body"]
+        assert "治疗组" in report["rendered_body"]
+        assert client.post(f"/api/projects/{pid}/reports/{report['id']}/verify").status_code == 200
+        assert client.get(f"/api/projects/{pid}/reports/{report['id']}/export?format=pdf").status_code == 200
+        assert client.get(f"/api/projects/{pid}/reports/{report['id']}/export?format=docx").status_code == 200
+    assert not [item for item in caught if "Glyph" in str(item.message)]
+
+
+@pytest.mark.parametrize("locale", ["zh", "en"])
+def test_syn_f10_surv_02_120_bilingual_and_r1a_compat(syn_env, locale):
     client, _, _ = syn_env
     pid, draft, table, survival, _ = _chain(client, _syn120_rows(), "SYN_F10_SURV_120", [0, 5, 10, 20])
     legacy = client.post(f"/api/projects/{pid}/reports", json={
@@ -197,7 +293,7 @@ def test_syn_f10_surv_02_120_english_and_r1a_compat(syn_env):
     assert legacy.status_code == 201, legacy.text
     legacy = legacy.json()
     created = client.post(f"/api/projects/{pid}/reports/{legacy['id']}/survival-extension", json={
-        "survival_request": survival, "locale": "en", "title": "SYN survival report",
+        "survival_request": survival, "locale": locale, "title": "SYN survival report",
     })
     assert created.status_code == 201, created.text
     report = created.json()
@@ -213,26 +309,76 @@ def test_syn_f10_surv_02_120_english_and_r1a_compat(syn_env):
     assert "1.664" in report["rendered_body"]
     assert "0.016" in report["rendered_body"]
     assert client.post(f"/api/projects/{pid}/reports/{report['id']}/verify").status_code == 200
+    for fmt in ("docx", "pdf"):
+        exported = client.get(f"/api/projects/{pid}/reports/{report['id']}/export?format={fmt}")
+        assert exported.status_code == 200, exported.text
     assert client.post(f"/api/projects/{pid}/reports/{legacy['id']}/verify").status_code == 200
     reopened = client.get(f"/api/projects/{pid}/reports/{legacy['id']}").json()
     assert reopened["status"] == "verified"
     assert reopened["format_version"] == "f10-display-v1"
 
 
-def test_syn_f10_surv_03_ph_warning_scope_and_rmst_absent(syn_env):
+def test_syn_f10_r1a_original_fingerprint_shape_remains_usable_and_detects_drift(syn_env):
+    client, _, db_path = syn_env
+    pid, draft, table, survival, _ = _chain(client)
+    created = client.post(f"/api/projects/{pid}/reports", json={
+        "cohort_draft_id": draft, "table1_request": table,
+        "locale": "en", "title": "SYN original baseline report",
+    })
+    assert created.status_code == 201, created.text
+    rid = created.json()["id"]
+    assert client.post(f"/api/projects/{pid}/reports/{rid}/verify").status_code == 200
+    import json
+    with sqlite3.connect(db_path) as db:
+        snapshot = json.loads(db.execute("SELECT snapshot FROM reports WHERE id=?", (rid,)).fetchone()[0])
+        snapshot["_fingerprint"].pop("survival", None)
+        db.execute("UPDATE reports SET snapshot=? WHERE id=?", (json.dumps(snapshot), rid))
+        db.commit()
+    listed = client.get(f"/api/projects/{pid}/reports").json()
+    assert listed[0]["status"] == "verified" and listed[0]["report_type"] == "table1"
+    extension = client.post(f"/api/projects/{pid}/reports/{rid}/survival-extension", json={
+        "survival_request": survival, "locale": "en", "title": "SYN extension",
+    })
+    assert extension.status_code == 201, extension.text
+    with sqlite3.connect(db_path) as db:
+        path = Path(db.execute("SELECT file_path FROM dataset_files WHERE id=?",
+                               (table["file_id"],)).fetchone()[0])
+    path.chmod(0o644)
+    path.write_bytes(path.read_bytes().replace(b",1,", b",9,", 1))
+    path.chmod(0o444)
+    listed = client.get(f"/api/projects/{pid}/reports").json()
+    assert all(item["status"] == "stale" for item in listed)
+
+
+@pytest.mark.parametrize("locale", ["zh", "en"])
+def test_syn_f10_surv_03_ph_warning_scope_and_rmst_absent(syn_env, locale):
     client, _, _ = syn_env
     pid, draft, table, survival, _ = _chain(client, _syn_cross_rows(), "SYN_F10_PH_CROSS", [0, 5, 10, 12])
-    created = _create(client, pid, draft, table, survival, "en")
+    created = _create(client, pid, draft, table, survival, locale)
     assert created.status_code == 201, created.text
     report = created.json()
     assert report["survival"]["ph_test"]["warning"] is True
     assert report["survival"]["ph_test"]["rmst_auto_switch"] is False
     assert report["survival"]["ph_test"]["coefficients"][0]["chi2"] == pytest.approx(56.248497678148546)
     assert report["survival"]["ph_test"]["global_test"]["p_value"] < 0.001
-    assert "possible violation" in report["rendered_body"]
+    assert ("比例风险假设检验提示违背" if locale == "zh" else "possible violation") in report["rendered_body"]
     assert "<0.001" in report["rendered_body"]
-    assert "RMST was not calculated automatically" in report["rendered_body"]
-    assert "Global PH chi-square" in report["rendered_body"]
+    assert ("未自动计算 RMST" if locale == "zh" else "RMST was not calculated automatically") in report["rendered_body"]
+    assert ("联合 PH χ²" if locale == "zh" else "Global PH chi-square") in report["rendered_body"]
+    assert client.post(f"/api/projects/{pid}/reports/{report['id']}/verify").status_code == 200
+
+
+def test_syn_f10_surv_03_exact_ph_p_boundary_has_no_warning(syn_env, monkeypatch):
+    client, _, _ = syn_env
+    pid, draft, table, survival, _ = _chain(client, _syn_cross_rows(),
+                                           "SYN_F10_PH_BOUNDARY", [0, 5, 10, 12])
+    monkeypatch.setattr("app.services.survival_statistics.chi2.sf", lambda statistic, df: 0.05)
+    created = _create(client, pid, draft, table, survival, "zh")
+    assert created.status_code == 201, created.text
+    report = created.json()
+    assert report["survival"]["ph_test"]["global_test"]["p_value"] == 0.05
+    assert report["survival"]["ph_test"]["warning"] is False
+    assert "比例风险假设检验提示违背" not in report["rendered_body"]
     assert client.post(f"/api/projects/{pid}/reports/{report['id']}/verify").status_code == 200
 
 
@@ -295,6 +441,55 @@ def test_syn_f10_surv_06_list_zero_write_detail_stale_and_audit(syn_env, monkeyp
         assert db.execute("SELECT count(*) FROM governance_audit_events WHERE project_id=?", (pid,)).fetchone()[0] == audit_count
     assert stat.S_IMODE(raw_path.stat().st_mode) == 0o444
     assert hashlib.sha256(raw_path.read_bytes()).hexdigest() == source_sha
+
+
+@pytest.mark.parametrize("drift", ["raw_byte", "f06_adjudication"])
+def test_syn_f10_surv_06_raw_and_manual_adjudication_drift(syn_env, drift):
+    client, _, db_path = syn_env
+    pid, draft, table, survival, _ = _chain(client)
+    report = _create(client, pid, draft, table, survival).json()
+    rid = report["id"]
+    assert client.post(f"/api/projects/{pid}/reports/{rid}/verify").status_code == 200
+    if drift == "raw_byte":
+        with sqlite3.connect(db_path) as db:
+            raw_path = Path(db.execute("SELECT file_path FROM dataset_files WHERE id=?",
+                                       (report["cohort"]["source_file_id"],)).fetchone()[0])
+        original = raw_path.read_bytes()
+        raw_path.chmod(0o644)
+        raw_path.write_bytes(original.replace(b",1,", b",9,", 1))
+        raw_path.chmod(0o444)
+        assert raw_path.read_bytes() != original
+        assert stat.S_IMODE(raw_path.stat().st_mode) == 0o444
+    else:
+        with sqlite3.connect(db_path) as db:
+            db.execute("INSERT INTO cohort_date_adjudications "
+                       "(id,draft_id,project_id,step_id,step_signature_sha256,subject_id,"
+                       "column_name,raw_date_value,decision,adjudicated_at,updated_at) "
+                       "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                       (str(uuid.uuid4()), draft, pid, "inc_time", "0" * 64, "SYN-A-001",
+                        "AVAL", "SYN manual change", "pass_step", "2026-12-31", "2026-12-31"))
+            db.commit()
+    before = sqlite_state(db_path)
+    assert client.get(f"/api/projects/{pid}/reports").json()[0]["status"] == "stale"
+    assert sqlite_state(db_path) == before
+    reopened = client.get(f"/api/projects/{pid}/reports/{rid}").json()
+    assert reopened["status"] == "stale" and reopened["verified_revision"] is None
+    assert client.get(f"/api/projects/{pid}/reports/{rid}/export?format=pdf").status_code == 409
+
+
+def test_syn_f10_surv_06_cross_project_report_routes_are_404(syn_env):
+    client, _, _ = syn_env
+    pid, draft, table, survival, _ = _chain(client)
+    other_pid, _, _, _, _ = _chain(client, name="SYN_F10_OTHER_PROJECT")
+    report = _create(client, pid, draft, table, survival).json()
+    rid = report["id"]
+    token = next(iter(report["catalog"]))
+    for route in (f"/{rid}", f"/{rid}/charts/km-risk.png",
+                  f"/{rid}/tokens/{token}/cells", f"/{rid}/export?format=pdf"):
+        assert client.get(f"/api/projects/{other_pid}/reports{route}").status_code == 404
+    assert client.post(f"/api/projects/{other_pid}/reports/{rid}/survival-extension", json={
+        "survival_request": survival, "locale": "zh", "title": "SYN wrong project",
+    }).status_code == 404
 
 
 def test_syn_f10_surv_04_missing_covariate_and_all_censored(syn_env):
@@ -417,6 +612,47 @@ def test_syn_f10_surv_06_style_revision_and_saved_request_drift(syn_env):
     reopened = client.get(f"/api/projects/{pid}/reports/{rid}").json()
     assert reopened["status"] == "stale" and reopened["verified_revision"] is None
     assert client.get(f"/api/projects/{pid}/reports/{rid}/export?format=docx").status_code == 409
+
+
+@pytest.mark.parametrize("reopen_first", [False, True])
+@pytest.mark.parametrize("visual_change", ["style", "title"])
+def test_syn_f10_surv_06_style_patch_cannot_rebase_drifted_source(syn_env, reopen_first, visual_change):
+    client, _, db_path = syn_env
+    pid, draft, table, survival, _ = _chain(client)
+    report = _create(client, pid, draft, table, survival).json()
+    rid = report["id"]
+    assert client.post(f"/api/projects/{pid}/reports/{rid}/verify").status_code == 200
+    with sqlite3.connect(db_path) as db:
+        path = Path(db.execute("SELECT file_path FROM dataset_files WHERE id=?",
+                               (table["file_id"],)).fetchone()[0])
+        original = path.read_bytes()
+        audit_before = db.execute("SELECT count(*) FROM governance_audit_events WHERE project_id=?",
+                                  (pid,)).fetchone()[0]
+    path.chmod(0o644)
+    path.write_bytes(original.replace(b",1,", b",9,", 1))
+    path.chmod(0o444)
+    assert client.get(f"/api/projects/{pid}/reports").json()[0]["status"] == "stale"
+    if reopen_first:
+        assert client.get(f"/api/projects/{pid}/reports/{rid}").json()["status"] == "stale"
+    visual_payload = ({"chart_style": "accessible"} if visual_change == "style" else
+                      {"chart_titles": {"km_risk": "SYN changed chart",
+                                        "cox_coefficients": "调整 Cox 系数森林图"}})
+    patched = client.patch(f"/api/projects/{pid}/reports/{rid}", json={
+        "expected_revision": 1, "body": report["body"], **visual_payload,
+    })
+    assert patched.status_code == 409
+    with sqlite3.connect(db_path) as db:
+        row = db.execute("SELECT status, verified_revision, source_digest, snapshot FROM reports WHERE id=?",
+                         (rid,)).fetchone()
+        audit_after = db.execute("SELECT count(*) FROM governance_audit_events WHERE project_id=?",
+                                 (pid,)).fetchone()[0]
+    import json
+    assert row[0] == "stale" and row[1] is None
+    assert row[2] == report["source_digest"]
+    assert json.loads(row[3])["chart_style"] == "standard"
+    assert audit_before == audit_after
+    assert client.post(f"/api/projects/{pid}/reports/{rid}/verify").status_code == 409
+    assert client.get(f"/api/projects/{pid}/reports/{rid}/export?format=pdf").status_code == 409
 
 
 def test_syn_f10_surv_05_snapshot_catalog_tamper_stales_before_preview(syn_env):
@@ -550,3 +786,57 @@ def test_syn_f10_surv_07_bytes_reparse_rejects_image_swap_and_low_dpi(syn_env):
         verify_exported_bytes(build_docx(weak), "docx", weak)
     with pytest.raises(ReportRenderError, match="EXPORT_IMAGE_DPI_MISMATCH"):
         verify_exported_bytes(build_pdf(weak), "pdf", weak)
+
+
+def test_syn_f10_surv_07_pdf_uses_draw_order_and_actual_placement():
+    def chart(rgb, caption):
+        pixels = Image.new("RGB", (600, 360), rgb)
+        output = io.BytesIO()
+        pixels.save(output, format="PNG")
+        return {"caption": caption, "data": output.getvalue(), "width_inches": 2.0,
+                "height_inches": 1.2, "width_px": 600, "height_px": 360,
+                "pixel_sha256": hashlib.sha256(pixels.tobytes()).hexdigest()}
+
+    first = chart((220, 30, 30), "SYN first chart")
+    content = None
+    pdf = None
+    drawn = None
+    for shade in range(1, 64):
+        candidate = {"title": "SYN report", "body": ["SYN results"],
+                     "headers": ["Variable", "Total"], "rows": [], "footer": "sha256:SYN",
+                     "charts": [first, chart((shade, 100, 210), "SYN second chart")]}
+        data = build_pdf(candidate)
+        page = PdfReader(io.BytesIO(data)).pages[0]
+        names = [str(args[0]) for args, op in ContentStream(page.get_contents(), page.pdf).operations
+                 if op == b"Do"]
+        if names != list(page.images.keys()):
+            content, pdf, drawn = candidate, data, names
+            break
+    assert content is not None and pdf is not None and drawn is not None
+    verify_exported_bytes(pdf, "pdf", content)
+
+    reader = PdfReader(io.BytesIO(pdf))
+    original = reader.pages[0].get_contents().get_data()
+
+    def rewrite(stream):
+        writer = PdfWriter()
+        writer.append_pages_from_reader(reader)
+        replacement = DecodedStreamObject()
+        replacement.set_data(stream)
+        writer.pages[0][NameObject("/Contents")] = writer._add_object(replacement)
+        output = io.BytesIO()
+        writer.write(output)
+        return output.getvalue()
+
+    first_name, second_name = (name.encode() for name in drawn)
+    assert original.count(first_name + b" Do") == original.count(second_name + b" Do") == 1
+    swapped = original.replace(first_name + b" Do", b"/SYN_PLACEHOLDER Do")
+    swapped = swapped.replace(second_name + b" Do", first_name + b" Do")
+    swapped = swapped.replace(b"/SYN_PLACEHOLDER Do", second_name + b" Do")
+    with pytest.raises(ReportRenderError, match="EXPORT_IMAGE_MISMATCH"):
+        verify_exported_bytes(rewrite(swapped), "pdf", content)
+    moved = re.sub(rb"(2\.0|144) 0 0 (1\.2|86\.4) ([0-9.]+) ([0-9.]+) cm",
+                   lambda match: match.group(0).replace(match.group(3), b"99", 1), original, count=1)
+    assert moved != original
+    with pytest.raises(ReportRenderError, match="EXPORT_IMAGE_PLACEMENT_MISMATCH"):
+        verify_exported_bytes(rewrite(moved), "pdf", content)

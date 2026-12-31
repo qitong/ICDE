@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 from io import BytesIO
+from functools import lru_cache
 import hashlib
 import math
 
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
+from matplotlib import font_manager
+from matplotlib.ft2font import FT2Font
+from matplotlib.text import Text
 from PIL import Image
 
 from app.services.survival_statistics import _digest
@@ -22,6 +26,35 @@ PALETTES = {
     "accessible": ("#0072b2", "#d55e00"),
     "monochrome": ("#222222", "#777777"),
 }
+
+
+def _is_cjk(char: str) -> bool:
+    return "\u3400" <= char <= "\u9fff"
+
+
+@lru_cache(maxsize=1)
+def _cjk_font_path() -> str | None:
+    for family in ("Noto Sans CJK SC", "PingFang SC", "Heiti SC"):
+        try:
+            path = font_manager.findfont(family, fallback_to_default=False)
+            if FT2Font(path).get_char_index(ord("生")):
+                return path
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _chart_font(*labels: str):
+    characters = {char for label in labels for char in label if _is_cjk(char)}
+    if not characters:
+        return None
+    path = _cjk_font_path()
+    if path is None:
+        raise SurvivalChartError("CJK_FONT_UNAVAILABLE")
+    font = FT2Font(path)
+    if any(not font.get_char_index(ord(char)) for char in characters):
+        raise SurvivalChartError("CJK_GLYPH_UNAVAILABLE")
+    return font_manager.FontProperties(fname=path)
 
 
 def _resolve(result: dict, path: str):
@@ -47,10 +80,11 @@ def build_chart_assets(result: dict, spec: dict, catalog: dict) -> list[dict]:
                                 "comparison": PALETTES[spec["style"]][1]} or
             spec.get("axes") != expected_axes or
             spec.get("risk_table_times") != result["risk_table"]["times"] or
-            spec.get("legend") != [{"role": arm["role"], "path": f"arms/{index}/arm"}
+            spec.get("legend") != [{"role": arm["role"], "path": f"arms/{index}/label"}
                                    for index, arm in enumerate(result["arms"])]):
         raise SurvivalChartError("CHART_RULES_MISMATCH")
     colors = (spec["palette"]["reference"], spec["palette"]["comparison"])
+    zh = spec["locale"] == "zh"
 
     def bound(path: str):
         token = spec["bindings"].get(path)
@@ -73,10 +107,12 @@ def build_chart_assets(result: dict, spec: dict, catalog: dict) -> list[dict]:
             grid = fig.add_gridspec(2, 1, height_ratios=[3.2, 1.2])
             ax = fig.add_subplot(grid[0])
             tax = fig.add_subplot(grid[1])
+            curve_times = []
             for index, arm in enumerate(result["arms"]):
-                name = bound(f"arms/{index}/arm")[1]
+                name = bound(f"arms/{index}/label")[1]
                 curve = arm["curve"]
                 x = [0.0] + [bound(f"arms/{index}/curve/{j}/time")[0] for j in range(len(curve))]
+                curve_times.extend(x)
                 y = [1.0] + [bound(f"arms/{index}/curve/{j}/survival")[0] for j in range(len(curve))]
                 lo = [1.0] + [bound(f"arms/{index}/curve/{j}/ci_lower")[0] for j in range(len(curve))]
                 hi = [1.0] + [bound(f"arms/{index}/curve/{j}/ci_upper")[0] for j in range(len(curve))]
@@ -88,25 +124,36 @@ def build_chart_assets(result: dict, spec: dict, catalog: dict) -> list[dict]:
                         ax.plot([x[j + 1]], [y[j + 1]], marker="|", color=colors[index],
                                 markersize=8, linestyle="None")
             ax.set_title(chart["title"])
-            ax.set_ylabel("Survival probability")
-            ax.set_xlabel(bound("configuration/time_unit")[1])
+            ax.set_ylabel("生存概率" if zh else "Survival probability")
+            unit = bound("configuration/time_unit")[1]
+            ax.set_xlabel(f"时间（{unit}）" if zh else f"Time ({unit})")
             ax.set_ylim(*spec["axes"]["km_y_limits"])
             ax.legend(loc="best", fontsize=7)
             ax.grid(alpha=.15)
+            times = [bound(f"risk_table/times/{j}") for j in range(len(result["risk_table"]["times"]))]
+            max_time = max([value for value, _ in times] + curve_times + [1.0])
+            padding = max_time * .04
+            ax.set_xlim(-padding, max_time + padding)
+            ax.set_xticks([value for value, _ in times])
+            tax.set_xlim(ax.get_xlim())
+            tax.set_ylim(-.5, 4.8)
             tax.axis("off")
-            times = [bound(f"risk_table/times/{j}")[1] for j in range(len(result["risk_table"]["times"]))]
+            for time, display in times:
+                tax.text(time, 4.15, display, ha="center", va="center", fontsize=7)
             rows = []
             for i, arm in enumerate(result["risk_table"]["arms"]):
-                name = bound(f"arms/{i}/arm")[1]
-                for field, heading in (("n_at_risk", "N(t−)"), ("n_at_risk_after", "N(t+)")):
+                name = bound(f"arms/{i}/label")[1]
+                for field, heading in (("n_at_risk", "在险 N(t−)" if zh else "N(t−)"),
+                                       ("n_at_risk_after", "在险 N(t+)" if zh else "N(t+)")):
                     values = [bound(f"risk_table/arms/{i}/entries/{j}/{field}")[1]
                               for j in range(len(arm["entries"]))]
                     rows.append((f"{name} {heading}", values))
-            table = tax.table(cellText=[item[1] for item in rows], rowLabels=[item[0] for item in rows],
-                              colLabels=times, loc="center", cellLoc="center")
-            table.auto_set_font_size(False)
-            table.set_fontsize(7)
-            table.scale(1, 1.15)
+            for row_index, (heading, values) in enumerate(rows):
+                y = 3.25 - row_index
+                tax.text(-.02, y, heading, transform=tax.get_yaxis_transform(),
+                         ha="right", va="center", fontsize=7, clip_on=False)
+                for (time, _), display in zip(times, values):
+                    tax.text(time, y, display, ha="center", va="center", fontsize=7)
         else:
             fig = Figure(figsize=(width, height), layout="constrained")
             FigureCanvasAgg(fig)
@@ -144,8 +191,14 @@ def build_chart_assets(result: dict, spec: dict, catalog: dict) -> list[dict]:
             xmax = max(positive + [1]) * 3
             ax.set_xlim(xmin, xmax)
             ax.set_title(chart["title"])
-            ax.set_xlabel("Adjusted hazard ratio (Wald 95% CI)")
+            ax.set_xlabel("调整后风险比（Wald 95% CI）" if zh else
+                          "Adjusted hazard ratio (Wald 95% CI)")
             ax.grid(axis="x", alpha=.15)
+        visible_text = fig.findobj(match=Text)
+        font = _chart_font(*(text.get_text() for text in visible_text))
+        if font is not None:
+            for text in visible_text:
+                text.set_fontproperties(font)
         output = BytesIO()
         fig.savefig(output, format="png", dpi=300, metadata={"Software": "ICDE F10-R1b"})
         data = output.getvalue()

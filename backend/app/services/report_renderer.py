@@ -11,6 +11,7 @@ from docx.oxml.ns import qn
 from docx.shared import Inches, Mm, Pt
 from PIL import Image
 from pypdf import PdfReader
+from pypdf.generic import ContentStream
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.pagesizes import landscape
 from reportlab.pdfbase import pdfmetrics
@@ -177,11 +178,14 @@ def build_pdf(content: dict) -> bytes:
     right = width - 42
     y = height - 52
     font = "STSong-Light"
+    page_index = 0
+    chart_placements = []
 
     def next_page_if_needed(needed: float) -> None:
-        nonlocal y
+        nonlocal y, page_index
         if y - needed < 48:
             page.showPage()
+            page_index += 1
             y = height - 48
 
     def paragraph(value: str, size: float = 10, leading: float = 15) -> None:
@@ -238,11 +242,46 @@ def build_pdf(content: dict) -> bytes:
         paragraph(chart["caption"], 9, 13)
         page.drawImage(ImageReader(BytesIO(chart["data"])), left, y - image_height,
                        width=image_width, height=image_height, mask="auto")
+        chart_placements.append((page_index, left, y - image_height, image_width, image_height))
         y -= image_height + 15
     next_page_if_needed(len(_wrap(content["footer"], font, 7, right - left)) * 10)
     paragraph(content["footer"], 7, 10)
     page.save()
+    content["_pdf_chart_placements"] = chart_placements
     return output.getvalue()
+
+
+def _pdf_drawn_images(reader: PdfReader) -> tuple[list[tuple[int, float, float, float, float, bytes]], int]:
+    """Read visible image calls in page order with their effective page coordinates."""
+    drawn = []
+    resource_count = 0
+    for page_index, page in enumerate(reader.pages):
+        resource_count += len(page.images)
+        matrix = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+        stack = []
+        for operands, operator in ContentStream(page.get_contents(), reader).operations:
+            if operator == b"q":
+                stack.append(matrix)
+            elif operator == b"Q":
+                if not stack:
+                    raise ReportRenderError("EXPORT_IMAGE_PLACEMENT_MISMATCH")
+                matrix = stack.pop()
+            elif operator == b"cm":
+                a, b, c, d, e, f = (float(value) for value in operands)
+                x, y, z, w, u, v = matrix
+                matrix = (x*a + z*b, y*a + w*b, x*c + z*d, y*c + w*d,
+                          x*e + z*f + u, y*e + w*f + v)
+            elif operator == b"Do":
+                name = str(operands[0])
+                try:
+                    image_data = page.images[name].data
+                except (KeyError, ValueError, TypeError) as exc:
+                    raise ReportRenderError("EXPORT_IMAGE_MISMATCH") from exc
+                a, b, c, d, e, f = matrix
+                if abs(b) > 1e-5 or abs(c) > 1e-5 or a <= 0 or d <= 0:
+                    raise ReportRenderError("EXPORT_IMAGE_PLACEMENT_MISMATCH")
+                drawn.append((page_index, e, f, a, d, image_data))
+    return drawn, resource_count
 
 
 def verify_exported_bytes(data: bytes, fmt: str, content: dict) -> None:
@@ -289,25 +328,30 @@ def verify_exported_bytes(data: bytes, fmt: str, content: dict) -> None:
         expected_compact = "".join(re.sub(r"\s+", "", item) for item in expected)
         if compact != expected_compact:
             raise ReportRenderError("EXPORT_TEXT_MISMATCH")
-        images = [image for page in reader.pages for image in page.images]
-        if len(images) != len(content.get("charts", [])):
+        images, resource_count = _pdf_drawn_images(reader)
+        if len(images) != len(content.get("charts", [])) or resource_count != len(images):
             raise ReportRenderError("EXPORT_IMAGE_COUNT_MISMATCH")
-        for image, chart in zip(images, content.get("charts", [])):
-            pixels = Image.open(BytesIO(image.data)).convert("RGB")
+        if content.get("charts") and "_pdf_chart_placements" not in content:
+            build_pdf(content)
+        placements = content.get("_pdf_chart_placements", [])
+        if len(placements) != len(images):
+            raise ReportRenderError("EXPORT_IMAGE_PLACEMENT_MISMATCH")
+        for image, chart, expected_placement in zip(images, content.get("charts", []), placements):
+            page_index, left, bottom, width_pt, height_pt, image_data = image
+            expected_page, expected_left, expected_bottom, expected_width, expected_height = expected_placement
+            if (page_index != expected_page or
+                    any(abs(actual - expected) > 1e-3 for actual, expected in (
+                        (left, expected_left), (bottom, expected_bottom),
+                        (width_pt, expected_width), (height_pt, expected_height)))):
+                raise ReportRenderError("EXPORT_IMAGE_PLACEMENT_MISMATCH")
+            pixels = Image.open(BytesIO(image_data)).convert("RGB")
             if (pixels.size != (chart["width_px"], chart["height_px"]) or
                     hashlib.sha256(pixels.tobytes()).hexdigest() != chart["pixel_sha256"]):
                 raise ReportRenderError("EXPORT_IMAGE_MISMATCH")
-        if content.get("charts"):
-            operations = b"\n".join(page.get_contents().get_data() for page in reader.pages)
-            placements = [(float(width), float(height)) for width, height in re.findall(
-                rb"([\d.]+)\s+0\s+0\s+([\d.]+)\s+[\d.]+\s+[\d.]+\s+cm\s*/\S+\s+Do", operations)]
-            if len(placements) != len(content["charts"]):
-                raise ReportRenderError("EXPORT_IMAGE_PLACEMENT_MISMATCH")
-            for (width_pt, height_pt), chart in zip(placements, content["charts"]):
-                if (abs(width_pt / 72 - chart["width_inches"]) > 1e-5 or
-                        abs(height_pt / 72 - chart["height_inches"]) > 1e-5 or
-                        chart["width_px"] < math.ceil(300 * width_pt / 72) or
-                        chart["height_px"] < math.ceil(300 * height_pt / 72)):
-                    raise ReportRenderError("EXPORT_IMAGE_DPI_MISMATCH")
+            if (abs(width_pt / 72 - chart["width_inches"]) > 1e-5 or
+                    abs(height_pt / 72 - chart["height_inches"]) > 1e-5 or
+                    pixels.width < math.ceil(300 * width_pt / 72) or
+                    pixels.height < math.ceil(300 * height_pt / 72)):
+                raise ReportRenderError("EXPORT_IMAGE_DPI_MISMATCH")
     else:
         raise ReportRenderError("UNSUPPORTED_FORMAT")

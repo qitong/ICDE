@@ -31,7 +31,8 @@ const detail = (projectId: string): ReportDetail => ({
 });
 const summaries = (projectId: string): ReportSummary[] => [{ id: `${projectId}-report`,
   title: 'SYN report', locale: 'en', status: 'draft', revision: 1,
-  dataset_id: `${projectId}-dataset`, cohort_draft_id: `${projectId}-cohort`,
+  dataset_id: `${projectId}-dataset`, file_id: `${projectId}-file`,
+  cohort_draft_id: `${projectId}-cohort`,
   report_type: 'table1', created_at: '2026-12-25' }];
 
 afterEach(() => { document.body.innerHTML = ''; vi.clearAllMocks(); });
@@ -169,9 +170,16 @@ describe('F10 report workspace', () => {
     await act(async () => root.render(<ReportWorkspace projectId="SYN-P" />));
     expect(api.chart).toHaveBeenCalledTimes(2);
     expect(host.querySelectorAll('img')).toHaveLength(2);
+    expect(host.textContent).toContain('KM curve and N(t-)/N(t+) risk table');
+    expect(host.textContent).toContain('Adjusted Cox coefficient forest plot');
     const palette = [...host.querySelectorAll('select')].find(select => select.value === 'standard')!;
     await act(async () => { palette.value = 'accessible'; palette.dispatchEvent(new Event('change', { bubbles: true })); });
     expect([...host.querySelectorAll('button')].find(button => button.textContent === '下载 PDF')!.disabled).toBe(true);
+    expect([...host.querySelectorAll('button')].find(button => button.textContent === '核验来源与数字')!.disabled).toBe(true);
+    const source = host.querySelector('select[aria-label="插入来源数字"]')!;
+    await act(async () => { source.value = 'n_0'; source.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect([...host.querySelectorAll('button')].find(button => button.textContent === '插入并绑定')!.disabled).toBe(true);
+    expect(host.textContent).toContain('图样式尚未保存');
     await act(async () => { [...host.querySelectorAll('button')].find(button => button.textContent === '保存修订')!.click(); });
     expect(api.save).toHaveBeenCalledWith('SYN-P', 'SYN-P-report', 1, survival.body, 'accessible',
       survival.chart_titles);

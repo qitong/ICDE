@@ -9,7 +9,7 @@ export interface ReportToken {
   display: string;
   source: string;
   kind: string;
-  raw_value: number | string;
+  raw_value: number | string | boolean | null;
   status: string;
   method: string | null;
   denominator: number | null;

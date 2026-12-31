@@ -30,6 +30,14 @@ DEFAULT_CHART_TITLES = {
     "km_risk": "Kaplan–Meier / N(t-), N(t+)",
     "cox_coefficients": "Adjusted Cox coefficients",
 }
+CHART_TITLES_ZH = {
+    "km_risk": "Kaplan–Meier 曲线与在险表",
+    "cox_coefficients": "调整 Cox 系数森林图",
+}
+
+
+def default_chart_titles(locale: str) -> dict[str, str]:
+    return dict(CHART_TITLES_ZH if locale == "zh" else DEFAULT_CHART_TITLES)
 
 
 @dataclass
@@ -131,7 +139,7 @@ def build_survival_bundle(db: Session, base: SourceBundle, request: SurvivalRequ
                           titles: dict[str, str] | None = None) -> SurvivalBundle:
     if style not in CHART_STYLES:
         raise ReportSourceError("INVALID_CHART_STYLE")
-    titles = titles or DEFAULT_CHART_TITLES
+    titles = titles or default_chart_titles(locale)
     if set(titles) != set(DEFAULT_CHART_TITLES):
         raise ReportSourceError("INVALID_CHART_TITLES")
     for title in titles.values():
@@ -214,7 +222,11 @@ def build_survival_bundle(db: Session, base: SourceBundle, request: SurvivalRequ
     for index, arm in enumerate(model.arms):
         selected = [r for r in rows if r["role"] == arm.role]
         prefix = f"arms/{index}"
-        name = add(f"{prefix}/arm", arm.label or arm.arm, "label", [], role=arm.role)
+        add(f"{prefix}/arm", arm.arm, "label", selected, role=arm.role,
+            status="coded_arm")
+        name = add(f"{prefix}/label", arm.label, "label", selected, role=arm.role,
+                   status="codebook_label" if arm.label is not None else "coded_arm",
+                   display=arm.label or arm.arm)
         arm_tokens[arm.role] = {
             "name": name,
             "n": add(f"{prefix}/n", arm.n, "count", selected, role=arm.role),
@@ -228,11 +240,21 @@ def build_survival_bundle(db: Session, base: SourceBundle, request: SurvivalRequ
                                                "time", selected, status=state,
                                                metric_id=median.metric_id, role=arm.role)
         for point_index, point in enumerate(arm.curve):
+            at_risk = [r for r in selected if r["time"] >= point.time]
+            after = [r for r in selected if r["time"] > point.time]
+            exact = [r for r in selected if r["time"] == point.time]
             for field in ("time", "n_at_risk", "n_events", "n_censored", "n_at_risk_after",
                           "survival", "se", "ci_lower", "ci_upper"):
-                kind = "count" if field.startswith("n_") else "time" if field == "time" else "probability"
+                kind = ("count" if field.startswith("n_") else "time" if field == "time" else
+                        "statistic" if field == "se" else "probability")
+                point_cells = {
+                    "time": exact or at_risk, "n_at_risk": at_risk,
+                    "n_events": [r for r in exact if r["event"]],
+                    "n_censored": [r for r in exact if not r["event"]],
+                    "n_at_risk_after": after,
+                }.get(field, selected)
                 add(f"{prefix}/curve/{point_index}/{field}", getattr(point, field), kind,
-                    selected, role=arm.role)
+                    point_cells, role=arm.role)
     for arm_index, arm in enumerate(model.risk_table.arms):
         selected = [r for r in rows if r["role"] == arm.role]
         previous_time = None
@@ -318,8 +340,11 @@ def build_survival_bundle(db: Session, base: SourceBundle, request: SurvivalRequ
     ph_tokens["warning"] = add("ph_test/warning", ph.warning, "status", [],
                                status=ph.status, display="true" if ph.warning else "false")
     ph_lines: list[str] = []
+    singleton_terms = {item.term for item in ph.terms if item.df == 1}
     for collection in ("coefficients", "terms"):
         for index, item in enumerate(getattr(ph, collection)):
+            if collection == "coefficients" and item.term in singleton_terms:
+                continue
             prefix = f"ph_test/{collection}/{index}"
             item_label = add(f"{prefix}/label", item.label, "label", [],
                              status=item.status, metric_id=item.metric_id,
@@ -457,7 +482,7 @@ def build_survival_bundle(db: Session, base: SourceBundle, request: SurvivalRequ
                  "forest_x_scale": "log", "forest_reference_hr": 1,
                  "forest_x_ticks": "automatic-hr-v1"},
         "risk_table_times": model.risk_table.times,
-        "legend": [{"role": arm.role, "path": f"arms/{index}/arm"}
+        "legend": [{"role": arm.role, "path": f"arms/{index}/label"}
                    for index, arm in enumerate(model.arms)],
         "charts": [
             {"type": "km-risk", "title": titles["km_risk"],
