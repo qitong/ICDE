@@ -1,5 +1,6 @@
 from collections import OrderedDict
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
@@ -98,6 +99,7 @@ from ..services.cohort_compiler import CohortValidationError
 
 router = APIRouter(prefix="/api/datasets", tags=["datasets"])
 _PREVIEW_READ_SLOTS = threading.BoundedSemaphore(4)
+_PREVIEW_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="icde-preview")
 
 
 def _reject_preview_path_tokens(*tokens: Optional[str]) -> None:
@@ -479,6 +481,7 @@ async def _build_paginated_dataset_preview(
         )
 
     cancelled = threading.Event()
+
     def read_file() -> Dict:
         try:
             return FileParser.read_preview_slice(
@@ -501,13 +504,19 @@ async def _build_paginated_dataset_preview(
             _PREVIEW_READ_SLOTS.release()
 
     try:
-        task = asyncio.get_running_loop().run_in_executor(None, read_file)
+        worker = _PREVIEW_EXECUTOR.submit(read_file)
+    except Exception as exc:
+        _PREVIEW_READ_SLOTS.release()
+        raise HTTPException(status_code=503, detail="PREVIEW_BUSY", headers={"Retry-After": "1"}) from exc
+
+    try:
+        task = asyncio.wrap_future(worker)
         while not task.done():
             if await request.is_disconnected():
                 cancelled.set()
                 break
             await asyncio.wait({task}, timeout=0.05)
-        result = await task
+        result = await asyncio.shield(task)
         read_ms = max(0.0, (time.perf_counter() - started) * 1000 - scope_ms)
         response.headers["Server-Timing"] = (
             f"scope;dur={scope_ms:.3f}, read;dur={read_ms:.3f}, "
@@ -522,11 +531,12 @@ async def _build_paginated_dataset_preview(
         cancelled.set()
         raise
     except Exception:
+        cancelled.set()
         return {
-            "dataset_id": dataset.id,
-            "file_id": dataset_file.id,
+            "dataset_id": dataset_id,
+            "file_id": file_id,
             "file_name": display_name,
-            "file_type": dataset_file.file_type,
+            "file_type": file_type,
             "parse_status": "error",
             "parse_error": "Error reading file preview",
             "row_count": 0,

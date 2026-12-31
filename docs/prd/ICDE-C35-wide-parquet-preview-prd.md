@@ -10,10 +10,11 @@ The existing preview reads every Parquet column in each intersecting row group a
 
 - Existing preview URLs, pagination, `column_filter`, project scope, CSV/Excel/SAS/XPT and RAW download behavior remain compatible.
 - Optional repeated `projected_columns` query parameters name exact columns. Duplicates are removed; output follows file order. A supplied empty/unknown selection or more than 500 names is 422. When combined with `column_filter`, rows and `columns` contain their intersection; `all_columns`, `column_labels` and `total_columns` describe the full file.
+- `metadata_only=true` is available for Parquet only; a non-Parquet request using it returns 422. The file picker and post-upload column lookup use it before requesting a projected page.
 - Parquet reads pass selected names to `ParquetFile.read_row_group(columns=...)` and serialize Arrow records without pandas `iterrows()`.
-- At most four preview readers run at once. Excess requests receive `503 PREVIEW_BUSY` and `Retry-After: 1`. Database queries and path confinement happen before dispatching a read-only worker. Disconnects request cancellation at row-group boundaries; an active synchronous row-group read finishes before cancellation.
+- A dedicated four-worker preview pool and four read slots bound concurrency. Excess requests receive immediate `503 PREVIEW_BUSY` and `Retry-After: 1`; a failed worker submission releases its slot. Database queries and path confinement happen before dispatching a read-only worker. Disconnects request cancellation at row-group boundaries; an active synchronous row-group read finishes before cancellation.
 - `Server-Timing` reports only bounded phase durations (`scope`, `read`, `total`), with no names, paths, labels or values.
-- The UI keeps the existing abort and project epoch guard, debounces column search, fetches the current Parquet column window, and renders only a bounded two-dimensional viewport. Zero-sized viewports use a small fallback window.
+- The UI keeps the existing abort and project epoch guard, debounces column search, fetches the current Parquet column window, and renders only a bounded two-dimensional viewport. Switching files resets both scroll axes; paging resets the row axis. The window is clamped to the available rows and columns. Failed initial or scrolled fetches show Retry. Zero-sized viewports use a small fallback window.
 
 ## Acceptance
 

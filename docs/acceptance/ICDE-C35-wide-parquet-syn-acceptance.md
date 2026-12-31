@@ -11,3 +11,16 @@ Run on 2026-12-31 in the isolated C35 worktree. Only generated `SYN-*` data was 
 | SYN-PERF-NEG-02 | Callback disconnects before second intersecting row group; foreign project; CSV and RAW checks | `PreviewCancelled` fires at row-group boundary, closes the Parquet handle, preserves SHA; foreign project 404; legacy CSV rows and bytes unchanged; uploaded RAW SHA and `0o444` unchanged. |
 
 The existing pagination, scope and request-race suites are included in the full local test run. Same-HEAD CI status is recorded in the Draft PR, not inferred from legacy commit statuses.
+
+## Independent-review remediation
+
+| Finding | Disposition |
+| --- | --- |
+| F-01 | Clamp both viewport starts to valid windows; reset vertical scroll on page/size changes and both axes on file switch. SYN UI tests exercise 500→50 rows, short tail, and 200→10 columns. |
+| F-02 | Use a dedicated four-thread pool. Slot ownership moves to the worker only after successful submission; failed submission releases immediately, and request cancellation leaves the worker running to its cooperative checkpoint and `finally` release. |
+| F-03 | Initial 503 and other fetch errors leave the loading state, show failure text and expose Retry; the same button retries a failed scrolled column window. |
+| F-04 | SYN tests now use four simultaneous held readers, a fifth 503 and recovery, route-level disconnect→499 and outer request cancellation, exact `ParquetFile.close()` and slot release, actual UI horizontal refetch, plus both preview URLs and CSV negative parameters. |
+| F-05 | Error payload uses captured scalar identifiers; metadata fallback uses a set for membership and classifies Arrow boolean as categorical. The private legacy dataframe reader remains for compatibility; public Parquet preview uses the projected Arrow path. |
+| F-06 | Post-upload Parquet column lookup now requests metadata only. The timing header remains a server response header; the approved C35 contract does not require a browser badge or cross-origin JavaScript access. |
+| F-07 | Arrow serialization preserves the old pandas wire type for nullable integers and numeric-only mixed float rows, with a direct old-path oracle regression. |
+| F-08 | `metadata_only=true` on CSV/other non-Parquet formats now returns 422; ordinary non-Parquet preview requests retain their previous rows and RAW behavior. |

@@ -1420,6 +1420,8 @@ class FileParser:
             )
         if projected_columns is not None:
             raise PreviewValidationError("Exact column projection requires a Parquet file")
+        if metadata_only:
+            raise PreviewValidationError("Metadata-only preview requires a Parquet file")
 
         slice_df, total_rows, all_col_names, intrinsic_labels = cls._read_window_dataframe(
             file_path,
@@ -1592,8 +1594,27 @@ class FileParser:
             table = (slices[0] if len(slices) == 1 else pa.concat_tables(slices)) if slices else None
             values = table.to_pylist() if table is not None else []
             window_length = max(0, target_end - offset)
+            visible_set = set(visible_names)
+            nullable_integer_names = {
+                name for name in visible_names
+                if table is not None and pa.types.is_integer(schema.field(name).type)
+                and table.column(name).null_count > 0
+            }
+            numeric_only_with_float = table is not None and bool(visible_names) and all(
+                pa.types.is_integer(schema.field(name).type) or pa.types.is_floating(schema.field(name).type)
+                for name in visible_names
+            ) and any(pa.types.is_floating(schema.field(name).type) for name in visible_names)
+
+            def serialized_cell(name: str, value: Any) -> Any:
+                result = cls.convert_to_serializable(value)
+                if isinstance(result, int) and not isinstance(result, bool) and (
+                    name in nullable_integer_names or numeric_only_with_float
+                ):
+                    return float(result)
+                return result
+
             rows = [
-                {name: cls.convert_to_serializable(value) for name, value in record.items()}
+                {name: serialized_cell(name, value) for name, value in record.items()}
                 for record in values
             ] if visible_names else ([{} for _ in range(window_length)] if not metadata_only else [])
 
@@ -1611,10 +1632,11 @@ class FileParser:
                 else:
                     arrow_type = schema.field(name).type
                     data_type = "date" if pa.types.is_temporal(arrow_type) else (
+                        "categorical" if pa.types.is_boolean(arrow_type) else
                         "numeric" if pa.types.is_integer(arrow_type) or pa.types.is_floating(arrow_type) or pa.types.is_decimal(arrow_type)
                         else "text"
                     )
-                    observed = [record.get(name) for record in rows] if name in visible_names else []
+                    observed = [record.get(name) for record in rows] if name in visible_set else []
                     series = pd.Series(observed)
                     meta = ColumnInfo(
                         name=name, label=merged_labels[name], data_type=data_type,
@@ -1623,7 +1645,7 @@ class FileParser:
                         sample_values=cls.get_sample_values(series) if observed else [],
                     )
                 all_meta.append(meta)
-            visible = [meta for meta in all_meta if meta.name in visible_names]
+            visible = [meta for meta in all_meta if meta.name in visible_set]
             return {
                 "dataset_id": dataset_id, "file_id": file_id, "file_name": file_name,
                 "file_type": (file_type or "parquet").lower(), "parse_status": "parsed",

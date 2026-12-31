@@ -45,6 +45,7 @@ export function FilePreviewView() {
 
   const [pageLoading, setPageLoading] = useState(false);
   const [pageError, setPageError] = useState<string | null>(null);
+  const failedPageRef = useRef<{ offset: number; limit: number } | null>(null);
   const [pageSize, setPageSize] = useState<number>(DEFAULT_PREVIEW_PAGE_SIZE);
   const [columnQuery, setColumnQuery] = useState('');
   const [debouncedColumnQuery, setDebouncedColumnQuery] = useState('');
@@ -71,8 +72,14 @@ export function FilePreviewView() {
     guardRef.current?.resetForTargetChange(nextScope);
     setPageLoading(false);
     setPageError(null);
+    failedPageRef.current = null;
     setColumnQuery('');
     setDebouncedColumnQuery('');
+    if (viewportRef.current) {
+      viewportRef.current.scrollTop = 0;
+      viewportRef.current.scrollLeft = 0;
+    }
+    setViewport((current) => ({ ...current, scrollTop: 0, scrollLeft: 0 }));
     setIsDownloading(false);
     setDownloadError(null);
   }, [currentProjectId, activeDatasetId, activeFileId]);
@@ -104,14 +111,19 @@ export function FilePreviewView() {
   }, [filePreviewLoading, selectedFilePreview?.fileId]);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => {
+    const commitQuery = () => {
       if (viewportRef.current) {
         viewportRef.current.scrollLeft = 0;
         viewportRef.current.scrollTop = 0;
       }
       setViewport((current) => ({ ...current, scrollLeft: 0, scrollTop: 0 }));
       setDebouncedColumnQuery(columnQuery);
-    }, 150);
+    };
+    if (!columnQuery) {
+      commitQuery();
+      return;
+    }
+    const timer = window.setTimeout(commitQuery, 150);
     return () => window.clearTimeout(timer);
   }, [columnQuery]);
 
@@ -132,11 +144,15 @@ export function FilePreviewView() {
   });
 
   const handleFetchPage = useCallback(
-    async (nextOffset: number, nextLimit: number) => {
+    async (nextOffset: number, nextLimit: number, resetRows = false) => {
       if (!selectedFilePreview || !currentProjectId || !guardRef.current) {
         return;
       }
       const clampedLimit = clampPreviewPageSize(nextLimit);
+      if (resetRows) {
+        if (viewportRef.current) viewportRef.current.scrollTop = 0;
+        setViewport((current) => ({ ...current, scrollTop: 0 }));
+      }
       const projectedColumns = isParquetPreview
         ? visibleColumns.slice(currentWindow.columnStart, currentWindow.columnEnd).map((column) => column.code)
         : undefined;
@@ -170,9 +186,11 @@ export function FilePreviewView() {
           ),
         onLoadingChange: setPageLoading,
         onSuccess: (preview) => {
+          failedPageRef.current = null;
           dispatch({ type: 'SET_FILE_PREVIEW_DATA', payload: preview });
         },
         onError: (msg) => {
+          failedPageRef.current = { offset: nextOffset, limit: clampedLimit };
           setPageError(msg);
         },
       });
@@ -592,14 +610,14 @@ export function FilePreviewView() {
             </div>
             <button
               type="button"
-              aria-label="Dismiss preview error"
-              onClick={() => {
-                setPageError(null);
-                setDownloadError(null);
-              }}
+              aria-label={pageError ? 'Retry preview page' : 'Dismiss preview error'}
+              onClick={() => pageError
+                ? void handleFetchPage(failedPageRef.current?.offset ?? filePreviewData.offset ?? 0,
+                    failedPageRef.current?.limit ?? filePreviewData.limit ?? pageSize)
+                : setDownloadError(null)}
               className="text-red-500 hover:text-red-800"
             >
-              <X size={12} />
+              {pageError ? <RefreshCw size={12} /> : <X size={12} />}
             </button>
           </div>
         )}
@@ -685,7 +703,10 @@ export function FilePreviewView() {
                     colSpan={renderedColumns.length + 1 + Number(leftSpacer > 0) + Number(rightSpacer > 0)}
                     className="px-4 py-8 text-center text-xs text-muted"
                   >
-                    {filePreviewData.metadata_only ? 'Loading page...' : 'No rows in this page window.'}
+                    {pageError ? 'Preview page failed. Use Retry preview page above.'
+                      : filePreviewData.metadata_only && pageLoading ? 'Loading page...'
+                      : filePreviewData.metadata_only ? 'Preview page is ready to load.'
+                      : 'No rows in this page window.'}
                   </td>
                 </tr>
               ) : (
@@ -750,7 +771,7 @@ export function FilePreviewView() {
               value={activeLimit}
               onChange={(e) => {
                 const nextSize = clampPreviewPageSize(Number(e.target.value));
-                void handleFetchPage(0, nextSize);
+                void handleFetchPage(0, nextSize, true);
               }}
               className="h-6 px-1.5 bg-white border border-gray-300 rounded text-xs text-gray-700 focus:outline-none focus:border-primary"
             >
@@ -769,7 +790,7 @@ export function FilePreviewView() {
             data-testid="preview-page-first"
             aria-label="First page"
             onClick={() => {
-              void handleFetchPage(pagination.firstOffset, activeLimit);
+              void handleFetchPage(pagination.firstOffset, activeLimit, true);
             }}
             disabled={!pagination.canGoFirst}
             className="p-1 hover:bg-gray-200 rounded disabled:opacity-40 disabled:cursor-not-allowed"
@@ -782,7 +803,7 @@ export function FilePreviewView() {
             data-testid="preview-page-prev"
             aria-label="Previous page"
             onClick={() => {
-              void handleFetchPage(pagination.prevOffset, activeLimit);
+              void handleFetchPage(pagination.prevOffset, activeLimit, true);
             }}
             disabled={!pagination.canGoPrev}
             className="p-1 hover:bg-gray-200 rounded disabled:opacity-40 disabled:cursor-not-allowed"
@@ -798,7 +819,7 @@ export function FilePreviewView() {
             data-testid="preview-page-next"
             aria-label="Next page"
             onClick={() => {
-              void handleFetchPage(pagination.nextOffset, activeLimit);
+              void handleFetchPage(pagination.nextOffset, activeLimit, true);
             }}
             disabled={!pagination.canGoNext}
             className="p-1 hover:bg-gray-200 rounded disabled:opacity-40 disabled:cursor-not-allowed"
@@ -811,7 +832,7 @@ export function FilePreviewView() {
             data-testid="preview-page-last"
             aria-label="Last page"
             onClick={() => {
-              void handleFetchPage(pagination.lastOffset, activeLimit);
+              void handleFetchPage(pagination.lastOffset, activeLimit, true);
             }}
             disabled={!pagination.canGoLast}
             className="p-1 hover:bg-gray-200 rounded disabled:opacity-40 disabled:cursor-not-allowed"

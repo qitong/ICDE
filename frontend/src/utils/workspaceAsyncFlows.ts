@@ -913,6 +913,7 @@ export interface DatasetUploadApi<TFile = unknown> {
     datasetId: string,
     fileId: string,
     projectId: string,
+    signalOrOptions?: AbortSignal | { metadataOnly?: boolean },
     signal?: AbortSignal
   ) => Promise<FilePreview>;
   getDataset: (
@@ -1460,12 +1461,11 @@ export async function runDatasetUploadFlow<TFile = unknown>(params: {
 
       if (uploadedFile.parse_status === 'parsed') {
         try {
-          const preview = await api.getFilePreview(
-            dataset.id,
-            uploadedFile.id,
-            activeProjectId,
-            op.signal
-          );
+          const preview = uploadedFile.file_type.toLowerCase() === 'parquet'
+            ? await api.getFilePreview(
+                dataset.id, uploadedFile.id, activeProjectId, { metadataOnly: true }, op.signal
+              )
+            : await api.getFilePreview(dataset.id, uploadedFile.id, activeProjectId, op.signal);
           if (!op.isCurrent()) {
             return { committed: false };
           }

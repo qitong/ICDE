@@ -26,10 +26,14 @@ export function previewViewportWindow(params: {
   width: number;
   height: number;
 }) {
-  const rowStart = Math.max(0, Math.floor(params.scrollTop / PREVIEW_ROW_HEIGHT) - 2);
-  const columnStart = Math.max(0, Math.floor(params.scrollLeft / PREVIEW_COLUMN_WIDTH) - 2);
-  const rowEnd = Math.min(params.rowCount, rowStart + Math.min(32, Math.ceil((params.height || 560) / PREVIEW_ROW_HEIGHT) + 5));
-  const columnEnd = Math.min(params.columnCount, columnStart + Math.min(20, Math.ceil((params.width || 900) / PREVIEW_COLUMN_WIDTH) + 5));
+  const rowCount = Math.max(0, params.rowCount);
+  const columnCount = Math.max(0, params.columnCount);
+  const rowWindow = Math.min(32, Math.ceil((params.height || 560) / PREVIEW_ROW_HEIGHT) + 5);
+  const columnWindow = Math.min(20, Math.ceil((params.width || 900) / PREVIEW_COLUMN_WIDTH) + 5);
+  const rowStart = Math.min(Math.max(0, Math.floor(params.scrollTop / PREVIEW_ROW_HEIGHT) - 2), Math.max(0, rowCount - rowWindow));
+  const columnStart = Math.min(Math.max(0, Math.floor(params.scrollLeft / PREVIEW_COLUMN_WIDTH) - 2), Math.max(0, columnCount - columnWindow));
+  const rowEnd = Math.min(rowCount, rowStart + rowWindow);
+  const columnEnd = Math.min(columnCount, columnStart + columnWindow);
   return { rowStart, rowEnd, columnStart, columnEnd };
 }
 
