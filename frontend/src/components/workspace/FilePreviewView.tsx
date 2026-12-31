@@ -25,6 +25,9 @@ import {
   formatDatasetFormatBadge,
   getPreviewRows,
   PREVIEW_PAGE_SIZE_OPTIONS,
+  PREVIEW_COLUMN_WIDTH,
+  PREVIEW_ROW_HEIGHT,
+  previewViewportWindow,
   runPaginatedPreviewLoadFlow,
   triggerBrowserBlobDownload,
 } from '../../utils/datasetPreviewPagination';
@@ -44,6 +47,9 @@ export function FilePreviewView() {
   const [pageError, setPageError] = useState<string | null>(null);
   const [pageSize, setPageSize] = useState<number>(DEFAULT_PREVIEW_PAGE_SIZE);
   const [columnQuery, setColumnQuery] = useState('');
+  const [debouncedColumnQuery, setDebouncedColumnQuery] = useState('');
+  const [viewport, setViewport] = useState({ scrollTop: 0, scrollLeft: 0, width: 900, height: 560 });
+  const viewportRef = useRef<HTMLDivElement | null>(null);
   const [isReparsing, setIsReparsing] = useState(false);
   const [isDownloading, setIsDownloading] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
@@ -66,6 +72,7 @@ export function FilePreviewView() {
     setPageLoading(false);
     setPageError(null);
     setColumnQuery('');
+    setDebouncedColumnQuery('');
     setIsDownloading(false);
     setDownloadError(null);
   }, [currentProjectId, activeDatasetId, activeFileId]);
@@ -83,12 +90,56 @@ export function FilePreviewView() {
     };
   }, []);
 
+  useEffect(() => {
+    const element = viewportRef.current;
+    if (!element) return;
+    const measure = () => setViewport((current) => ({
+      ...current, width: element.clientWidth || 900, height: element.clientHeight || 560,
+    }));
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [filePreviewLoading, selectedFilePreview?.fileId]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      if (viewportRef.current) {
+        viewportRef.current.scrollLeft = 0;
+        viewportRef.current.scrollTop = 0;
+      }
+      setViewport((current) => ({ ...current, scrollLeft: 0, scrollTop: 0 }));
+      setDebouncedColumnQuery(columnQuery);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [columnQuery]);
+
+  const isParquetPreview = selectedFilePreview?.fileType.toLowerCase() === 'parquet';
+  const visibleColumns = useMemo(() => {
+    if (!filePreviewData) return [];
+    return filterPreviewColumns(
+      filePreviewData.all_columns?.length ? filePreviewData.all_columns : filePreviewData.columns || [],
+      filePreviewData.column_labels,
+      isParquetPreview ? debouncedColumnQuery : columnQuery
+    );
+  }, [columnQuery, debouncedColumnQuery, filePreviewData, isParquetPreview]);
+
+  const currentWindow = previewViewportWindow({
+    rowCount: getPreviewRows(filePreviewData).length,
+    columnCount: visibleColumns.length,
+    ...viewport,
+  });
+
   const handleFetchPage = useCallback(
     async (nextOffset: number, nextLimit: number) => {
       if (!selectedFilePreview || !currentProjectId || !guardRef.current) {
         return;
       }
       const clampedLimit = clampPreviewPageSize(nextLimit);
+      const projectedColumns = isParquetPreview
+        ? visibleColumns.slice(currentWindow.columnStart, currentWindow.columnEnd).map((column) => column.code)
+        : undefined;
       setPageSize(clampedLimit);
       setPageError(null);
 
@@ -101,6 +152,8 @@ export function FilePreviewView() {
         },
         offset: nextOffset,
         limit: clampedLimit,
+        columnFilter: isParquetPreview ? debouncedColumnQuery : undefined,
+        projectedColumns: projectedColumns?.length ? projectedColumns : undefined,
         coordinator: projectEpochCoordinator,
         fetchPreview: (scope, query, signal) =>
           api.getDatasetPreview(
@@ -110,6 +163,8 @@ export function FilePreviewView() {
               fileId: scope.fileId,
               offset: query.offset,
               limit: query.limit,
+              columnFilter: query.columnFilter,
+              projectedColumns: query.projectedColumns,
             },
             signal
           ),
@@ -122,8 +177,20 @@ export function FilePreviewView() {
         },
       });
     },
-    [currentProjectId, dispatch, projectEpochCoordinator, selectedFilePreview]
+    [currentProjectId, currentWindow.columnEnd, currentWindow.columnStart, debouncedColumnQuery, dispatch, isParquetPreview, projectEpochCoordinator, selectedFilePreview, visibleColumns]
   );
+
+  useEffect(() => {
+    if (!isParquetPreview || !filePreviewData || !selectedFilePreview ||
+        filePreviewData.file_id !== selectedFilePreview.fileId || !visibleColumns.length) return;
+    const needed = visibleColumns.slice(currentWindow.columnStart, currentWindow.columnEnd).map((col) => col.code);
+    const available = new Set(filePreviewData.columns.map((col) => col.name));
+    if (!filePreviewData.metadata_only && needed.every((name) => available.has(name))) return;
+    const timer = window.setTimeout(() => {
+      void handleFetchPage(filePreviewData.offset || 0, filePreviewData.limit || pageSize);
+    }, 100);
+    return () => window.clearTimeout(timer);
+  }, [currentWindow.columnStart, currentWindow.columnEnd, filePreviewData, handleFetchPage, isParquetPreview, pageSize, selectedFilePreview, visibleColumns]);
 
   const handleDownloadRaw = useCallback(async () => {
     if (!selectedFilePreview || !currentProjectId || isDownloading) {
@@ -195,15 +262,6 @@ export function FilePreviewView() {
       setIsReparsing(false);
     }
   };
-
-  const visibleColumns = useMemo(() => {
-    if (!filePreviewData) return [];
-    return filterPreviewColumns(
-      filePreviewData.columns || [],
-      filePreviewData.column_labels,
-      columnQuery
-    );
-  }, [columnQuery, filePreviewData]);
 
   // Empty state when no file is selected
   if (!selectedFilePreview) {
@@ -442,6 +500,13 @@ export function FilePreviewView() {
   });
 
   const labeledColumnCount = visibleColumns.filter((c) => c.hasLabel).length;
+  const displayWindow = isParquetPreview ? currentWindow : {
+    rowStart: 0, rowEnd: rows.length, columnStart: 0, columnEnd: visibleColumns.length,
+  };
+  const renderedColumns = visibleColumns.slice(displayWindow.columnStart, displayWindow.columnEnd);
+  const renderedRows = rows.slice(displayWindow.rowStart, displayWindow.rowEnd);
+  const leftSpacer = displayWindow.columnStart * PREVIEW_COLUMN_WIDTH;
+  const rightSpacer = (visibleColumns.length - displayWindow.columnEnd) * PREVIEW_COLUMN_WIDTH;
 
   return (
     <div className="h-full flex flex-col bg-background overflow-hidden">
@@ -495,7 +560,7 @@ export function FilePreviewView() {
 
             {columnQuery.trim() && (
               <span className="text-[11px] text-muted">
-                {visibleColumns.length}/{filePreviewData.columns.length} cols
+                {visibleColumns.length}/{filePreviewData.all_columns?.length || filePreviewData.columns.length} cols
               </span>
             )}
 
@@ -541,7 +606,18 @@ export function FilePreviewView() {
       </div>
 
       {/* Table content */}
-      <div className="flex-1 overflow-auto relative">
+      <div
+        ref={viewportRef}
+        data-testid="preview-viewport"
+        className="flex-1 overflow-auto relative"
+        onScroll={(event) => {
+          const element = event.currentTarget;
+          setViewport((current) => ({
+            ...current, scrollTop: element.scrollTop, scrollLeft: element.scrollLeft,
+            width: element.clientWidth || 900, height: element.clientHeight || 560,
+          }));
+        }}
+      >
         {pageLoading && (
           <div
             data-testid="preview-page-loading-indicator"
@@ -557,15 +633,17 @@ export function FilePreviewView() {
             <p>No columns match &ldquo;{columnQuery}&rdquo;.</p>
           </div>
         ) : (
-          <table className="w-full text-sm border-collapse">
+          <table className="text-sm border-collapse" style={{ width: visibleColumns.length * PREVIEW_COLUMN_WIDTH + 56, tableLayout: 'fixed' }}>
             <thead className="sticky top-0 z-10">
               <tr className="bg-gray-100">
-                <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 border-b border-r border-gray-200 bg-gray-50 w-14">
+                <th style={{ width: 56 }} className="px-3 py-2 text-left text-xs font-medium text-gray-500 border-b border-r border-gray-200 bg-gray-50">
                   #
                 </th>
-                {visibleColumns.map((colMeta) => (
+                {leftSpacer > 0 && <th aria-hidden="true" style={{ width: leftSpacer }} />}
+                {renderedColumns.map((colMeta) => (
                   <th
                     key={colMeta.code}
+                    style={{ width: PREVIEW_COLUMN_WIDTH }}
                     data-testid={`preview-col-header-${colMeta.code}`}
                     className="px-3 py-2 text-left text-xs font-medium text-gray-700 border-b border-r border-gray-200 bg-gray-100 whitespace-nowrap align-top"
                     title={
@@ -597,28 +675,34 @@ export function FilePreviewView() {
                     </div>
                   </th>
                 ))}
+                {rightSpacer > 0 && <th aria-hidden="true" style={{ width: rightSpacer }} />}
               </tr>
             </thead>
             <tbody>
               {rows.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={visibleColumns.length + 1}
+                    colSpan={renderedColumns.length + 1 + Number(leftSpacer > 0) + Number(rightSpacer > 0)}
                     className="px-4 py-8 text-center text-xs text-muted"
                   >
-                    No rows in this page window.
+                    {filePreviewData.metadata_only ? 'Loading page...' : 'No rows in this page window.'}
                   </td>
                 </tr>
               ) : (
-                rows.map((row, rowIdx) => (
+                <>
+                {displayWindow.rowStart > 0 && <tr aria-hidden="true" style={{ height: displayWindow.rowStart * PREVIEW_ROW_HEIGHT }}><td colSpan={renderedColumns.length + 1 + Number(leftSpacer > 0) + Number(rightSpacer > 0)} /></tr>}
+                {renderedRows.map((row, rowIdx) => (
                   <tr
-                    key={activeOffset + rowIdx}
+                    key={activeOffset + displayWindow.rowStart + rowIdx}
+                    style={{ height: PREVIEW_ROW_HEIGHT }}
                     className="hover:bg-blue-50/50 border-b border-gray-100"
                   >
                     <td className="px-3 py-1.5 text-xs text-gray-400 border-r border-gray-100 bg-gray-50/50 font-mono">
-                      {activeOffset + rowIdx + 1}
+                      {activeOffset + displayWindow.rowStart + rowIdx + 1}
                     </td>
-                    {visibleColumns.map((colMeta) => {
+                    {leftSpacer > 0 && <td aria-hidden="true" style={{ width: leftSpacer }} />}
+                    {renderedColumns.map((colMeta) => {
+                      const pendingProjection = isParquetPreview && !Object.prototype.hasOwnProperty.call(row, colMeta.code);
                       const value = row[colMeta.code];
                       const displayValue =
                         value === null || value === undefined ? '' : String(value);
@@ -629,7 +713,9 @@ export function FilePreviewView() {
                           className="px-3 py-1.5 text-xs text-gray-700 border-r border-gray-100 max-w-xs truncate"
                           title={displayValue}
                         >
-                          {displayValue === '' ? (
+                          {pendingProjection ? (
+                            <span className="text-gray-300">…</span>
+                          ) : displayValue === '' ? (
                             <span className="text-gray-300 italic">null</span>
                           ) : (
                             displayValue
@@ -637,8 +723,11 @@ export function FilePreviewView() {
                         </td>
                       );
                     })}
+                    {rightSpacer > 0 && <td aria-hidden="true" style={{ width: rightSpacer }} />}
                   </tr>
-                ))
+                ))}
+                {displayWindow.rowEnd < rows.length && <tr aria-hidden="true" style={{ height: (rows.length - displayWindow.rowEnd) * PREVIEW_ROW_HEIGHT }}><td colSpan={renderedColumns.length + 1 + Number(leftSpacer > 0) + Number(rightSpacer > 0)} /></tr>}
+                </>
               )}
             </tbody>
           </table>

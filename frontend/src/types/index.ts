@@ -423,6 +423,8 @@ export interface FilePreview {
   limit?: number;
   has_more?: boolean;
   columns: ColumnInfo[];
+  all_columns?: ColumnInfo[];
+  metadata_only?: boolean;
   column_labels?: Record<string, string | null>;
   rows?: Record<string, unknown>[];
   sample_rows: Record<string, unknown>[];
@@ -433,6 +435,8 @@ export interface DatasetPreviewQueryOptions {
   offset?: number;
   limit?: number;
   columnFilter?: string;
+  projectedColumns?: string[];
+  metadataOnly?: boolean;
 }
 
 export interface DatasetRawDownloadResult {

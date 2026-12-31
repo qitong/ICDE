@@ -1069,12 +1069,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
     try {
       if (isTabularFileType(fileType)) {
-        const previewData = await api.getFilePreview(
-          datasetId,
-          fileId,
-          activeProjectId,
-          op.signal
-        );
+        const previewData = fileType.toLowerCase() === 'parquet'
+          ? await api.getFilePreview(
+              datasetId, fileId, activeProjectId, { metadataOnly: true }, op.signal
+            )
+          : await api.getFilePreview(datasetId, fileId, activeProjectId, op.signal);
         if (!op.isCurrent()) return;
         dispatch({ type: 'SET_FILE_PREVIEW_DATA', payload: previewData });
       } else {

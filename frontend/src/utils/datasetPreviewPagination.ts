@@ -15,6 +15,23 @@ export const DATASET_UPLOAD_ACCEPT_ATTR = ALLOWED_DATASET_UPLOAD_EXTENSIONS.join
 export const PREVIEW_PAGE_SIZE_OPTIONS = [25, 50, 100, 250, 500] as const;
 export const DEFAULT_PREVIEW_PAGE_SIZE = 50;
 export const MAX_PREVIEW_PAGE_SIZE = 500;
+export const PREVIEW_COLUMN_WIDTH = 180;
+export const PREVIEW_ROW_HEIGHT = 34;
+
+export function previewViewportWindow(params: {
+  rowCount: number;
+  columnCount: number;
+  scrollTop: number;
+  scrollLeft: number;
+  width: number;
+  height: number;
+}) {
+  const rowStart = Math.max(0, Math.floor(params.scrollTop / PREVIEW_ROW_HEIGHT) - 2);
+  const columnStart = Math.max(0, Math.floor(params.scrollLeft / PREVIEW_COLUMN_WIDTH) - 2);
+  const rowEnd = Math.min(params.rowCount, rowStart + Math.min(32, Math.ceil((params.height || 560) / PREVIEW_ROW_HEIGHT) + 5));
+  const columnEnd = Math.min(params.columnCount, columnStart + Math.min(20, Math.ceil((params.width || 900) / PREVIEW_COLUMN_WIDTH) + 5));
+  return { rowStart, rowEnd, columnStart, columnEnd };
+}
 
 export interface DualHeaderColumnMeta {
   code: string;
@@ -430,10 +447,11 @@ export async function runPaginatedPreviewLoadFlow(params: {
   offset: number;
   limit: number;
   columnFilter?: string;
+  projectedColumns?: string[];
   coordinator?: ProjectEpochCoordinator;
   fetchPreview: (
     scope: DatasetPreviewTargetScope,
-    query: { offset: number; limit: number; columnFilter?: string },
+    query: { offset: number; limit: number; columnFilter?: string; projectedColumns?: string[] },
     signal: AbortSignal
   ) => Promise<FilePreview>;
   onLoadingChange: (loading: boolean) => void;
@@ -446,6 +464,7 @@ export async function runPaginatedPreviewLoadFlow(params: {
     offset,
     limit,
     columnFilter,
+    projectedColumns,
     coordinator,
     fetchPreview,
     onLoadingChange,
@@ -461,7 +480,7 @@ export async function runPaginatedPreviewLoadFlow(params: {
   try {
     const preview = await fetchPreview(
       scope,
-      { offset: safeOffset, limit: safeLimit, columnFilter },
+      { offset: safeOffset, limit: safeLimit, columnFilter, projectedColumns },
       handle.signal
     );
     if (!handle.isCurrent()) {

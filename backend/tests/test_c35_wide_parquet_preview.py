@@ -1,0 +1,193 @@
+"""SYN-PERF-POS/NEG acceptance for wide Parquet preview."""
+
+import hashlib
+import io
+import re
+import stat
+import time
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.database import get_db, init_db
+from app.main import create_app
+import app.services.file_parser as parser_module
+from app.services.file_parser import FileParser, PreviewCancelled, PreviewValidationError
+
+
+@pytest.fixture
+def wide_parquet(tmp_path: Path):
+    rng = np.random.default_rng(3501)
+    arrays = {f"SYN_C{index:03d}": pa.array(rng.integers(0, 100000, 20000, dtype=np.int32))
+              for index in range(200)}
+    path = tmp_path / "SYN-PERF-20K-200.parquet"
+    pq.write_table(pa.table(arrays), path, row_group_size=5000, compression="NONE")
+    return path
+
+
+def preview(path: Path, **kwargs):
+    return FileParser.read_preview_slice(
+        path, file_id="SYN-FILE", file_name=path.name, offset=4990, limit=50, **kwargs
+    )
+
+
+def test_syn_perf_pos_01_exact_projection_metadata_values_and_arrow_bytes(wide_parquet: Path, monkeypatch):
+    original_parquet_file = pq.ParquetFile
+    read_calls = []
+    class TracedParquetFile:
+        def __init__(self, *args, **kwargs):
+            self.inner = original_parquet_file(*args, **kwargs)
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+        def read_row_group(self, index, columns=None):
+            table = self.inner.read_row_group(index, columns=columns)
+            read_calls.append((columns, table.nbytes))
+            return table
+        def close(self):
+            self.inner.close()
+    monkeypatch.setattr(parser_module.pq, "ParquetFile", TracedParquetFile)
+    start = time.perf_counter()
+    names = [f"SYN_C{index:03d}" for index in (1, 7, 19, 91, 199)]
+    projected = preview(wide_parquet, projected_columns=list(reversed(names)) + [names[0]])
+    projected_ms = (time.perf_counter() - start) * 1000
+    projected_calls = list(read_calls)
+    read_calls.clear()
+    start = time.perf_counter()
+    complete = preview(wide_parquet)
+    full_ms = (time.perf_counter() - start) * 1000
+    full_calls = list(read_calls)
+    assert len(projected["rows"]) == 50
+    assert [col["name"] for col in projected["columns"]] == names
+    assert len(projected["all_columns"]) == projected["total_columns"] == 200
+    assert len(projected["column_labels"]) == 200
+    for reduced, full in zip(projected["rows"], complete["rows"]):
+        assert reduced == {name: full[name] for name in names}
+    assert len(projected_calls) == len(full_calls) == 2
+    assert all(columns == names for columns, _ in projected_calls)
+    full_bytes = sum(size for _, size in full_calls)
+    projected_bytes = sum(size for _, size in projected_calls)
+    assert projected_bytes <= full_bytes * 0.10, (projected_bytes, full_bytes)
+    print(f"SYN-PERF-POS-01 Arrow bytes {full_bytes} -> {projected_bytes}; "
+          f"wall ms projected={projected_ms:.3f}, full={full_ms:.3f} (record only)")
+
+
+def test_syn_perf_neg_01_invalid_projection_and_filter_intersection(wide_parquet: Path):
+    with pytest.raises(PreviewValidationError, match="Unknown"):
+        preview(wide_parquet, projected_columns=["SYN_UNKNOWN"])
+    with pytest.raises(PreviewValidationError, match="count"):
+        preview(wide_parquet, projected_columns=["SYN_C001"] * 501)
+    with pytest.raises(PreviewValidationError, match="count"):
+        preview(wide_parquet, projected_columns=[])
+    result = preview(wide_parquet, projected_columns=["SYN_C199", "SYN_C001"], column_filter="001")
+    assert [c["name"] for c in result["columns"]] == ["SYN_C001"]
+    assert all(list(row) == ["SYN_C001"] for row in result["rows"])
+
+
+def test_syn_perf_pos_01_arrow_value_semantics(tmp_path: Path):
+    path = tmp_path / "SYN-TYPES.parquet"
+    pq.write_table(pa.table({
+        "SYN_DATE": pa.array([date(2026, 1, 1), None]),
+        "SYN_TS": pa.array([datetime(2026, 1, 1, 12, 3), None]),
+        "SYN_DECIMAL": pa.array([Decimal("0.125"), None], type=pa.decimal128(8, 3)),
+        "SYN_FLOAT": pa.array([float("nan"), float("inf")]),
+        "SYN_BOOL": pa.array([True, None]),
+    }), path)
+    body = FileParser.read_preview_slice(path, file_id="SYN-TYPES", file_name=path.name)
+    assert body["rows"][0] == {
+        "SYN_DATE": "2026-01-01", "SYN_TS": "2026-01-01 12:03:00",
+        "SYN_DECIMAL": 0.125, "SYN_FLOAT": None, "SYN_BOOL": True,
+    }
+    assert body["rows"][1] == {name: None for name in body["rows"][0]}
+
+
+def test_syn_perf_neg_02_cancellation_between_groups_and_legacy_csv(tmp_path: Path, wide_parquet: Path):
+    before = hashlib.sha256(wide_parquet.read_bytes()).hexdigest()
+    checks = 0
+    def disconnect():
+        nonlocal checks
+        checks += 1
+        return checks == 2
+    with pytest.raises(PreviewCancelled):
+        preview(wide_parquet, projected_columns=["SYN_C001"], should_cancel=disconnect)
+    assert checks == 2
+    assert hashlib.sha256(wide_parquet.read_bytes()).hexdigest() == before
+    csv_path = tmp_path / "SYN-LEGACY.csv"
+    csv_path.write_bytes(b"SYN_ID,SYN_VALUE\n001,2\n002,3\n")
+    old = FileParser.read_preview_slice(csv_path, file_id="SYN-CSV", file_name=csv_path.name)
+    assert len(old["rows"]) == 2
+    assert [c["name"] for c in old["all_columns"]] == ["SYN_ID", "SYN_VALUE"]
+    assert csv_path.read_bytes() == b"SYN_ID,SYN_VALUE\n001,2\n002,3\n"
+
+
+@pytest.fixture
+def api_env(tmp_path: Path, monkeypatch):
+    import app.config as app_config
+    import app.routers.datasets as datasets_router
+    from app.harness.workspace_guard import WorkspaceGuard
+
+    upload = tmp_path / "uploads"
+    upload.mkdir(exist_ok=True)
+    monkeypatch.setattr(app_config, "UPLOAD_DIR", upload)
+    monkeypatch.setattr(datasets_router, "UPLOAD_DIR", upload)
+    engine = create_engine(f"sqlite:///{tmp_path / 'syn.sqlite'}", connect_args={"check_same_thread": False})
+    init_db(engine)
+    Session = sessionmaker(bind=engine, autoflush=False)
+    app = create_app(static_dir=tmp_path / "none")
+    def db_override():
+        with Session() as db:
+            yield db
+    app.dependency_overrides[get_db] = db_override
+    with TestClient(app) as client:
+        yield client, upload, datasets_router
+    WorkspaceGuard.unlock_for_deletion(upload)
+    engine.dispose()
+
+
+def test_syn_perf_api_projection_timing_busy_scope_and_raw(api_env, tmp_path: Path, monkeypatch):
+    client, upload, router = api_env
+    project = client.post("/api/projects", json={"name": "SYN-C35"}).json()["id"]
+    dataset = client.post("/api/datasets", json={"name": "SYN-WIDE", "project_id": project}).json()["id"]
+    source = tmp_path / "SYN-API.parquet"
+    pq.write_table(pa.table({"SYN_A": [1, 2], "SYN_B": [3, 4]}), source)
+    uploaded = client.post(
+        f"/api/datasets/{dataset}/files?project_id={project}",
+        files=[("files", (source.name, io.BytesIO(source.read_bytes()), "application/octet-stream"))],
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    file_id = uploaded.json()[0]["id"]
+    raw = upload / dataset / uploaded.json()[0]["file_name"]
+    before = hashlib.sha256(raw.read_bytes()).hexdigest()
+    url = f"/api/datasets/{dataset}/files/{file_id}/preview?project_id={project}"
+    response = client.get(url + "&projected_columns=SYN_B&projected_columns=SYN_B")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert [col["name"] for col in body["columns"]] == ["SYN_B"]
+    assert len(body["all_columns"]) == body["total_columns"] == 2
+    assert body["rows"] == [{"SYN_B": 3}, {"SYN_B": 4}]
+    timing = response.headers["Server-Timing"]
+    assert re.fullmatch(r"scope;dur=[\d.]+, read;dur=[\d.]+, total;dur=[\d.]+", timing)
+    assert all(secret not in timing for secret in (source.name, "SYN_A", "SYN_B", str(raw)))
+    metadata = client.get(url + "&metadata_only=true")
+    assert metadata.status_code == 200 and metadata.json()["metadata_only"]
+    assert metadata.json()["rows"] == [] and len(metadata.json()["all_columns"]) == 2
+    assert client.get(url + "&projected_columns=SYN_UNKNOWN").status_code == 422
+    assert client.get(f"/api/datasets/{dataset}/preview?project_id={project}&file_id=..%2Fsecret").status_code == 422
+    other = client.post("/api/projects", json={"name": "SYN-OTHER"}).json()["id"]
+    assert client.get(url.replace(project, other)).status_code == 404
+    class Busy:
+        def acquire(self, blocking=False):
+            return False
+    monkeypatch.setattr(router, "_PREVIEW_READ_SLOTS", Busy())
+    busy = client.get(url)
+    assert busy.status_code == 503 and busy.json()["detail"] == "PREVIEW_BUSY"
+    assert busy.headers["Retry-After"] == "1"
+    assert hashlib.sha256(raw.read_bytes()).hexdigest() == before
+    assert stat.S_IMODE(raw.stat().st_mode) == 0o444
