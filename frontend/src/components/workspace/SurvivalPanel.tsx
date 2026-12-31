@@ -30,6 +30,7 @@ interface Props {
   datasetId: string;
   fileId: string;
   variables: DatasetVariableProfile[];
+  onReportCreated?: () => void;
 }
 
 interface CovariateDraft {
@@ -39,7 +40,7 @@ interface CovariateDraft {
   reference_level: string;
 }
 
-export function SurvivalPanel({ projectId, datasetId, fileId, variables }: Props) {
+export function SurvivalPanel({ projectId, datasetId, fileId, variables, onReportCreated }: Props) {
   // Explicit SAP endpoint configuration (never auto-guessed from AVAL/CNSR/TIME column names)
   const [endpointName, setEndpointName] = useState('');
   const [analysisPopulation, setAnalysisPopulation] = useState('');
@@ -62,6 +63,13 @@ export function SurvivalPanel({ projectId, datasetId, fileId, variables }: Props
   const [cohortBusy, setCohortBusy] = useState(false);
 
   const [result, setResult] = useState<SurvivalResultV1 | null>(null);
+  const [lastRequest, setLastRequest] = useState<SurvivalRequestV1 | null>(null);
+  const [baseReports, setBaseReports] = useState<Array<{ id: string; title: string }>>([]);
+  const [baseReportsLoaded, setBaseReportsLoaded] = useState(false);
+  const [baseReportId, setBaseReportId] = useState('');
+  const [reportLocale, setReportLocale] = useState<'zh' | 'en'>('zh');
+  const [reportTitle, setReportTitle] = useState('SYN survival report');
+  const [reportBusy, setReportBusy] = useState(false);
   const [chartStyle, setChartStyle] = useState<SurvivalChartStyle | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -112,6 +120,10 @@ export function SurvivalPanel({ projectId, datasetId, fileId, variables }: Props
     activeReqRef.current?.controller.abort();
     activeReqRef.current = null;
     setResult(null);
+    setLastRequest(null);
+    setBaseReports([]);
+    setBaseReportsLoaded(false);
+    setBaseReportId('');
     setChartStyle(null);
     setError('');
     setExportNotice('');
@@ -124,6 +136,10 @@ export function SurvivalPanel({ projectId, datasetId, fileId, variables }: Props
     activeReqRef.current?.controller.abort();
     activeReqRef.current = null;
     setResult(null);
+    setLastRequest(null);
+    setBaseReports([]);
+    setBaseReportsLoaded(false);
+    setBaseReportId('');
     setChartStyle(null);
     setError('');
     setExportNotice('');
@@ -284,6 +300,7 @@ export function SurvivalPanel({ projectId, datasetId, fileId, variables }: Props
       const response = await getSurvivalResult(payload, controller.signal);
       if (activeReqRef.current?.ticket === ticket && !controller.signal.aborted) {
         setResult(response);
+        setLastRequest(payload);
         setChartStyle(defaultSurvivalStyle(response));
       }
     } catch (cause) {
@@ -311,6 +328,40 @@ export function SurvivalPanel({ projectId, datasetId, fileId, variables }: Props
   const updateStyle = (patch: Partial<SurvivalChartStyle>) => {
     setExportNotice('');
     setChartStyle((prev) => (prev ? { ...prev, ...patch } : prev));
+  };
+
+  const loadBaseReports = async () => {
+    if (!lastRequest?.cohort_draft_id) {
+      setError('生存报告必须先绑定已确认 F06 队列。');
+      return;
+    }
+    const ticket = ticketRef.current;
+    setReportBusy(true); setError('');
+    try {
+      const reports = await reportApi.list(projectId);
+      if (ticket !== ticketRef.current) return;
+      const matches = reports.filter(item => item.report_type === 'table1' &&
+        item.dataset_id === datasetId && item.file_id === fileId &&
+        item.cohort_draft_id === lastRequest.cohort_draft_id && item.status !== 'stale');
+      setBaseReports(matches);
+      setBaseReportsLoaded(true);
+      setBaseReportId(matches[0]?.id || '');
+    } catch (cause) {
+      if (ticket === ticketRef.current) setError(String(cause));
+    } finally { if (ticket === ticketRef.current) setReportBusy(false); }
+  };
+
+  const createSurvivalReport = async () => {
+    if (!lastRequest || !baseReportId) return;
+    const ticket = ticketRef.current;
+    setReportBusy(true); setError('');
+    try {
+      await reportApi.createSurvivalExtension(projectId, baseReportId, lastRequest,
+        reportLocale, reportTitle);
+      if (ticket === ticketRef.current) onReportCreated?.();
+    } catch (cause) {
+      if (ticket === ticketRef.current) setError(String(cause));
+    } finally { if (ticket === ticketRef.current) setReportBusy(false); }
   };
 
   const handleExportSvg = (kind: 'km' | 'forest') => {
@@ -752,6 +803,29 @@ export function SurvivalPanel({ projectId, datasetId, fileId, variables }: Props
               endpoint_config: {result.source.endpoint_config_digest} · model_set:{' '}
               {result.source.model_set_digest || 'not_fitted'}
             </div>
+          </div>
+
+          <div className="border border-border rounded-lg p-3 space-y-2 text-xs" aria-label="创建 F10 生存报告">
+            <div className="font-semibold">F10-R1b 生存报告 · 复用已确认 Table 1 报告</div>
+            <p>仅从同项目、同 DERIVED 文件及同一已确认 F06 队列的 Table 1 报告创建；服务端重新计算 F06/F08/F09 与 300 DPI 图。</p>
+            <button type="button" className="border rounded px-2 py-1" disabled={reportBusy || !lastRequest?.cohort_draft_id}
+              onClick={() => void loadBaseReports()}>选择同源 Table 1 报告</button>
+            {baseReportsLoaded && baseReports.length === 0 && <p>暂无同源 Table 1 报告；请先从 Table 1 页面创建报告。</p>}
+            {baseReports.length > 0 && <div className="flex flex-wrap items-end gap-2">
+              <label>Table 1 报告 <select className="block border rounded p-1 bg-background" value={baseReportId}
+                onChange={event => setBaseReportId(event.target.value)}>
+                {baseReports.map(item => <option key={item.id} value={item.id}>{item.title}</option>)}
+              </select></label>
+              <label>语言 <select className="block border rounded p-1 bg-background" value={reportLocale}
+                onChange={event => setReportLocale(event.target.value as 'zh' | 'en')}>
+                <option value="zh">中文</option><option value="en">English</option>
+              </select></label>
+              <label>标题 <input className="block border rounded p-1 bg-background" value={reportTitle}
+                onChange={event => setReportTitle(event.target.value)} /></label>
+              <button type="button" className="rounded bg-primary text-white px-3 py-1"
+                disabled={reportBusy || !baseReportId || !reportTitle.trim()}
+                onClick={() => void createSurvivalReport()}>生成生存报告草稿</button>
+            </div>}
           </div>
 
           {/* PH Violation Warning Banner (Strict P < 0.05; never auto-switches to RMST) */}

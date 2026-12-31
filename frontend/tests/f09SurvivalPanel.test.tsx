@@ -5,6 +5,7 @@ import { SurvivalPanel } from '../src/components/workspace/SurvivalPanel';
 import type { DatasetVariableProfile } from '../src/types';
 import type { SurvivalRequestV1, SurvivalResultV1 } from '../src/types/survivalResult';
 import { buildForestSvg, buildKmRiskSvg, defaultSurvivalStyle } from '../src/utils/survivalPresentation';
+import { reportApi } from '../src/services/reportApi';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -329,6 +330,46 @@ afterEach(() => {
 });
 
 describe('F09-R1 SurvivalPanel UI, zero-recompute styling, exports, and race protection', () => {
+  it('creates an R1b draft only from a matched confirmed F06 and Table 1 report', async () => {
+    const sources = vi.spyOn(reportApi, 'sources').mockResolvedValue([{ draft_id: 'SYN-COHORT',
+      name: 'SYN cohort', confirmed_dataset_id: 'SYN-D', confirmed_at: '2026-12-31' }]);
+    const list = vi.spyOn(reportApi, 'list').mockResolvedValue([{ id: 'SYN-R1A', title: 'SYN baseline',
+      locale: 'zh', status: 'verified', revision: 1, dataset_id: 'SYN-D', file_id: 'SYN-F',
+      cohort_draft_id: 'SYN-COHORT', report_type: 'table1', created_at: '2026-12-31' },
+    { id: 'FOREIGN', title: 'Other', locale: 'zh', status: 'verified', revision: 1,
+      dataset_id: 'OTHER', file_id: 'SYN-F', cohort_draft_id: 'SYN-COHORT',
+      report_type: 'table1', created_at: '2026-12-31' },
+    { id: 'WRONG-FILE', title: 'Wrong file', locale: 'zh', status: 'verified', revision: 1,
+      dataset_id: 'SYN-D', file_id: 'OTHER', cohort_draft_id: 'SYN-COHORT',
+      report_type: 'table1', created_at: '2026-12-31' }]);
+    const create = vi.spyOn(reportApi, 'createSurvivalExtension').mockResolvedValue({} as never);
+    const onCreated = vi.fn();
+    const host = document.createElement('div'); document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(<SurvivalPanel projectId="SYN-P" datasetId="SYN-D"
+      fileId="SYN-F" variables={synVars} onReportCreated={onCreated} />));
+    await fillRequiredSap(host);
+    await act(async () => { [...host.querySelectorAll('button')].find(button =>
+      button.textContent?.includes('关联已确认 F06 队列'))!.click(); });
+    expect(sources).toHaveBeenCalledWith('SYN-P', 'SYN-D');
+    await act(async () => setInput(host, '绑定已确认 F06 队列', 'SYN-COHORT'));
+    await act(async () => { [...host.querySelectorAll('button')].find(button =>
+      button.textContent?.includes('运行生存分析'))!.click(); });
+    await act(async () => calls.requests[0].resolve(makeResult()));
+    await act(async () => { [...host.querySelectorAll('button')].find(button =>
+      button.textContent?.includes('选择同源 Table 1 报告'))!.click(); });
+    expect(list).toHaveBeenCalledWith('SYN-P');
+    expect(host.textContent).toContain('SYN baseline');
+    expect(host.textContent).not.toContain('Other');
+    expect(host.textContent).not.toContain('Wrong file');
+    await act(async () => { [...host.querySelectorAll('button')].find(button =>
+      button.textContent?.includes('生成生存报告草稿'))!.click(); });
+    expect(create).toHaveBeenCalledWith('SYN-P', 'SYN-R1A',
+      expect.objectContaining({ cohort_draft_id: 'SYN-COHORT', event_code: '0', censor_code: '1' }),
+      'zh', 'SYN survival report');
+    expect(onCreated).toHaveBeenCalledOnce();
+    await act(async () => root.unmount());
+  });
   it('validates explicit SAP fields, masks free-text columns, and defaults zero_time_valid to false', async () => {
     const host = document.createElement('div');
     document.body.append(host);

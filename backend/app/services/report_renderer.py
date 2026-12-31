@@ -1,20 +1,25 @@
 """Render and independently re-read F10-R1a DOCX/PDF report bytes."""
 
 from io import BytesIO
+import hashlib
+import math
 import re
 
 from docx import Document
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
-from docx.shared import Mm, Pt
+from docx.shared import Inches, Mm, Pt
+from PIL import Image
 from pypdf import PdfReader
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.pagesizes import landscape
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfgen import canvas
+from reportlab.lib.utils import ImageReader
 
 from app.services.report_format import render_bound_text, render_report_title
+from app.services.report_survival_charts import build_chart_assets, SurvivalChartError
 
 
 class ReportRenderError(ValueError):
@@ -26,7 +31,9 @@ CURRENT_FORMAT_VERSION = "f10-display-v1"
 
 
 def render_report_content(title: str, body: str, table: dict, catalog: dict,
-                          cohort: dict, table1: dict) -> dict:
+                          cohort: dict, table1: dict,
+                          survival: dict | None = None, chart_spec: dict | None = None,
+                          source_digest: str | None = None) -> dict:
     rendered_title = render_report_title(title)
     rendered_body = [render_bound_text(line, catalog) for line in body.splitlines() if line.strip()]
     headers = [render_bound_text(cell, catalog) for cell in table["headers"]]
@@ -36,11 +43,26 @@ def render_report_content(title: str, body: str, table: dict, catalog: dict,
     caption = table.get("caption")
     if caption not in {"表 1. 基线特征", "Table 1. Baseline characteristics"}:
         raise ReportRenderError("INVALID_TABLE_CAPTION")
-    template_version = CURRENT_TEMPLATE_VERSIONS["zh" if caption == "表 1. 基线特征" else "en"]
-    footer = (f"F06 {cohort['snapshot_id']} | F08 {table1['result_id']} | "
-              f"{template_version} | {CURRENT_FORMAT_VERSION} | SYN only")
+    locale = "zh" if caption == "表 1. 基线特征" else "en"
+    if survival is not None:
+        if chart_spec is None:
+            raise ReportRenderError("MISSING_CHART_SPEC")
+        try:
+            charts = build_chart_assets(survival, chart_spec, catalog)
+        except SurvivalChartError as exc:
+            raise ReportRenderError(str(exc)) from exc
+        from app.services.report_survival import SURVIVAL_TEMPLATE_VERSIONS, SURVIVAL_FORMAT_VERSION
+        template_version = SURVIVAL_TEMPLATE_VERSIONS[locale]
+        footer = (f"F06 {cohort['snapshot_id']} | F08 {table1['result_id']} | "
+                  f"F09 {survival['result_id']} | {template_version} | {SURVIVAL_FORMAT_VERSION} | "
+                  f"{chart_spec['version']} {chart_spec['digest']} | {source_digest} | SYN only")
+    else:
+        charts = []
+        template_version = CURRENT_TEMPLATE_VERSIONS[locale]
+        footer = (f"F06 {cohort['snapshot_id']} | F08 {table1['result_id']} | "
+                  f"{template_version} | {CURRENT_FORMAT_VERSION} | SYN only")
     return {"title": rendered_title, "body": rendered_body, "caption": caption, "headers": headers,
-            "rows": rows, "footer": footer}
+            "rows": rows, "charts": charts, "footer": footer}
 
 
 def _docx_border(table) -> None:
@@ -107,6 +129,13 @@ def build_docx(content: dict) -> bytes:
                 paragraph.paragraph_format.space_after = Pt(0)
                 for run in paragraph.runs:
                     run.font.size = Pt(9.5)
+    for chart in content.get("charts", []):
+        caption = doc.add_paragraph(chart["caption"])
+        caption.paragraph_format.keep_with_next = True
+        picture = doc.add_paragraph()
+        picture.add_run().add_picture(BytesIO(chart["data"]),
+                                      width=Inches(chart["width_inches"]),
+                                      height=Inches(chart["height_inches"]))
     footer = doc.add_paragraph(content["footer"])
     footer.paragraph_format.keep_together = True
     footer.paragraph_format.space_before = Pt(6)
@@ -202,6 +231,15 @@ def build_pdf(content: dict) -> bytes:
     page.setLineWidth(1.3)
     page.line(left, y + 2, right, y + 2)
     y -= 18
+    for chart in content.get("charts", []):
+        image_height = chart["height_inches"] * 72
+        image_width = chart["width_inches"] * 72
+        next_page_if_needed(image_height + 34)
+        paragraph(chart["caption"], 9, 13)
+        page.drawImage(ImageReader(BytesIO(chart["data"])), left, y - image_height,
+                       width=image_width, height=image_height, mask="auto")
+        y -= image_height + 15
+    next_page_if_needed(len(_wrap(content["footer"], font, 7, right - left)) * 10)
     paragraph(content["footer"], 7, 10)
     page.save()
     return output.getvalue()
@@ -214,7 +252,8 @@ def verify_exported_bytes(data: bytes, fmt: str, content: dict) -> None:
         paragraphs = [p.text for p in doc.paragraphs]
         expected_paragraphs = [content["title"], *content["body"],
                                *([content["caption"]] if content.get("caption") else []),
-                               content["footer"]]
+                               *[value for chart in content.get("charts", [])
+                                 for value in (chart["caption"], "")], content["footer"]]
         if paragraphs != expected_paragraphs or len(doc.tables) != 1:
             raise ReportRenderError("EXPORT_TEXT_MISMATCH")
         expected_rows = [content["headers"], *[[row["label"], *row["cells"]]
@@ -222,16 +261,53 @@ def verify_exported_bytes(data: bytes, fmt: str, content: dict) -> None:
         actual_rows = [[cell.text for cell in row.cells] for row in doc.tables[0].rows]
         if actual_rows != expected_rows:
             raise ReportRenderError("EXPORT_TABLE_MISMATCH")
+        shapes = list(doc.inline_shapes)
+        if len(shapes) != len(content.get("charts", [])):
+            raise ReportRenderError("EXPORT_IMAGE_COUNT_MISMATCH")
+        for shape, chart in zip(shapes, content.get("charts", [])):
+            rid = shape._inline.graphic.graphicData.pic.blipFill.blip.embed
+            image_data = doc.part.related_parts[rid].blob
+            pixels = Image.open(BytesIO(image_data)).convert("RGB")
+            width_in, height_in = shape.width / 914400, shape.height / 914400
+            if (pixels.size != (chart["width_px"], chart["height_px"]) or
+                    hashlib.sha256(pixels.tobytes()).hexdigest() != chart["pixel_sha256"] or
+                    abs(width_in - chart["width_inches"]) > 1e-5 or
+                    abs(height_in - chart["height_inches"]) > 1e-5 or
+                    pixels.width < math.ceil(300 * width_in) or
+                    pixels.height < math.ceil(300 * height_in)):
+                raise ReportRenderError("EXPORT_IMAGE_MISMATCH")
     elif fmt == "pdf":
-        extracted = "\n".join(page.extract_text() or "" for page in PdfReader(BytesIO(data)).pages)
+        reader = PdfReader(BytesIO(data))
+        extracted = "\n".join(page.extract_text() or "" for page in reader.pages)
         compact = re.sub(r"\s+", "", extracted)
         expected = [content["title"], *content["body"],
                     *([content["caption"]] if content.get("caption") else []),
                     *content["headers"],
                     *[cell for row in content["rows"] for cell in [row["label"], *row["cells"]]],
+                    *[chart["caption"] for chart in content.get("charts", [])],
                     content["footer"]]
         expected_compact = "".join(re.sub(r"\s+", "", item) for item in expected)
         if compact != expected_compact:
             raise ReportRenderError("EXPORT_TEXT_MISMATCH")
+        images = [image for page in reader.pages for image in page.images]
+        if len(images) != len(content.get("charts", [])):
+            raise ReportRenderError("EXPORT_IMAGE_COUNT_MISMATCH")
+        for image, chart in zip(images, content.get("charts", [])):
+            pixels = Image.open(BytesIO(image.data)).convert("RGB")
+            if (pixels.size != (chart["width_px"], chart["height_px"]) or
+                    hashlib.sha256(pixels.tobytes()).hexdigest() != chart["pixel_sha256"]):
+                raise ReportRenderError("EXPORT_IMAGE_MISMATCH")
+        if content.get("charts"):
+            operations = b"\n".join(page.get_contents().get_data() for page in reader.pages)
+            placements = [(float(width), float(height)) for width, height in re.findall(
+                rb"([\d.]+)\s+0\s+0\s+([\d.]+)\s+[\d.]+\s+[\d.]+\s+cm\s*/\S+\s+Do", operations)]
+            if len(placements) != len(content["charts"]):
+                raise ReportRenderError("EXPORT_IMAGE_PLACEMENT_MISMATCH")
+            for (width_pt, height_pt), chart in zip(placements, content["charts"]):
+                if (abs(width_pt / 72 - chart["width_inches"]) > 1e-5 or
+                        abs(height_pt / 72 - chart["height_inches"]) > 1e-5 or
+                        chart["width_px"] < math.ceil(300 * width_pt / 72) or
+                        chart["height_px"] < math.ceil(300 * height_pt / 72)):
+                    raise ReportRenderError("EXPORT_IMAGE_DPI_MISMATCH")
     else:
         raise ReportRenderError("UNSUPPORTED_FORMAT")

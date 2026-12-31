@@ -42,6 +42,8 @@ class SourceBundle:
     denominator_cells: dict[str, list[dict[str, str]]]
     source_digest: str
     default_body: str
+    survival: dict[str, Any] | None = None
+    chart_spec: dict[str, Any] | None = None
 
 
 def _report_step_label(step: Any, column_specs: dict[str, Any], locale: str) -> str:

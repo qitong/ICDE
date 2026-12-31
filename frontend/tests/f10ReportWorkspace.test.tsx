@@ -8,7 +8,7 @@ import type { ReportDetail, ReportSummary } from '../src/services/reportApi';
 
 const api = vi.hoisted(() => ({
   list: vi.fn(), get: vi.fn(), save: vi.fn(), bind: vi.fn(),
-  verify: vi.fn(), cells: vi.fn(), export: vi.fn(),
+  verify: vi.fn(), cells: vi.fn(), export: vi.fn(), chart: vi.fn(),
 }));
 vi.mock('../src/services/reportApi', () => ({ reportApi: api }));
 
@@ -17,6 +17,7 @@ const detail = (projectId: string): ReportDetail => ({
   body: 'Methods: {{n_0}} enrolled.', rendered_body: 'Methods: 8 enrolled.',
   revision: 1, status: 'draft', verified_revision: null, source_digest: 'sha256:SYN',
   template_version: 'en-academic-v1', format_version: 'f10-display-v1',
+  report_type: 'table1',
   cohort: { snapshot_id: 'sha256:SYN-F06', source_sha256: 'sha256:SYN-RAW',
     derived_sha256: 'sha256:SYN-DERIVED', n0: 8, n_final: 8 },
   table1: { result_id: 'sha256:SYN-F08', total_n: 8 },
@@ -30,7 +31,8 @@ const detail = (projectId: string): ReportDetail => ({
 });
 const summaries = (projectId: string): ReportSummary[] => [{ id: `${projectId}-report`,
   title: 'SYN report', locale: 'en', status: 'draft', revision: 1,
-  dataset_id: `${projectId}-dataset`, created_at: '2026-12-25' }];
+  dataset_id: `${projectId}-dataset`, cohort_draft_id: `${projectId}-cohort`,
+  report_type: 'table1', created_at: '2026-12-25' }];
 
 afterEach(() => { document.body.innerHTML = ''; vi.clearAllMocks(); });
 
@@ -143,6 +145,37 @@ describe('F10 report workspace', () => {
     expect([...host.querySelectorAll('button')].find(button => button.textContent === '下载 PDF')?.disabled).toBe(true);
     expect([...host.querySelectorAll('button')].find(button => button.textContent === '下载 DOCX')?.disabled).toBe(true);
     expect(api.export).not.toHaveBeenCalled();
+    await act(async () => root.unmount());
+  });
+
+  it('previews server chart bytes and revokes verification after a style edit', async () => {
+    Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: vi.fn(() => 'blob:SYN-chart') });
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() });
+    const survival = { ...detail('SYN-P'), status: 'verified' as const, verified_revision: 1,
+      report_type: 'survival' as const, chart_style: 'standard' as const,
+      chart_titles: { km_risk: 'Kaplan–Meier / N(t-), N(t+)',
+        cox_coefficients: 'Adjusted Cox coefficients' },
+      chart_spec: { digest: 'sha256:SYN-CHART', version: 'f10-survival-chart-v1',
+        result_id: 'sha256:SYN-F09', style: 'standard' as const },
+      survival: { result_id: 'sha256:SYN-F09' } as ReportDetail['survival'] };
+    api.list.mockResolvedValue([{ ...summaries('SYN-P')[0], report_type: 'survival', status: 'verified' }]);
+    api.get.mockResolvedValue(survival);
+    api.chart.mockResolvedValue(new Blob(['SYN-image'], { type: 'image/png' }));
+    api.save.mockResolvedValue({ ...survival, status: 'draft', verified_revision: null,
+      revision: 2, chart_style: 'accessible',
+      chart_spec: { ...survival.chart_spec, digest: 'sha256:SYN-NEW-CHART', style: 'accessible' } });
+    const host = document.createElement('div'); document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(<ReportWorkspace projectId="SYN-P" />));
+    expect(api.chart).toHaveBeenCalledTimes(2);
+    expect(host.querySelectorAll('img')).toHaveLength(2);
+    const palette = [...host.querySelectorAll('select')].find(select => select.value === 'standard')!;
+    await act(async () => { palette.value = 'accessible'; palette.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect([...host.querySelectorAll('button')].find(button => button.textContent === '下载 PDF')!.disabled).toBe(true);
+    await act(async () => { [...host.querySelectorAll('button')].find(button => button.textContent === '保存修订')!.click(); });
+    expect(api.save).toHaveBeenCalledWith('SYN-P', 'SYN-P-report', 1, survival.body, 'accessible',
+      survival.chart_titles);
+    expect(host.textContent).toContain('状态：draft');
     await act(async () => root.unmount());
   });
 });
