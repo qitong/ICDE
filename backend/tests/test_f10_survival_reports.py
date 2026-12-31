@@ -258,7 +258,21 @@ def test_syn_f10_surv_01_codebook_arm_labels_remain_bound(syn_env):
     assert client.get(f"/api/projects/{pid}/reports/{report['id']}/export?format=pdf").status_code == 200
 
 
-def test_syn_f10_surv_01_chinese_titles_unit_and_labels_render_without_missing_glyphs(syn_env):
+def test_syn_f10_surv_01_chinese_titles_unit_and_labels_render_without_missing_glyphs(syn_env, monkeypatch):
+    from matplotlib.figure import Figure
+    from matplotlib.text import Text
+
+    saved_sizes = []
+    original_savefig = Figure.savefig
+
+    def capture_chart_text(figure, *args, **kwargs):
+        saved_sizes.extend((text.get_text(), text.get_fontsize())
+                           for text in figure.findobj(match=Text)
+                           if text.get_text() in ("Kaplan–Meier 曲线与在险表", "调整 Cox 系数森林图")
+                           or text.get_text().startswith("对照组 在险"))
+        return original_savefig(figure, *args, **kwargs)
+
+    monkeypatch.setattr(Figure, "savefig", capture_chart_text)
     client, _, _ = syn_env
     pid, draft, table, survival, _ = _chain(client)
     survival["time_unit"] = "月"
@@ -280,6 +294,37 @@ def test_syn_f10_surv_01_chinese_titles_unit_and_labels_render_without_missing_g
         assert client.get(f"/api/projects/{pid}/reports/{report['id']}/export?format=pdf").status_code == 200
         assert client.get(f"/api/projects/{pid}/reports/{report['id']}/export?format=docx").status_code == 200
     assert not [item for item in caught if "Glyph" in str(item.message)]
+    assert any(text == "Kaplan–Meier 曲线与在险表" for text, _ in saved_sizes)
+    assert any(text.startswith("对照组 在险") for text, _ in saved_sizes)
+    assert all(size == 12 for text, size in saved_sizes
+               if text in ("Kaplan–Meier 曲线与在险表", "调整 Cox 系数森林图"))
+    assert all(size == 7 for text, size in saved_sizes if text.startswith("对照组 在险"))
+
+
+def test_syn_f10_surv_01_macos_stheiti_font_fallback(monkeypatch):
+    from matplotlib import font_manager
+    from matplotlib.ft2font import FT2Font
+    from app.services import report_survival_charts
+
+    original_findfont = font_manager.findfont
+    try:
+        stheiti = original_findfont("STHeiti", fallback_to_default=False)
+    except ValueError:
+        pytest.skip("STHeiti is a macOS system font")
+    assert all(FT2Font(stheiti).get_char_index(ord(char)) for char in "生–−（）")
+
+    def without_optional_fonts(family, *args, **kwargs):
+        if family in ("Noto Sans CJK SC", "PingFang SC", "Heiti SC"):
+            raise ValueError(f"{family} not indexed")
+        return original_findfont(family, *args, **kwargs)
+
+    report_survival_charts._cjk_font_path.cache_clear()
+    try:
+        with monkeypatch.context() as patched:
+            patched.setattr(font_manager, "findfont", without_optional_fonts)
+            assert report_survival_charts._cjk_font_path() == stheiti
+    finally:
+        report_survival_charts._cjk_font_path.cache_clear()
 
 
 @pytest.mark.parametrize("locale", ["zh", "en"])

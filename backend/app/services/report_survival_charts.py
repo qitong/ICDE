@@ -34,10 +34,12 @@ def _is_cjk(char: str) -> bool:
 
 @lru_cache(maxsize=1)
 def _cjk_font_path() -> str | None:
-    for family in ("Noto Sans CJK SC", "PingFang SC", "Heiti SC"):
+    for family in ("Noto Sans CJK SC", "PingFang SC", "Heiti SC",
+                   "STHeiti", "Arial Unicode MS"):
         try:
             path = font_manager.findfont(family, fallback_to_default=False)
-            if FT2Font(path).get_char_index(ord("生")):
+            font = FT2Font(path)
+            if all(font.get_char_index(ord(char)) for char in "生–−（）"):
                 return path
         except (OSError, ValueError):
             continue
@@ -45,8 +47,9 @@ def _cjk_font_path() -> str | None:
 
 
 def _chart_font(*labels: str):
-    characters = {char for label in labels for char in label if _is_cjk(char)}
-    if not characters:
+    characters = {char for label in labels for char in label
+                  if ord(char) > 127 and not char.isspace()}
+    if not any(_is_cjk(char) for char in characters):
         return None
     path = _cjk_font_path()
     if path is None:
@@ -198,7 +201,9 @@ def build_chart_assets(result: dict, spec: dict, catalog: dict) -> list[dict]:
         font = _chart_font(*(text.get_text() for text in visible_text))
         if font is not None:
             for text in visible_text:
-                text.set_fontproperties(font)
+                text_font = text.get_fontproperties().copy()
+                text_font.set_file(font.get_file())
+                text.set_fontproperties(text_font)
         output = BytesIO()
         fig.savefig(output, format="png", dpi=300, metadata={"Software": "ICDE F10-R1b"})
         data = output.getvalue()
