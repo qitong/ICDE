@@ -51,11 +51,13 @@ describe('F10 report workspace', () => {
     expect(host.textContent).toContain('Methods: 8 enrolled.');
     const download = [...host.querySelectorAll('button')].find(button => button.textContent === '下载 PDF')!;
     expect(download.disabled).toBe(true);
+    expect(host.querySelector('[aria-label="CDISC ARS v1.0"]')).toBeNull();
     await act(async () => { [...host.querySelectorAll('button')].find(button => button.textContent === '8')!.click(); });
     expect(host.textContent).toContain('SYN-001 / SUBJID');
     await act(async () => { [...host.querySelectorAll('button')].find(button => button.textContent === '核验来源与数字')!.click(); });
     expect(api.verify).toHaveBeenCalledWith('SYN-P', 'SYN-P-report');
     expect(download.disabled).toBe(false);
+    expect(host.querySelector('[aria-label="CDISC ARS v1.0"]')).not.toBeNull();
     await act(async () => root.unmount());
   });
 
@@ -169,6 +171,7 @@ describe('F10 report workspace', () => {
     const root = createRoot(host);
     await act(async () => root.render(<ReportWorkspace projectId="SYN-P" />));
     expect(api.chart).toHaveBeenCalledTimes(2);
+    expect(host.querySelector('[aria-label="CDISC ARS v1.0"]')).toBeNull();
     expect(host.querySelectorAll('img')).toHaveLength(2);
     expect(host.textContent).toContain('KM curve and N(t-)/N(t+) risk table');
     expect(host.textContent).toContain('Adjusted Cox coefficient forest plot');

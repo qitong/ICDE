@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { reportApi, type ReportChartStyle, type ReportChartTitles, type ReportDetail, type ReportSummary } from '../../services/reportApi';
+import { ArsSpecPanel } from './ArsSpecPanel';
 
 const tokenPattern = /(\{\{[a-z][a-z0-9_]*\}\})/g;
 const defaultChartTitles = (locale: 'zh' | 'en'): ReportChartTitles => locale === 'zh'
@@ -221,6 +222,11 @@ export function ReportWorkspace({ projectId }: { projectId: string }) {
         <button type="button" className="border rounded px-3 py-1" disabled={busy || report.status !== 'verified' || body !== report.body || chartDraftChanged} onClick={() => void download('docx')}>下载 DOCX</button>
         <button type="button" className="border rounded px-3 py-1" disabled={busy || report.status !== 'verified' || body !== report.body || chartDraftChanged} onClick={() => void download('pdf')}>下载 PDF</button>
       </div>
+      {report.project_id === projectId && report.report_type === 'table1' && report.status === 'verified'
+        && report.verified_revision === report.revision && body === report.body &&
+        <ArsSpecPanel key={`${projectId}:${report.id}:${report.revision}`} projectId={projectId} source={{
+          source_kind: 'verified_report', report_id: report.id, revision: report.revision,
+        }} />}
       <div className="space-y-2"><h3 className="font-semibold">正文预览</h3>
         {report.body.split('\n').map((line, index) => <p key={index}><BoundText text={line} report={report} onToken={id => void inspect(id)} /></p>)}
       </div>
