@@ -207,6 +207,7 @@ def build_ars_package(table: Table1ResultV1, cohort: dict, source_kind: str) -> 
             })
             if variable.smd.positive_level in category_ids:
                 estimability[analysis_id]["positive_level_group_id"] = category_ids[variable.smd.positive_level]
+        single_valid_arm = any(stat.valid_n == 1 for stat in variable.statistics[1:])
         for stat in variable.statistics:
             groups = () if stat.group_value is None else (
                 {"groupingId": "ARM", "groupId": arm_ids[stat.group_value]},
@@ -215,9 +216,15 @@ def build_ars_package(table: Table1ResultV1, cohort: dict, source_kind: str) -> 
                                     ("missing_n", "Missing N"), ("missing_percent", "Missing percent")):
                 add(operation, name, getattr(stat, operation), groups=groups)
             if variable.data_type == "numeric":
+                # F08 suppresses the singleton arm and Total, and has no summary for an empty arm.
+                summary_reason = None
+                if stat.valid_n == 0:
+                    summary_reason = "low_n"
+                elif stat.valid_n == 1 or (stat.group_value is None and single_valid_arm):
+                    summary_reason = "single_valid_numeric"
                 for operation, name in (("mean", "Mean"), ("sd", "Sample SD"), ("median", "Median"),
                                         ("q1", "Lower quartile"), ("q3", "Upper quartile")):
-                    add(operation, name, getattr(stat, operation), groups=groups, reason=variable.smd.reason)
+                    add(operation, name, getattr(stat, operation), groups=groups, reason=summary_reason)
             for category in stat.categories or []:
                 category_groups = (*groups, {"groupingId": category_group,
                                              "groupId": category_ids[category.value]})
@@ -269,7 +276,9 @@ def compare_shell(event: dict, shell: dict) -> dict:
     for index, expected in enumerate(shell.get("analyses", []), 1):
         actual = current.get(expected["id"])
         variable = expected.get("variable")
-        if actual is None or actual["variable"] != variable:
+        if actual is not None and actual["variable"] != variable:
+            actual = None
+        if actual is None:
             status = "missing_analysis"
         elif expected["methodId"] != actual["methodId"]:
             status = "method_mismatch"

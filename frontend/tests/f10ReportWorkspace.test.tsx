@@ -20,7 +20,9 @@ const detail = (projectId: string): ReportDetail => ({
   report_type: 'table1',
   cohort: { snapshot_id: 'sha256:SYN-F06', source_sha256: 'sha256:SYN-RAW',
     derived_sha256: 'sha256:SYN-DERIVED', n0: 8, n_final: 8 },
-  table1: { result_id: 'sha256:SYN-F08', total_n: 8 },
+  table1: { result_id: 'sha256:SYN-F08', total_n: 8, configuration: { variable_options: [
+    { column_name: 'AGE', p_enabled: true, p_method: 'welch_t', method_confirmed: true },
+  ] } },
   catalog: { n_0: { display: '8', source: 'cohort/n0', kind: 'count', raw_value: 8,
     status: 'ok', method: null, denominator: null,
     source_cell_set_digest: 'sha256:SYN-CELLS', source_cell_count: 8,
@@ -38,6 +40,22 @@ const summaries = (projectId: string): ReportSummary[] => [{ id: `${projectId}-r
 afterEach(() => { document.body.innerHTML = ''; vi.clearAllMocks(); });
 
 describe('F10 report workspace', () => {
+  it('keeps ordinary F10 downloads on verified R1a with unconfirmed methods and explains ARS availability', async () => {
+    const report = detail('SYN-P');
+    report.table1.configuration.variable_options[0].method_confirmed = false;
+    api.list.mockResolvedValue(summaries('SYN-P'));
+    api.get.mockResolvedValue({ ...report, status: 'verified', verified_revision: 1 });
+    const host = document.createElement('div'); document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(<ReportWorkspace projectId="SYN-P" />));
+    expect(host.querySelector('[aria-label="CDISC ARS v1.0"]')).toBeNull();
+    const notice = host.querySelector('[aria-label="ARS 可用性"]');
+    expect(notice?.textContent).toContain('检验方法尚未全部确认');
+    expect(notice?.textContent).toContain('重新生成报告');
+    expect([...host.querySelectorAll('button')].find(button => button.textContent === '下载 PDF')?.disabled).toBe(false);
+    await act(async () => root.unmount());
+  });
+
   it('previews bound values and blocks download until server verification', async () => {
     api.list.mockResolvedValue(summaries('SYN-P'));
     api.get.mockResolvedValue(detail('SYN-P'));

@@ -176,6 +176,8 @@ export function ReportWorkspace({ projectId }: { projectId: string }) {
     (chartTitles.km_risk !== report.chart_titles?.km_risk ||
      chartTitles.cox_coefficients !== report.chart_titles?.cox_coefficients);
   const chartDraftChanged = chartStyle !== (report?.chart_style || 'standard') || chartTitlesChanged;
+  const table1Options = report?.table1.configuration?.variable_options;
+  const arsMethodsConfirmed = Boolean(table1Options?.length && table1Options.every(option => option.method_confirmed));
 
   return <section className="flex-1 overflow-auto p-5 space-y-4" aria-label="溯源报告工作区">
     <header><h2 className="text-lg font-semibold">F06 队列 + F08 Table 1 + F09 生存溯源报告</h2>
@@ -224,9 +226,11 @@ export function ReportWorkspace({ projectId }: { projectId: string }) {
       </div>
       {report.project_id === projectId && report.report_type === 'table1' && report.status === 'verified'
         && report.verified_revision === report.revision && body === report.body &&
-        <ArsSpecPanel key={`${projectId}:${report.id}:${report.revision}`} projectId={projectId} source={{
+        (arsMethodsConfirmed ? <ArsSpecPanel key={`${projectId}:${report.id}:${report.revision}`} projectId={projectId} source={{
           source_kind: 'verified_report', report_id: report.id, revision: report.revision,
-        }} />}
+        }} /> : <p aria-label="ARS 可用性" className="text-sm text-muted">
+          ARS 暂不可用。Table 1 检验方法尚未全部确认，请确认所有变量的方法，再重新生成报告并核验。
+        </p>)}
       <div className="space-y-2"><h3 className="font-semibold">正文预览</h3>
         {report.body.split('\n').map((line, index) => <p key={index}><BoundText text={line} report={report} onToken={id => void inspect(id)} /></p>)}
       </div>

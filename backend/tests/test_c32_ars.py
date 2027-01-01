@@ -96,6 +96,22 @@ def test_syn_ars_neg_01_unconfirmed_drift_unverified_and_project_scope(ars_chain
     assert sqlite_state(db_path) == before
 
 
+def test_syn_ars_shell_reused_id_requires_matching_variable(ars_chain):
+    client, db_path, pid, source = ars_chain
+    base = f"/api/projects/{pid}/ars"
+    event = client.post(f"{base}/export", json=source).json()["reporting_event"]
+    event["analyses"][0]["variable"] = "BMI"
+    event["analyses"][1].pop("variable")
+    before = sqlite_state(db_path)
+    compared = client.post(f"{base}/compare-shell", json={"source": source, "shell_json": json.dumps(event)})
+    assert compared.status_code == 200, compared.text
+    assert compared.json()["counts"] == {"matched": 0, "method_mismatch": 0, "missing_analysis": 2}
+    for row in compared.json()["rows"]:
+        assert row["status"] == "missing_analysis"
+        assert row["actual_method"] is None
+    assert sqlite_state(db_path) == before
+
+
 def test_syn_ars_neg_02_shell_validation(ars_chain):
     client, db_path, pid, source = ars_chain
     base = f"/api/projects/{pid}/ars"
@@ -149,3 +165,47 @@ def test_syn_ars_ne_does_not_serialize_value(ars_chain):
     event = result.json()["reporting_event"]
     metric = next(r for r in event["analyses"][1]["results"] if r["operationId"] == "fisher_2x2_smd")
     assert metric == {"operationId": "fisher_2x2_smd", "formattedValue": "NE(positive_level_required)"}
+
+
+@pytest.mark.parametrize(("valid_by_arm", "descriptive_reasons", "p_reason"), [
+    ((0,), ("low_n", "low_n"), "single_arm"),
+    ((1,), ("single_valid_numeric", "single_valid_numeric"), "single_valid_numeric"),
+    ((2,), (None, None), "single_arm"),
+    ((1, 2, 0), ("single_valid_numeric", "single_valid_numeric", None, "low_n"), "single_valid_numeric"),
+])
+def test_syn_ars_descriptive_ne_uses_f08_sample_and_suppression_rules(
+    syn_env, valid_by_arm, descriptive_reasons, p_reason,
+):
+    client, _, db_path = syn_env
+    rows = [dict(SUBJID=f"SYN-NE-{arm}-{position}", ARM=f"SYN-ARM-{arm}", AGE=50 + position,
+                 ALT=40 + position if position < valid else 999, ECOG=str(position % 2), NOTE="SYN")
+            for arm, valid in enumerate(valid_by_arm) for position in range(4)]
+    pid, draft, table = _confirmed_chain(client, rows=rows)
+    dataset, file_id = table["dataset_id"], table["file_id"]
+    patch = client.patch(f"/api/datasets/{dataset}/variables?project_id={pid}&file_id={file_id}", json={
+        "variables": [{"column_name": "ALT", "effective_data_type": "numeric", "missing_codes": ["999"]}],
+    })
+    assert patch.status_code == 200, patch.text
+    table["variables"][0]["column_name"] = "ALT"
+    f08 = client.post(f"/api/datasets/{dataset}/table1-results?ars_context=true", json=table)
+    assert f08.status_code == 200, f08.text
+    variable = f08.json()["variables"][0]
+    before = sqlite_state(db_path)
+    export = client.post(f"/api/projects/{pid}/ars/export", json={
+        "source_kind": "table1_result", "cohort_draft_id": draft, "table1_request": table,
+        "cohort_snapshot_id": f08.headers["X-ARS-Cohort-Snapshot"], "result_id": f08.json()["result_id"],
+    })
+    assert export.status_code == 200, export.text
+    results = export.json()["reporting_event"]["analyses"][0]["results"]
+    for operation in ("mean", "sd", "median", "q1", "q3"):
+        descriptive = [item for item in results if item["operationId"] == f"welch_t_{operation}"]
+        for item, stat, reason in zip(descriptive, variable["statistics"], descriptive_reasons, strict=True):
+            if reason:
+                assert stat[operation] is None
+                assert item["formattedValue"] == f"NE({reason})"
+                assert "rawValue" not in item
+            else:
+                assert float(item["rawValue"]) == pytest.approx(stat[operation], abs=1e-6)
+    p_result = next(item for item in results if item["operationId"] == "welch_t_p")
+    assert p_result["formattedValue"] == f"NE({p_reason})" and "rawValue" not in p_result
+    assert sqlite_state(db_path) == before

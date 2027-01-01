@@ -1,5 +1,5 @@
 import { authenticatedFetch } from '../utils/clientAuth';
-import type { Table1Request } from '../types/table1Result';
+import type { Table1Request, Table1ResultV1 } from '../types/table1Result';
 import type { SurvivalRequestV1, SurvivalResultV1 } from '../types/survivalResult';
 
 const base = ((import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '').replace(/\/$/, '');
@@ -24,7 +24,9 @@ export interface ReportDetail {
   verified_revision: number | null; source_digest: string;
   template_version: string; format_version: string;
   cohort: { snapshot_id: string; source_sha256: string; derived_sha256: string; n0: number; n_final: number };
-  table1: { result_id: string; total_n: number };
+  table1: Pick<Table1ResultV1, 'result_id' | 'total_n'> & {
+    configuration: Pick<Table1ResultV1['configuration'], 'variable_options'>;
+  };
   catalog: Record<string, ReportToken>;
   table: { caption: string; headers: string[]; rows: Array<{ label: string; cells: string[] }> };
   binding_allowances: Record<string, number>;
