@@ -181,6 +181,8 @@ class FilePreview(BaseModel):
     limit: int = 50
     has_more: bool = False
     columns: List[ColumnInfo]
+    all_columns: List[ColumnInfo] = Field(default_factory=list)
+    metadata_only: bool = False
     column_labels: Dict[str, Optional[str]] = Field(default_factory=dict)
     rows: List[dict[str, Any]] = Field(default_factory=list)
     sample_rows: List[dict[str, Any]] = Field(default_factory=list)

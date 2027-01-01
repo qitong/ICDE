@@ -8,7 +8,7 @@ import itertools
 import json
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 import warnings
 
 import numpy as np
@@ -30,6 +30,14 @@ PARQUET_FIELD_LABEL_KEYS = (
     "description",
     "comment",
 )
+
+
+class PreviewValidationError(ValueError):
+    """Invalid exact-column preview request."""
+
+
+class PreviewCancelled(Exception):
+    """The client disconnected between Parquet row groups."""
 
 
 def _normalize_label_text(raw_val: Any) -> Optional[str]:
@@ -1369,6 +1377,9 @@ class FileParser:
         stored_column_info_json: Optional[str] = None,
         label_overrides: Optional[Mapping[str, Optional[str]]] = None,
         column_filter: Optional[str] = None,
+        projected_columns: Optional[Sequence[str]] = None,
+        should_cancel: Optional[Callable[[], bool]] = None,
+        metadata_only: bool = False,
     ) -> Dict[str, Any]:
         """
         Read a bounded `[offset : offset + limit]` page of a tabular file along with merged
@@ -1390,6 +1401,27 @@ class FileParser:
             for col_name, col_meta in stored_by_name.items()
             if str(col_meta.get("data_type") or "").strip().lower() == "text"
         }
+
+        if file_path.suffix.lower() == ".parquet":
+            return cls._read_parquet_preview_slice(
+                file_path,
+                file_id=file_id,
+                file_name=file_name,
+                dataset_id=dataset_id,
+                file_type=file_type,
+                offset=offset,
+                limit=limit,
+                stored_by_name=stored_by_name,
+                label_overrides=label_overrides,
+                column_filter=column_filter,
+                projected_columns=projected_columns,
+                should_cancel=should_cancel,
+                metadata_only=metadata_only,
+            )
+        if projected_columns is not None:
+            raise PreviewValidationError("Exact column projection requires a Parquet file")
+        if metadata_only:
+            raise PreviewValidationError("Metadata-only preview requires a Parquet file")
 
         slice_df, total_rows, all_col_names, intrinsic_labels = cls._read_window_dataframe(
             file_path,
@@ -1486,10 +1518,148 @@ class FileParser:
             "limit": limit,
             "has_more": has_more,
             "columns": [col.model_dump() for col in visible_columns],
+            "all_columns": [col.model_dump() for col in all_columns_meta],
             "column_labels": merged_labels,
             "rows": rows,
             "sample_rows": rows,
         }
+
+    @classmethod
+    def _read_parquet_preview_slice(
+        cls,
+        file_path: Path,
+        *,
+        file_id: str,
+        file_name: str,
+        dataset_id: Optional[str],
+        file_type: Optional[str],
+        offset: int,
+        limit: int,
+        stored_by_name: Mapping[str, Dict[str, Any]],
+        label_overrides: Optional[Mapping[str, Optional[str]]],
+        column_filter: Optional[str],
+        projected_columns: Optional[Sequence[str]],
+        should_cancel: Optional[Callable[[], bool]],
+        metadata_only: bool,
+    ) -> Dict[str, Any]:
+        cls._ensure_non_empty_file(file_path)
+        parquet = pq.ParquetFile(file_path)
+        try:
+            schema = parquet.schema_arrow
+            names = [str(name) for name in schema.names]
+            if projected_columns is not None:
+                if not projected_columns or len(projected_columns) > 500:
+                    raise PreviewValidationError("Invalid projected column count")
+                requested = set(projected_columns)
+                if not requested.issubset(set(names)):
+                    raise PreviewValidationError("Unknown projected column")
+            else:
+                requested = None
+
+            intrinsic = cls.extract_parquet_column_labels(schema)
+            merged_labels: Dict[str, Optional[str]] = {}
+            for name in names:
+                stored_label = _normalize_label_text(stored_by_name.get(name, {}).get("label"))
+                label = stored_label or intrinsic.get(name)
+                if label_overrides and name in label_overrides:
+                    label = _normalize_label_text(label_overrides[name]) or label
+                merged_labels[name] = label
+            needle = (column_filter or "").strip().lower()
+            visible_names = [
+                name for name in names
+                if (requested is None or name in requested)
+                and (not needle or needle in name.lower() or needle in (merged_labels[name] or "").lower())
+            ]
+
+            total_rows = int(parquet.metadata.num_rows)
+            target_end = min(total_rows, offset + limit)
+            slices: List[pa.Table] = []
+            cursor = 0
+            if visible_names and offset < total_rows and not metadata_only:
+                for index in range(parquet.num_row_groups):
+                    if should_cancel and should_cancel():
+                        raise PreviewCancelled()
+                    group_rows = int(parquet.metadata.row_group(index).num_rows)
+                    group_start, group_end = cursor, cursor + group_rows
+                    cursor = group_end
+                    if group_end <= offset:
+                        continue
+                    if group_start >= target_end:
+                        break
+                    group = parquet.read_row_group(index, columns=visible_names)
+                    local_start = max(0, offset - group_start)
+                    local_end = min(group_rows, target_end - group_start)
+                    if local_end > local_start:
+                        slices.append(group.slice(local_start, local_end - local_start))
+            table = (slices[0] if len(slices) == 1 else pa.concat_tables(slices)) if slices else None
+            values = table.to_pylist() if table is not None else []
+            window_length = max(0, target_end - offset)
+            visible_set = set(visible_names)
+            nullable_integer_names = {
+                name for name in visible_names
+                if table is not None and pa.types.is_integer(schema.field(name).type)
+                and table.column(name).null_count > 0
+            }
+            numeric_only_with_float = table is not None and bool(visible_names) and all(
+                pa.types.is_integer(schema.field(name).type) or pa.types.is_floating(schema.field(name).type)
+                for name in visible_names
+            ) and any(pa.types.is_floating(schema.field(name).type) for name in visible_names)
+
+            def serialized_cell(name: str, value: Any) -> Any:
+                result = cls.convert_to_serializable(value)
+                if isinstance(result, int) and not isinstance(result, bool) and (
+                    name in nullable_integer_names or numeric_only_with_float
+                ):
+                    return float(result)
+                return result
+
+            rows = [
+                {name: serialized_cell(name, value) for name, value in record.items()}
+                for record in values
+            ] if visible_names else ([{} for _ in range(window_length)] if not metadata_only else [])
+
+            all_meta: List[ColumnInfo] = []
+            for name in names:
+                stored = stored_by_name.get(name)
+                if stored is not None:
+                    meta = ColumnInfo(
+                        name=name, label=merged_labels[name],
+                        data_type=str(stored.get("data_type") or "text"),
+                        non_null_count=int(stored.get("non_null_count") or 0),
+                        unique_count=int(stored.get("unique_count") or 0),
+                        sample_values=[str(v) for v in (stored.get("sample_values") or [])],
+                    )
+                else:
+                    arrow_type = schema.field(name).type
+                    data_type = "date" if pa.types.is_temporal(arrow_type) else (
+                        "categorical" if pa.types.is_boolean(arrow_type) else
+                        "numeric" if pa.types.is_integer(arrow_type) or pa.types.is_floating(arrow_type) or pa.types.is_decimal(arrow_type)
+                        else "text"
+                    )
+                    observed = [record.get(name) for record in rows] if name in visible_set else []
+                    series = pd.Series(observed)
+                    meta = ColumnInfo(
+                        name=name, label=merged_labels[name], data_type=data_type,
+                        non_null_count=int(series.notna().sum()),
+                        unique_count=int(series.nunique()) if observed else 0,
+                        sample_values=cls.get_sample_values(series) if observed else [],
+                    )
+                all_meta.append(meta)
+            visible = [meta for meta in all_meta if meta.name in visible_set]
+            return {
+                "dataset_id": dataset_id, "file_id": file_id, "file_name": file_name,
+                "file_type": (file_type or "parquet").lower(), "parse_status": "parsed",
+                "parse_error": None, "row_count": total_rows, "total_rows": total_rows,
+                "column_count": len(names), "total_columns": len(names),
+                "offset": offset, "limit": limit,
+                "has_more": offset + window_length < total_rows,
+                "columns": [col.model_dump() for col in visible],
+                "all_columns": [col.model_dump() for col in all_meta],
+                "column_labels": merged_labels, "rows": rows, "sample_rows": rows,
+                "metadata_only": metadata_only,
+            }
+        finally:
+            parquet.close()
 
     @classmethod
     def get_preview(

@@ -1,4 +1,6 @@
 from collections import OrderedDict
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
@@ -10,11 +12,12 @@ import secrets
 import shutil
 import stat
 import threading
+import time
 from typing import Dict, Iterable, List, Optional, Set, Tuple, Union
 from urllib.parse import quote
 import uuid
 
-from fastapi import APIRouter, Body, Depends, File, Header, HTTPException, Query, Response, UploadFile
+from fastapi import APIRouter, Body, Depends, File, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy.orm import Session
 
@@ -73,7 +76,7 @@ from ..services.diff_calculator import (
     compare_project_datasets,
     validate_single_column_pk_input,
 )
-from ..services.file_parser import FileParser
+from ..services.file_parser import FileParser, PreviewCancelled, PreviewValidationError
 from ..services.lineage_graph_service import (
     build_connected_dataset_lineage_graph,
     find_rebind_lineage_cycle,
@@ -95,6 +98,14 @@ from ..services.subject_coverage import build_subject_coverage
 from ..services.cohort_compiler import CohortValidationError
 
 router = APIRouter(prefix="/api/datasets", tags=["datasets"])
+_PREVIEW_READ_SLOTS = threading.BoundedSemaphore(4)
+_PREVIEW_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="icde-preview")
+
+
+def _reject_preview_path_tokens(*tokens: Optional[str]) -> None:
+    if any(token is not None and (".." in token or "/" in token or "\\" in token or "\x00" in token)
+           for token in tokens):
+        raise HTTPException(status_code=422, detail="INVALID_PREVIEW_RESOURCE_ID")
 
 
 @router.post("/subject-coverage/preview", response_model=SubjectCoverageResponse)
@@ -404,16 +415,21 @@ def _verify_confined_disk_file_or_404(raw_file_path: Optional[str]) -> Path:
     return resolved_file
 
 
-def _build_paginated_dataset_preview(
+async def _build_paginated_dataset_preview(
     db: Session,
     *,
+    request: Request,
+    response: Response,
     dataset: Dataset,
     dataset_file: DatasetFile,
     offset: int,
     limit: int,
     column_filter: Optional[str] = None,
+    projected_columns: Optional[List[str]] = None,
+    metadata_only: bool = False,
 ) -> Dict:
     """Build paginated `FilePreview` payload, returning safe degraded payload when `parse_status == 'error'`."""
+    started = time.perf_counter()
     display_name = dataset_file.original_name or dataset_file.file_name
     if dataset_file.parse_status == "error":
         return {
@@ -431,6 +447,7 @@ def _build_paginated_dataset_preview(
             "limit": limit,
             "has_more": False,
             "columns": [],
+            "all_columns": [],
             "column_labels": {},
             "rows": [],
             "sample_rows": [],
@@ -452,28 +469,76 @@ def _build_paginated_dataset_preview(
         if row.column_name and row.label and row.label.strip()
     }
 
-    try:
-        return FileParser.read_preview_slice(
-            resolved_file,
-            file_id=dataset_file.id,
-            file_name=display_name,
-            dataset_id=dataset.id,
-            file_type=dataset_file.file_type,
-            offset=offset,
-            limit=limit,
-            known_total_rows=dataset_file.row_count,
-            stored_column_info_json=dataset_file.column_info,
-            label_overrides=label_overrides,
-            column_filter=column_filter,
+    scope_ms = (time.perf_counter() - started) * 1000
+    file_id = dataset_file.id
+    dataset_id = dataset.id
+    file_type = dataset_file.file_type
+    row_count = dataset_file.row_count
+    column_info = dataset_file.column_info
+    if not _PREVIEW_READ_SLOTS.acquire(blocking=False):
+        raise HTTPException(
+            status_code=503, detail="PREVIEW_BUSY", headers={"Retry-After": "1"}
         )
+
+    cancelled = threading.Event()
+
+    def read_file() -> Dict:
+        try:
+            return FileParser.read_preview_slice(
+                resolved_file,
+                file_id=file_id,
+                file_name=display_name,
+                dataset_id=dataset_id,
+                file_type=file_type,
+                offset=offset,
+                limit=limit,
+                known_total_rows=row_count,
+                stored_column_info_json=column_info,
+                label_overrides=label_overrides,
+                column_filter=column_filter,
+                projected_columns=projected_columns,
+                should_cancel=cancelled.is_set,
+                metadata_only=metadata_only,
+            )
+        finally:
+            _PREVIEW_READ_SLOTS.release()
+
+    try:
+        worker = _PREVIEW_EXECUTOR.submit(read_file)
     except Exception as exc:
+        _PREVIEW_READ_SLOTS.release()
+        raise HTTPException(status_code=503, detail="PREVIEW_BUSY", headers={"Retry-After": "1"}) from exc
+
+    try:
+        task = asyncio.wrap_future(worker)
+        while not task.done():
+            if await request.is_disconnected():
+                cancelled.set()
+                break
+            await asyncio.wait({task}, timeout=0.05)
+        result = await asyncio.shield(task)
+        read_ms = max(0.0, (time.perf_counter() - started) * 1000 - scope_ms)
+        response.headers["Server-Timing"] = (
+            f"scope;dur={scope_ms:.3f}, read;dur={read_ms:.3f}, "
+            f"total;dur={(time.perf_counter() - started) * 1000:.3f}"
+        )
+        return result
+    except PreviewValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except PreviewCancelled as exc:
+        raise HTTPException(status_code=499, detail="PREVIEW_CANCELLED") from exc
+    except asyncio.CancelledError:
+        cancelled.set()
+        raise
+    except Exception:
+        cancelled.set()
         return {
-            "dataset_id": dataset.id,
-            "file_id": dataset_file.id,
+            "dataset_id": dataset_id,
+            "file_id": file_id,
             "file_name": display_name,
-            "file_type": dataset_file.file_type,
+            "file_type": file_type,
             "parse_status": "error",
-            "parse_error": str(exc) or "Error reading file preview",
+            "parse_error": "Error reading file preview",
             "row_count": 0,
             "total_rows": 0,
             "column_count": 0,
@@ -482,6 +547,7 @@ def _build_paginated_dataset_preview(
             "limit": limit,
             "has_more": False,
             "columns": [],
+            "all_columns": [],
             "column_labels": {},
             "rows": [],
             "sample_rows": [],
@@ -1757,28 +1823,37 @@ async def assign_dataset_to_project(
 @router.get("/{dataset_id}/preview", response_model=FilePreview)
 async def get_dataset_preview(
     dataset_id: str,
+    request: Request,
+    response: Response,
     project_id: Optional[str] = Query(None),
     file_id: Optional[str] = Query(None),
     offset: int = Query(0, ge=0),
     limit: int = Query(DEFAULT_PREVIEW_LIMIT, ge=1, le=MAX_PREVIEW_LIMIT),
     column_filter: Optional[str] = Query(None),
     search: Optional[str] = Query(None),
+    projected_columns: Optional[List[str]] = Query(None),
+    metadata_only: bool = Query(False),
     db: Session = Depends(get_db),
 ):
     """
     Server-side chunked paginated preview (`offset >= 0`, `1 <= limit <= 500`) for a dataset's
     primary tabular file (or an explicit owned `file_id`), including merged CDISC / `#17` variable labels.
     """
+    _reject_preview_path_tokens(dataset_id, file_id)
     dataset = _get_scoped_dataset(db, dataset_id, project_id=project_id)
     dataset_file = _resolve_scoped_dataset_file_or_404(db, dataset, file_id=file_id)
     effective_filter = (column_filter or "").strip() or (search or "").strip() or None
-    return _build_paginated_dataset_preview(
+    return await _build_paginated_dataset_preview(
         db,
+        request=request,
+        response=response,
         dataset=dataset,
         dataset_file=dataset_file,
         offset=offset,
         limit=limit,
         column_filter=effective_filter,
+        projected_columns=projected_columns,
+        metadata_only=metadata_only,
     )
 
 
@@ -1786,24 +1861,33 @@ async def get_dataset_preview(
 async def get_file_preview(
     dataset_id: str,
     file_id: str,
+    request: Request,
+    response: Response,
     project_id: Optional[str] = Query(None),
     offset: int = Query(0, ge=0),
     limit: int = Query(DEFAULT_PREVIEW_LIMIT, ge=1, le=MAX_PREVIEW_LIMIT),
     column_filter: Optional[str] = Query(None),
     search: Optional[str] = Query(None),
+    projected_columns: Optional[List[str]] = Query(None),
+    metadata_only: bool = Query(False),
     db: Session = Depends(get_db),
 ):
     """Get paginated file structure preview with variable labels and windowed rows."""
+    _reject_preview_path_tokens(dataset_id, file_id)
     dataset = _get_scoped_dataset(db, dataset_id, project_id=project_id)
     dataset_file = _resolve_scoped_dataset_file_or_404(db, dataset, file_id=file_id)
     effective_filter = (column_filter or "").strip() or (search or "").strip() or None
-    return _build_paginated_dataset_preview(
+    return await _build_paginated_dataset_preview(
         db,
+        request=request,
+        response=response,
         dataset=dataset,
         dataset_file=dataset_file,
         offset=offset,
         limit=limit,
         column_filter=effective_filter,
+        projected_columns=projected_columns,
+        metadata_only=metadata_only,
     )
 
 

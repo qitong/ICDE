@@ -428,6 +428,8 @@ export const api = {
     if (options?.columnFilter && options.columnFilter.trim()) {
       params.set('column_filter', options.columnFilter.trim());
     }
+    options?.projectedColumns?.forEach((name) => params.append('projected_columns', name));
+    if (options?.metadataOnly) params.set('metadata_only', 'true');
     const response = await authenticatedFetch(
       `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/preview?${params.toString()}`,
       { signal }
@@ -462,6 +464,8 @@ export const api = {
     if (options?.columnFilter && options.columnFilter.trim()) {
       params.set('column_filter', options.columnFilter.trim());
     }
+    options?.projectedColumns?.forEach((name) => params.append('projected_columns', name));
+    if (options?.metadataOnly) params.set('metadata_only', 'true');
     const response = await authenticatedFetch(
       `${API_BASE_URL}/api/datasets/${encodeURIComponent(datasetId)}/files/${encodeURIComponent(fileId)}/preview?${params.toString()}`,
       { signal }
