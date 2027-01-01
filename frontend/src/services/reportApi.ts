@@ -1,5 +1,6 @@
 import { authenticatedFetch } from '../utils/clientAuth';
 import type { Table1Request } from '../types/table1Result';
+import type { SurvivalRequestV1, SurvivalResultV1 } from '../types/survivalResult';
 
 const base = ((import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '').replace(/\/$/, '');
 const path = (projectId: string) => `${base}/api/projects/${encodeURIComponent(projectId)}`;
@@ -8,7 +9,7 @@ export interface ReportToken {
   display: string;
   source: string;
   kind: string;
-  raw_value: number | string;
+  raw_value: number | string | boolean | null;
   status: string;
   method: string | null;
   denominator: number | null;
@@ -27,10 +28,18 @@ export interface ReportDetail {
   catalog: Record<string, ReportToken>;
   table: { caption: string; headers: string[]; rows: Array<{ label: string; cells: string[] }> };
   binding_allowances: Record<string, number>;
+  report_type: 'table1' | 'survival';
+  survival?: SurvivalResultV1;
+  chart_spec?: { digest: string; version: string; result_id: string; style: ReportChartStyle };
+  chart_style?: ReportChartStyle;
+  chart_titles?: ReportChartTitles;
 }
+export type ReportChartStyle = 'standard' | 'accessible' | 'monochrome';
+export interface ReportChartTitles { km_risk: string; cox_coefficients: string }
 export interface ReportSummary {
   id: string; title: string; locale: string; status: string; revision: number;
-  dataset_id: string; created_at: string;
+  dataset_id: string; file_id: string; cohort_draft_id: string;
+  report_type: 'table1' | 'survival'; created_at: string;
 }
 export interface ReportSource {
   draft_id: string; name: string; confirmed_dataset_id: string; confirmed_at: string;
@@ -53,13 +62,21 @@ export const reportApi = {
     (await checked(await authenticatedFetch(`${path(projectId)}/reports`, {
       method: 'POST', ...json({ cohort_draft_id: draftId, table1_request: table1Request, locale, title }),
     }))).json(),
+  createSurvivalExtension: async (projectId: string, baseReportId: string,
+    survivalRequest: SurvivalRequestV1, locale: 'zh' | 'en', title: string,
+    chartStyle: ReportChartStyle = 'standard'): Promise<ReportDetail> =>
+    (await checked(await authenticatedFetch(`${path(projectId)}/reports/${encodeURIComponent(baseReportId)}/survival-extension`, {
+      method: 'POST', ...json({ survival_request: survivalRequest, locale, title, chart_style: chartStyle }),
+    }))).json(),
   list: async (projectId: string, signal?: AbortSignal): Promise<ReportSummary[]> =>
     (await checked(await authenticatedFetch(`${path(projectId)}/reports`, { signal, cache: 'no-store' }))).json(),
   get: async (projectId: string, reportId: string, signal?: AbortSignal): Promise<ReportDetail> =>
     (await checked(await authenticatedFetch(`${path(projectId)}/reports/${encodeURIComponent(reportId)}`, { signal, cache: 'no-store' }))).json(),
-  save: async (projectId: string, reportId: string, expectedRevision: number, body: string): Promise<ReportDetail> =>
+  save: async (projectId: string, reportId: string, expectedRevision: number, body: string,
+    chartStyle?: ReportChartStyle, chartTitles?: ReportChartTitles): Promise<ReportDetail> =>
     (await checked(await authenticatedFetch(`${path(projectId)}/reports/${encodeURIComponent(reportId)}`, {
-      method: 'PATCH', ...json({ expected_revision: expectedRevision, body }),
+      method: 'PATCH', ...json({ expected_revision: expectedRevision, body,
+        ...(chartStyle ? { chart_style: chartStyle } : {}), ...(chartTitles ? { chart_titles: chartTitles } : {}) }),
     }))).json(),
   bind: async (projectId: string, reportId: string, expectedRevision: number, tokenId: string): Promise<ReportDetail> =>
     (await checked(await authenticatedFetch(`${path(projectId)}/reports/${encodeURIComponent(reportId)}/bind`, {
@@ -74,4 +91,7 @@ export const reportApi = {
   }> => (await checked(await authenticatedFetch(`${path(projectId)}/reports/${encodeURIComponent(reportId)}/tokens/${encodeURIComponent(tokenId)}/cells`))).json(),
   export: async (projectId: string, reportId: string, format: 'docx' | 'pdf'): Promise<Blob> =>
     (await checked(await authenticatedFetch(`${path(projectId)}/reports/${encodeURIComponent(reportId)}/export?format=${format}`))).blob(),
+  chart: async (projectId: string, reportId: string, kind: 'km-risk' | 'cox-coefficients', signal?: AbortSignal): Promise<Blob> =>
+    (await checked(await authenticatedFetch(`${path(projectId)}/reports/${encodeURIComponent(reportId)}/charts/${kind}.png`,
+      { signal, cache: 'no-store' }))).blob(),
 };

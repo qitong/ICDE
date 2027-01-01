@@ -3,6 +3,12 @@
 from collections import Counter
 import hashlib
 import json
+import platform
+from typing import Literal
+
+import numpy as np
+import pandas as pd
+import scipy
 
 from app.models.dataset import Dataset, DatasetFile
 from app.models.dataset_variable import DatasetVariable
@@ -19,6 +25,7 @@ from app.models.cohort import CohortDraft
 from app.models.project import Project
 from app.models.report import Report
 from app.schemas.table1_result import Table1Request
+from app.schemas.survival_result import SurvivalRequestV1
 from app.services.codebook_service import CodebookValidationError
 from app.services.cohort_compiler import CohortValidationError
 from app.services.report_format import ReportNumberError, TOKEN_RE, render_bound_text
@@ -26,10 +33,21 @@ from app.services.report_renderer import (CURRENT_FORMAT_VERSION, CURRENT_TEMPLA
                                            ReportRenderError, build_docx, build_pdf,
                                            render_report_content, verify_exported_bytes)
 from app.services.report_sources import ReportSourceError, SourceBundle, build_report_sources
+from app.services.report_survival import (
+    CHART_STYLES, SURVIVAL_CHART_VERSION, SURVIVAL_FORMAT_VERSION,
+    SURVIVAL_TEMPLATE_VERSIONS, build_survival_bundle, default_chart_titles,
+)
+from app.services.report_survival_charts import build_chart_assets, SurvivalChartError
 from app.services.governance_audit_service import append_event, digest_bytes, digest_structured
 
 
 router = APIRouter(prefix="/api/projects", tags=["reports"])
+
+
+class ChartTitles(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    km_risk: str = Field(min_length=1, max_length=120)
+    cox_coefficients: str = Field(min_length=1, max_length=120)
 
 
 class CreateReportRequest(BaseModel):
@@ -38,12 +56,26 @@ class CreateReportRequest(BaseModel):
     table1_request: Table1Request
     locale: str = Field(pattern="^(zh|en)$")
     title: str = Field(min_length=1, max_length=255)
+    survival_request: SurvivalRequestV1 | None = None
+    chart_style: Literal["standard", "accessible", "monochrome"] = "standard"
+    chart_titles: ChartTitles | None = None
+
+
+class CreateSurvivalExtensionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    survival_request: SurvivalRequestV1
+    locale: str = Field(pattern="^(zh|en)$")
+    title: str = Field(min_length=1, max_length=255)
+    chart_style: Literal["standard", "accessible", "monochrome"] = "standard"
+    chart_titles: ChartTitles | None = None
 
 
 class UpdateReportRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_revision: int = Field(ge=1)
     body: str = Field(max_length=30000)
+    chart_style: Literal["standard", "accessible", "monochrome"] | None = None
+    chart_titles: ChartTitles | None = None
 
 
 class BindReportTokenRequest(BaseModel):
@@ -65,9 +97,16 @@ def _report(db: Session, project_id: str, report_id: str) -> Report:
 
 
 def _source_bundle(db: Session, project_id: str, draft_id: str,
-                   request: Table1Request, locale: str) -> SourceBundle:
+                   request: Table1Request, locale: str,
+                   survival_request: SurvivalRequestV1 | None = None,
+                   chart_style: str = "standard",
+                   chart_titles: dict[str, str] | None = None) -> SourceBundle:
     try:
-        return build_report_sources(db, project_id, draft_id, request, locale)
+        bundle = build_report_sources(db, project_id, draft_id, request, locale)
+        if survival_request is not None:
+            bundle = build_survival_bundle(db, bundle, survival_request,
+                                           draft_id, locale, chart_style, chart_titles).base
+        return bundle
     except ReportSourceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.code) from exc
     except (CohortValidationError, CodebookValidationError) as exc:
@@ -75,8 +114,41 @@ def _source_bundle(db: Session, project_id: str, draft_id: str,
 
 
 def _snapshot(bundle: SourceBundle) -> dict:
-    return {"cohort": bundle.cohort, "table1": bundle.table1,
-            "catalog": bundle.catalog, "table": bundle.table}
+    snapshot = {"cohort": bundle.cohort, "table1": bundle.table1,
+                "catalog": bundle.catalog, "table": bundle.table}
+    if bundle.survival is not None:
+        snapshot.update({"report_type": "survival", "survival": bundle.survival,
+                         "chart_spec": bundle.chart_spec,
+                         "survival_paragraphs": bundle.default_body.splitlines()[-2:]})
+    return snapshot
+
+
+def _report_type(report: Report) -> str:
+    return report.snapshot.get("report_type", "table1")
+
+
+def _current_versions(report: Report) -> tuple[str | None, str]:
+    if _report_type(report) == "survival":
+        return SURVIVAL_TEMPLATE_VERSIONS.get(report.locale), SURVIVAL_FORMAT_VERSION
+    return CURRENT_TEMPLATE_VERSIONS.get(report.locale), CURRENT_FORMAT_VERSION
+
+
+def _versions_match(report: Report) -> bool:
+    template, display = _current_versions(report)
+    if report.template_version != template or report.format_version != display:
+        return False
+    if _report_type(report) == "survival":
+        result = report.snapshot.get("survival", {})
+        chart = report.snapshot.get("chart_spec", {})
+        if (result.get("method_spec_version") != "f09-r1-frozen" or
+                chart.get("version") != SURVIVAL_CHART_VERSION or
+                chart.get("style") not in CHART_STYLES):
+            return False
+        if result.get("engine") != {"python": platform.python_version(),
+                                    "numpy": np.__version__, "scipy": scipy.__version__,
+                                    "pandas": pd.__version__}:
+            return False
+    return True
 
 
 def _read_only_fingerprint(report: Report, db: Session) -> dict | None:
@@ -125,7 +197,7 @@ def _read_only_fingerprint(report: Report, db: Session) -> dict | None:
     criteria_digest = hashlib.sha256(json.dumps(
         draft.criteria_json, sort_keys=True, separators=(",", ":"),
     ).encode("utf-8")).hexdigest()
-    return {
+    fingerprint = {
         "files": file_entries, "variables": variable_entries,
         "project_name": project.name, "source_dataset_name": source_dataset.name,
         "criteria_digest": criteria_digest,
@@ -134,6 +206,26 @@ def _read_only_fingerprint(report: Report, db: Session) -> dict | None:
         "adjudications": adjudication_entries,
         "derived": [derived.name, derived.is_stale, derived.source_dataset_id, derived.script_id],
     }
+    if _report_type(report) == "survival":
+        fingerprint["survival"] = [report.snapshot.get("survival_request"),
+                                   report.snapshot.get("chart_spec", {}).get("digest"),
+                                   report.snapshot.get("chart_style"),
+                                   report.snapshot.get("chart_titles"),
+                                   report.table1_request, report.source_digest,
+                                   f"sha256:{_digest_snapshot(report.snapshot)}"]
+    return fingerprint
+
+
+def _digest_snapshot(snapshot: dict) -> str:
+    from app.services.survival_statistics import _digest
+    return _digest({key: snapshot.get(key) for key in (
+        "catalog", "table", "survival", "chart_spec", "survival_paragraphs")})
+
+
+def _result_identity(result: dict | None) -> dict | None:
+    if result is None:
+        return None
+    return {key: value for key, value in result.items() if key != "governance_notice"}
 
 
 def _payload(report: Report) -> dict:
@@ -151,10 +243,14 @@ def _payload(report: Report) -> dict:
         "rendered_body": rendered_body, "revision": report.revision,
         "status": report.status, "verified_revision": report.verified_revision,
         "template_version": report.template_version, "format_version": report.format_version,
+        "report_type": _report_type(report),
         "source_digest": report.source_digest,
         "binding_allowances": report.binding_allowances,
         "binding_sequence": report.binding_sequence,
         **{key: snapshot[key] for key in ("cohort", "table1", "catalog", "table")},
+        **({"survival": snapshot["survival"], "chart_spec": snapshot["chart_spec"],
+            "chart_style": snapshot["chart_style"], "chart_titles": snapshot["chart_titles"]}
+           if _report_type(report) == "survival" else {}),
     }
 
 
@@ -165,8 +261,7 @@ def _mark(report: Report, db: Session, status: str) -> None:
 
 
 def _ensure_current_versions(report: Report, db: Session) -> None:
-    if (report.template_version != CURRENT_TEMPLATE_VERSIONS.get(report.locale) or
-            report.format_version != CURRENT_FORMAT_VERSION):
+    if not _versions_match(report):
         _mark(report, db, "stale")
         raise HTTPException(status_code=409, detail="STALE_REPORT_VERSION")
 
@@ -188,13 +283,23 @@ def _is_subsequence(shorter: list[str], longer: list[str]) -> bool:
 def _replay(report: Report, db: Session) -> SourceBundle:
     _ensure_current_versions(report, db)
     request = Table1Request.model_validate(report.table1_request)
+    survival_request = (SurvivalRequestV1.model_validate(report.snapshot["survival_request"])
+                        if _report_type(report) == "survival" else None)
     try:
         bundle = _source_bundle(db, report.project_id, report.cohort_draft_id,
-                                request, report.locale)
+                                request, report.locale, survival_request,
+                                report.snapshot.get("chart_style", "standard"),
+                                report.snapshot.get("chart_titles"))
     except HTTPException as exc:
         _mark(report, db, "stale")
         raise HTTPException(status_code=409, detail=f"STALE_SOURCE:{exc.detail}") from exc
-    if bundle.source_digest != report.source_digest:
+    if (bundle.source_digest != report.source_digest or
+            bundle.catalog != report.snapshot.get("catalog") or
+            bundle.table != report.snapshot.get("table") or
+            (_report_type(report) == "survival" and (
+                _result_identity(bundle.survival) != _result_identity(report.snapshot.get("survival")) or
+                bundle.chart_spec != report.snapshot.get("chart_spec") or
+                bundle.default_body.splitlines()[-2:] != report.snapshot.get("survival_paragraphs")))):
         _mark(report, db, "stale")
         raise HTTPException(status_code=409, detail="STALE_SOURCE")
     return bundle
@@ -229,12 +334,16 @@ def create_report(project_id: str, payload: CreateReportRequest, db: Session = D
     _project(db, project_id)
     if not payload.title.strip():
         raise HTTPException(status_code=422, detail="REPORT_TITLE_REQUIRED")
+    if payload.survival_request is None and (payload.chart_titles is not None or payload.chart_style != "standard"):
+        raise HTTPException(status_code=422, detail="CHART_OPTIONS_REQUIRE_SURVIVAL")
     bundle = _source_bundle(db, project_id, payload.cohort_draft_id, payload.table1_request,
-                            payload.locale)
+                            payload.locale, payload.survival_request, payload.chart_style,
+                            payload.chart_titles.model_dump() if payload.chart_titles else None)
     try:
         render_report_content(payload.title, bundle.default_body, bundle.table,
-                              bundle.catalog, bundle.cohort, bundle.table1)
-    except ReportNumberError as exc:
+                              bundle.catalog, bundle.cohort, bundle.table1,
+                              bundle.survival, bundle.chart_spec, bundle.source_digest)
+    except (ReportNumberError, ReportRenderError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     report = Report(
         project_id=project_id, cohort_draft_id=payload.cohort_draft_id,
@@ -242,10 +351,18 @@ def create_report(project_id: str, payload: CreateReportRequest, db: Session = D
         title=payload.title.strip(), locale=payload.locale,
         table1_request=payload.table1_request.model_dump(mode="json"),
         body=bundle.default_body, revision=1, status="draft", source_digest=bundle.source_digest,
-        snapshot=_snapshot(bundle), template_version=CURRENT_TEMPLATE_VERSIONS[payload.locale],
-        format_version=CURRENT_FORMAT_VERSION, binding_allowances=_token_counts(bundle.default_body),
+        snapshot=_snapshot(bundle), template_version=(SURVIVAL_TEMPLATE_VERSIONS[payload.locale]
+             if payload.survival_request else CURRENT_TEMPLATE_VERSIONS[payload.locale]),
+        format_version=(SURVIVAL_FORMAT_VERSION if payload.survival_request else CURRENT_FORMAT_VERSION),
+        binding_allowances=_token_counts(bundle.default_body),
         binding_sequence=TOKEN_RE.findall(bundle.default_body),
     )
+    if payload.survival_request is not None:
+        report.snapshot = {**report.snapshot,
+                           "survival_request": payload.survival_request.model_dump(mode="json"),
+                           "chart_style": payload.chart_style,
+                           "chart_titles": (payload.chart_titles.model_dump() if payload.chart_titles else
+                                            default_chart_titles(payload.locale))}
     report.snapshot = {**report.snapshot, "_fingerprint": _read_only_fingerprint(report, db)}
     db.add(report)
     db.flush()
@@ -256,18 +373,38 @@ def create_report(project_id: str, payload: CreateReportRequest, db: Session = D
     return _payload(report)
 
 
+@router.post("/{project_id}/reports/{report_id}/survival-extension", status_code=201)
+def create_survival_extension(project_id: str, report_id: str,
+                              payload: CreateSurvivalExtensionRequest,
+                              db: Session = Depends(get_db)):
+    base = _report(db, project_id, report_id)
+    if _report_type(base) != "table1":
+        raise HTTPException(status_code=422, detail="BASE_REPORT_MUST_BE_TABLE1")
+    if (payload.survival_request.cohort_draft_id != base.cohort_draft_id or
+            payload.survival_request.dataset_id != base.dataset_id or
+            payload.survival_request.file_id != base.file_id):
+        raise HTTPException(status_code=422, detail="SURVIVAL_BASE_REPORT_MISMATCH")
+    return create_report(project_id, CreateReportRequest(
+        cohort_draft_id=base.cohort_draft_id,
+        table1_request=Table1Request.model_validate(base.table1_request),
+        survival_request=payload.survival_request, locale=payload.locale,
+        title=payload.title, chart_style=payload.chart_style,
+        chart_titles=payload.chart_titles,
+    ), db)
+
+
 @router.get("/{project_id}/reports")
 def list_reports(project_id: str, response: Response, db: Session = Depends(get_db)):
     _project(db, project_id)
     rows = db.query(Report).filter(Report.project_id == project_id).order_by(Report.created_at.desc()).all()
     response.headers["Cache-Control"] = "no-store"
     return [{"id": item.id, "title": item.title, "locale": item.locale,
-             "status": ("stale" if item.template_version != CURRENT_TEMPLATE_VERSIONS.get(item.locale)
-                        or item.format_version != CURRENT_FORMAT_VERSION
+             "status": ("stale" if not _versions_match(item)
                         or not item.snapshot.get("_fingerprint")
                         or item.snapshot["_fingerprint"] != _read_only_fingerprint(item, db)
                         else item.status),
-             "revision": item.revision, "dataset_id": item.dataset_id,
+             "revision": item.revision, "dataset_id": item.dataset_id, "file_id": item.file_id,
+             "cohort_draft_id": item.cohort_draft_id, "report_type": _report_type(item),
              "created_at": item.created_at} for item in rows]
 
 
@@ -295,6 +432,26 @@ def update_report(project_id: str, report_id: str, payload: UpdateReportRequest,
     if report.revision != payload.expected_revision:
         raise HTTPException(status_code=409, detail="REPORT_REVISION_CONFLICT")
     _ensure_current_versions(report, db)
+    if payload.chart_style is not None or payload.chart_titles is not None:
+        if _report_type(report) != "survival":
+            raise HTTPException(status_code=422, detail="CHART_STYLE_REQUIRES_SURVIVAL")
+        if report.status == "stale":
+            raise HTTPException(status_code=409, detail="STALE_SOURCE")
+        # A visual-only revision must not adopt changed clinical inputs as its new baseline.
+        _replay(report, db)
+        new_style = payload.chart_style or report.snapshot["chart_style"]
+        new_titles = payload.chart_titles.model_dump() if payload.chart_titles else report.snapshot["chart_titles"]
+        if new_style != report.snapshot["chart_style"] or new_titles != report.snapshot["chart_titles"]:
+            source = _source_bundle(db, report.project_id, report.cohort_draft_id,
+                                    Table1Request.model_validate(report.table1_request), report.locale,
+                                    SurvivalRequestV1.model_validate(report.snapshot["survival_request"]),
+                                    new_style, new_titles)
+            report.source_digest = source.source_digest
+            report.snapshot = {**_snapshot(source),
+                               "survival_request": report.snapshot["survival_request"],
+                               "chart_style": new_style, "chart_titles": new_titles,
+                               "_fingerprint": report.snapshot.get("_fingerprint")}
+            report.snapshot = {**report.snapshot, "_fingerprint": _read_only_fingerprint(report, db)}
     report.body = payload.body
     counts = _token_counts(payload.body)
     sequence = TOKEN_RE.findall(payload.body)
@@ -347,16 +504,19 @@ def verify_report(project_id: str, report_id: str, db: Session = Depends(get_db)
         raise HTTPException(status_code=422, detail="UNAUTHORIZED_BINDING_CHANGE")
     try:
         render_report_content(report.title, report.body, bundle.table,
-                              bundle.catalog, bundle.cohort, bundle.table1)
-    except ReportNumberError as exc:
+                              bundle.catalog, bundle.cohort, bundle.table1,
+                              bundle.survival, bundle.chart_spec, bundle.source_digest)
+    except (ReportNumberError, ReportRenderError) as exc:
         _mark(report, db, "invalid")
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     report.status = "verified"
     report.verified_revision = report.revision
+    verification_asset = {"revision": report.revision, "source_digest": report.source_digest}
+    if _report_type(report) == "survival":
+        verification_asset.update({"body": report.body,
+                                   "binding_sequence": report.binding_sequence})
     append_event(db, project_id=project_id, event_type="report_verified_or_exported",
-                 asset_id=report.id, asset_sha256=digest_structured({
-                     "revision": report.revision, "source_digest": report.source_digest,
-                 }))
+                 asset_id=report.id, asset_sha256=digest_structured(verification_asset))
     db.commit()
     db.refresh(report)
     return _payload(report)
@@ -379,6 +539,24 @@ def get_token_cells(project_id: str, report_id: str, token_id: str,
             "denominator_cells": bundle.denominator_cells.get(token_id, [])}
 
 
+@router.get("/{project_id}/reports/{report_id}/charts/{kind}.png")
+def get_survival_chart(project_id: str, report_id: str,
+                       kind: Literal["km-risk", "cox-coefficients"],
+                       db: Session = Depends(get_db)):
+    report = _report(db, project_id, report_id)
+    if _report_type(report) != "survival":
+        raise HTTPException(status_code=404, detail="CHART_NOT_FOUND")
+    bundle = _replay(report, db)
+    try:
+        charts = build_chart_assets(bundle.survival, bundle.chart_spec, bundle.catalog)
+    except SurvivalChartError as exc:
+        _mark(report, db, "invalid")
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    asset = next(chart for chart in charts if chart["type"] == kind)
+    return Response(content=asset["data"], media_type="image/png",
+                    headers={"Cache-Control": "no-store", "X-Chart-Source-Digest": asset["source_digest"]})
+
+
 @router.get("/{project_id}/reports/{report_id}/export")
 def export_report(project_id: str, report_id: str,
                   format: str = Query(pattern="^(docx|pdf)$"), db: Session = Depends(get_db)):
@@ -389,7 +567,8 @@ def export_report(project_id: str, report_id: str,
     bundle = _replay(report, db)
     try:
         content = render_report_content(report.title, report.body, bundle.table,
-                                        bundle.catalog, bundle.cohort, bundle.table1)
+                                        bundle.catalog, bundle.cohort, bundle.table1,
+                                        bundle.survival, bundle.chart_spec, bundle.source_digest)
         data = build_docx(content) if format == "docx" else build_pdf(content)
         verify_exported_bytes(data, format, content)
     except (ReportNumberError, ReportRenderError, ValueError) as exc:

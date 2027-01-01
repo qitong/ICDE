@@ -44,6 +44,35 @@ def format_report_number(value: int | float, kind: str) -> str:
     return f"{rounded:.{2 if kind in ('percent', 'description') else 3}f}"
 
 
+def format_survival_number(value: int | float, kind: str) -> str:
+    """Approved R1b display; never turn a positive, nonzero estimate into zero."""
+    if kind in {"count", "p"}:
+        return format_report_number(value, kind)
+    if kind not in {"time", "hr", "statistic", "probability"}:
+        raise ReportNumberError("UNSUPPORTED_SURVIVAL_NUMBER_KIND")
+    try:
+        raw = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise ReportNumberError("NONFINITE_NUMBER") from exc
+    if not raw.is_finite() or (kind in {"time", "hr", "probability"} and raw < 0):
+        raise ReportNumberError("INVALID_SURVIVAL_NUMBER")
+    if kind == "probability" and raw > 1:
+        raise ReportNumberError("INVALID_SURVIVAL_NUMBER")
+    places = 2 if kind == "time" else 3
+    rounded = raw.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
+    if raw > 0 and rounded == 0:
+        # Three significant digits, with explicit exponent and no false zero.
+        exponent = raw.adjusted()
+        mantissa = (raw.scaleb(-exponent)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if mantissa == 10:
+            mantissa = Decimal("1.00")
+            exponent += 1
+        return f"{mantissa:.2f}e{exponent:+d}"
+    if rounded == 0:
+        rounded = abs(rounded)
+    return f"{rounded:.{places}f}"
+
+
 def render_bound_text(template: str, catalog: Mapping[str, Mapping[str, Any]]) -> str:
     """Resolve only cataloged tokens, rejecting every free numeric literal."""
     if not isinstance(template, str) or len(template) > 30000:

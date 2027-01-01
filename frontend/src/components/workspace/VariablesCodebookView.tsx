@@ -843,6 +843,7 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
             datasetId={effectiveScope.datasetId}
             fileId={codebookData.file_id}
             variables={codebookData.variables}
+            onReportCreated={() => setActiveTab('reports')}
           />
         ) : table1Mode && codebookData ? (
           <Table1Panel
