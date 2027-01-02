@@ -55,13 +55,13 @@ function useColumns(projectId: string, source: Source | undefined) {
 function SummaryTable({ result, subset }: { result: SafetyAeSummary; subset: SafetyAeSubset }) {
   return (
     <div className="min-w-0 overflow-x-auto">
-      <table className="w-full border-collapse border-y-2 border-foreground/60 text-left text-xs tabular-nums">
+      <table className="w-full min-w-[1080px] border-collapse border-y-2 border-foreground/60 text-left text-xs tabular-nums">
         <caption className="sr-only">Safety AE 受试者、事件及 EAIR 汇总</caption>
         <thead className="border-b border-foreground/50">
           <tr>
             {['层级 / 术语', '治疗组', 'n/N (%)', '事件数 E', '最高等级 · 人数', '分母 PY',
               'EAIR /100 PY (95% Garwood CI)', '风险差 · 百分点 (95% Newcombe–Wilson CI)', 'Fisher 双侧 P']
-              .map((name) => <th key={name} scope="col" className="p-2">{name}</th>)}
+              .map((name) => <th key={name} scope="col" className="whitespace-nowrap p-2">{name}</th>)}
           </tr>
         </thead>
         <tbody>
@@ -83,7 +83,7 @@ function SummaryTable({ result, subset }: { result: SafetyAeSummary; subset: Saf
                       <td className="p-2">{arm}</td>
                       <td className="p-2 whitespace-nowrap">{cell.n}/{cell.N} ({cell.percent.toFixed(2)}%)</td>
                       <td className="p-2">{cell.E}</td>
-                      <td className="p-2">{grades || '—'}</td>
+                      <td className="whitespace-nowrap p-2">{grades || '—'}</td>
                       <td className="p-2 whitespace-nowrap">
                         {cell.denominator_py.toFixed(4)}
                         {cell.risk_days_B !== null && <div className="text-muted">{cell.risk_days_B} 天</div>}
@@ -175,7 +175,7 @@ export function SafetyAePanel({ projectId, datasets }: { projectId: string; data
   async function run() {
     if (!adsl || !adae) return;
     resetResult();
-    const trueValues = (value: string) => Array.from(new Set(value.split('\n').map((line) => line.trim()).filter(Boolean)));
+    const trueValues = (value: string) => Array.from(new Set(value.split('\n').filter((line) => line.trim())));
     const payload: SafetyAeRequest = {
       adsl_file_id: adsl.fileId, adae_file_id: adae.fileId, adae_dataset_id: adae.datasetId,
       adsl_subject: mapping.adsl_subject ?? '', adae_subject: mapping.adae_subject ?? '', arm: mapping.arm ?? '',
