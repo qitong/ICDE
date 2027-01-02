@@ -1,0 +1,14 @@
+EVENTID,USUBJID,SOC,PT,AESTDT,TRTEMFL,AETOXGR,AESER
+SYN-E001,SYN-A01,Gastrointestinal disorders,Nausea,2026-07-01,Y,1,N
+SYN-E002,SYN-A01,Gastrointestinal disorders,Nausea,2026-08-01,Y,3,Y
+SYN-E003,SYN-A01,Gastrointestinal disorders,Diarrhoea,2026-09-01,Y,2,N
+SYN-E004,SYN-A02,Gastrointestinal disorders,Nausea,2026-03-01,Y,3,N
+SYN-E005,SYN-A03,Gastrointestinal disorders,Nausea,2026-05-01,Y,2,N
+SYN-E006,SYN-A04,Gastrointestinal disorders,Nausea,2026-06-01,Y,1,N
+SYN-E007,SYN-A05,Gastrointestinal disorders,Nausea,2026-10-01,Y,2,N
+SYN-E008,SYN-A06,Gastrointestinal disorders,Diarrhoea,2026-11-01,Y,2,N
+SYN-E009,SYN-A07,Gastrointestinal disorders,Nausea,2026-04-01,N,4,Y
+SYN-E010,SYN-A08,Nervous system disorders,Headache,2026-07-15,Y,1,N
+SYN-E011,SYN-B01,Gastrointestinal disorders,Nausea,2026-09-01,Y,2,N
+SYN-E012,SYN-B02,Gastrointestinal disorders,Diarrhoea,2026-08-15,Y,1,N
+SYN-E013,SYN-B03,Nervous system disorders,Headache,2026-06-15,Y,4,Y

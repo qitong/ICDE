@@ -1,4 +1,4 @@
-import { BookMarked, BookOpen, ClipboardCheck, FileText, GitBranch, ListFilter } from 'lucide-react';
+import { BookMarked, BookOpen, ClipboardCheck, FileText, GitBranch, HeartPulse, ListFilter } from 'lucide-react';
 import type { TabType } from '../../types';
 import { useApp } from '../../contexts/AppContext';
 import { isCohortTabAvailable } from '../../utils/cohortConsort';
@@ -49,11 +49,14 @@ export function TabBar() {
     ...(state.currentProjectId
       ? [{ type: 'reports' as const, label: 'Reports', title: 'F06/F08 溯源报告', icon: FileText }]
       : []),
+    ...(state.currentProjectId
+      ? [{ type: 'safety-ae' as const, label: 'Safety AE', icon: HeartPulse }]
+      : []),
     { type: 'metadata', label: 'Metadata', icon: GitBranch },
   ];
 
   return (
-    <div className="h-[44px] border-b border-border bg-background flex items-center px-2 gap-1">
+    <div className="h-[44px] border-b border-border bg-background flex shrink-0 items-center overflow-x-auto px-2 gap-1">
       {visibleTabs.map((tab) => {
         const isActive = state.activeTab === tab.type;
         const TabIcon = tab.icon;
@@ -64,7 +67,7 @@ export function TabBar() {
             onClick={() => setActiveTab(tab.type)}
             title={tab.title || tab.label}
             className={`
-              h-8 px-3 flex items-center gap-2 rounded-md text-sm font-medium
+              h-8 shrink-0 whitespace-nowrap px-3 flex items-center gap-2 rounded-md text-sm font-medium
               transition-all duration-150
               ${isActive
                 ? 'bg-primary text-white'
@@ -82,7 +85,7 @@ export function TabBar() {
       <div className="flex-1" />
 
       {/* View controls placeholder */}
-      <div className="flex items-center gap-2 text-xs text-muted">
+      <div className="flex shrink-0 items-center gap-2 whitespace-nowrap text-xs text-muted">
         <span>Zoom: 100%</span>
       </div>
     </div>

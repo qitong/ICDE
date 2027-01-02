@@ -1,0 +1,1190 @@
+{
+  "fixture_id": "SYN-AE-40-v1",
+  "synthetic_only": true,
+  "mode": "B",
+  "denominator_label": "term-specific first-event censored risk time",
+  "method": {
+    "incidence_unit": "per 100 PY",
+    "incidence_numerator": "unique subjects with first qualifying event",
+    "garwood_confidence": 0.95,
+    "risk_difference_confidence": 0.95,
+    "risk_difference": "Newcombe-Wilson",
+    "fisher": "two-sided probability ordering",
+    "day_count": "inclusive start and event/censor; 365.25 days/year"
+  },
+  "rows": [
+    {
+      "subset": "All",
+      "level": "Overall",
+      "SOC": "ALL",
+      "PT": "",
+      "arms": {
+        "A": {
+          "N": 20,
+          "n": 7,
+          "E": 9,
+          "percent": 35.0,
+          "subject_max_grade_counts": {
+            "3": 2,
+            "2": 3,
+            "1": 2
+          },
+          "risk_days_B": 6035,
+          "denominator_py": 16.522929500342233,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 42.365368682684334,
+            "lower": 17.033075469223373,
+            "upper": 87.28885129845555
+          }
+        },
+        "B": {
+          "N": 20,
+          "n": 3,
+          "E": 3,
+          "percent": 15.0,
+          "subject_max_grade_counts": {
+            "2": 1,
+            "1": 1,
+            "4": 1
+          },
+          "risk_days_B": 6842,
+          "denominator_py": 18.732375085557837,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 16.015054077755043,
+            "lower": 3.3026891681908563,
+            "upper": 46.80278410878959
+          }
+        },
+        "C": {
+          "N": 2,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 730,
+          "denominator_py": 1.998631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 184.57030419385137
+          }
+        }
+      },
+      "comparison": {
+        "status": "not_estimable",
+        "reason": "requires_two_arms",
+        "risk_difference": null,
+        "fisher_two_sided_p": null
+      }
+    },
+    {
+      "subset": "All",
+      "level": "SOC",
+      "SOC": "Gastrointestinal disorders",
+      "PT": "",
+      "arms": {
+        "A": {
+          "N": 20,
+          "n": 6,
+          "E": 8,
+          "percent": 30.0,
+          "subject_max_grade_counts": {
+            "3": 2,
+            "2": 3,
+            "1": 1
+          },
+          "risk_days_B": 6204,
+          "denominator_py": 16.985626283367555,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 35.32398452611219,
+            "lower": 12.963279756407694,
+            "upper": 76.88544304843569
+          }
+        },
+        "B": {
+          "N": 20,
+          "n": 2,
+          "E": 2,
+          "percent": 10.0,
+          "subject_max_grade_counts": {
+            "2": 1,
+            "1": 1
+          },
+          "risk_days_B": 7041,
+          "denominator_py": 19.277207392197127,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 10.374946740519812,
+            "lower": 1.2564541824766822,
+            "upper": 37.47787488476319
+          }
+        },
+        "C": {
+          "N": 2,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 730,
+          "denominator_py": 1.998631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 184.57030419385137
+          }
+        }
+      },
+      "comparison": {
+        "status": "not_estimable",
+        "reason": "requires_two_arms",
+        "risk_difference": null,
+        "fisher_two_sided_p": null
+      }
+    },
+    {
+      "subset": "All",
+      "level": "SOC",
+      "SOC": "Nervous system disorders",
+      "PT": "",
+      "arms": {
+        "A": {
+          "N": 20,
+          "n": 1,
+          "E": 1,
+          "percent": 5.0,
+          "subject_max_grade_counts": {
+            "1": 1
+          },
+          "risk_days_B": 7131,
+          "denominator_py": 19.523613963039015,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 5.1220025241901554,
+            "lower": 0.12967787640249442,
+            "upper": 28.53797151227643
+          }
+        },
+        "B": {
+          "N": 20,
+          "n": 1,
+          "E": 1,
+          "percent": 5.0,
+          "subject_max_grade_counts": {
+            "4": 1
+          },
+          "risk_days_B": 7101,
+          "denominator_py": 19.44147843942505,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 5.143641740599915,
+            "lower": 0.13022573392848721,
+            "upper": 28.65853750937097
+          }
+        },
+        "C": {
+          "N": 2,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 730,
+          "denominator_py": 1.998631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 184.57030419385137
+          }
+        }
+      },
+      "comparison": {
+        "status": "not_estimable",
+        "reason": "requires_two_arms",
+        "risk_difference": null,
+        "fisher_two_sided_p": null
+      }
+    },
+    {
+      "subset": "All",
+      "level": "PT",
+      "SOC": "Gastrointestinal disorders",
+      "PT": "Diarrhoea",
+      "arms": {
+        "A": {
+          "N": 20,
+          "n": 2,
+          "E": 2,
+          "percent": 10.0,
+          "subject_max_grade_counts": {
+            "2": 2
+          },
+          "risk_days_B": 7119,
+          "denominator_py": 19.49075975359343,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 10.261272650653181,
+            "lower": 1.2426877228288131,
+            "upper": 37.06724498716359
+          }
+        },
+        "B": {
+          "N": 20,
+          "n": 1,
+          "E": 1,
+          "percent": 5.0,
+          "subject_max_grade_counts": {
+            "1": 1
+          },
+          "risk_days_B": 7162,
+          "denominator_py": 19.60848733744011,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 5.099832449036582,
+            "lower": 0.12911657869675897,
+            "upper": 28.414447759570404
+          }
+        },
+        "C": {
+          "N": 2,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 730,
+          "denominator_py": 1.998631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 184.57030419385137
+          }
+        }
+      },
+      "comparison": {
+        "status": "not_estimable",
+        "reason": "requires_two_arms",
+        "risk_difference": null,
+        "fisher_two_sided_p": null
+      }
+    },
+    {
+      "subset": "All",
+      "level": "PT",
+      "SOC": "Gastrointestinal disorders",
+      "PT": "Nausea",
+      "arms": {
+        "A": {
+          "N": 20,
+          "n": 5,
+          "E": 6,
+          "percent": 25.0,
+          "subject_max_grade_counts": {
+            "3": 2,
+            "2": 2,
+            "1": 1
+          },
+          "risk_days_B": 6264,
+          "denominator_py": 17.149897330595483,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 29.154693486590038,
+            "lower": 9.46644961671062,
+            "upper": 68.03732905447964
+          }
+        },
+        "B": {
+          "N": 20,
+          "n": 1,
+          "E": 1,
+          "percent": 5.0,
+          "subject_max_grade_counts": {
+            "2": 1
+          },
+          "risk_days_B": 7179,
+          "denominator_py": 19.655030800821354,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 5.087755954868366,
+            "lower": 0.12881082833628468,
+            "upper": 28.347161840652355
+          }
+        },
+        "C": {
+          "N": 2,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 730,
+          "denominator_py": 1.998631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 184.57030419385137
+          }
+        }
+      },
+      "comparison": {
+        "status": "not_estimable",
+        "reason": "requires_two_arms",
+        "risk_difference": null,
+        "fisher_two_sided_p": null
+      }
+    },
+    {
+      "subset": "All",
+      "level": "PT",
+      "SOC": "Nervous system disorders",
+      "PT": "Headache",
+      "arms": {
+        "A": {
+          "N": 20,
+          "n": 1,
+          "E": 1,
+          "percent": 5.0,
+          "subject_max_grade_counts": {
+            "1": 1
+          },
+          "risk_days_B": 7131,
+          "denominator_py": 19.523613963039015,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 5.1220025241901554,
+            "lower": 0.12967787640249442,
+            "upper": 28.53797151227643
+          }
+        },
+        "B": {
+          "N": 20,
+          "n": 1,
+          "E": 1,
+          "percent": 5.0,
+          "subject_max_grade_counts": {
+            "4": 1
+          },
+          "risk_days_B": 7101,
+          "denominator_py": 19.44147843942505,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 5.143641740599915,
+            "lower": 0.13022573392848721,
+            "upper": 28.65853750937097
+          }
+        },
+        "C": {
+          "N": 2,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 730,
+          "denominator_py": 1.998631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 184.57030419385137
+          }
+        }
+      },
+      "comparison": {
+        "status": "not_estimable",
+        "reason": "requires_two_arms",
+        "risk_difference": null,
+        "fisher_two_sided_p": null
+      }
+    },
+    {
+      "subset": "Grade>=3",
+      "level": "Overall",
+      "SOC": "ALL",
+      "PT": "",
+      "arms": {
+        "A": {
+          "N": 20,
+          "n": 2,
+          "E": 2,
+          "percent": 10.0,
+          "subject_max_grade_counts": {
+            "3": 2
+          },
+          "risk_days_B": 6843,
+          "denominator_py": 18.73511293634497,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 10.675142481367821,
+            "lower": 1.292809279383066,
+            "upper": 38.562285118167125
+          }
+        },
+        "B": {
+          "N": 20,
+          "n": 1,
+          "E": 1,
+          "percent": 5.0,
+          "subject_max_grade_counts": {
+            "4": 1
+          },
+          "risk_days_B": 7101,
+          "denominator_py": 19.44147843942505,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 5.143641740599915,
+            "lower": 0.13022573392848721,
+            "upper": 28.65853750937097
+          }
+        },
+        "C": {
+          "N": 2,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 730,
+          "denominator_py": 1.998631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 184.57030419385137
+          }
+        }
+      },
+      "comparison": {
+        "status": "not_estimable",
+        "reason": "requires_two_arms",
+        "risk_difference": null,
+        "fisher_two_sided_p": null
+      }
+    },
+    {
+      "subset": "Grade>=3",
+      "level": "SOC",
+      "SOC": "Gastrointestinal disorders",
+      "PT": "",
+      "arms": {
+        "A": {
+          "N": 20,
+          "n": 2,
+          "E": 2,
+          "percent": 10.0,
+          "subject_max_grade_counts": {
+            "3": 2
+          },
+          "risk_days_B": 6843,
+          "denominator_py": 18.73511293634497,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 10.675142481367821,
+            "lower": 1.292809279383066,
+            "upper": 38.562285118167125
+          }
+        },
+        "B": {
+          "N": 20,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 7300,
+          "denominator_py": 19.98631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 18.457030419385134
+          }
+        },
+        "C": {
+          "N": 2,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 730,
+          "denominator_py": 1.998631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 184.57030419385137
+          }
+        }
+      },
+      "comparison": {
+        "status": "not_estimable",
+        "reason": "requires_two_arms",
+        "risk_difference": null,
+        "fisher_two_sided_p": null
+      }
+    },
+    {
+      "subset": "Grade>=3",
+      "level": "SOC",
+      "SOC": "Nervous system disorders",
+      "PT": "",
+      "arms": {
+        "A": {
+          "N": 20,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 7300,
+          "denominator_py": 19.98631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 18.457030419385134
+          }
+        },
+        "B": {
+          "N": 20,
+          "n": 1,
+          "E": 1,
+          "percent": 5.0,
+          "subject_max_grade_counts": {
+            "4": 1
+          },
+          "risk_days_B": 7101,
+          "denominator_py": 19.44147843942505,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 5.143641740599915,
+            "lower": 0.13022573392848721,
+            "upper": 28.65853750937097
+          }
+        },
+        "C": {
+          "N": 2,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 730,
+          "denominator_py": 1.998631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 184.57030419385137
+          }
+        }
+      },
+      "comparison": {
+        "status": "not_estimable",
+        "reason": "requires_two_arms",
+        "risk_difference": null,
+        "fisher_two_sided_p": null
+      }
+    },
+    {
+      "subset": "Grade>=3",
+      "level": "PT",
+      "SOC": "Gastrointestinal disorders",
+      "PT": "Diarrhoea",
+      "arms": {
+        "A": {
+          "N": 20,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 7300,
+          "denominator_py": 19.98631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 18.457030419385134
+          }
+        },
+        "B": {
+          "N": 20,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 7300,
+          "denominator_py": 19.98631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 18.457030419385134
+          }
+        },
+        "C": {
+          "N": 2,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 730,
+          "denominator_py": 1.998631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 184.57030419385137
+          }
+        }
+      },
+      "comparison": {
+        "status": "not_estimable",
+        "reason": "requires_two_arms",
+        "risk_difference": null,
+        "fisher_two_sided_p": null
+      }
+    },
+    {
+      "subset": "Grade>=3",
+      "level": "PT",
+      "SOC": "Gastrointestinal disorders",
+      "PT": "Nausea",
+      "arms": {
+        "A": {
+          "N": 20,
+          "n": 2,
+          "E": 2,
+          "percent": 10.0,
+          "subject_max_grade_counts": {
+            "3": 2
+          },
+          "risk_days_B": 6843,
+          "denominator_py": 18.73511293634497,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 10.675142481367821,
+            "lower": 1.292809279383066,
+            "upper": 38.562285118167125
+          }
+        },
+        "B": {
+          "N": 20,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 7300,
+          "denominator_py": 19.98631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 18.457030419385134
+          }
+        },
+        "C": {
+          "N": 2,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 730,
+          "denominator_py": 1.998631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 184.57030419385137
+          }
+        }
+      },
+      "comparison": {
+        "status": "not_estimable",
+        "reason": "requires_two_arms",
+        "risk_difference": null,
+        "fisher_two_sided_p": null
+      }
+    },
+    {
+      "subset": "Grade>=3",
+      "level": "PT",
+      "SOC": "Nervous system disorders",
+      "PT": "Headache",
+      "arms": {
+        "A": {
+          "N": 20,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 7300,
+          "denominator_py": 19.98631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 18.457030419385134
+          }
+        },
+        "B": {
+          "N": 20,
+          "n": 1,
+          "E": 1,
+          "percent": 5.0,
+          "subject_max_grade_counts": {
+            "4": 1
+          },
+          "risk_days_B": 7101,
+          "denominator_py": 19.44147843942505,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 5.143641740599915,
+            "lower": 0.13022573392848721,
+            "upper": 28.65853750937097
+          }
+        },
+        "C": {
+          "N": 2,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 730,
+          "denominator_py": 1.998631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 184.57030419385137
+          }
+        }
+      },
+      "comparison": {
+        "status": "not_estimable",
+        "reason": "requires_two_arms",
+        "risk_difference": null,
+        "fisher_two_sided_p": null
+      }
+    },
+    {
+      "subset": "SAE",
+      "level": "Overall",
+      "SOC": "ALL",
+      "PT": "",
+      "arms": {
+        "A": {
+          "N": 20,
+          "n": 1,
+          "E": 1,
+          "percent": 5.0,
+          "subject_max_grade_counts": {
+            "3": 1
+          },
+          "risk_days_B": 7148,
+          "denominator_py": 19.57015742642026,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 5.10982092893117,
+            "lower": 0.12936946511278508,
+            "upper": 28.470100007560614
+          }
+        },
+        "B": {
+          "N": 20,
+          "n": 1,
+          "E": 1,
+          "percent": 5.0,
+          "subject_max_grade_counts": {
+            "4": 1
+          },
+          "risk_days_B": 7101,
+          "denominator_py": 19.44147843942505,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 5.143641740599915,
+            "lower": 0.13022573392848721,
+            "upper": 28.65853750937097
+          }
+        },
+        "C": {
+          "N": 2,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 730,
+          "denominator_py": 1.998631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 184.57030419385137
+          }
+        }
+      },
+      "comparison": {
+        "status": "not_estimable",
+        "reason": "requires_two_arms",
+        "risk_difference": null,
+        "fisher_two_sided_p": null
+      }
+    },
+    {
+      "subset": "SAE",
+      "level": "SOC",
+      "SOC": "Gastrointestinal disorders",
+      "PT": "",
+      "arms": {
+        "A": {
+          "N": 20,
+          "n": 1,
+          "E": 1,
+          "percent": 5.0,
+          "subject_max_grade_counts": {
+            "3": 1
+          },
+          "risk_days_B": 7148,
+          "denominator_py": 19.57015742642026,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 5.10982092893117,
+            "lower": 0.12936946511278508,
+            "upper": 28.470100007560614
+          }
+        },
+        "B": {
+          "N": 20,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 7300,
+          "denominator_py": 19.98631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 18.457030419385134
+          }
+        },
+        "C": {
+          "N": 2,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 730,
+          "denominator_py": 1.998631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 184.57030419385137
+          }
+        }
+      },
+      "comparison": {
+        "status": "not_estimable",
+        "reason": "requires_two_arms",
+        "risk_difference": null,
+        "fisher_two_sided_p": null
+      }
+    },
+    {
+      "subset": "SAE",
+      "level": "SOC",
+      "SOC": "Nervous system disorders",
+      "PT": "",
+      "arms": {
+        "A": {
+          "N": 20,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 7300,
+          "denominator_py": 19.98631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 18.457030419385134
+          }
+        },
+        "B": {
+          "N": 20,
+          "n": 1,
+          "E": 1,
+          "percent": 5.0,
+          "subject_max_grade_counts": {
+            "4": 1
+          },
+          "risk_days_B": 7101,
+          "denominator_py": 19.44147843942505,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 5.143641740599915,
+            "lower": 0.13022573392848721,
+            "upper": 28.65853750937097
+          }
+        },
+        "C": {
+          "N": 2,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 730,
+          "denominator_py": 1.998631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 184.57030419385137
+          }
+        }
+      },
+      "comparison": {
+        "status": "not_estimable",
+        "reason": "requires_two_arms",
+        "risk_difference": null,
+        "fisher_two_sided_p": null
+      }
+    },
+    {
+      "subset": "SAE",
+      "level": "PT",
+      "SOC": "Gastrointestinal disorders",
+      "PT": "Diarrhoea",
+      "arms": {
+        "A": {
+          "N": 20,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 7300,
+          "denominator_py": 19.98631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 18.457030419385134
+          }
+        },
+        "B": {
+          "N": 20,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 7300,
+          "denominator_py": 19.98631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 18.457030419385134
+          }
+        },
+        "C": {
+          "N": 2,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 730,
+          "denominator_py": 1.998631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 184.57030419385137
+          }
+        }
+      },
+      "comparison": {
+        "status": "not_estimable",
+        "reason": "requires_two_arms",
+        "risk_difference": null,
+        "fisher_two_sided_p": null
+      }
+    },
+    {
+      "subset": "SAE",
+      "level": "PT",
+      "SOC": "Gastrointestinal disorders",
+      "PT": "Nausea",
+      "arms": {
+        "A": {
+          "N": 20,
+          "n": 1,
+          "E": 1,
+          "percent": 5.0,
+          "subject_max_grade_counts": {
+            "3": 1
+          },
+          "risk_days_B": 7148,
+          "denominator_py": 19.57015742642026,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 5.10982092893117,
+            "lower": 0.12936946511278508,
+            "upper": 28.470100007560614
+          }
+        },
+        "B": {
+          "N": 20,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 7300,
+          "denominator_py": 19.98631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 18.457030419385134
+          }
+        },
+        "C": {
+          "N": 2,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 730,
+          "denominator_py": 1.998631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 184.57030419385137
+          }
+        }
+      },
+      "comparison": {
+        "status": "not_estimable",
+        "reason": "requires_two_arms",
+        "risk_difference": null,
+        "fisher_two_sided_p": null
+      }
+    },
+    {
+      "subset": "SAE",
+      "level": "PT",
+      "SOC": "Nervous system disorders",
+      "PT": "Headache",
+      "arms": {
+        "A": {
+          "N": 20,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 7300,
+          "denominator_py": 19.98631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 18.457030419385134
+          }
+        },
+        "B": {
+          "N": 20,
+          "n": 1,
+          "E": 1,
+          "percent": 5.0,
+          "subject_max_grade_counts": {
+            "4": 1
+          },
+          "risk_days_B": 7101,
+          "denominator_py": 19.44147843942505,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 5.143641740599915,
+            "lower": 0.13022573392848721,
+            "upper": 28.65853750937097
+          }
+        },
+        "C": {
+          "N": 2,
+          "n": 0,
+          "E": 0,
+          "percent": 0.0,
+          "subject_max_grade_counts": {},
+          "risk_days_B": 730,
+          "denominator_py": 1.998631074606434,
+          "eair": {
+            "status": "estimable",
+            "reason": null,
+            "rate_per_100_py": 0.0,
+            "lower": 0.0,
+            "upper": 184.57030419385137
+          }
+        }
+      },
+      "comparison": {
+        "status": "not_estimable",
+        "reason": "requires_two_arms",
+        "risk_difference": null,
+        "fisher_two_sided_p": null
+      }
+    }
+  ]
+}

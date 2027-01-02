@@ -7,6 +7,7 @@ from .table1_results import router as table1_results_router
 from .survival_results import router as survival_results_router
 from .reports import router as reports_router
 from .ars import router as ars_router
+from .safety_ae import router as safety_ae_router
 from .projects import router as projects_router
 from .references import project_references_router, router as references_router
 from .scripts import router as scripts_router
@@ -26,6 +27,7 @@ __all__ = [
     "survival_results_router",
     "reports_router",
     "ars_router",
+    "safety_ae_router",
     "projects_router",
     "references_router",
     "project_references_router",

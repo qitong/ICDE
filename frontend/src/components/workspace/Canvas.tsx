@@ -10,11 +10,16 @@ import { FilePreviewView } from './FilePreviewView';
 import { ReferenceReaderView } from './ReferenceReaderView';
 import { VariablesCodebookView } from './VariablesCodebookView';
 import { ReportWorkspace } from './ReportWorkspace';
+import { SafetyAePanel } from './SafetyAePanel';
 import { DataQualityGatePanel } from './DataQualityGatePanel';
 
 export function Canvas() {
   const { state } = useApp();
   const { activeTab, selectedScriptId, selectedFilePreview, selectedDatasetId } = state;
+  if (activeTab === 'safety-ae' && state.currentProjectId) {
+    const key = JSON.stringify([state.currentProjectId, selectedDatasetId, selectedFilePreview?.fileId]);
+    return <SafetyAePanel key={key} projectId={state.currentProjectId} datasets={state.datasets} />;
+  }
   if (activeTab === 'reports' && state.currentProjectId) {
     return <ReportWorkspace key={state.currentProjectId} projectId={state.currentProjectId} />;
   }
