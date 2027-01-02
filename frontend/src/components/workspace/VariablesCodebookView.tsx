@@ -197,14 +197,15 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
     Boolean(selectedFileId && codebookData.file_id !== selectedFileId);
 
   const codebookFileType = availableFiles.find((file) => file.id === codebookData?.file_id)?.file_type;
-  const LabelEditor = codebookFileType === 'json' || codebookFileType === 'ndjson' ? 'textarea' : 'input';
+  const isDatasetJSON = codebookFileType === 'json' || codebookFileType === 'ndjson';
+  const LabelEditor = isDatasetJSON ? 'textarea' : 'input';
 
   const dirtyUpdates = useMemo(
     () =>
       !isScopeStaleOrLoading && codebookData
-        ? buildDirtyUpdateItems(codebookData.variables, drafts)
+        ? buildDirtyUpdateItems(codebookData.variables, drafts, undefined, isDatasetJSON)
         : [],
-    [codebookData, drafts, isScopeStaleOrLoading]
+    [codebookData, drafts, isDatasetJSON, isScopeStaleOrLoading]
   );
 
   const filteredVariables = useMemo(
@@ -319,7 +320,8 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
     const updates = buildDirtyUpdateItems(
       codebookData.variables,
       drafts,
-      onlyColumnName
+      onlyColumnName,
+      isDatasetJSON
     );
     if (updates.length === 0) return;
 
@@ -993,7 +995,7 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
               {filteredVariables.map((profile: DatasetVariableProfile) => {
                 const draft = drafts[profile.column_name];
                 if (!draft) return null;
-                const rowDirty = isDraftRowDirty(profile, draft);
+                const rowDirty = isDraftRowDirty(profile, draft, isDatasetJSON);
                 const isOverridden =
                   draft.effective_data_type !== profile.inferred_data_type;
                 const isPk = draft.clinical_role === 'primary_key';

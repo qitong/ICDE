@@ -541,7 +541,7 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
                     Supports CSV, Excel (.xlsx, .xls), CDISC SAS (.sas7bdat, .xpt), Parquet (.parquet), and Dataset-JSON v1.1 (.json, .ndjson) · up to 50 MB
                   </p>
                   <div className="mt-2.5 flex flex-wrap items-center justify-center gap-1.5">
-                    {['CSV', 'Excel', 'SAS7BDAT', 'CDISC XPT', 'Parquet'].map((badge) => (
+                    {['CSV', 'Excel', 'SAS7BDAT', 'CDISC XPT', 'Parquet', 'Dataset-JSON v1.1'].map((badge) => (
                       <span
                         key={badge}
                         className="px-2 py-0.5 text-[11px] font-medium rounded bg-surface border border-border text-muted"

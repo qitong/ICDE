@@ -518,6 +518,11 @@ describe('PIS-F13 (ICDE#13) CDISC Dual-Label Preview, Server-Side Pagination, Er
     expect(uploadInput.getAttribute('accept')).toContain('.sas7bdat');
     expect(uploadInput.getAttribute('accept')).toContain('.xpt');
     expect(uploadInput.getAttribute('accept')).toContain('.parquet');
+    expect(uploadInput.getAttribute('accept')).toContain('.json');
+    expect(uploadInput.getAttribute('accept')).toContain('.ndjson');
+    const dropZone = uploadInput.parentElement;
+    expect(Array.from(dropZone?.querySelectorAll('span') ?? []).map((badge) => badge.textContent))
+      .toContain('Dataset-JSON v1.1');
   });
 
   it('drops stale in-flight page responses across Dataset A -> Dataset B -> Dataset A transitions', async () => {

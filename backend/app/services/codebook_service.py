@@ -44,6 +44,9 @@ from app.services.file_parser import (
 )
 from app.services.governance_audit_service import append_event, digest_structured
 
+LEGACY_LABEL_MAX_LENGTH = 255
+DATASET_JSON_LABEL_MAX_LENGTH = 4096
+
 STANDARD_NA_STRINGS = ["", "NaN", "nan", "NAN", "null", "NULL"]
 NON_NUMERIC_STRING_LITERALS = {
     "true",
@@ -316,7 +319,15 @@ class CodebookService:
         raise HTTPException(status_code=400, detail=f"Unsupported tabular file type: {suffix}")
 
     @staticmethod
-    def extract_intrinsic_labels(ds_file: DatasetFile) -> Dict[str, Optional[str]]:
+    def _intrinsic_label(raw_label: Any, file_type: str) -> Optional[str]:
+        if not isinstance(raw_label, str) or not raw_label.strip():
+            return None
+        if file_type in DATASET_JSON_TYPES:
+            return raw_label
+        return raw_label.strip()[:LEGACY_LABEL_MAX_LENGTH]
+
+    @classmethod
+    def extract_intrinsic_labels(cls, ds_file: DatasetFile) -> Dict[str, Optional[str]]:
         """Extract intrinsic CDISC variable labels stored in `ds_file.column_info` JSON."""
         labels: Dict[str, Optional[str]] = {}
         if ds_file.column_info:
@@ -325,11 +336,9 @@ class CodebookService:
                 if isinstance(parsed, list):
                     for entry in parsed:
                         if isinstance(entry, dict) and entry.get("name"):
-                            raw_lbl = entry.get("label")
-                            if isinstance(raw_lbl, str) and raw_lbl.strip():
-                                labels[str(entry["name"])] = (
-                                    raw_lbl if ds_file.file_type in DATASET_JSON_TYPES else raw_lbl.strip()[:255]
-                                )
+                            label = cls._intrinsic_label(entry.get("label"), ds_file.file_type)
+                            if label is not None:
+                                labels[str(entry["name"])] = label
             except json.JSONDecodeError:
                 pass
         return labels
@@ -364,11 +373,7 @@ class CodebookService:
             if not col_name:
                 continue
             raw_lbl = labels_map.get(col_name) or getattr(col, "label", None)
-            clean_lbl = (
-                (raw_lbl if ds_file.file_type in DATASET_JSON_TYPES else raw_lbl.strip()[:255])
-                if isinstance(raw_lbl, str) and raw_lbl.strip()
-                else None
-            )
+            clean_lbl = cls._intrinsic_label(raw_lbl, ds_file.file_type)
             if not clean_lbl:
                 continue
 
@@ -1029,6 +1034,8 @@ class CodebookService:
 
         # 2. Validate enums, value_labels, and missing_codes in memory (ZERO DB mutations yet!)
         staged_changes: Dict[str, Dict[str, Any]] = {}
+        is_dataset_json = ds_file.file_type in DATASET_JSON_TYPES
+        label_max_length = DATASET_JSON_LABEL_MAX_LENGTH if is_dataset_json else LEGACY_LABEL_MAX_LENGTH
         for item in updates:
             col_name = item.column_name
             fields_set = item.model_fields_set
@@ -1068,12 +1075,13 @@ class CodebookService:
                 next_role = item.clinical_role
 
             next_label = prev.label if prev is not None else None
-            if "label" in fields_set:
+            # Keep imported labels when an older client echoes them in a full-row update.
+            if "label" in fields_set and (not is_dataset_json or item.label != next_label):
                 next_label = cls._normalize_optional_string(
                     item.label,
                     field_name="label",
                     column_name=col_name,
-                    max_len=255,
+                    max_len=label_max_length,
                 )
 
             next_unit = prev.unit if prev is not None else None
@@ -1681,12 +1689,7 @@ class CodebookService:
                 else []
             )
 
-            raw_stored_lbl = raw_c.get("label")
-            stored_lbl = (
-                str(raw_stored_lbl).strip()[:255]
-                if isinstance(raw_stored_lbl, str) and raw_stored_lbl.strip()
-                else None
-            )
+            stored_lbl = cls._intrinsic_label(raw_c.get("label"), ds_file.file_type)
             safe_columns.append(
                 {
                     "name": col_name,
