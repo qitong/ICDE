@@ -128,14 +128,16 @@ export function FilePreviewView() {
   }, [columnQuery]);
 
   const isParquetPreview = selectedFilePreview?.fileType.toLowerCase() === 'parquet';
+  const datasetJSON = filePreviewData?.dataset_json_metadata;
   const visibleColumns = useMemo(() => {
     if (!filePreviewData) return [];
     return filterPreviewColumns(
       filePreviewData.all_columns?.length ? filePreviewData.all_columns : filePreviewData.columns || [],
       filePreviewData.column_labels,
-      isParquetPreview ? debouncedColumnQuery : columnQuery
+      isParquetPreview ? debouncedColumnQuery : columnQuery,
+      Boolean(datasetJSON)
     );
-  }, [columnQuery, debouncedColumnQuery, filePreviewData, isParquetPreview]);
+  }, [columnQuery, datasetJSON, debouncedColumnQuery, filePreviewData, isParquetPreview]);
 
   const currentWindow = previewViewportWindow({
     rowCount: getPreviewRows(filePreviewData).length,
@@ -623,6 +625,24 @@ export function FilePreviewView() {
         )}
       </div>
 
+      {datasetJSON && (
+        <details open className="shrink-0 border-b border-border bg-surface px-4 py-2 text-xs">
+          <summary className="cursor-pointer font-medium">{datasetJSON.name} · Dataset-JSON {datasetJSON.datasetJSONVersion}</summary>
+          <div className="mt-1 whitespace-pre-wrap break-all text-foreground">{datasetJSON.label}</div>
+          <dl className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-muted">
+            <div><dt className="inline font-medium">Item Group OID </dt><dd className="inline">{datasetJSON.itemGroupOID}</dd></div>
+            <div><dt className="inline font-medium">Records </dt><dd className="inline">{datasetJSON.records}</dd></div>
+            {datasetJSON.studyOID && <div><dt className="inline font-medium">Study OID </dt><dd className="inline">{datasetJSON.studyOID}</dd></div>}
+            {datasetJSON.sourceSystem && (
+              <div><dt className="inline font-medium">Source system </dt>
+                <dd className="inline">{datasetJSON.sourceSystem.name} ({datasetJSON.sourceSystem.version})</dd>
+              </div>
+            )}
+          </dl>
+          <p className="mt-1 text-muted">Preview preserves decimal values. Statistical summaries use float64 precision.</p>
+        </details>
+      )}
+
       {/* Table content */}
       <div
         ref={viewportRef}
@@ -674,18 +694,25 @@ export function FilePreviewView() {
                       <div className="flex items-center gap-1.5">
                         <span
                           data-testid={`preview-col-code-${colMeta.code}`}
-                          className="font-semibold font-mono text-gray-900"
+                          className={`font-semibold font-mono text-gray-900 ${datasetJSON ? 'whitespace-normal break-all' : ''}`}
                         >
                           {colMeta.code}
                         </span>
                         <span className="font-normal text-gray-400 text-[10px] px-1 py-0.2 bg-white/80 rounded border border-gray-200">
                           {colMeta.dataType}
                         </span>
+                        {colMeta.column.key_sequence != null && (
+                          <span className="text-primary text-[10px]" title="Dataset-JSON key sequence">
+                            Key {colMeta.column.key_sequence}
+                          </span>
+                        )}
                       </div>
                       {colMeta.hasLabel && (
                         <span
                           data-testid={`preview-col-label-${colMeta.code}`}
-                          className="font-normal text-gray-600 text-[11px] leading-tight max-w-[240px] truncate"
+                          className={`font-normal text-gray-600 text-[11px] leading-tight max-w-[240px] ${
+                            datasetJSON ? 'whitespace-pre-wrap break-all' : 'truncate'
+                          }`}
                         >
                           {colMeta.label}
                         </span>

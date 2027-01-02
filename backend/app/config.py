@@ -27,8 +27,10 @@ CORS_ORIGINS = [
 # Persistent encryption key file for LLM API keys (fallback when LLM_ENCRYPTION_KEY env var is unset)
 SECRET_KEY_FILE = Path(os.getenv("LLM_SECRET_KEY_FILE", str(BASE_DIR / ".icde_secret_key")))
 
-# Allowed file extensions (CSV, Excel, SAS7BDAT, CDISC SAS XPORT, Parquet)
-ALLOWED_EXTENSIONS = {".csv", ".xlsx", ".xls", ".sas7bdat", ".xpt", ".parquet"}
+# Allowed tabular dataset file extensions
+DATASET_JSON_TYPES = frozenset({"json", "ndjson"})
+DATASET_JSON_EXTENSIONS = frozenset(f".{name}" for name in DATASET_JSON_TYPES)
+ALLOWED_EXTENSIONS = {".csv", ".xlsx", ".xls", ".sas7bdat", ".xpt", ".parquet"} | DATASET_JSON_EXTENSIONS
 
 # File size & multi-file upload limits (50MB per file, 20 files / 100MB aggregate per request)
 MAX_FILE_SIZE = 50 * 1024 * 1024

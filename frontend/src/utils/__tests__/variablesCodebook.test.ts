@@ -92,6 +92,19 @@ function makeSyntheticCodebookResponse(
 }
 
 describe('S2 Clinical Variable Codebook (F17): Tab Visibility, Draft State, Formatting & Epoch Race Guards', () => {
+  it('keeps an untouched Dataset-JSON label out of a unit-only update', () => {
+    const label = '  ' + '合成测量值'.repeat(60) + '  ';
+    const profile = makeSyntheticVariable({ column_name: 'SYN_LAB', label });
+    const drafts = buildDraftMapFromVariables([profile]);
+    drafts.SYN_LAB.unit = 'mmol/L';
+    const [unitUpdate] = buildDirtyUpdateItems([profile], drafts, undefined, true);
+    assert.equal(unitUpdate.unit, 'mmol/L');
+    assert.equal(Object.hasOwn(unitUpdate, 'label'), false);
+    drafts.SYN_LAB.label = '合' + label;
+    const [labelUpdate] = buildDirtyUpdateItems([profile], drafts, 'SYN_LAB', true);
+    assert.equal(labelUpdate.label, '合' + label);
+  });
+
   it('shows Variables tab only when a dataset or tabular file (.csv/.xlsx/.xls) is active, and resets on project switch', () => {
     let state = createInitialAppState({ persistedProjectId: 'syn-proj-nsclc' });
     assert.equal(isVariablesTabAvailable(state), false);

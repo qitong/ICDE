@@ -19,11 +19,13 @@ import uuid
 
 from fastapi import APIRouter, Body, Depends, File, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
+from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
 from .. import config as app_config
 from ..config import (
     ALLOWED_EXTENSIONS,
+    DATASET_JSON_EXTENSIONS,
     DEFAULT_PREVIEW_LIMIT,
     MAX_DATASET_FILES_PER_UPLOAD,
     MAX_DATASET_TOTAL_UPLOAD_BYTES,
@@ -52,6 +54,7 @@ from ..schemas.dataset import (
 from ..schemas.script import DeriveDatasetRequest
 from ..schemas.subject_coverage import SubjectCoverageRequest, SubjectCoverageResponse
 from ..services.codebook_service import CodebookService
+from ..services.dataset_json_parser import DatasetJSONError
 from ..services.governance_audit_service import append_event, digest_structured
 from ..services.dataset_concurrency import (
     _EPHEMERAL_UPLOAD_HMAC_KEY,
@@ -347,6 +350,8 @@ _DOWNLOAD_MEDIA_TYPES: Dict[str, str] = {
     "parquet": "application/vnd.apache.parquet",
     "sas7bdat": "application/x-sas-data",
     "xpt": "application/x-sas-xport",
+    "json": "application/json",
+    "ndjson": "application/x-ndjson",
 }
 
 
@@ -464,7 +469,7 @@ async def _build_paginated_dataset_preview(
         .all()
     )
     label_overrides: Dict[str, Optional[str]] = {
-        row.column_name: row.label.strip()
+        row.column_name: row.label
         for row in var_rows
         if row.column_name and row.label and row.label.strip()
     }
@@ -890,7 +895,7 @@ async def upload_files(
     db: Session = Depends(get_db),
 ):
     """
-    Upload `.csv`, `.xlsx`, `.xls`, `.sas7bdat`, `.xpt`, or `.parquet` files to a dataset
+    Upload supported tabular files, including CDISC Dataset-JSON v1.1, to a dataset
     using bounded 1 MB chunked streaming into a request-scoped staging directory (zero full-payload
     `list[bytes]` buffering in RAM, enforcing per-file, file-count, and aggregate request byte caps).
     When `patient_id_column` is supplied, validates it against the parsed tabular header pre-commit
@@ -1019,6 +1024,21 @@ async def upload_files(
             detail="I/O error while streaming uploaded dataset files",
         ) from exc
 
+    # Validate every Dataset-JSON member before promoting any file in the batch.
+    staged_dataset_json = {}
+    try:
+        for item in staged_items:
+            if item.ext in DATASET_JSON_EXTENSIONS:
+                staged_dataset_json[item.file_id] = await run_in_threadpool(
+                    FileParser.parse_file_with_labels, item.staged_path,
+                )
+    except DatasetJSONError as exc:
+        _cleanup_request_staging_dir(request_staging_dir, staging_root)
+        raise HTTPException(status_code=422, detail=f"Invalid Dataset-JSON: {exc}") from exc
+    except BaseException:
+        _cleanup_request_staging_dir(request_staging_dir, staging_root)
+        raise
+
     # Step D: Under the shared per-dataset atomic lock, refresh the read snapshot, promote staged
     # files into final dataset folder, extract metadata, lock RAW, and commit DB (or safely compensate).
     async with async_dataset_mutation_guard(dataset_id):
@@ -1125,7 +1145,11 @@ async def upload_files(
                             columns,
                             column_info_json,
                             column_labels,
-                        ) = FileParser.parse_file_with_labels(final_path)
+                        ) = (
+                            staged_dataset_json[item.file_id]
+                            if item.file_id in staged_dataset_json
+                            else FileParser.parse_file_with_labels(final_path)
+                        )
                         dataset_file.row_count = row_count
                         dataset_file.column_count = column_count
                         dataset_file.column_info = column_info_json
@@ -1147,6 +1171,8 @@ async def upload_files(
                             column_labels=column_labels,
                         )
                     except Exception as e:
+                        if item.ext in DATASET_JSON_EXTENSIONS:
+                            raise
                         dataset_file.parse_status = "error"
                         dataset_file.parse_error = str(e) or "Failed to parse dataset file"
 

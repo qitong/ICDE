@@ -196,12 +196,16 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
     !codebookData ||
     Boolean(selectedFileId && codebookData.file_id !== selectedFileId);
 
+  const codebookFileType = availableFiles.find((file) => file.id === codebookData?.file_id)?.file_type;
+  const isDatasetJSON = codebookFileType === 'json' || codebookFileType === 'ndjson';
+  const LabelEditor = isDatasetJSON ? 'textarea' : 'input';
+
   const dirtyUpdates = useMemo(
     () =>
       !isScopeStaleOrLoading && codebookData
-        ? buildDirtyUpdateItems(codebookData.variables, drafts)
+        ? buildDirtyUpdateItems(codebookData.variables, drafts, undefined, isDatasetJSON)
         : [],
-    [codebookData, drafts, isScopeStaleOrLoading]
+    [codebookData, drafts, isDatasetJSON, isScopeStaleOrLoading]
   );
 
   const filteredVariables = useMemo(
@@ -316,7 +320,8 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
     const updates = buildDirtyUpdateItems(
       codebookData.variables,
       drafts,
-      onlyColumnName
+      onlyColumnName,
+      isDatasetJSON
     );
     if (updates.length === 0) return;
 
@@ -990,7 +995,7 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
               {filteredVariables.map((profile: DatasetVariableProfile) => {
                 const draft = drafts[profile.column_name];
                 if (!draft) return null;
-                const rowDirty = isDraftRowDirty(profile, draft);
+                const rowDirty = isDraftRowDirty(profile, draft, isDatasetJSON);
                 const isOverridden =
                   draft.effective_data_type !== profile.inferred_data_type;
                 const isPk = draft.clinical_role === 'primary_key';
@@ -1055,8 +1060,9 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
 
                     {/* 2. Chinese Label, Unit & Description */}
                     <td className="px-3 py-2.5 space-y-1.5">
-                      <input
-                        type="text"
+                      <LabelEditor
+                        type={LabelEditor === 'input' ? 'text' : undefined}
+                        rows={LabelEditor === 'textarea' ? 3 : undefined}
                         value={draft.label}
                         onChange={(e) =>
                           updateRowDraft(profile.column_name, (prev) => ({

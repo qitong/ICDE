@@ -69,6 +69,7 @@ class ColumnInfo(BaseModel):
     non_null_count: int
     unique_count: int
     sample_values: List[str]
+    key_sequence: Optional[int] = None
 
 
 class DatasetFileResponse(BaseModel):
@@ -166,6 +167,21 @@ class DatasetListResponse(BaseModel):
         from_attributes = True
 
 
+class DatasetJSONSourceSystem(BaseModel):
+    name: str
+    version: str
+
+
+class DatasetJSONMetadata(BaseModel):
+    datasetJSONVersion: str
+    itemGroupOID: str
+    records: int
+    name: str
+    label: str
+    studyOID: Optional[str] = None
+    sourceSystem: Optional[DatasetJSONSourceSystem] = None
+
+
 class FilePreview(BaseModel):
     dataset_id: Optional[str] = None
     file_id: str
@@ -183,6 +199,7 @@ class FilePreview(BaseModel):
     columns: List[ColumnInfo]
     all_columns: List[ColumnInfo] = Field(default_factory=list)
     metadata_only: bool = False
+    dataset_json_metadata: Optional[DatasetJSONMetadata] = None
     column_labels: Dict[str, Optional[str]] = Field(default_factory=dict)
     rows: List[dict[str, Any]] = Field(default_factory=list)
     sample_rows: List[dict[str, Any]] = Field(default_factory=list)

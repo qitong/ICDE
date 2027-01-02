@@ -1,0 +1,58 @@
+{
+  "datasetJSONCreationDateTime": "2027-01-02T00:00:00Z",
+  "datasetJSONVersion": "1.1",
+  "itemGroupOID": "IG.SYN_ADLB",
+  "records": 4,
+  "name": "SYN_ADLB",
+  "label": "SYN Analysis Laboratory Dataset",
+  "studyOID": "SYN.STUDY.001",
+  "sourceSystem": {
+    "name": "SYN Fixture Generator",
+    "version": "1.0"
+  },
+  "columns": [
+    {
+      "itemOID": "IT.SYN_ADLB.USUBJID",
+      "name": "USUBJID",
+      "label": "SYN Unique Subject Identifier",
+      "dataType": "string",
+      "keySequence": 1
+    },
+    {
+      "itemOID": "IT.SYN_ADLB.PARAMCD",
+      "name": "PARAMCD",
+      "label": "SYN Parameter Code",
+      "dataType": "string",
+      "keySequence": 2
+    },
+    {
+      "itemOID": "IT.SYN_ADLB.AVAL_HIGH_PRECISION",
+      "name": "AVAL_HIGH_PRECISION",
+      "label": "SYN-测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测",
+      "dataType": "string",
+      "targetDataType": "decimal"
+    }
+  ],
+  "rows": [
+    [
+      "001-001",
+      "SYN-LAB",
+      "0.000125"
+    ],
+    [
+      "001-001",
+      "SYN-LAB",
+      "0.000125"
+    ],
+    [
+      "001-001",
+      "SYN-LAB",
+      "0.000250"
+    ],
+    [
+      "001-001",
+      "SYN-LAB",
+      "0.000500"
+    ]
+  ]
+}

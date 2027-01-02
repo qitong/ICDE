@@ -17,6 +17,8 @@ export const TABULAR_EXTENSIONS = new Set([
   'sas7bdat',
   'xpt',
   'parquet',
+  'json',
+  'ndjson',
 ]);
 
 export const VARIABLE_DATA_TYPE_OPTIONS: Array<{
@@ -155,14 +157,24 @@ function equalStringArrays(a: string[], b: string[]): boolean {
   return true;
 }
 
+function draftLabelChanged(
+  profile: DatasetVariableProfile,
+  draft: VariableDraftRow,
+  preserveLabel: boolean
+): boolean {
+  const saved = profile.label ?? '';
+  return preserveLabel ? draft.label !== saved : draft.label.trim() !== saved.trim();
+}
+
 export function isDraftRowDirty(
   profile: DatasetVariableProfile,
-  draft: VariableDraftRow | undefined
+  draft: VariableDraftRow | undefined,
+  preserveLabel = false
 ): boolean {
   if (!draft) return false;
   if (draft.effective_data_type !== profile.effective_data_type) return true;
   if (draft.clinical_role !== profile.clinical_role) return true;
-  if (draft.label.trim() !== (profile.label ?? '').trim()) return true;
+  if (draftLabelChanged(profile, draft, preserveLabel)) return true;
   if (draft.unit.trim() !== (profile.unit ?? '').trim()) return true;
   if (draft.description.trim() !== (profile.description ?? '').trim()) return true;
   if (!shallowEqualStringMap(draft.value_labels, profile.value_labels ?? {})) return true;
@@ -173,7 +185,8 @@ export function isDraftRowDirty(
 export function buildDirtyUpdateItems(
   variables: DatasetVariableProfile[],
   drafts: Record<string, VariableDraftRow>,
-  onlyColumnName?: string
+  onlyColumnName?: string,
+  preserveLabel = false
 ): DatasetVariableUpdateItem[] {
   const updates: DatasetVariableUpdateItem[] = [];
   for (const profile of variables) {
@@ -181,7 +194,7 @@ export function buildDirtyUpdateItems(
       continue;
     }
     const draft = drafts[profile.column_name];
-    if (!draft || !isDraftRowDirty(profile, draft)) {
+    if (!draft || !isDraftRowDirty(profile, draft, preserveLabel)) {
       continue;
     }
     const cleanedLabels: Record<string, string> = {};
@@ -194,7 +207,9 @@ export function buildDirtyUpdateItems(
     updates.push({
       column_name: profile.column_name,
       effective_data_type: draft.effective_data_type,
-      label: draft.label.trim() || null,
+      ...(!preserveLabel || draftLabelChanged(profile, draft, preserveLabel)
+        ? { label: (preserveLabel ? draft.label : draft.label.trim()) || null }
+        : {}),
       unit: draft.unit.trim() || null,
       clinical_role: draft.clinical_role,
       value_labels: Object.keys(cleanedLabels).length > 0 ? cleanedLabels : null,

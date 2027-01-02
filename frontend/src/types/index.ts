@@ -406,6 +406,17 @@ export interface ColumnInfo {
   non_null_count: number;
   unique_count: number;
   sample_values: string[];
+  key_sequence?: number | null;
+}
+
+export interface DatasetJSONMetadata {
+  datasetJSONVersion: string;
+  itemGroupOID: string;
+  records: number;
+  name: string;
+  label: string;
+  studyOID?: string | null;
+  sourceSystem?: { name: string; version: string } | null;
 }
 
 export interface FilePreview {
@@ -425,6 +436,7 @@ export interface FilePreview {
   columns: ColumnInfo[];
   all_columns?: ColumnInfo[];
   metadata_only?: boolean;
+  dataset_json_metadata?: DatasetJSONMetadata | null;
   column_labels?: Record<string, string | null>;
   rows?: Record<string, unknown>[];
   sample_rows: Record<string, unknown>[];

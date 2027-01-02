@@ -78,6 +78,20 @@ function makePreviewPage(
 }
 
 describe('datasetPreviewPagination (PIS-F13): CDISC formats, dual headers, pagination math & ticket race guard', () => {
+  it('recognizes Dataset-JSON uploads and preserves exact UTF-8 metadata labels', () => {
+    for (const type of ['json', 'ndjson']) {
+      assert.equal(isAllowedDatasetUploadFilename(`SYN_ADLB.${type.toUpperCase()}`), true);
+      assert.equal(isTabularFileType(type), true);
+      assert.equal(formatDatasetFormatBadge(type), 'Dataset-JSON v1.1');
+    }
+    const label = '  ' + '合成精密测量'.repeat(50) + '  ';
+    const column: ColumnInfo = {
+      name: 'AVAL_HIGH_PRECISION', label, data_type: 'numeric',
+      non_null_count: 4, unique_count: 3, sample_values: [],
+    };
+    assert.equal(filterPreviewColumns([column], {}, '合成精密', true)[0].label, label);
+  });
+
   it('validates CDISC upload extensions, format badges, and unlocks Variables & Cohort tabs for .sas7bdat/.xpt/.parquet', () => {
     for (const allowed of [
       'SYN_DM.sas7bdat',
