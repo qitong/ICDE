@@ -32,7 +32,9 @@ from app.services.report_format import ReportNumberError, TOKEN_RE, render_bound
 from app.services.report_renderer import (CURRENT_FORMAT_VERSION, CURRENT_TEMPLATE_VERSIONS,
                                            ReportRenderError, build_docx, build_pdf,
                                            render_report_content, verify_exported_bytes)
-from app.services.report_sources import ReportSourceError, SourceBundle, build_report_sources
+from app.services.report_sources import (
+    ReportSourceError, SourceBundle, build_report_sources, replay_table1_source_read_only,
+)
 from app.services.report_survival import (
     CHART_STYLES, SURVIVAL_CHART_VERSION, SURVIVAL_FORMAT_VERSION,
     SURVIVAL_TEMPLATE_VERSIONS, build_survival_bundle, default_chart_titles,
@@ -273,6 +275,31 @@ def _token_counts(body: str) -> dict[str, int]:
 def _bindings_match(report: Report) -> bool:
     return (_token_counts(report.body) == report.binding_allowances and
             TOKEN_RE.findall(report.body) == report.binding_sequence)
+
+
+def read_verified_table1_snapshot(db: Session, report: Report, revision: int) -> SourceBundle:
+    """Return the frozen R1a values after validation without updating report state."""
+    stale = ReportSourceError("ARS_SOURCE_NOT_VERIFIED_OR_STALE", 409)
+    if (_report_type(report) != "table1" or report.status != "verified"
+            or report.revision != revision or report.verified_revision != revision
+            or not _versions_match(report) or not _bindings_match(report)):
+        raise stale
+    expected_fingerprint = report.snapshot.get("_fingerprint")
+    if not expected_fingerprint:
+        raise stale
+    request = Table1Request.model_validate(report.table1_request)
+    if (request.dataset_id, request.file_id) != (report.dataset_id, report.file_id):
+        raise stale
+    bundle = replay_table1_source_read_only(db, report.project_id, report.cohort_draft_id,
+                                           request, report.locale)
+    if (report.source_digest != bundle.source_digest
+            or any(report.snapshot.get(key) != value for key, value in _snapshot(bundle).items()
+                   if key != "table1")
+            or _result_identity(report.snapshot.get("table1")) != _result_identity(bundle.table1)
+            or _read_only_fingerprint(report, db) != expected_fingerprint):
+        raise stale
+    bundle.table1 = report.snapshot["table1"]
+    return bundle
 
 
 def _is_subsequence(shorter: list[str], longer: list[str]) -> bool:

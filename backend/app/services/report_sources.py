@@ -6,7 +6,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.models.cohort import CohortDateAdjudication, CohortDraft
-from app.models.dataset import Dataset, DatasetType
+from app.models.dataset import Dataset, DatasetFile, DatasetType
 from app.models.project import Project
 from app.schemas.table1_result import Table1Request
 from app.services.codebook_service import CodebookService
@@ -44,6 +44,40 @@ class SourceBundle:
     default_body: str
     survival: dict[str, Any] | None = None
     chart_spec: dict[str, Any] | None = None
+
+
+def replay_table1_source_read_only(db: Session, project_id: str, draft_id: str,
+                                   request: Table1Request, locale: str) -> SourceBundle:
+    """Scope both files, then pin their bytes around the F06/F08 recomputation."""
+    draft = db.query(CohortDraft).filter_by(id=draft_id, project_id=project_id).first()
+    if draft is None or request.project_id != project_id:
+        raise ReportSourceError("ARS_SOURCE_NOT_FOUND", 404)
+    project = db.query(Project).filter_by(id=project_id).first()
+
+    def scoped_file(dataset_id: str, file_id: str) -> tuple[DatasetFile, str]:
+        scoped = (db.query(DatasetFile, Dataset.name).join(Dataset, DatasetFile.dataset_id == Dataset.id)
+                  .filter(Dataset.project_id == project_id, Dataset.id == dataset_id,
+                          DatasetFile.id == file_id).first())
+        if scoped is None:
+            raise ReportSourceError("ARS_SOURCE_NOT_FOUND", 404)
+        return scoped[0], scoped[1]
+
+    files = (scoped_file(draft.dataset_id, draft.file_id), scoped_file(request.dataset_id, request.file_id))
+    if (project is None or not project.name.upper().startswith("SYN")
+            or not all(name.upper().startswith("SYN") for _, name in files)):
+        raise ReportSourceError("SYN_ONLY_REPORT", 409)
+    if not draft.confirmed_at or draft.status != "confirmed" or draft.confirmed_dataset_id != request.dataset_id:
+        raise ReportSourceError("ARS_SOURCE_NOT_VERIFIED_OR_STALE", 409)
+
+    def file_digest(file: DatasetFile) -> str:
+        return _file_sha256(str(resolve_confined_dataset_file(file.file_path)))
+
+    before = tuple(file_digest(file) for file, _ in files)
+    bundle = build_report_sources(db, project_id, draft_id, request, locale)
+    if (before != (bundle.cohort["source_sha256"], bundle.cohort["derived_sha256"])
+            or before != tuple(file_digest(file) for file, _ in files)):
+        raise ReportSourceError("ARS_SOURCE_NOT_VERIFIED_OR_STALE", 409)
+    return bundle
 
 
 def _report_step_label(step: Any, column_specs: dict[str, Any], locale: str) -> str:
