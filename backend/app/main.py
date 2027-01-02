@@ -21,6 +21,7 @@ from .routers import (
     table1_results_router,
     survival_results_router,
     reports_router,
+    ars_router,
     projects_router,
     references_router,
     project_references_router,
@@ -86,6 +87,7 @@ def create_app(static_dir: Optional[Path] = None) -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-ARS-Cohort-Draft", "X-ARS-Cohort-Snapshot"],
     )
     application.add_middleware(TrialAuthMiddleware)
 
@@ -96,6 +98,7 @@ def create_app(static_dir: Optional[Path] = None) -> FastAPI:
     application.include_router(table1_results_router)
     application.include_router(survival_results_router)
     application.include_router(reports_router)
+    application.include_router(ars_router)
     application.include_router(cohorts_router)
     application.include_router(event_timelines_router)
     application.include_router(projects_router)

@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { DatasetVariableProfile } from '../../types';
 import type { Table1Method, Table1Request, Table1ResultV1, Table1VariableOption } from '../../types/table1Result';
-import { getTable1Result } from '../../services/table1Api';
+import { getTable1Result, type ArsCohortContext } from '../../services/table1Api';
 import { reportApi, type ReportSource } from '../../services/reportApi';
 import { buildTable1Display, table1ToHtml, table1ToTsv } from '../../utils/table1Presentation';
+import { ArsSpecPanel } from './ArsSpecPanel';
 
 interface Props {
   projectId: string;
@@ -32,6 +33,7 @@ export function Table1Panel({ projectId, datasetId, fileId, variables, onReportC
   const [copyNotice, setCopyNotice] = useState('');
   const [loading, setLoading] = useState(false);
   const [resultRequest, setResultRequest] = useState<Table1Request | null>(null);
+  const [arsCohort, setArsCohort] = useState<ArsCohortContext | null>(null);
   const [reportSources, setReportSources] = useState<ReportSource[] | null>(null);
   const [reportDraftId, setReportDraftId] = useState('');
   const [reportLocale, setReportLocale] = useState<'zh' | 'en'>('zh');
@@ -54,6 +56,7 @@ export function Table1Panel({ projectId, datasetId, fileId, variables, onReportC
     active.current = null;
     setResult(null);
     setResultRequest(null);
+    setArsCohort(null);
     setReportSources(null);
     setReportDraftId('');
     if (clearDiagnostics) setDiagnostics({});
@@ -70,6 +73,7 @@ export function Table1Panel({ projectId, datasetId, fileId, variables, onReportC
     active.current = null;
     setResult(null);
     setResultRequest(null);
+    setArsCohort(null);
     setReportSources(null);
     setReportDraftId('');
     setDiagnostics({});
@@ -112,7 +116,9 @@ export function Table1Panel({ projectId, datasetId, fileId, variables, onReportC
       const request: Table1Request = { project_id: projectId, dataset_id: datasetId,
         file_id: fileId, study_design: studyDesign, group_column: groupColumn,
         variables: selected.map(name => optionFor(name)) };
-      const response = await getTable1Result(request, controller.signal);
+      const response = await getTable1Result(request, controller.signal, context => {
+        if (active.current?.ticket === ticket && !controller.signal.aborted) setArsCohort(context);
+      });
       if (active.current?.ticket === ticket && !controller.signal.aborted) {
         setResult(response);
         setResultRequest(request);
@@ -275,6 +281,12 @@ export function Table1Panel({ projectId, datasetId, fileId, variables, onReportC
         </>}
       </div>}
       {reportError && <p role="alert" className="text-red-700">{reportError}</p>}
+      {arsCohort && resultRequest && resultRequest.project_id === projectId
+        && resultRequest.dataset_id === datasetId && resultRequest.file_id === fileId &&
+        <ArsSpecPanel key={`${result.result_id}:${arsCohort.snapshotId}`} projectId={projectId} source={{
+          source_kind: 'table1_result', cohort_draft_id: arsCohort.draftId,
+          cohort_snapshot_id: arsCohort.snapshotId, table1_request: resultRequest, result_id: result.result_id,
+        }} />}
       {copyNotice && <p role="status">{copyNotice}</p>}
       <div className="text-xs text-muted space-y-1">{display.notes.map((note, i) => <p key={i}>{note}</p>)}</div>
     </div>}

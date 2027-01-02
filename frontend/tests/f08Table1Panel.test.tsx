@@ -4,15 +4,20 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Table1Panel } from '../src/components/workspace/Table1Panel';
 import type { DatasetVariableProfile } from '../src/types';
 import type { Table1Request, Table1ResultV1 } from '../src/types/table1Result';
+import type { ArsCohortContext } from '../src/services/table1Api';
 import { buildTable1Display, table1ToHtml, table1ToTsv } from '../src/utils/table1Presentation';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 const calls = vi.hoisted(() => ({
-  requests: [] as Array<{ payload: unknown; resolve: (result: unknown) => void }>,
+  requests: [] as Array<{ payload: unknown; resolve: (result: unknown, context?: ArsCohortContext) => void }>,
 }));
 const reportCalls = vi.hoisted(() => ({ sources: vi.fn(), create: vi.fn() }));
 vi.mock('../src/services/table1Api', () => ({
-  getTable1Result: (payload: unknown) => new Promise(resolve => calls.requests.push({ payload, resolve })),
+  getTable1Result: (payload: unknown, _signal: AbortSignal, onContext?: (context: ArsCohortContext) => void) =>
+    new Promise(resolve => calls.requests.push({
+      payload,
+      resolve: (result, context) => { if (context) onContext?.(context); resolve(result); },
+    })),
 }));
 vi.mock('../src/services/reportApi', () => ({ reportApi: reportCalls }));
 
@@ -177,6 +182,7 @@ describe('F08-R1 SYN panel and copy', () => {
     expect((calls.requests[0].payload as Table1Request).study_design).toBe('RCT');
     expect((calls.requests[0].payload as Table1Request).variables[0]).toMatchObject({ show_smd: false, p_enabled: false, method_confirmed: false });
     await act(async () => { calls.requests[0].resolve(rctResult()); });
+    expect(host.querySelector('[aria-label="CDISC ARS v1.0"]')).toBeNull();
     const headers = [...host.querySelectorAll('table thead th')].map(th => th.textContent);
     expect(headers).toEqual(['变量 / 统计量', 'Total (N=8)', 'SYN-A (N=4)', 'SYN-B (N=4)']);
     expect(host.textContent).toContain('Mean (SD)');
@@ -189,8 +195,13 @@ describe('F08-R1 SYN panel and copy', () => {
       .querySelector('input')!.click(); });
     await act(async () => { [...host.querySelectorAll('button')].find(x => x.textContent?.includes('生成 Table 1'))!.click(); });
     expect((calls.requests[1].payload as Table1Request).variables[0]).toMatchObject({ p_enabled: true, p_method: 'welch_t', method_confirmed: true });
-    await act(async () => { calls.requests[1].resolve(rctResult(true)); });
+    await act(async () => { calls.requests[1].resolve(rctResult(true), {
+      draftId: 'SYN-DRAFT', snapshotId: 'sha256:SYN-F06',
+    }); });
     expect([...host.querySelectorAll('table thead th')].map(th => th.textContent)).toContain('P');
+    expect(host.querySelector('[aria-label="CDISC ARS v1.0"]')).not.toBeNull();
+    await act(async () => { method.value = 'mann_whitney_u'; method.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(host.querySelector('[aria-label="CDISC ARS v1.0"]')).toBeNull();
     await act(async () => root.unmount());
   });
 
