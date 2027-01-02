@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import Counter
 import csv
 from datetime import datetime
+from decimal import Decimal
 import io
 import json
 import math
@@ -21,7 +22,7 @@ import numpy as np
 import pandas as pd
 from sqlalchemy.orm import Session
 
-from app.config import MAX_SAMPLE_VALUES
+from app.config import DATASET_JSON_EXTENSIONS, DATASET_JSON_TYPES, MAX_SAMPLE_VALUES
 from app.harness.workspace_guard import WorkspaceGuard
 from app.models.dataset import Dataset, DatasetFile, DatasetType
 from app.models.dataset_variable import DatasetVariable
@@ -143,7 +144,7 @@ class CodebookValidationError(Exception):
 class CodebookService:
     """Service managing `DatasetVariable` clinical overlays, deterministic profiles, and Q2 redaction."""
 
-    TABULAR_FILE_TYPES = {"csv", "xlsx", "xls", "sas7bdat", "xpt", "parquet"}
+    TABULAR_FILE_TYPES = {"csv", "xlsx", "xls", "sas7bdat", "xpt", "parquet"} | DATASET_JSON_TYPES
 
     @staticmethod
     def map_inferred_type(raw_type: Optional[str]) -> str:
@@ -302,7 +303,7 @@ class CodebookService:
                     message="MALFORMED_TABULAR_FILE: Tabular Excel file is malformed or unreadable.",
                 ) from exc
 
-        if suffix in (".sas7bdat", ".xpt", ".parquet"):
+        if suffix in {".sas7bdat", ".xpt", ".parquet"} | DATASET_JSON_EXTENSIONS:
             try:
                 df, _ = FileParser.read_file_with_labels(file_path)
                 return df
@@ -326,7 +327,9 @@ class CodebookService:
                         if isinstance(entry, dict) and entry.get("name"):
                             raw_lbl = entry.get("label")
                             if isinstance(raw_lbl, str) and raw_lbl.strip():
-                                labels[str(entry["name"])] = raw_lbl.strip()[:255]
+                                labels[str(entry["name"])] = (
+                                    raw_lbl if ds_file.file_type in DATASET_JSON_TYPES else raw_lbl.strip()[:255]
+                                )
             except json.JSONDecodeError:
                 pass
         return labels
@@ -362,7 +365,7 @@ class CodebookService:
                 continue
             raw_lbl = labels_map.get(col_name) or getattr(col, "label", None)
             clean_lbl = (
-                str(raw_lbl).strip()[:255]
+                (raw_lbl if ds_file.file_type in DATASET_JSON_TYPES else raw_lbl.strip()[:255])
                 if isinstance(raw_lbl, str) and raw_lbl.strip()
                 else None
             )
@@ -596,6 +599,8 @@ class CodebookService:
         if effective_data_type == "numeric":
             numeric_vals: List[float] = []
             for v in valid_values:
+                if isinstance(v, (int, Decimal)) and not isinstance(v, bool):
+                    v = str(v)
                 if isinstance(v, (bool, np.bool_)):
                     unparseable_count += 1
                     continue

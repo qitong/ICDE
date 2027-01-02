@@ -538,7 +538,7 @@ export function UploadModal({ isOpen, onClose, onUploadComplete }: UploadModalPr
                     Drop files here or click to browse
                   </p>
                   <p className="text-sm text-muted mt-1">
-                    Supports CSV, Excel (.xlsx, .xls), CDISC SAS (.sas7bdat, .xpt), and Parquet (.parquet) · up to 50 MB
+                    Supports CSV, Excel (.xlsx, .xls), CDISC SAS (.sas7bdat, .xpt), Parquet (.parquet), and Dataset-JSON v1.1 (.json, .ndjson) · up to 50 MB
                   </p>
                   <div className="mt-2.5 flex flex-wrap items-center justify-center gap-1.5">
                     {['CSV', 'Excel', 'SAS7BDAT', 'CDISC XPT', 'Parquet'].map((badge) => (

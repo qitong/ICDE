@@ -8,6 +8,8 @@ export const ALLOWED_DATASET_UPLOAD_EXTENSIONS = [
   '.sas7bdat',
   '.xpt',
   '.parquet',
+  '.json',
+  '.ndjson',
 ] as const;
 
 export const DATASET_UPLOAD_ACCEPT_ATTR = ALLOWED_DATASET_UPLOAD_EXTENSIONS.join(',');
@@ -108,6 +110,9 @@ export function formatDatasetFormatBadge(fileTypeOrName: string | null | undefin
       return 'SAS7BDAT';
     case 'xpt':
       return 'CDISC XPT';
+    case 'json':
+    case 'ndjson':
+      return 'Dataset-JSON v1.1';
     case 'parquet':
       return 'Parquet';
     default:
@@ -142,14 +147,17 @@ export function normalizeVariableLabel(rawLabel: unknown): string | null {
 
 export function resolveDualHeaderColumn(
   col: ColumnInfo,
-  columnLabels?: Record<string, string | null> | null
+  columnLabels?: Record<string, string | null> | null,
+  preserveLabel = false
 ): DualHeaderColumnMeta {
   const mapCandidate =
     columnLabels && Object.prototype.hasOwnProperty.call(columnLabels, col.name)
       ? columnLabels[col.name]
       : undefined;
   const resolvedLabel =
-    normalizeVariableLabel(mapCandidate) ?? normalizeVariableLabel(col.label);
+    preserveLabel
+      ? mapCandidate ?? col.label ?? null
+      : normalizeVariableLabel(mapCandidate) ?? normalizeVariableLabel(col.label);
 
   return {
     code: col.name,
@@ -165,9 +173,10 @@ export function resolveDualHeaderColumn(
 export function filterPreviewColumns(
   columns: ColumnInfo[],
   columnLabels: Record<string, string | null> | null | undefined,
-  query: string
+  query: string,
+  preserveLabels = false
 ): DualHeaderColumnMeta[] {
-  const dualCols = columns.map((col) => resolveDualHeaderColumn(col, columnLabels));
+  const dualCols = columns.map((col) => resolveDualHeaderColumn(col, columnLabels, preserveLabels));
   const needle = (query || '').trim().toLowerCase();
   if (!needle) {
     return dualCols;

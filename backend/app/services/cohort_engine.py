@@ -18,6 +18,7 @@ import numpy as np
 import pandas as pd
 from sqlalchemy.orm import Session
 
+from app.config import DATASET_JSON_EXTENSIONS
 from app.harness.workspace_guard import WorkspaceGuard
 from app.models.cohort import CohortDateAdjudication
 from app.models.dataset import Dataset, DatasetFile, DatasetType
@@ -159,7 +160,7 @@ class CohortEngine:
                     message="MALFORMED_TABULAR_FILE: Excel (.xls) 数据文件格式损坏，无法解析",
                 ) from exc
 
-        if suffix in (".sas7bdat", ".xpt", ".parquet"):
+        if suffix in {".sas7bdat", ".xpt", ".parquet"} | DATASET_JSON_EXTENSIONS:
             from app.services.file_parser import FileParser
 
             try:

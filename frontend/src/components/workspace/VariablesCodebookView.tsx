@@ -196,6 +196,9 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
     !codebookData ||
     Boolean(selectedFileId && codebookData.file_id !== selectedFileId);
 
+  const codebookFileType = availableFiles.find((file) => file.id === codebookData?.file_id)?.file_type;
+  const LabelEditor = codebookFileType === 'json' || codebookFileType === 'ndjson' ? 'textarea' : 'input';
+
   const dirtyUpdates = useMemo(
     () =>
       !isScopeStaleOrLoading && codebookData
@@ -1055,8 +1058,9 @@ const [valueLabelModal, setValueLabelModal] = useState<ValueLabelModalState | nu
 
                     {/* 2. Chinese Label, Unit & Description */}
                     <td className="px-3 py-2.5 space-y-1.5">
-                      <input
-                        type="text"
+                      <LabelEditor
+                        type={LabelEditor === 'input' ? 'text' : undefined}
+                        rows={LabelEditor === 'textarea' ? 3 : undefined}
                         value={draft.label}
                         onChange={(e) =>
                           updateRowDraft(profile.column_name, (prev) => ({

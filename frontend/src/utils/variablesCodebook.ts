@@ -17,6 +17,8 @@ export const TABULAR_EXTENSIONS = new Set([
   'sas7bdat',
   'xpt',
   'parquet',
+  'json',
+  'ndjson',
 ]);
 
 export const VARIABLE_DATA_TYPE_OPTIONS: Array<{

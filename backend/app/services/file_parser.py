@@ -17,8 +17,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pyreadstat
 
-from ..config import DEFAULT_PREVIEW_LIMIT, MAX_SAMPLE_VALUES
+from ..config import DATASET_JSON_EXTENSIONS, DEFAULT_PREVIEW_LIMIT, MAX_SAMPLE_VALUES
 from ..schemas.dataset import ColumnInfo
+from .dataset_json_parser import column_data_type, read_dataset_json
 
 DIFF_EMPTY_CELL_NA_VALUES = [""]
 
@@ -37,7 +38,7 @@ class PreviewValidationError(ValueError):
 
 
 class PreviewCancelled(Exception):
-    """The client disconnected between Parquet row groups."""
+    """The client disconnected during a preview read."""
 
 
 def _normalize_label_text(raw_val: Any) -> Optional[str]:
@@ -635,6 +636,10 @@ class FileParser:
         cls._ensure_non_empty_file(file_path)
         suffix = file_path.suffix.lower()
 
+        if suffix in DATASET_JSON_EXTENSIONS:
+            header, _ = read_dataset_json(file_path, limit=0)
+            return {col["name"]: col["label"] for col in header["columns"]}
+
         if suffix == ".sas7bdat":
             _, meta = cls._read_pyreadstat_sas7bdat(file_path, metadataonly=True)
             base = {str(c): None for c in (meta.column_names or [])}
@@ -662,6 +667,10 @@ class FileParser:
         """Read only column header names without parsing full table rows."""
         cls._ensure_non_empty_file(file_path)
         suffix = file_path.suffix.lower()
+
+        if suffix in DATASET_JSON_EXTENSIONS:
+            header, _ = read_dataset_json(file_path, limit=0)
+            return [col["name"] for col in header["columns"]]
 
         if suffix == ".csv":
             enc = _detect_csv_file_encoding(file_path)
@@ -715,6 +724,12 @@ class FileParser:
         """Read a tabular file into a pandas DataFrame along with extracted CDISC column labels."""
         cls._ensure_non_empty_file(file_path)
         suffix = file_path.suffix.lower()
+
+        if suffix in DATASET_JSON_EXTENSIONS:
+            header, rows = read_dataset_json(file_path)
+            labels = {col["name"]: col["label"] for col in header["columns"]}
+            df = pd.DataFrame(rows, columns=list(labels), dtype=object)
+            return _apply_string_columns_cast(df, string_columns), labels
 
         if suffix == ".sas7bdat":
             df, meta = cls._read_pyreadstat_sas7bdat(file_path)
@@ -812,7 +827,7 @@ class FileParser:
             else set()
         )
 
-        if suffix in (".sas7bdat", ".xpt", ".parquet"):
+        if suffix in {".sas7bdat", ".xpt", ".parquet"} | DATASET_JSON_EXTENSIONS:
             df, _ = cls.read_file_with_labels(file_path, string_columns=string_columns)
             # In SAS/XPT character columns, empty string "" represents missing character value
             for col in df.columns:
@@ -938,7 +953,14 @@ class FileParser:
         Returns:
             Tuple of (row_count, column_count, column_info_list, column_info_json, column_labels)
         """
-        df, column_labels = cls.read_file_with_labels(file_path)
+        declared_columns = {}
+        if file_path.suffix.lower() in DATASET_JSON_EXTENSIONS:
+            metadata, rows = read_dataset_json(file_path)
+            declared_columns = {col["name"]: col for col in metadata["columns"]}
+            column_labels = {name: col["label"] for name, col in declared_columns.items()}
+            df = pd.DataFrame(rows, columns=list(column_labels), dtype=object)
+        else:
+            df, column_labels = cls.read_file_with_labels(file_path)
 
         row_count = int(len(df))
         column_count = int(len(df.columns))
@@ -951,7 +973,8 @@ class FileParser:
             col_info = ColumnInfo(
                 name=col_name,
                 label=col_label,
-                data_type=cls.infer_data_type(series),
+                data_type=column_data_type(declared_columns[col_name]) if declared_columns else cls.infer_data_type(series),
+                key_sequence=declared_columns.get(col_name, {}).get("keySequence"),
                 non_null_count=int(series.notna().sum()),
                 unique_count=int(series.nunique()),
                 sample_values=cls.get_sample_values(series),
@@ -1423,13 +1446,33 @@ class FileParser:
         if metadata_only:
             raise PreviewValidationError("Metadata-only preview requires a Parquet file")
 
-        slice_df, total_rows, all_col_names, intrinsic_labels = cls._read_window_dataframe(
-            file_path,
-            offset=offset,
-            limit=limit,
-            known_total_rows=known_total_rows,
-            stored_text_columns=stored_text_columns,
-        )
+        dataset_json_metadata = None
+        declared_columns = {}
+        if file_path.suffix.lower() in DATASET_JSON_EXTENSIONS:
+            try:
+                metadata, window_rows = read_dataset_json(
+                    file_path, offset=offset, limit=limit, should_cancel=should_cancel,
+                )
+            except InterruptedError as exc:
+                raise PreviewCancelled() from exc
+            declared_columns = {col["name"]: col for col in metadata["columns"]}
+            all_col_names = list(declared_columns)
+            intrinsic_labels = {name: col["label"] for name, col in declared_columns.items()}
+            total_rows = metadata["records"]
+            dataset_json_metadata = {
+                key: metadata[key]
+                for key in ("datasetJSONVersion", "itemGroupOID", "records", "name", "label", "studyOID", "sourceSystem")
+                if key in metadata
+            }
+            slice_df = pd.DataFrame(window_rows, columns=all_col_names, dtype=object)
+        else:
+            slice_df, total_rows, all_col_names, intrinsic_labels = cls._read_window_dataframe(
+                file_path,
+                offset=offset,
+                limit=limit,
+                known_total_rows=known_total_rows,
+                stored_text_columns=stored_text_columns,
+            )
 
         merged_labels: Dict[str, Optional[str]] = {}
         all_columns_meta: List[ColumnInfo] = []
@@ -1437,12 +1480,16 @@ class FileParser:
         for col_name in all_col_names:
             stored = stored_by_name.get(col_name)
             lbl = intrinsic_labels.get(col_name)
-            if stored and _normalize_label_text(stored.get("label")):
-                lbl = _normalize_label_text(stored.get("label"))
-            if label_overrides and col_name in label_overrides:
-                ov_lbl = _normalize_label_text(label_overrides[col_name])
-                if ov_lbl is not None:
-                    lbl = ov_lbl
+            if declared_columns:
+                if label_overrides and col_name in label_overrides:
+                    lbl = label_overrides[col_name]
+            else:
+                if stored and _normalize_label_text(stored.get("label")):
+                    lbl = _normalize_label_text(stored.get("label"))
+                if label_overrides and col_name in label_overrides:
+                    ov_lbl = _normalize_label_text(label_overrides[col_name])
+                    if ov_lbl is not None:
+                        lbl = ov_lbl
 
             merged_labels[col_name] = lbl
 
@@ -1474,6 +1521,9 @@ class FileParser:
                     unique_count=0,
                     sample_values=[],
                 )
+            if declared_columns:
+                col_info.data_type = column_data_type(declared_columns[col_name])
+                col_info.key_sequence = declared_columns[col_name].get("keySequence")
             all_columns_meta.append(col_info)
 
         norm_filter = (column_filter or "").strip().lower()
@@ -1497,7 +1547,12 @@ class FileParser:
                 for c_name in visible_col_names:
                     raw_c = df_str_cols.get(c_name)
                     val = row[raw_c] if raw_c is not None else None
-                    row_dict[c_name] = cls.convert_to_serializable(val)
+                    if declared_columns and (
+                        isinstance(val, Decimal) or (type(val) is int and abs(val) > 2**53 - 1)
+                    ):
+                        row_dict[c_name] = str(val)
+                    else:
+                        row_dict[c_name] = cls.convert_to_serializable(val)
                 rows.append(row_dict)
 
         has_more = (offset + len(slice_df)) < total_rows
@@ -1520,6 +1575,7 @@ class FileParser:
             "columns": [col.model_dump() for col in visible_columns],
             "all_columns": [col.model_dump() for col in all_columns_meta],
             "column_labels": merged_labels,
+            "dataset_json_metadata": dataset_json_metadata,
             "rows": rows,
             "sample_rows": rows,
         }
