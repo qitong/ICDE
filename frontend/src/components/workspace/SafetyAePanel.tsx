@@ -212,7 +212,7 @@ export function SafetyAePanel({ projectId, datasets }: { projectId: string; data
   }
 
   return (
-    <section className="flex-1 min-h-0 min-w-0 space-y-4 overflow-auto bg-background p-4 text-foreground">
+    <section className="@container flex-1 min-h-0 min-w-0 space-y-4 overflow-auto bg-background p-4 text-foreground">
       <h2 className="text-lg font-semibold">Safety AE (TEAE)</h2>
       <form className="space-y-4" onSubmit={(event) => { event.preventDefault(); void run(); }}>
         <label className="grid max-w-xl gap-1 text-sm">EAIR 分母
@@ -229,7 +229,7 @@ export function SafetyAePanel({ projectId, datasets }: { projectId: string; data
           {mode === 'B' && ' 起点与事件日或截止日均计入，365.25 天折算为一年。'}
         </p>
         {!files.length && <p className="text-sm text-muted">请先在当前项目上传并解析两张表。</p>}
-        <div className="grid gap-3 xl:grid-cols-2">
+        <div className="grid gap-3 @3xl:grid-cols-2">
           {(['adsl', 'adae'] as const).map((table) => {
             const isAdsl = table === 'adsl';
             const id = isAdsl ? adslId : adaeId;
@@ -248,7 +248,7 @@ export function SafetyAePanel({ projectId, datasets }: { projectId: string; data
               </label>
               {id && !info && <p role="status" className="text-sm text-muted">正在读取列名…</p>}
               {info?.error && <p role="alert" className="text-sm text-red-700">{info.error}</p>}
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-2 @sm:grid-cols-2">
                 {fields.map(([field, label]) => column(field, label, info?.columns))}
                 {isAdsl && mode === 'A' && column('exposure', '总暴露人年', info?.columns)}
                 {isAdsl && mode === 'B' && column('start', '风险起点日期', info?.columns)}
